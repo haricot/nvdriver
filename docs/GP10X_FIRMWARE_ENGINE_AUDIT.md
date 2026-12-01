@@ -300,3 +300,41 @@ selected callback provenance for _nv031156rm. Direct relocation
 references are candidates, not an exhaustive indirect call graph.
 No new IO path, no protection-state modification, no memory admission,
 no PCI/runtime activation. B.3b remains partial until those gates close.
+
+#### NV-I3.0B.3b.2 — Caller and register wrapper discovery
+
+The hash-pinned local report completed with four helper bodies and
+13 named allocated-section relocation references: 12 PC32 references
+to _nv031156rm (including _nv016745rm and _nv016746rm), none to
+_nv045156rm, and one R_X86_64_32S reference to _nv046005rm.
+The last reference at 0xbb9dfb belongs to _nv005939rm and installs
+a function pointer at object+0xea0, not a direct call. A nearby
+comparison of ecx with 0x1f branches to 0xbbba7a, outside the
+extracted window. Neither the meaning of that comparison in the
+complete constructor nor the final GP104 slot value is established
+by the window alone. Zero named references do not exclude section
+relocations, alias symbols or indirect callers.
+
+_nv053907rm dispatches via a conditional object chain and vtable
++0x28, or tail-jumps via PC32 .text+0x5decdc (effective target
+0x5dece0 for the observed rel32 instruction). Null input returns
+0x3d. No explicit VPR index increment occurs in this wrapper.
+_nv053912rm handles GPU-object selection/iteration and invokes
+_nv053913rm. The selected downstream read/write paths remain
+unresolved; four consecutive reads are not evidence of physical
+auto-increment in isolation.
+
+_nv030927rm is exactly the predicate
+(gpu_u32_at_0x908 & 0x00ffff00) == 0.
+_nv030949rm extracts the low two bytes and upper dword of the
+qword at GPU+0xd70 and tests the pointer result of _nv049766rm.
+No semantic classification of these fields or GP104+0x2c8
+callback is established.
+
+Next: recover the complete _nv005939rm constructor and evaluate
+the exact GP104 selection, rather than assuming the +0xea0 method
+from a nearby relocation. Obtain downstream register wrappers and
+inspect section-relative/alias relocation candidates where needed.
+This discovery is OBSERVED, not selected-method or transport
+closure. No changes to runtime code, protection registers, or
+admission.
