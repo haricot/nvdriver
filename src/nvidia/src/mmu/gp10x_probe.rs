@@ -201,3 +201,140 @@ impl Probe {
         })
     }
 }
+
+/// Pure VPR arithmetic evidence from the hash-pinned 580.178.04 bodies.
+/// No register accesses, selector recovery, capacity/ownership claims or
+/// conversion to an allocator reservation. Inputs are supplied observations,
+/// not an assertion of physical transport continuity.
+pub mod vpr_decode {
+    const MIB: u64 = 0x10_0000;
+
+    /// _nv044833rm via _nv045156rm (explicit indices 0, 1, 2).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Indexed {
+        pub raw: [u32; 3],
+        pub start: u64,
+        pub last_inclusive: u64,
+        pub flag: bool,
+    }
+
+    /// _nv046005rm (four consecutive transport reads).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Sequential {
+        pub raw: [u32; 4],
+        pub start: u64,
+        pub end_exclusive: u64,
+        /// Original unsigned machine subtraction, including wraparound.
+        /// Not a validated reservation length.
+        pub original_size: u64,
+        pub flag: bool,
+        /// Unclassified 55-bit value; not an address or authorization.
+        pub opaque: u64,
+    }
+
+    fn address(word: u32) -> u64 {
+        u64::from(word >> 4) << 12
+    }
+
+    /// Literal arithmetic only. Even zero/invalid words are preserved.
+    /// The caller has not established that these reads succeeded.
+    pub fn indexed(raw: [u32; 3]) -> Indexed {
+        Indexed {
+            raw,
+            start: address(raw[0]),
+            last_inclusive: address(raw[1]) | (MIB - 1),
+            flag: raw[2] & 0x10 != 0,
+        }
+    }
+
+    /// Literal arithmetic only; no assumption about sequential selectors.
+    pub fn sequential(raw: [u32; 4]) -> Sequential {
+        let start = address(raw[0]);
+        let end_exclusive = address(raw[1]) + MIB;
+        Sequential {
+            raw,
+            start,
+            end_exclusive,
+            original_size: end_exclusive.wrapping_sub(start),
+            flag: raw[2] & 0x10 != 0,
+            opaque: u64::from(raw[2] >> 5) | (u64::from(raw[3] >> 4) << 27),
+        }
+    }
+
+    impl Sequential {
+        /// Checked arithmetic only, not validation or evidence of absence.
+        pub fn checked_size(self) -> Option<u64> {
+            self.end_exclusive.checked_sub(self.start)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn aligned_boundaries_agree() {
+            let a = indexed([0x0010_0000, 0x0020_0001, 0x12]);
+            let b = sequential([0x0010_0000, 0x0020_0001, 0x12, 3]);
+            assert_eq!(a.start, 0x1000_0000);
+            assert_eq!(a.last_inclusive, 0x200f_ffff);
+            assert_eq!(b.end_exclusive, 0x2010_0000);
+            assert_eq!(a.last_inclusive + 1, b.end_exclusive);
+            assert_eq!(b.checked_size(), Some(0x1010_0000));
+            assert!(a.flag && b.flag);
+        }
+
+        #[test]
+        fn every_low_page_offset_preserves_distinct_conventions() {
+            for page in 0..256u32 {
+                let last = 0x0020_0001 | (page << 4);
+                let a = indexed([0, last, 2]);
+                let b = sequential([0, last, 2, 3]);
+                assert_eq!(a.last_inclusive, 0x200f_ffff);
+                assert_eq!(b.end_exclusive - (a.last_inclusive + 1),
+                    u64::from(page) * 4096);
+            }
+        }
+
+        #[test]
+        fn opaque_full_width_and_flag_are_separate() {
+            let b = sequential([0, 1, 0xffff_fff2, 0xffff_fff3]);
+            assert!(b.flag);
+            assert_eq!(b.opaque, (1u64 << 55) - 1);
+            let c = sequential([0, 1, 0xffff_ffe2, 0xffff_fff3]);
+            assert!(!c.flag);
+            assert_eq!(b.opaque, c.opaque);
+        }
+
+        #[test]
+        fn reversed_and_zero_size_are_not_absence() {
+            let b = sequential([0x0010_0000, 1, 2, 3]);
+            assert_eq!(b.checked_size(), None);
+            assert_eq!(b.original_size, 0u64.wrapping_sub(0x0ff0_0000));
+            let c = sequential([0x0000_1000, 1, 2, 3]);
+            assert_eq!(c.checked_size(), Some(0));
+            assert_eq!(c.original_size, 0);
+        }
+
+        #[test]
+        fn maximum_words_are_preserved_not_certified() {
+            let a = indexed([u32::MAX; 3]);
+            let b = sequential([u32::MAX; 4]);
+            assert_eq!(a.raw, [u32::MAX; 3]);
+            assert_eq!(b.raw, [u32::MAX; 4]);
+            assert_eq!(a.start, 0xff_ffff_f000);
+            assert_eq!(a.last_inclusive, 0xff_ffff_ffff);
+            assert_eq!(b.end_exclusive, 0x100_000f_f000);
+        }
+
+        #[test]
+        fn low_selector_nibble_is_not_address_data() {
+            for low in 0..16u32 {
+                let a = indexed([0x0010_0000 | low, 0x0020_0000 | low, low]);
+                assert_eq!(a.start, 0x1000_0000);
+                assert_eq!(a.last_inclusive, 0x200f_ffff);
+                assert!(!a.flag);
+            }
+        }
+    }
+}
