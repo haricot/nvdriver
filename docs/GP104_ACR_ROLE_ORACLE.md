@@ -43,3 +43,26 @@ object digest checks remain strict. Two positive notation cases and
 five extra negative cases are added. Future mismatches include both
 expected and observed disassembly. All 31 anchors remain required.
 No consumer execution or admission changes.
+
+
+## A.2B.3b — Metadata structure and observed consumer reads
+
+Owner A.2B.3a-fix1 (0651a61b) passed all 31 anchors, two relocations
+and cumulative original producer/PMU checks. Evidence:
+target/nvi3-0a/semantic-roles-fix1-C5IEky/gp104-acr-semantic-roles.json.
+
+The independent nvi3_gp104_acr_metadata_oracle.py re-executes the full
+static-role audit and compares its complete report. It checks 24
+metadata instruction anchors (12 read sites plus 12 pointer/address
+anchors) against the exact object. It identifies six observed u32
+words (00,04,08,0c,14,18) in the selected consumer and accounts for
+the eight-byte read at 14. Three words (10,1c,20) have no selected
+read evidence; do not infer that they are reserved. These observations
+are not exhaustive interprocedural coverage. The metadata-only
+independent decode is bounded to 36 bytes, verified by digest, and
+checks the observed image-relative address expression within the
+primary length. Only boolean checks, types, field offsets and counts
+are emitted. No decoded bytes or word values are exported. No
+consumer is executed. No firmware or hardware policy is inferred.
+Full region schema, complete semantics and role_closure remain false.
+The production driver is unchanged. Owner validation remains pending.
