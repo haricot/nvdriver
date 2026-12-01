@@ -92,3 +92,30 @@ the first subgate of A.2B.2, not the full PMU reconciliation. The exact
 GP104 getter and its actual dependencies must be examined before the
 next subgate. Context remains synthetic and all admission flags false.
 Owner validation of the new path is pending.
+
+
+## NV-I3.0A.2B.2b — Original getter and selection logic
+
+Owner A.2B.2a (4a7e58c) passed with original _nv016950rm returning,
+parent status zero, zero synthetic final services, unchanged outputs.
+All six PMU bindings select the same 43-byte original _nv052308rm.
+Evidence: target/nvi3-0a/final-hal-Krrg7P/gp104-acr-final-hal.json.
+
+--reconcile-pmu revalidates the full prior A.2B.1 and A.2B.2a reports.
+It then executes the selected original getter using 36 independent
+synthetic 32-bit read inputs, including every single bit. The only new
+fixture is a private CPU emulator read-response boundary, checked
+against the exact relocated call, arguments, caller and one read per
+getter invocation. No physical register is read or written, no fuse
+is changed, and no authentication result is modeled.
+
+Two complete GP104 parent scenarios with PMU present use the original
+setter and original getter. Expected primary tag pairs are 26/1a and
+24/19 respectively, followed by the same original fallback 23/18
+and the six auxiliary lookups. Exact original lookup pointers,
+original decode hashes, allocation ownership and final parent return
+remain mandatory. Both output sets must equal the null-PMU baseline.
+This tests selection logic conditional on synthetic input, NOT the
+real hardware PMU state or the signature authentication policy.
+The default and --reconcile-final modes retain their prior reports.
+All admission flags remain false; owner execution pending.

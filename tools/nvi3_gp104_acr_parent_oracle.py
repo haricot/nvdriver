@@ -22,7 +22,19 @@ FINAL_SYMBOL = "_nv016950rm"
 FINAL_RETURN = FINAL_CALL + 5
 PMU_SETTER = "_nv006035rm"
 PMU_SLOT = 0x3d8
+PMU_GETTER = "_nv052308rm"
+PMU_GETTER_OFFSET = 0xa1b9e0
+PMU_GETTER_HASH = "a980ea387d1b96913e1e2642a631f52e201a28528a3848ea137690ad714e4935"
+PMU_READ = "_nv053907rm"
+PMU_READ_OFFSET = 0x5dee90
+PMU_READ_RETURN = 0xa1ba00
+PMU_PARENT_RETURN = 0xa3cdd3
+PMU_REGISTER = 0x10ac08
+PMU_BIT = 20
 LOOKUPS = (0x26, 0x1a, 0x23, 0x18, 0x3d, 0x39, 0x3b, 0x3a, 0x2e, 0x3c)
+DEBUG_LOOKUPS = (0x24, 0x19) + LOOKUPS[2:]
+PMU_VECTORS = (0, 0xffffffff, 0x55555555, 0xaaaaaaaa) + tuple(
+    1 << bit for bit in range(32))
 OUTPUTS = {0x23: 0x08, 0x18: 0x30, 0x3d: 0x38,
            0x39: 0x40, 0x3b: 0x48, 0x3a: 0x50}
 MAX_ALLOC = 4 * 1024 * 1024
@@ -99,7 +111,20 @@ def final_write_allowed(stack, gpu, acr, ptr, size):
         (stack, 0x100000), (gpu, 0x8000), (acr, 0x2000)))
 
 
-def run(source, candidate, selector_report, *, complete=False):
+def pmu_bit(word):
+    require(type(word) is int and 0 <= word <= 0xffffffff, "invalid synthetic read word")
+    return (word >> PMU_BIT) & 1
+
+
+def pmu_read_contract(args, gpu):
+    return tuple(args[:5]) == (gpu+0x4120, 0, 0, PMU_REGISTER, 0)
+
+
+def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
+        test_vectors=False):
+    require(pmu_word is None or complete, "PMU requires complete parent path")
+    require(not test_vectors or pmu_word is not None, "vectors require PMU")
+    expected_lookups = DEBUG_LOOKUPS if pmu_word is not None and pmu_bit(pmu_word) else LOOKUPS
     import rmapi_binary_emulator as up
     from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE
     from unicorn.x86_const import (UC_X86_REG_RAX, UC_X86_REG_RBX,
@@ -166,6 +191,18 @@ def run(source, candidate, selector_report, *, complete=False):
     require(emu.q(acr + 0x1f0) == emu.by_name["_nv016888rm"]
             and emu.b(acr + 0x383) == emu.b(acr + 0x384) == 0,
             "unexpected mode1 HAL")
+    pmu = None
+    if pmu_word is not None:
+        pmu = emu.allocate(0x2000)
+        invoke(PMU_SETTER, pmu, hal)
+        getter = emu.q(pmu+PMU_SLOT)
+        require(getter == emu.by_name[PMU_GETTER] == text+PMU_GETTER_OFFSET
+                and emu.entry_names.get(getter) == PMU_GETTER
+                and sha(emu.read(getter, 43)) == PMU_GETTER_HASH,
+                "GP104 PMU getter identity mismatch")
+        require(emu.by_name[PMU_READ] == text+PMU_READ_OFFSET,
+                "PMU read boundary identity mismatch")
+        emu.wq(gpu+0x2120, pmu)
     require(emu.by_name[PARENT] == text + PARENT_OFFSET
             and emu.by_name[selector.LOOKUP_SYMBOL] == text + 0x9da0
             and emu.by_name[selector.CONTEXT_SYMBOL] == text + 0x73b40,
@@ -177,6 +214,9 @@ def run(source, candidate, selector_report, *, complete=False):
     final_state = {"active": False, "entered": False, "returned": False}
     final_writes = []
     final_before = {}
+    pmu_scope = {"word": None, "reads": 0, "entries": 0, "parent_result": None,
+                 "kind": None}
+    vector_results = []
     decode_active, decoded_tags = {}, []
     decode_entry = text + DECODE_ENTRY_LABEL - selector.TEXT_LABEL
     decode_returns = {text + label - selector.TEXT_LABEL: name
@@ -268,10 +308,47 @@ def run(source, candidate, selector_report, *, complete=False):
         event("cpu_set", caller()[1])
         return dst
 
+    def pmu_getter_entry(cpu, _pc, _size, _user):
+        require(pmu_scope["word"] is not None and pmu_scope["entries"] == 0,
+                "unexpected or repeated PMU getter")
+        ret, _name = caller()
+        args = [cpu.reg_read(reg) for reg in up.ARGS]
+        require(args[0] == gpu, "unexpected PMU getter GPU object")
+        if pmu_scope["kind"] == "vector":
+            require(ret == up.STOP, "unexpected vector caller")
+        else:
+            require(ret == text+PMU_PARENT_RETURN and args[1] == pmu
+                    and not observed, "unexpected parent PMU getter caller")
+        pmu_scope["entries"] += 1
+
+    def pmu_read_fixture(args):
+        pc, name = caller()
+        require(pmu_scope["word"] is not None and pmu_scope["entries"] == 1
+                and pmu_scope["reads"] == 0 and not final_state["active"],
+                "unexpected or repeated PMU read")
+        require(pc == text+PMU_READ_RETURN and name == PMU_GETTER
+                and direct_call(pc, emu.by_name[PMU_READ]),
+                "unexpected PMU read call site")
+        require(pmu_read_contract(args, gpu), "unexpected PMU read ABI")
+        pmu_scope["reads"] += 1
+        return pmu_scope["word"]
+
+    def arm_pmu(word, kind):
+        require(pmu_scope["word"] is None, "PMU fixture already armed")
+        pmu_bit(word)
+        pmu_scope.update({"word": word, "reads": 0, "entries": 0,
+                          "kind": kind, "parent_result": None})
+
+    def finish_pmu(value):
+        require(pmu_scope["reads"] == pmu_scope["entries"] == 1
+                and value == pmu_bit(pmu_scope["word"]),
+                "original PMU getter result/coverage mismatch")
+        pmu_scope["word"] = None
+
     def fallback_log(_args):
         pc, name = caller()
         require(name == PARENT and pc == text + 0xa3d66f
-                and observed == [0x26, 0x1a] and not pending,
+                and observed == list(expected_lookups[:2]) and not pending,
                 "unexpected fallback diagnostic")
         event("fallback_diagnostic", name)
         return 0
@@ -313,18 +390,27 @@ def run(source, candidate, selector_report, *, complete=False):
         require(name == PARENT and direct_call(ret, pc) and not pending,
                 "lookup not called directly by parent")
         tag = args[1] & 0xffffffff
-        require(args[0] == root and len(observed) < len(LOOKUPS)
-                and tag == LOOKUPS[len(observed)], "unexpected parent lookup")
+        require(args[0] == root and len(observed) < len(expected_lookups)
+                and tag == expected_lookups[len(observed)], "unexpected parent lookup")
         pending[ret] = tag
 
     def parent_trace(cpu, pc, _size, _user):
+        if pmu_word is not None and pc == text+PMU_PARENT_RETURN:
+            require(pmu_scope["kind"] == "parent", "unexpected PMU parent return")
+            value = cpu.reg_read(UC_X86_REG_RAX) & 0xffffffff
+            finish_pmu(value)
+            pmu_scope["parent_result"] = value
         if pc in pending:
             tag = pending.pop(pc)
             require(cpu.reg_read(UC_X86_REG_RAX) == descriptors.get(tag, 0),
                     f"parent lookup result mismatch {tag:#x}")
             observed.append(tag)
         if pc == text + FINAL_CALL:
-            check_sequence(observed, LOOKUPS)
+            check_sequence(observed, expected_lookups)
+            if pmu_word is not None:
+                require(pmu_scope["word"] is None
+                        and pmu_scope["parent_result"] == pmu_bit(pmu_word),
+                        "parent PMU result not observed")
             require(not pending, "lookup still pending")
             target = cpu.reg_read(UC_X86_REG_RAX)
             require(target == emu.q(acr + 0x1c8) and target in emu.entry_names,
@@ -394,8 +480,22 @@ def run(source, candidate, selector_report, *, complete=False):
                              begin=emu.by_name[FINAL_SYMBOL], end=emu.by_name[FINAL_SYMBOL]),
             emu.cpu.hook_add(UC_HOOK_MEM_WRITE, final_write),
         ])
+    if pmu_word is not None:
+        hooks.extend([
+            emu.cpu.hook_add(UC_HOOK_CODE, pmu_getter_entry,
+                             begin=text+PMU_GETTER_OFFSET, end=text+PMU_GETTER_OFFSET),
+            emu.install(PMU_READ, pmu_read_fixture),
+        ])
     try:
-        # Explicit CPU-only null-PMU branch, no fake fuse or MMIO service.
+        if pmu_word is not None:
+            if test_vectors:
+                for word in PMU_VECTORS:
+                    arm_pmu(word, "vector")
+                    invoke(PMU_GETTER, gpu, pmu)
+                    value = emu.cpu.reg_read(UC_X86_REG_RAX) & 0xffffffff
+                    finish_pmu(value)
+                    vector_results.append({"input": hex(word), "result": value})
+            arm_pmu(pmu_word, "parent")
         invoke(PARENT, gpu, acr, 1, output, boundary=not complete)
         require(boundary_record, "final HAL boundary not observed")
         require(not decode_active and tuple(decoded_tags) == tuple(OUTPUTS),
@@ -421,7 +521,7 @@ def run(source, candidate, selector_report, *, complete=False):
         for hook in hooks:
             emu.cpu.hook_del(hook)
     report = {"source_sha256": DIGEST, "requested_chip": "gp104", "mode": 1,
-            "rm_hal": 2, "pmu_present": False, "synthetic_context": True,
+            "rm_hal": 2, "pmu_present": pmu_word is not None, "synthetic_context": True,
             "process_context_validated": False, "original_parent": PARENT,
             "lookup_sequence": [hex(tag) for tag in observed],
             "original_decoder_tags": [hex(tag) for tag in decoded_tags],
@@ -431,7 +531,17 @@ def run(source, candidate, selector_report, *, complete=False):
             "role_closure": False, "chip_selection_proven": False,
             "firmware_admitted": False, "hardware_authenticated": False,
             "physical_gpu_access": False, "payload_exported": False}
-    if complete:
+    if pmu_word is not None:
+        report.update({
+            "scope": "original mode1 parent return with synthetic CPU-only PMU read",
+            "pmu_read_fixture": {"synthetic": True, "register": hex(PMU_REGISTER),
+                                 "input": hex(pmu_word), "getter": PMU_GETTER,
+                                 "original_getter_result": pmu_scope["parent_result"],
+                                 "read_calls": pmu_scope["reads"]},
+            "pmu_getter_vectors": vector_results,
+            "pmu_policy_validated": False,
+        })
+    if complete and pmu_word is None:
         # Run the original PMU setter independently for each chip. No
         # register/fuse read and no assumption that Pascal uses GV100 getter.
         bindings = []
@@ -489,12 +599,32 @@ def self_test():
     assert not final_write_allowed(0x100000, 0x400000, 0x500000, 0x407fff, 2)
     assert not final_write_allowed(0x100000, 0x400000, 0x500000, 0x4fffff, 2)
     print("NVDRIVER_NVI3_0A2B2A_SELF_TEST=PASS final_write_negative_cases=3")
+    assert len(set(PMU_VECTORS)) == 36
+    assert sum(pmu_bit(word) for word in PMU_VECTORS) == 3
+    assert DEBUG_LOOKUPS[2:] == LOOKUPS[2:]
+    good = [0x40000000+0x4120, 0, 0, PMU_REGISTER, 0, 0]
+    assert pmu_read_contract(good, 0x40000000)
+    for i in range(5):
+        wrong = good.copy()
+        wrong[i] ^= 1
+        assert not pmu_read_contract(wrong, 0x40000000)
+    for word in (-1, 1 << 32, True):
+        try:
+            pmu_bit(word)
+        except Refusal:
+            pass
+        else:
+            raise AssertionError("invalid PMU input accepted")
+    print("NVDRIVER_NVI3_0A2B2B_SELF_TEST=PASS pmu_negative_cases=8 vectors=36")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--reconcile-final", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--reconcile-final", action="store_true")
+    modes.add_argument("--reconcile-pmu", action="store_true")
+    parser.add_argument("--final-json", type=Path)
     parser.add_argument("--parent-json", type=Path)
     for option in ("rm-object", "candidate-json", "selector-json", "json-out"):
         parser.add_argument("--" + option, type=Path)
@@ -504,14 +634,19 @@ def main():
         return 0
     if not all((a.rm_object, a.candidate_json, a.selector_json, a.json_out)):
         parser.error("all four paths required")
-    if a.reconcile_final and not a.parent_json:
-        parser.error("--reconcile-final requires --parent-json")
-    marker = ("NVDRIVER_NVI3_0A2B2A_FINAL_HAL" if a.reconcile_final else
+    if (a.reconcile_final or a.reconcile_pmu) and not a.parent_json:
+        parser.error("reconciliation requires --parent-json")
+    if a.reconcile_pmu and not a.final_json:
+        parser.error("--reconcile-pmu requires --final-json")
+    marker = ("NVDRIVER_NVI3_0A2B2B_PMU_SELECTION" if a.reconcile_pmu else
+              "NVDRIVER_NVI3_0A2B2A_FINAL_HAL" if a.reconcile_final else
               "NVDRIVER_NVI3_0A2B1_CPU_PREPARATION")
     try:
         inputs = {a.rm_object.resolve(), a.candidate_json.resolve(), a.selector_json.resolve()}
         if a.parent_json:
             inputs.add(a.parent_json.resolve())
+        if a.final_json:
+            inputs.add(a.final_json.resolve())
         require(not a.json_out.exists() and a.json_out.resolve() not in inputs,
             "output exists or aliases input")
         with a.rm_object.open("rb") as f:
@@ -520,15 +655,37 @@ def main():
         candidate = json.loads(a.candidate_json.read_text())
         selected = json.loads(a.selector_json.read_text())
         report = run(source, candidate, selected)
-        if a.reconcile_final:
+        if a.reconcile_final or a.reconcile_pmu:
             require(report == json.loads(a.parent_json.read_text()),
                     "parent boundary report differs from fresh A.2B.1 execution")
             report = run(source, candidate, selected, complete=True)
+        if a.reconcile_pmu:
+            require(report == json.loads(a.final_json.read_text()),
+                    "final report differs from fresh A.2B.2a execution")
+            baseline = report
+            cases = [run(source, candidate, selected, complete=True, pmu_word=word,
+                         test_vectors=(word == 0))
+                     for word in (0, 1 << PMU_BIT)]
+            require(all(c["outputs"] == baseline["outputs"] for c in cases),
+                    "PMU scenarios differ from baseline outputs")
+            require(len(cases[0]["pmu_getter_vectors"]) == 36,
+                    "incomplete PMU vectors")
+            report = {"source_sha256": DIGEST, "requested_chip": "gp104",
+                      "baseline_revalidated": True, "pmu_bindings": baseline["pmu_bindings"],
+                      "pmu_getter_vectors": cases[0]["pmu_getter_vectors"],
+                      "cases": cases, "synthetic_register_inputs": True,
+                      "selection_logic_validated": True, "pmu_policy_validated": False,
+                      "role_closure": False, "chip_selection_proven": False,
+                      "firmware_admitted": False, "hardware_authenticated": False,
+                      "physical_gpu_access": False, "payload_exported": False}
         a.json_out.parent.mkdir(parents=True, exist_ok=True)
         with a.json_out.open("x") as f:
             json.dump(report, f, indent=2)
             f.write("\n")
-        if a.reconcile_final:
+        if a.reconcile_pmu:
+            print(marker + "=PASS vectors=36 parent_cases=2 output_matches=2 "
+                  "synthetic_register=true pmu_policy_validated=false firmware_admitted=false")
+        elif a.reconcile_final:
             print(marker + "=PASS parent_status=0 final_hal_executed=true "
                   "pmu_bindings=6 pmu_policy_validated=false role_closure=false firmware_admitted=false")
         else:
