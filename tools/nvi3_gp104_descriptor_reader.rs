@@ -152,11 +152,16 @@ impl<'a> Image<'a> {
     }
 }
 #[allow(dead_code)]
-pub fn audit_objects(path: &std::path::Path, mut visit: impl FnMut(u32,u64,u64,u32,u32,&[u8])->R<()>) -> Result<(),Box<dyn std::error::Error>> {
+pub fn audit_objects(path: &std::path::Path, visit: impl FnMut(u32,u64,u64,u32,u32,&[u8])->R<()>) -> Result<(),Box<dyn std::error::Error>> {
     let mut source=Vec::new();
     File::open(path)?.take(MAX_OBJECT+1).read_to_end(&mut source)?;
     if source.len() as u64>MAX_OBJECT { return Err("object size limit".into()); }
-    let image=Image::parse(&source)?;
+    audit_snapshot(&source, visit)
+}
+#[allow(dead_code)]
+pub fn audit_snapshot(source: &[u8], mut visit: impl FnMut(u32,u64,u64,u32,u32,&[u8])->R<()>) -> Result<(),Box<dyn std::error::Error>> {
+    if source.len() as u64>MAX_OBJECT { return Err("object size limit".into()); }
+    let image=Image::parse(source)?;
     let records=image.records()?;
     if records.len()!=6 { return Err("unexpected candidate count".into()); }
     for (tag,address,storage,d) in records {
