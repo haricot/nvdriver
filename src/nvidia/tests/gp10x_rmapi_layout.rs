@@ -38,7 +38,7 @@ fn geometry(
         GeometryRequest {
             alignment,
             internal_bytes,
-            min_user_bytes: USER_GRANULE,
+            min_user_bytes: USER_GRANULE.max(alignment),
         },
     ).unwrap()
 }
