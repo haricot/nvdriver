@@ -1,0 +1,200 @@
+//! Offline projection of GP10x geometry to existing RMAPI consumers.
+//! Neither a physical allocator nor an activation/ownership capability.
+//! The initial allocation inventory is deliberately limited to the current
+//! LiveEngine::activate_legacy body. Future channel/MMU/FECS allocations
+//! need separate qualification; a successful preflight is not readiness.
+use super::memory::{VideoRegion, FRAME};
+use crate::mmu::{
+    gp10x_geometry::Gp10xGeometry,
+    gp10x_vram::Gp10xCapacity,
+    vram::Range,
+};
+
+/// Existing RMAPI frame granularity; not a new Pascal page-format claim.
+pub const USER_GRANULE: u64 = FRAME;
+pub const INTERNAL_GRANULE: u64 = 0x1000;
+// Mirrors kernel/rmapi_engine.rs MAX_RUNLISTS and RUNLIST_BYTES at the
+// reviewed snapshot. Share these constants when wiring the live path.
+pub const RUNLIST_COUNT: usize = 16;
+pub const RUNLIST_BUFFERS: usize = 2;
+pub const RUNLIST_BYTES: u64 = 0x2_0000;
+pub const DUMMY_BYTES: u64 = INTERNAL_GRANULE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resource {
+    Dummy,
+    Runlist { index: usize, buffer: usize },
+    MainContext,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    UserAlignment,
+    InternalAlignment,
+    InvalidContextWord(u32),
+    InsufficientSpace {
+        resource: Resource,
+        required_bytes: u64,
+        remaining_bytes: u64,
+    },
+}
+
+/// Geometry projection with explicit capacity, not reconstructed from the
+/// end of the user heap. All ranges remain physical, not heap-relative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Projection {
+    geometry: Gp10xGeometry,
+}
+
+impl Projection {
+    pub fn new(geometry: Gp10xGeometry) -> Result<Self, Error> {
+        let user = geometry.user();
+        let internal = geometry.internal();
+        // Do not widen or silently trim a caller's approved geometry.
+        if user.start % USER_GRANULE != 0 || user.end % USER_GRANULE != 0 {
+            return Err(Error::UserAlignment);
+        }
+        if internal.start % INTERNAL_GRANULE != 0 || internal.end % INTERNAL_GRANULE != 0 {
+            return Err(Error::InternalAlignment);
+        }
+        Ok(Self { geometry })
+    }
+
+    pub const fn capacity(self) -> Gp10xCapacity {
+        self.geometry.capacity()
+    }
+
+    pub const fn user_region(self) -> VideoRegion {
+        let user = self.geometry.user();
+        // The geometry invariant proves the interval is nonempty.
+        VideoRegion { base: user.start, last: user.end - 1 }
+    }
+
+    pub const fn user_bytes(self) -> u64 {
+        let user = self.geometry.user();
+        user.end - user.start
+    }
+
+    /// The live descending cursor would start at end, stop at start.
+    pub const fn internal(self) -> Range {
+        self.geometry.internal()
+    }
+
+    /// Includes reserved memory, unused gaps and alignment loss. Does NOT
+    /// claim that these bytes are all physically reserved or unaddressable.
+    pub const fn outside_heaps_bytes(self) -> u64 {
+        let internal = self.internal();
+        self.capacity().addressable_bytes() - self.user_bytes()
+            - (internal.end - internal.start)
+    }
+
+    /// Numerically preflight the observed 32-bit FECS size word.
+    /// No implicit default, no readiness proof, no MMIO or state mutation.
+    pub fn preflight(self, main_context_word: u32) -> Result<InitialAllocations, Error> {
+        if main_context_word < INTERNAL_GRANULE as u32
+            || main_context_word == u32::MAX
+            || main_context_word >> 20 == 0xbad
+        {
+            return Err(Error::InvalidContextWord(main_context_word));
+        }
+
+        let heap = self.internal();
+        let mut cursor = heap.end;
+        let dummy = reserve(heap, &mut cursor, DUMMY_BYTES, Resource::Dummy)?;
+        let mut runlists = [[dummy; RUNLIST_BUFFERS]; RUNLIST_COUNT];
+        for (index, buffers) in runlists.iter_mut().enumerate() {
+            for (buffer, range) in buffers.iter_mut().enumerate() {
+                *range = reserve(
+                    heap,
+                    &mut cursor,
+                    RUNLIST_BYTES,
+                    Resource::Runlist { index, buffer },
+                )?;
+            }
+        }
+        // Round up the reservation, retaining the exact requested size for
+        // subsequent validated context initialization. With a 4 KiB aligned
+        // cursor this matches the old descending align-down placement.
+        let main_context = reserve(
+            heap,
+            &mut cursor,
+            u64::from(main_context_word),
+            Resource::MainContext,
+        )?;
+        Ok(InitialAllocations {
+            projection: self,
+            dummy,
+            runlists,
+            main_context,
+            main_context_word,
+            remaining: Range { start: heap.start, end: cursor },
+        })
+    }
+}
+
+/// All requests in this private routine are nonzero and <= u32::MAX.
+/// With aligned cursor and floor, each reservation consumes whole pages.
+fn reserve(
+    heap: Range,
+    cursor: &mut u64,
+    bytes: u64,
+    resource: Resource,
+) -> Result<Range, Error> {
+    let required = bytes.div_ceil(INTERNAL_GRANULE) * INTERNAL_GRANULE;
+    let remaining = *cursor - heap.start;
+    if required > remaining {
+        return Err(Error::InsufficientSpace {
+            resource,
+            required_bytes: required,
+            remaining_bytes: remaining,
+        });
+    }
+    let end = *cursor;
+    let start = end - required;
+    *cursor = start;
+    Ok(Range { start, end })
+}
+
+/// Complete arithmetic result for the 34 observed initial reservations.
+/// The second GR context descriptor is not allocated in activate_legacy;
+/// neither it nor later channel/MMU allocations is promised by this result.
+/// The remaining interval may be empty (exact fit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitialAllocations {
+    projection: Projection,
+    dummy: Range,
+    runlists: [[Range; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+    main_context: Range,
+    main_context_word: u32,
+    remaining: Range,
+}
+
+impl InitialAllocations {
+    pub const fn projection(&self) -> Projection {
+        self.projection
+    }
+
+    pub const fn dummy(&self) -> Range {
+        self.dummy
+    }
+
+    pub const fn runlists(&self) -> &[[Range; RUNLIST_BUFFERS]; RUNLIST_COUNT] {
+        &self.runlists
+    }
+
+    pub const fn main_context(&self) -> Range {
+        self.main_context
+    }
+
+    pub const fn main_context_word(&self) -> u32 {
+        self.main_context_word
+    }
+
+    pub const fn remaining(&self) -> Range {
+        self.remaining
+    }
+
+    pub const fn consumed_bytes(&self) -> u64 {
+        self.projection.internal().end - self.remaining.end
+    }
+}
