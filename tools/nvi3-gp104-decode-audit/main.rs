@@ -2,6 +2,7 @@
 #[path = "../nvi3_gp104_descriptor_reader.rs"]
 mod reader;
 use flate2::{Decompress, FlushDecompress, Status};
+mod integrity;
 
 const LIMIT: usize = 16 * 1024 * 1024;
 type R<T> = Result<T, &'static str>;
@@ -10,13 +11,16 @@ type R<T> = Result<T, &'static str>;
 struct Accounting { produced: usize, consumed: usize, residual: usize }
 
 fn decode(flags: u32, declared: u32, stored: &[u8]) -> R<Accounting> {
+    decode_with_digest(flags, declared, stored).map(|(a,_)| a)
+}
+fn decode_with_digest(flags: u32, declared: u32, stored: &[u8]) -> R<(Accounting,String)> {
     let n = declared as usize;
     if n == 0 || n > LIMIT || stored.is_empty() || stored.len() > LIMIT {
         return Err("object size");
     }
     if flags & 1 == 0 {
         if stored.len() != n { return Err("raw size mismatch"); }
-        return Ok(Accounting { produced:n, consumed:n, residual:0 });
+        return Ok((Accounting { produced:n, consumed:n, residual:0 }, integrity::sha(stored)));
     }
     // One sentinel byte detects output exceeding the declared limit.
     let mut output = vec![0u8; n+1];
@@ -30,12 +34,15 @@ fn decode(flags: u32, declared: u32, stored: &[u8]) -> R<Accounting> {
     if produced != n || consumed == 0 || consumed > stored.len() {
         return Err("decoded length or consumption mismatch");
     }
-    Ok(Accounting { produced, consumed, residual:stored.len()-consumed })
+    Ok((Accounting { produced, consumed, residual:stored.len()-consumed }, integrity::sha(&output[..produced])))
 }
 
 fn run() -> Result<(),Box<dyn std::error::Error>> {
     let args:Vec<_> = std::env::args_os().collect();
-    if args.len()!=2 { return Err("usage: decoder REFERENCE_OBJECT".into()); }
+    if args.len()==3 && args[1]=="--integrity" {
+        return integrity::run(std::path::Path::new(&args[2]));
+    }
+    if args.len()!=2 { return Err("usage: decoder [--integrity] REFERENCE_OBJECT".into()); }
     let mut rows = Vec::new();
     reader::audit_objects(std::path::Path::new(&args[1]), |tag,address,storage,flags,declared,bytes| {
         let a=decode(flags,declared,bytes)?;
