@@ -250,3 +250,53 @@ windows are partial. Recover complete bodies and selected caller
 context before translating VPR extent or changing selector semantics.
 The +1 MiB arithmetic in _nv046005rm is an observed instruction,
 not an established complete VPR inventory. No assumption of empty VPR.
+
+### NV-I3.0B.3b — Native VPR evidence (static bodies, partial closure)
+
+Local validation at 345d9d5: acr_wpr_region 2 passed / 1 ignored
+(original oracle); gp10x_native_reservation_probe 17 passed;
+make -C src/nvidia all exit 0 (five PMU dead-code warnings).
+The original object SHA-256 reported for the three complete extracted
+bodies is 5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b.
+
+_nv046005rm (0x48d200) calls _nv053912rm once with index argument
+zero at 0x100cd0 and _nv053907rm four times without intervening
+explicit selection in this body. For returned u32 words a,b,c,d:
+base = u64(a >> 4) << 12; upper = (u64(b >> 4) << 12) + 0x100000;
+size = upper - base (original machine arithmetic, not checked admission);
+flag = (c >> 4) & 1;
+opaque = u64(c >> 5) | (u64(d >> 4) << 27).
+The original compares base, size and flag against an existing
+descriptor, compares opaque against saved state, and has descriptor
+creation/update/release-like branches. The zero-mode early return,
+zero-size branch and flag-clear branch are not evidence of an empty
+physical reservation. Preserve raw evidence; do not infer authorization
+from a status or an absent descriptor.
+
+_nv045156rm (0x48d960) explicitly selects a requested index and
+compares raw & 3 to the full requested index, retrying on mismatch.
+For index 0/1 it returns raw >> 4, for 2/3 raw & 0xfffffff0.
+It does not establish an unconditional hardware access path.
+The existing Probe uses a common low-nibble selector mask; do not
+change it globally or use the existing VPR capture as proof of extent.
+The explicit indexed reader does not establish why four consecutive
+reads in the other body produce distinct words.
+
+_nv031156rm (0x5ddf00) is a GPU-object access precondition, not a
+constant success stub. Early rejection reads object bytes/word at
+0x917/0x918/0x926 (status 0x10), or tests 0x915 (status 0xf);
+the later 0x918 test is dominated by the earlier word test in the
+static path. It calls a function pointer at GPU+0x2c8, forwards its
+nonzero status, and otherwise tests _nv030927rm, GPU+0x69e4,
+_nv030949rm on the value-3 branch, and further object flags.
+The residual rejection is status 0x11. Optional output stores differ
+between local rejection and callback failure; successful paths leave
+it untouched. Do not assign semantics to unclassified GPU offsets or
+substitute success for the original precondition.
+
+Next evidence: selected GP104 caller/HAL binding and register-access
+wrapper context for _nv046005rm/_nv045156rm, plus ownership and
+selected callback provenance for _nv031156rm. Direct relocation
+references are candidates, not an exhaustive indirect call graph.
+No new IO path, no protection-state modification, no memory admission,
+no PCI/runtime activation. B.3b remains partial until those gates close.
