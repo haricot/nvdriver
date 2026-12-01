@@ -14,6 +14,11 @@ from nvi3_gp104_firmware_provenance import (
 
 TEXT_LABEL = 0x0616f810
 LOOKUP_LABEL = 0x061795b0
+LOOKUP_SYMBOL = "_nv017872rm"
+CONTEXT_SYMBOL = "_nv049765rm"
+CONTEXT_OFFSET = 0x73b40
+CONTEXT_RETURN_OFFSET = 0x9db5
+ABSENT_TAGS = (0x26, 0x1a, 0x24, 0x19, 0x2e, 0x3c)
 GV100_ROOT = 0x011430c8
 SLOT = 0x1f0
 EXPECTED_TAGS = {0x23, 0x18, 0x3d, 0x39, 0x3b, 0x3a}
@@ -55,6 +60,37 @@ def validate_report(actual, supplied):
     require({int(r["tag"], 16) for r in actual["records"]} == EXPECTED_TAGS,
             "GP104 six-tag set changed")
     require(len(actual["records"]) == 6, "GP104 candidate count changed")
+
+class ScopedContext:
+    """Synthetic precondition only; never supplies a descriptor or lookup result."""
+    def __init__(self, root, return_pc):
+        self.root = root
+        self.return_pc = return_pc
+        self.active = None
+        self.seen = False
+        self.calls = []
+
+    def arm(self, tag):
+        require(self.active is None, "context fixture already armed")
+        require(0 <= tag <= 0xffffffff, "invalid fixture tag")
+        self.active = tag
+        self.seen = False
+
+    def accept(self, caller, root, tag):
+        require(self.active is not None, "context fixture not armed")
+        require(not self.seen, "duplicate context invocation")
+        require(caller == self.return_pc, "unexpected process-context caller")
+        require(root == self.root, "unexpected bundle in context fixture")
+        require(tag == self.active, "unexpected tag in context fixture")
+        self.seen = True
+        self.calls.append(tag)
+
+    def finish(self):
+        require(self.active is not None and self.seen,
+                "missing process-context invocation")
+        self.active = None
+        self.seen = False
+
 
 def run(source, candidate):
     # Imports deferred: self-tests require only the standard library.
@@ -108,7 +144,18 @@ def run(source, candidate):
         return translate(image, upstream.BASES, value, False)
 
     lookup = upstream.BASES[".text"] + LOOKUP_LABEL - TEXT_LABEL
-    require(lookup in emu.entry_names, "original tag lookup entry not found")
+    require(emu.by_name.get(LOOKUP_SYMBOL) == lookup
+            and emu.entry_names.get(lookup) == LOOKUP_SYMBOL,
+            "original lookup symbol/address mismatch")
+    context = upstream.BASES[".text"] + CONTEXT_OFFSET
+    require(emu.by_name.get(CONTEXT_SYMBOL) == context
+            and context in emu.entry_names,
+            "original context symbol/address mismatch")
+    context_return = upstream.BASES[".text"] + CONTEXT_RETURN_OFFSET
+    call = emu.read(context_return - 5, 5)
+    require(context_return == lookup + 0x15 and call[0] == 0xe8
+            and context_return + struct.unpack("<i", call[1:])[0] == context,
+            "unexpected original context call site")
 
     def selection(chip):
         emu.reset()
@@ -154,24 +201,64 @@ def run(source, candidate):
     # candidate and compare exact descriptor pointers (not sizes alone).
     # If the selector did not select this root, this remains a lookup
     # check, NOT evidence that GP104 uses it.
-    lookups = []
-    for rec in actual["records"]:
-        tag = int(rec["tag"], 16)
-        descriptor = int(rec["descriptor"], 16)
-        observed = emu.invoke(lookup, to_emu(ACR_ROOT), tag)
-        require(observed == to_emu(descriptor), f"original tag lookup mismatch {tag:#x}")
-        lookups.append({"tag": rec["tag"], "descriptor": rec["descriptor"],
-                        "stored_sha256": rec["stored_sha256"],
-                        "decoded_prefix_sha256": rec["decoded_prefix_sha256"]})
+    root = to_emu(ACR_ROOT)
+    scope = ScopedContext(root, context_return)
+    require(not (set(ABSENT_TAGS) & EXPECTED_TAGS),
+            "absent tag overlaps candidate inventory")
+
+    def process_context_fixture(_args):
+        scope.accept(emu.q(emu.cpu.reg_read(UC_X86_REG_RSP)),
+                     emu.cpu.reg_read(UC_X86_REG_R12),
+                     emu.cpu.reg_read(UC_X86_REG_RBX) & 0xffffffff)
+        # Model only the documented valid process precondition.
+        # The original lookup does not consume this return value.
+        return 0
+
+    def invoke_lookup(tag):
+        scope.arm(tag)
+        observed = emu.invoke(lookup, root, tag)
+        scope.finish()
+        return observed
+
+    lookups, absent = [], []
+    hook = emu.install(CONTEXT_SYMBOL, process_context_fixture)
+    try:
+        for rec in actual["records"]:
+            tag = int(rec["tag"], 16)
+            descriptor = int(rec["descriptor"], 16)
+            observed = invoke_lookup(tag)
+            require(observed == to_emu(descriptor),
+                    f"original tag lookup mismatch {tag:#x}")
+            lookups.append({"tag": rec["tag"], "descriptor": rec["descriptor"],
+                            "stored_sha256": rec["stored_sha256"],
+                            "decoded_prefix_sha256": rec["decoded_prefix_sha256"]})
+        for tag in ABSENT_TAGS:
+            require(invoke_lookup(tag) == 0,
+                    f"absent tag did not return NULL: {tag:#x}")
+            absent.append({"tag": hex(tag), "returned_null": True})
+    finally:
+        emu.cpu.hook_del(hook)
+    require(scope.calls == [int(r["tag"], 16) for r in actual["records"]]
+            + list(ABSENT_TAGS), "context fixture coverage mismatch")
     selected = (gp104["mode1_default_flags_clear"]
                 and gp104["mode1_default_getter"].get("bundle_label") == hex(ACR_ROOT))
     return {"source_sha256": DIGEST, "reference_version": "580.178.04",
             "requested_chip": "gp104", "candidate_root": hex(ACR_ROOT),
             "gv100_control": control, "pascal_selectors": rows,
             "original_lookup": {"analysis_address": hex(LOOKUP_LABEL),
-                                "symbol": emu.entry_names[lookup], "records": lookups},
+                                "symbol": emu.entry_names[lookup], "records": lookups,
+                                "absent_tags": absent},
+            "process_context": {"synthetic": True, "validated": False,
+                                "fixture_symbol": CONTEXT_SYMBOL,
+                                "restricted_caller": LOOKUP_SYMBOL + "+0x15",
+                                "invocations": len(scope.calls),
+                                "tags": [hex(tag) for tag in scope.calls]},
+            "shared_default_bundle_chips": [
+                row["chip"] for row in rows
+                if row["mode1_default_flags_clear"]
+                and row["mode1_default_getter"].get("bundle_label") == hex(ACR_ROOT)],
             "gp104_mode1_default_getter_matches_candidate": selected,
-            "scope": "original setter, constant getter and tag lookup only; not full mode1 parent",
+            "scope": "original setter, constant getter and tag lookup under synthetic process precondition; not full mode1 parent",
             "role_closure": False, "chip_selection_proven": False,
             "firmware_admitted": False, "hardware_authenticated": False,
             "physical_gpu_access": False, "payload_exported": False}
@@ -200,7 +287,31 @@ def self_test():
         else:
             raise AssertionError("incorrect report admitted")
     assert FrozenObject(b"test").open("rb").read() == b"test"
-    print("NVDRIVER_NVI3_0A2A_SELF_TEST=PASS")
+    def rejects(fn):
+        try:
+            fn()
+        except Refusal:
+            return
+        raise AssertionError("invalid fixture call accepted")
+
+    scope = ScopedContext(0x30001000, 0x10009db5)
+    rejects(lambda: scope.accept(scope.return_pc, scope.root, 0x23))
+    scope.arm(0x23)
+    rejects(lambda: scope.arm(0x18))
+    rejects(lambda: scope.finish())
+    rejects(lambda: scope.accept(scope.return_pc + 1, scope.root, 0x23))
+    rejects(lambda: scope.accept(scope.return_pc, scope.root + 8, 0x23))
+    rejects(lambda: scope.accept(scope.return_pc, scope.root, 0x18))
+    scope.accept(scope.return_pc, scope.root, 0x23)
+    rejects(lambda: scope.accept(scope.return_pc, scope.root, 0x23))
+    scope.finish()
+    rejects(lambda: scope.finish())
+    scope.arm(0x26)
+    scope.accept(scope.return_pc, scope.root, 0x26)
+    scope.finish()
+    assert scope.calls == [0x23, 0x26]
+    assert len(set(ABSENT_TAGS)) == 6 and not (set(ABSENT_TAGS) & EXPECTED_TAGS)
+    print("NVDRIVER_NVI3_0A2A_SELF_TEST=PASS context_negative_cases=8")
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -228,7 +339,7 @@ def main():
             f.write("\n")
         selected = result["gp104_mode1_default_getter_matches_candidate"]
         print("NVDRIVER_NVI3_0A2A_ORACLE=" + ("PASS" if selected else "INCOMPLETE")
-              + " gv100_control=PASS tag_lookups=6 gp104_default_getter="
+              + " gv100_control=PASS tag_lookups=6 absent_tags=6 synthetic_context=true gp104_default_getter="
               + ("MATCH" if selected else "UNRESOLVED")
               + " role_closure=false firmware_admitted=false")
         return 0 if selected else 2

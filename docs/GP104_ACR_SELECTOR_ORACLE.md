@@ -60,3 +60,34 @@ files or driver settings modified. No upstream submission.
 ## Commands
 python3 tools/nvi3_gp104_acr_selector_oracle.py --self-test
 python3 tools/nvi3_gp104_acr_selector_oracle.py --rm-object /path/to/nv-kernel.o_binary --candidate-json target/nvi3-0a/gp104-candidates.json --json-out target/nvi3-0a/gp104-acr-selector.json
+
+
+## NV-I3.0A.2A-final — Scoped Oracle Consolidation
+
+Owner execution of the temporary diagnostic returned all six exact
+descriptor addresses and GP104_MATCH=True (exit 0), with six synthetic
+process-context invocations. All five Pascal HAL selectors returned
+_nv016888rm at slot 0x1f0, bundle 0x1143150; GV100 returned _nv016889rm,
+bundle 0x11430c8. This is a shared default bundle observation only.
+
+The initial unrestricted lookup failed before scanning the array:
+_nv017872rm+0x10 calls _nv049765rm, which reads the uninitialized global
+_nv029075rm and reaches _nv058764rm with a null argument. The original
+lookup saves root/tag in R12/EBX, then scans the array; the context
+callee's return is not used. Prior unpack/parent oracles already model
+this process precondition. The consolidated CPU-only oracle explicitly
+models that same precondition, only during a single armed lookup,
+checking the exact relocated CALL, return PC, root, tag and one call
+per lookup. The hook is removed after the lookup phase. No selector,
+descriptor pointer, lookup algorithm, external kernel service or
+authentication result is substituted. No production code is changed.
+
+Six present tags must return exact pointers; six absent tags
+(26, 1a, 24, 19, 2e, 3c) must return NULL. The self-test exercises
+eight refused fixture state/caller/root/tag cases. The report records
+synthetic context, unvalidated context and shared default bundle chips.
+A scoped PASS never qualifies the real RM context, complete parent,
+roles, firmware admission or hardware authentication. The full parent
+remains a separate gate. Run the new self-test and exact-object oracle
+locally; the six absent-tag tests and consolidated binary execution
+are not yet owner-validated.
