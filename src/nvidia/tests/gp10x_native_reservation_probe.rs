@@ -421,3 +421,159 @@ fn gp104_original_wpr_rejects_unqualified_chip_and_invalid_readback() {
     probe.recover(&mut io).unwrap();
     assert!(!probe.recovery_required());
 }
+
+/// Independent two-bit VPR model: bits 2/3 are deliberately nonzero
+/// data bits, not part of the modeled selector. Never a physical backend.
+struct IndexedVprModel {
+    inner: Model,
+    words: [u32; 4],
+}
+
+impl IndexedVprModel {
+    fn new() -> Self {
+        let mut inner = Model::new();
+        inner.vpr = 3;
+        Self {
+            inner,
+            words: [0x0010_000c, 0x0020_000d, 0x1e, 0xf],
+        }
+    }
+}
+
+impl Io for IndexedVprModel {
+    type Error = i32;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, i32> {
+        let raw = self.inner.read32(offset)?;
+        if self.inner.bad_read.is_some_and(|(at, _)| at == self.inner.trace.len()) {
+            return Ok(raw);
+        }
+        if offset == VPR_INDEX {
+            return Ok(self.words[self.inner.vpr as usize]);
+        }
+        Ok(raw)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        if offset == VPR_INDEX {
+            assert!(value < 4, "must not write unrelated readback bits");
+        }
+        self.inner.write32(offset, value)
+    }
+}
+
+#[test]
+fn gp104_indexed_vpr_two_bit_sequence_and_restore() {
+    use Op::*;
+    let mut io = IndexedVprModel::new();
+    let mut p = Probe::new();
+    let o = p.model_gp104_vpr_indexed(ChipId::Gp104, &mut io).unwrap();
+    assert_eq!(o.raw, [0x0010_000c, 0x0020_000d, 0x1e]);
+    assert_eq!(o.start, 0x1000_0000);
+    assert_eq!(o.last_inclusive, 0x200f_ffff);
+    assert!(o.flag);
+    assert_eq!(io.inner.trace, [
+        Read(VPR_INDEX),
+        Write(VPR_INDEX, 0), Read(VPR_INDEX),
+        Write(VPR_INDEX, 1), Read(VPR_INDEX),
+        Write(VPR_INDEX, 2), Read(VPR_INDEX),
+        Write(VPR_INDEX, 3), Read(VPR_INDEX),
+    ]);
+    assert_eq!((io.inner.wpr, io.inner.vpr), (5, 3));
+    assert!(!p.recovery_required());
+}
+
+#[test]
+fn gp104_indexed_vpr_failure_at_each_operation() {
+    for fail in 1..=9 {
+        let mut io = IndexedVprModel::new();
+        io.inner.fail = vec![fail];
+        let mut p = Probe::new();
+        let err = p.model_gp104_vpr_indexed(ChipId::Gp104, &mut io).unwrap_err();
+        if fail >= 8 {
+            assert!(matches!(err, Error::Restore { .. }));
+            assert!(p.recovery_required());
+            let n = io.inner.trace.len();
+            assert_eq!(p.model_gp104_vpr_indexed(ChipId::Gp104, &mut io),
+                Err(Error::RecoveryRequired));
+            assert_eq!(p.observe_gp104_wpr(ChipId::Gp104, &mut io),
+                Err(Error::RecoveryRequired));
+            assert_eq!(p.read_capacity(ChipId::Gp104, &mut io),
+                Err(Error::RecoveryRequired));
+            assert_eq!(io.inner.trace.len(), n);
+            p.recover(&mut io).unwrap();
+        } else {
+            assert!(matches!(err, Error::Access(Fault::Io { error: -5, .. })));
+        }
+        assert!(!p.recovery_required());
+        assert_eq!((io.inner.wpr, io.inner.vpr), (5, 3));
+    }
+}
+
+#[test]
+fn gp104_indexed_vpr_retains_mask_and_both_failures() {
+    let mut io = IndexedVprModel::new();
+    io.inner.fail = vec![2, 3, 4];
+    let mut p = Probe::new();
+    let fault = Fault::Io { offset: VPR_INDEX, write: true, error: -5 };
+    assert_eq!(p.model_gp104_vpr_indexed(ChipId::Gp104, &mut io),
+        Err(Error::Restore { primary: Some(fault), failure: fault }));
+    assert!(p.recovery_required());
+    assert_eq!(p.recover(&mut io), Err(fault));
+    assert!(p.recovery_required());
+    p.recover(&mut io).unwrap();
+    assert!(!p.recovery_required());
+    assert_eq!(io.inner.vpr, 3);
+    assert_eq!(&io.inner.trace[4..], &[Op::Write(VPR_INDEX, 3), Op::Read(VPR_INDEX)]);
+}
+
+#[test]
+fn gp104_indexed_vpr_refuses_invalid_or_mismatched_readback() {
+    for raw in [u32::MAX, 0xbad0_0001, 1] {
+        let mut io = IndexedVprModel::new();
+        io.inner.bad_read = Some((3, raw));
+        let mut p = Probe::new();
+        let fault = if raw == 1 {
+            Fault::SelectorMismatch { offset: VPR_INDEX, expected: 0, raw }
+        } else {
+            Fault::InvalidWord { offset: VPR_INDEX, raw }
+        };
+        assert_eq!(p.model_gp104_vpr_indexed(ChipId::Gp104, &mut io),
+            Err(Error::Access(fault)));
+        assert_eq!(io.inner.vpr, 3);
+        assert!(!p.recovery_required());
+    }
+    let mut io = IndexedVprModel::new();
+    io.inner.bad_read = Some((9, 0xe));
+    let mut p = Probe::new();
+    assert_eq!(p.model_gp104_vpr_indexed(ChipId::Gp104, &mut io),
+        Err(Error::Restore {
+            primary: None,
+            failure: Fault::SelectorMismatch { offset: VPR_INDEX, expected: 3, raw: 0xe },
+        }));
+    assert!(p.recovery_required());
+    p.recover(&mut io).unwrap();
+    assert!(!p.recovery_required());
+}
+
+#[test]
+fn gp104_indexed_vpr_no_absence_or_other_chip_inference() {
+    let mut io = IndexedVprModel::new();
+    let mut p = Probe::new();
+    assert_eq!(p.model_gp104_vpr_indexed(ChipId::Gp106, &mut io),
+        Err(Error::Capacity(CapacityError::UnsupportedChip(ChipId::Gp106))));
+    assert!(io.inner.trace.is_empty());
+    io.inner.bad_read = Some((1, u32::MAX));
+    assert_eq!(p.model_gp104_vpr_indexed(ChipId::Gp104, &mut io),
+        Err(Error::Access(Fault::InvalidWord { offset: VPR_INDEX, raw: u32::MAX })));
+    assert_eq!(io.inner.trace, [Op::Read(VPR_INDEX)]);
+    assert!(!p.recovery_required());
+    io.inner.bad_read = None;
+    io.inner.trace.clear();
+    io.words = [0x0020_000c, 0x0010_000d, 0xe, 0xf];
+    let o = p.model_gp104_vpr_indexed(ChipId::Gp104, &mut io).unwrap();
+    assert!(o.start > o.last_inclusive);
+    assert!(!o.flag);
+    assert_eq!(o.raw, [0x0020_000c, 0x0010_000d, 0xe]);
+    assert_eq!(io.inner.vpr, 3);
+}
