@@ -38,3 +38,29 @@ The first run on the reference object is owner-side validation; no
 complete A.2B PASS is claimed. The decoder graph may expose additional
 unmodeled dependencies; inspect exact failing call sites rather than
 broadening the fixtures indiscriminately.
+
+
+## A.2B.1-fix1 — Scoped original DEFLATE helper reconciliation
+
+Owner execution of d77f12b9 reached the original fallback tags
+26,1a,23,18 and entered the original decoder. It refused at
+_nv052687rm, called through _nv052705rm from _nv035890rm.
+The same-digest reports/gpu-acr-original-unpack-oracle.json contains
+the complete historical helper-entry union, including _nv035890rm
+and _nv035891rm. It does not contain a GP104 bundle case and does
+not independently establish every direct allocation caller.
+
+The additional eight historical helper symbols are allowed only for
+bounded CPU allocation/free while _nv017881rm is active, with an
+original relocated direct call from one of the two known return
+sites, exact descriptor, owned destination and expected length.
+Every successful decoder return is checked immediately against the
+independent decoded hash. Six original decoder returns in order
+are required, in addition to the parent output ownership and hashes.
+No helper instructions are replaced, no new process-context or
+hardware service is installed. Unrecognized allocation/free callers
+still refuse, now with return PC, size/pointer and decoder state.
+Ten negative caller-policy cases are covered by the self-test.
+
+The updated oracle still awaits execution on the exact reference
+object; this is a fixture-coverage correction, not a parent PASS.

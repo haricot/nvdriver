@@ -31,6 +31,25 @@ CONTEXT_CALLERS = {"_nv017872rm", "_nv017874rm", "_nv017881rm",
 DECODER_CALLERS = CONTEXT_CALLERS | {
     "_nv012101rm", "_nv059713rm", "_nv059715rm", "_nv059716rm",
 }
+# Same-object historical original-unpack report: these original helper
+# functions were entered during DEFLATE execution. Presence in that graph
+# is not proof of each individual allocator call site; permit CPU allocation
+# and free only while the original decoder is active on a known descriptor.
+DEFLATE_HELPERS = frozenset({
+    "_nv026764rm", "_nv028371rm", "_nv028851rm",
+    "_nv035890rm", "_nv035891rm", "_nv052695rm", "_nv052705rm",
+    "_nv059714rm",
+})
+DECODE_SYMBOL = "_nv017881rm"
+DECODE_ENTRY_LABEL = 0x06179440
+DECODE_RETURN_LABELS = {
+    0x06bab6e2: "_nv012101rm",
+    0x0617966b: "_nv017879rm",
+}
+
+
+def allocation_allowed(name, active):
+    return name in DECODER_CALLERS or (active and name in DEFLATE_HELPERS)
 
 
 def check_sequence(observed, expected):
@@ -146,6 +165,14 @@ def run(source, candidate, selector_report):
     descriptors = {int(r["tag"], 16): address(int(r["descriptor"], 16))
                    for r in actual["records"]}
     live, events, boundary_record = {}, [], {}
+    decode_active, decoded_tags = {}, []
+    decode_entry = text + DECODE_ENTRY_LABEL - selector.TEXT_LABEL
+    decode_returns = {text + label - selector.TEXT_LABEL: name
+                      for label, name in DECODE_RETURN_LABELS.items()}
+    require(emu.by_name[DECODE_SYMBOL] == decode_entry,
+            "original decoder entry mismatch")
+    record_by_tag = {int(r["tag"], 16): r for r in actual["records"]}
+    tag_by_descriptor = {ptr: tag for tag, ptr in descriptors.items()}
     total = 0
 
     def caller():
@@ -176,9 +203,11 @@ def run(source, candidate, selector_report):
 
     def allocate(args):
         nonlocal total
-        _, name = caller()
+        pc, name = caller()
         size = args[0]
-        require(name in DECODER_CALLERS, f"unexpected allocation caller {name}")
+        require(allocation_allowed(name, bool(decode_active)),
+                f"unexpected allocation caller {name} return={pc:#x} "
+                f"size={size:#x} decoder_active={bool(decode_active)}")
         require(0 < size <= MAX_ALLOC and total + size <= MAX_TOTAL,
                 "CPU allocation budget exceeded")
         ptr = emu.allocate(size)
@@ -189,9 +218,11 @@ def run(source, candidate, selector_report):
         return ptr
 
     def free(args):
-        _, name = caller()
-        require(name in DECODER_CALLERS, f"unexpected free caller {name}")
+        pc, name = caller()
         ptr = args[0]
+        require(allocation_allowed(name, bool(decode_active)),
+                f"unexpected free caller {name} return={pc:#x} "
+                f"pointer={ptr:#x} decoder_active={bool(decode_active)}")
         require(ptr in live or ptr == 0, "unknown or duplicate free")
         if ptr:
             del live[ptr]
@@ -232,6 +263,37 @@ def run(source, candidate, selector_report):
         event("fallback_diagnostic", name)
         return 0
 
+    def decode_begin(cpu, pc, _size, _user):
+        ret, name = caller()
+        desc, dst, size = [cpu.reg_read(reg) for reg in up.ARGS[:3]]
+        tag = tag_by_descriptor.get(desc)
+        require(not decode_active and ret in decode_returns
+                and decode_returns[ret] == name and direct_call(ret, pc),
+                "unexpected original decoder caller")
+        require(tag in OUTPUTS and tag in observed and tag not in decoded_tags,
+                "unexpected original decoder descriptor")
+        declared = record_by_tag[tag]["decoded_size"]
+        expected = (declared + 255) & ~255 if tag == 0x23 else declared
+        require(size == expected and live.get(dst) == expected,
+                "unexpected original decoder destination")
+        decode_active.update({"return_pc": ret, "tag": tag, "dst": dst})
+        event("original_decode_begin", name)
+
+    def decode_end(cpu, pc, _size, _user):
+        require(decode_active.get("return_pc") == pc,
+                "unmatched original decoder return")
+        require(cpu.reg_read(UC_X86_REG_RAX) & 0xffffffff == 0,
+                "original decoder returned failure")
+        tag = decode_active["tag"]
+        rec = record_by_tag[tag]
+        require(rec["produced"] == rec["decoded_size"]
+                and sha(emu.read(decode_active["dst"], rec["decoded_size"])) ==
+                rec["decoded_prefix_sha256"],
+                f"original decoder hash mismatch tag={tag:#x}")
+        decoded_tags.append(tag)
+        decode_active.clear()
+        event("original_decode_end", decode_returns[pc])
+
     def lookup_entry(cpu, pc, _size, _user):
         ret, name = caller()
         args = [cpu.reg_read(reg) for reg in up.ARGS]
@@ -267,6 +329,10 @@ def run(source, candidate, selector_report):
         emu.install("os_mem_copy", copy),
         emu.install("os_mem_set", memset),
         emu.install("_nv047868rm", fallback_log),
+        emu.cpu.hook_add(UC_HOOK_CODE, decode_begin,
+                         begin=decode_entry, end=decode_entry),
+        *[emu.cpu.hook_add(UC_HOOK_CODE, decode_end, begin=pc, end=pc)
+          for pc in decode_returns],
         emu.cpu.hook_add(UC_HOOK_CODE, lookup_entry,
                          begin=text+0x9da0, end=text+0x9da0),
         emu.cpu.hook_add(UC_HOOK_CODE, parent_trace,
@@ -276,6 +342,8 @@ def run(source, candidate, selector_report):
         # Explicit CPU-only null-PMU branch, no fake fuse or MMIO service.
         invoke(PARENT, gpu, acr, 1, output, boundary=True)
         require(boundary_record, "final HAL boundary not observed")
+        require(not decode_active and tuple(decoded_tags) == tuple(OUTPUTS),
+                "original decoder coverage mismatch")
         outputs = validate_outputs(emu, output, actual["records"], live)
         require(sum(e["kind"] == "fallback_diagnostic" for e in events) == 1,
                 "missing fallback diagnostic")
@@ -286,6 +354,7 @@ def run(source, candidate, selector_report):
             "rm_hal": 2, "pmu_present": False, "synthetic_context": True,
             "process_context_validated": False, "original_parent": PARENT,
             "lookup_sequence": [hex(tag) for tag in observed],
+            "original_decoder_tags": [hex(tag) for tag in decoded_tags],
             "outputs": outputs, "final_hal_boundary": boundary_record,
             "services": events, "cpu_allocation_total": total,
             "scope": "original mode1 CPU preparation to unexecuted final HAL call; null-PMU fixture",
@@ -308,7 +377,15 @@ def self_test():
         else:
             raise AssertionError("incorrect sequence accepted")
     assert set(OUTPUTS) == selector.EXPECTED_TAGS
-    print("NVDRIVER_NVI3_0A2B1_SELF_TEST=PASS sequence_negative_cases=3")
+    assert not (DEFLATE_HELPERS & DECODER_CALLERS)
+    for name in DEFLATE_HELPERS:
+        assert allocation_allowed(name, True)
+        assert not allocation_allowed(name, False)
+    assert not allocation_allowed("_nv016905rm", True)
+    assert not allocation_allowed("_nv016905rm", False)
+    assert allocation_allowed("_nv012101rm", False)
+    print("NVDRIVER_NVI3_0A2B1_SELF_TEST=PASS sequence_negative_cases=3 "
+          "helper_negative_cases=10")
 
 
 def main():
