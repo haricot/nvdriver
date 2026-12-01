@@ -455,3 +455,36 @@ Rust policy test. No Python implementation of the Rust formulas
 is used as the expected result. The oracle and integration test
 are pending local execution; OBSERVED is extraction only and PASS
 requires the Rust comparison. No runtime source changes in this gate.
+
+Local result: original_vpr_arithmetic_parity reported PASS, 1286 cases,
+three indexed fields and five sequential fields, 10288 matching fields,
+one test passed and exit 0. B.3b.3b is PASS for arithmetic against the
+generated original corpus under its synthetic transport contract.
+The current report is the Rust comparison log, not an independent
+re-execution of the original oracle. Transport continuity, descriptor
+lifecycle and hardware admission remain unqualified.
+
+#### NV-I3.0B.3b.4a — Indexed reader binding and access gate discovery
+
+Before extending Probe with VPR bounds, establish the selected GP104
+binding of _nv044833rm and the relevant transport/precheck path.
+tools/nvi3_vpr_observation_audit.py searches allocated ELF section
+relocations for _nv044833rm and _nv031156rm, including absolute
+bindings and conventional rel32 candidates. It records all overlapping
+function owners and extracts indexed-reader text owners, the write
+intermediary containing 0x5dd4c0, _nv049615rm, _nv060447rm and
+_nv031156rm. Extraction is bounded and explicitly reports unresolved
+or oversized bodies. It verifies the original reference hash before
+and after extraction. No candidate is asserted to be an executed
+call or selected HAL method.
+
+Keep the existing GP10x selector/recovery model unchanged until
+indexed selection and readback semantics are established. In
+particular, the original indexed VPR reader checks two selector
+bits, while the existing Probe uses a common four-bit policy.
+A future typed observation must keep per-register restoration
+policy in its persistent pending record, preserve failures and
+not infer absence from a zero flag or reversed bounds. The sequential
+arithmetic oracle does not prove hardware auto-increment.
+No allocator, MMIO backend, firmware admission or runtime activation
+changes in this discovery gate.
