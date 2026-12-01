@@ -154,7 +154,7 @@ fn current_fb_reporting_is_not_geometry_accounting() {
         put32(&mut b, 4 + 8 * i, id);
     }
     assert_eq!(fb_info_v2_with_usable(&bars, g.capacity().addressable_bytes(), 4 * MIB, &mut b), status::OK);
-    let values = |i| get32(&b, 8 + 8 * i);
+    let values = |i: usize| get32(&b, 8 + 8 * i);
     assert_eq!(values(0), 256 * 1024);
     assert_eq!(values(1), 8 * 1024 * 1024);
     // Document the existing implementation, not desired Pascal behavior.
