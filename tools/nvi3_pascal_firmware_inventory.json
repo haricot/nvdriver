@@ -1,0 +1,207 @@
+{
+  "baseline": "3f717aac147a5f6e34df6a2e1bcb724db6776c89",
+  "upstream": "faf69d527585e6e98b866774df315481265a6566",
+  "scope": "reviewed source inventory, not exhaustive call graph or hardware readiness",
+  "entries": [
+    {
+      "id": "FW01",
+      "path": "src/nvidia/kernel/firmware_pack.rs",
+      "state": "GV100_ONLY",
+      "blob": "6e2de9e57b51c29e3a22e400e9018ead485bf000",
+      "anchor": "request_gv100",
+      "detail": "Native loader path"
+    },
+    {
+      "id": "FW02",
+      "path": "tools/extract_gv100_firmware.py",
+      "state": "GV100_ONLY",
+      "blob": "6e8971e775272bbab3f46ac6a958c4940b22973a",
+      "anchor": "Extract the packed GV100 firmware payloads",
+      "detail": "Descriptor selection"
+    },
+    {
+      "id": "FW03",
+      "path": "src/nvidia/src/gpu/firmware_pack.rs",
+      "state": "REUSE_CANDIDATE",
+      "blob": "0a93c75b4c6f223e65236d7f6d58e224d1f71372",
+      "anchor": "Not verified here.",
+      "detail": "Layout parser, not hash verification"
+    },
+    {
+      "id": "FW04",
+      "path": "src/nvidia/kernel/firmware.rs",
+      "state": "REUSE_CANDIDATE",
+      "blob": "7f0707ef018c4eb5fd8aadd2fae6e2c29d601db8",
+      "anchor": "Bytes remain untrusted",
+      "detail": "CPU unpack owner"
+    },
+    {
+      "id": "FW05",
+      "path": "src/nvidia/src/gpu/firmware_signature.rs",
+      "state": "REUSE_CANDIDATE",
+      "blob": "fb10fd338191396a236ee46e299f19d0ba57cd9f",
+      "anchor": "does not validate that signature",
+      "detail": "Signature placement only"
+    },
+    {
+      "id": "FW06",
+      "path": "src/nvidia/src/gpu/legacy_hal.rs",
+      "state": "PARTIAL",
+      "blob": "56174588092361f7ebb1c9b84d2b236fbf4e4f66",
+      "anchor": "pub fn acr_bootstrap_plan(",
+      "detail": "HAL metadata and operation encoders"
+    },
+    {
+      "id": "FW07",
+      "path": "src/nvidia/kernel/adapter_start.rs",
+      "state": "PARTIAL",
+      "blob": "c82774149127939ce73144c6f4dbadd018950631",
+      "anchor": "fn boot_maxwell_pascal_pre_gsp(",
+      "detail": "Short first-open bypasses full bring-up"
+    },
+    {
+      "id": "FW08",
+      "path": "src/nvidia/kernel/acr_bringup.rs",
+      "state": "GV100_ONLY",
+      "blob": "3c9b7e8638bca6d009af7118a7d1378fcc9c92f1",
+      "anchor": "GV100 values",
+      "detail": "Native ACR load/unload"
+    },
+    {
+      "id": "FW09",
+      "path": "src/nvidia/src/gpu/acr_load.rs",
+      "state": "GV100_ONLY",
+      "blob": "1737f595df871d0a56087cbc481f03f6b53c92c8",
+      "anchor": "GV100 OBJACR InitLocked and Load",
+      "detail": "ACR transaction reference"
+    },
+    {
+      "id": "FW10",
+      "path": "src/nvidia/src/gpu/falcon_ls_start.rs",
+      "state": "GV100_ONLY",
+      "blob": "2149a6d04c690e7969f21e425973a0f00f93134f",
+      "anchor": "GV100 light-secure start",
+      "detail": "LSFM transport"
+    },
+    {
+      "id": "FW11",
+      "path": "src/nvidia/src/gpu/pmu_ls_start.rs",
+      "state": "GV100_ONLY",
+      "blob": "a8a8b7090fbaf306cac5d990bd7cd41c69defd35",
+      "anchor": "GV100 light-secure PMU start",
+      "detail": "PMU start"
+    },
+    {
+      "id": "FW12",
+      "path": "src/nvidia/kernel/pmu_bringup.rs",
+      "state": "GV100_ONLY",
+      "blob": "8067ab8564ebb08391e234b040c42b74491dd839",
+      "anchor": "chip: fecs::GV100,",
+      "detail": "Native PMU/SEC2/FECS"
+    },
+    {
+      "id": "FW13",
+      "path": "src/nvidia/kernel/gr_bringup.rs",
+      "state": "GV100_ONLY",
+      "blob": "b249903358177559f5f2a19725a1348e9b40bf96",
+      "anchor": "GV100 Graphics InitLocked",
+      "detail": "GR initialization"
+    },
+    {
+      "id": "FW14",
+      "path": "src/nvidia/src/gpu/gr_fecs_start.rs",
+      "state": "GV100_ONLY",
+      "blob": "2537a494921fb649549cb820b4c4e4b452726ff9",
+      "anchor": "GV100 FECS/GPCCS start",
+      "detail": "Full discovery provider"
+    },
+    {
+      "id": "FW15",
+      "path": "src/nvidia/src/gpu/gr_golden.rs",
+      "state": "GV100_ONLY",
+      "blob": "87a7e7fcaae048e410f5b35010577ef4684771c3",
+      "anchor": "GV100 FECS golden context initialization",
+      "detail": "Golden context"
+    },
+    {
+      "id": "FW16",
+      "path": "src/nvidia/kernel/fifo_bringup.rs",
+      "state": "GV100_ONLY",
+      "blob": "607055a86a96f7cc52434f8416f5f41cf2d4d521",
+      "anchor": "GV100 host (PFIFO) load",
+      "detail": "Native FIFO startup"
+    },
+    {
+      "id": "FW17",
+      "path": "src/nvidia/kernel/rmapi_engine.rs",
+      "state": "PARTIAL",
+      "blob": "391783aee3917df6bd9525359167bd22922cc22b",
+      "anchor": "legacy_fifo::encode_runlist_tsg_v1",
+      "detail": "Legacy runlist encoder present"
+    },
+    {
+      "id": "FW18",
+      "path": "src/nvidia/kernel/vram.rs",
+      "state": "GV100_ONLY",
+      "blob": "7cb5c66d44d6186128ff22490dfcae01b00fd258",
+      "anchor": "Single owned GV100 framebuffer heap",
+      "detail": "Native VRAM owner"
+    },
+    {
+      "id": "FW19",
+      "path": "src/nvidia/kernel/gpu_arch.rs",
+      "state": "GV100_ONLY",
+      "blob": "97d7be6055cd94c1c66f6ade11c2dd00d045e15f",
+      "anchor": "LegacyHal::gv100(",
+      "detail": "Architecture cache"
+    },
+    {
+      "id": "FW20",
+      "path": "src/nvidia/src/gpu/pf_construct.rs",
+      "state": "GV100_ONLY",
+      "blob": "0b91e6894e0fb9d087cdc49c139145b29bfd32ce",
+      "anchor": "Only the recovered GV100 legacy PF profile is supported",
+      "detail": "CPU PF constructor"
+    },
+    {
+      "id": "FW21",
+      "path": "tools/oracle_maxwell_pascal.py",
+      "state": "PARTIAL",
+      "blob": "e1a28eafac0341f4cbc6551b59addbc9648b2b9b",
+      "anchor": "check_acr_hal_and_pmu_reset",
+      "detail": "Selected primitive oracle"
+    },
+    {
+      "id": "FW22",
+      "path": "src/nvidia/kernel/gp10x_reservation_provider.rs",
+      "state": "UNWIRED",
+      "blob": "379818afb2bed035177d81a5bd0a1cb148556332",
+      "anchor": "Unwired GP10x reservation observation adapter",
+      "detail": "Reservation observations"
+    },
+    {
+      "id": "FW23",
+      "path": "src/nvidia/src/gpu/gp10x_fecs.rs",
+      "state": "OFFLINE",
+      "blob": "647da9220796aabe4f4107c85c12dda01bb84f9a",
+      "anchor": "No native provider",
+      "detail": "Bounded FECS protocol"
+    },
+    {
+      "id": "FW24",
+      "path": "src/nvidia/src/gpu/gp10x_activation.rs",
+      "state": "OFFLINE",
+      "blob": "7696a696a9de8782a7f839b651e2d5e3b31e048f",
+      "anchor": "No native provider",
+      "detail": "Activation contract"
+    },
+    {
+      "id": "FW25",
+      "path": "src/nvidia/src/rmapi/gp10x_scrub.rs",
+      "state": "OFFLINE",
+      "blob": "c069f7f2e10d55f95932a96b94901e7a16dfa1fb",
+      "anchor": "No channel creation",
+      "detail": "CE packet/completion model"
+    }
+  ]
+}

@@ -1,0 +1,102 @@
+# NV-I3.0 — Pascal firmware & engine initialization audit
+
+Reviewed fork 3f717aac147a5f6e34df6a2e1bcb724db6776c89; upstream faf69d527585e6e98b866774df315481265a6566.
+Owner reported 108 cumulative integration tests PASS. Audit only.
+
+## Findings
+
+- adapter_start.rs:1624–1704 selects the ACR plan, logs Falcon base,
+  queries WPR (discards result), resets PMU PRI, enables replayable-fault
+  interrupt and requests FECS size. No firmware authentication, secure
+  bootstrap, memory-owner admission or GR/FIFO initialization occurs
+  in this body. First-open dispatch at 1710–1785 returns to this path
+  before cold IRQ/device_software preparation of the GV100 path.
+  Firmware state inherited from prior boot is unknown.
+- kernel/firmware_pack.rs requests nvidia-rs/580.178.04/gv100.fw;
+  tools/extract_gv100_firmware.py selects GV100 descriptors. The core
+  Pack validates layout, not recorded SHA-256. Signature placement
+  is not authentication. Need exact binary build identity, selected
+  chip/role descriptors, verified hashes, explicit provenance, no
+  chip/version fallback. Preserve signed bytes and hardware checks.
+  Do not redistribute proprietary payloads.
+- gpu_arch.rs uses LegacyHal::gv100 even in keyed cache construction.
+  pf_construct supports recovered GV100 legacy PF profile. Do not
+  transplant device_software preparation unchanged.
+- Existing native ACR/PMU/GR/FIFO providers are documented for GV100.
+  ACR load/unload, LSFM transport, PMU INIT, Falcon start, netlist
+  replay and golden context are references, not validated GP10x paths.
+- Pascal MMU and legacy FIFO encoders have original-instruction oracle
+  coverage. Live runlist_group/channel convert to 8-byte entries but
+  runlist_submit flips the buffer even on timeout; bounds/retirement
+  remain open.
+- tools/oracle_maxwell_pascal.py run_checks has nine checks: MMU v1/v2,
+  TLB/fault interrupt, selected ACR/PMU reset and FIFO/CCSR primitives.
+  check_acr_hal_and_pmu_reset checks PMU dispatch/reset, not full secure
+  ACR load or FECS/GPCCS boot. No binary oracle executed in this audit.
+- NV-I2 components remain offline/unwired; capacity/reservation closure,
+  native CE, shared admission and owner continuity remain open.
+
+## Independent Nouveau v6.18 architecture reference
+
+https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c#L2110
+
+| Chip | ACR | SEC2 | GR |
+|---|---|---|---|
+| GP102 | gp102 | gp102 | gp102 |
+| GP104 | gp102 | gp102 | gp104 |
+| GP106 | gp102 | gp102 | gp104 |
+| GP107 | gp102 | gp102 | gp107 |
+| GP108 | gp108 | gp108 | gp108 |
+
+All five select gp102 framebuffer/PMU/CE and gp100 FIFO/MMU constructors.
+Constructor sharing is NOT signed firmware interchangeability. GP100
+itself remains outside GP10x admission. GP108 has distinct ACR/SEC2
+constructors. Nouveau declares per-chip ACR load/unload and GR FECS/GPCCS
+bootloader, instruction/data/signature, sw_ctx, sw_nonctx, sw_bundle_init,
+sw_method_init files. GP106 uses gp104 GR constructor with its own
+firmware declarations. These roles are not a proprietary descriptor map.
+Do not mix firmware ABIs.
+
+References (v6.18):
+- https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/nvkm/subdev/acr/gp102.c
+- https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/nvkm/subdev/acr/gp108.c
+- https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/nvkm/engine/gr/gp104.c
+- https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/nvkm/engine/gr/gp108.c
+- https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf100.c#L1751
+  External firmware load or secure bootstrap, Falcon startup and ready,
+  then main/ZCULL/PM sizes. Independent protocol reference only.
+
+## Proposed dependency gates
+
+| Gate | Deliverable |
+|---|---|
+| NV-I3.0A | Exact-chip firmware descriptor provenance: GP104 first, then GP102/106/107, distinct GP108; exact 580.178.04 binary, no GV100 fallback |
+| NV-I3.0B | CPU owner/HAL & memory bootstrap: PCI/chip binding, PF owner, complete protection inventory, memory readiness and continuity |
+| NV-I3.0C | Native ACR/SEC2 and PMU dependencies: authenticated load/unload, actual order, bounded failures and retirement |
+| NV-I3.0D | FIFO/PBDMA and MMU native preparation: topology, runlist bounds, RAMFC/PTE ABI, IRQ and timeout recovery |
+| NV-I3.0E | FECS/GPCCS + GR context: firmware, netlists, ZCULL/PM sizes, golden context and completion |
+| NV-I3.1 | Native Pascal CE execution/retirement: channel, barriers, semaphore, faults and retirement |
+| NV-I3.2 | Native activation/consumer publication: common gate, real rollback, BAR1/UVM pins, ledger and quarantine |
+
+These are dependency gates, not exact hardware execution order. Memory,
+ACR, PMU and FIFO ordering requires independent qualification before
+side effects. Keep existing hardware path unchanged until safety/ABI gates.
+
+## Reproducible inventory
+
+tools/nvi3_pascal_firmware_inventory.json binds 25 reviewed files to Git
+blob IDs and a text anchor. GV100_ONLY describes the reviewed provider
+or profile, not every internal primitive. REUSE_CANDIDATE is a candidate,
+not qualification. PARTIAL, UNWIRED, OFFLINE do not imply readiness.
+This is scoped, not an exhaustive call graph or firmware manifest.
+Any changed/missing reviewed blob requires review. Reads committed Git
+objects, not dirty worktree or hardware. PASS means snapshot unchanged
+and baseline ancestor, not runtime closure.
+
+```sh
+python3 tools/nvi3_pascal_firmware_audit.py --self-test
+python3 tools/nvi3_pascal_firmware_audit.py --source-root "$PWD" --json-out target/nvi3-0/inventory.json
+```
+
+No new Rust tests. Previous 108 remain applicable. No module compilation,
+loading, clock changes or upstream submission.
