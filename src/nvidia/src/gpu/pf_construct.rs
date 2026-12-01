@@ -17,6 +17,15 @@ struct Store {
     value: Value,
 }
 include!("pf_constructor_metadata.rs");
+include!("pf_gp104_metadata.rs");
+
+fn metadata(gp104: bool) -> impl Iterator<Item = Store> {
+    let (bindings, gv100_fields) = GV100_PF_METADATA.split_at(291);
+    let fields = if gp104 { GP104_PF_FIELDS } else { gv100_fields };
+    bindings.iter().copied().enumerate().map(move |(index, entry)| {
+        if gp104 { gp104_binding(index, entry) } else { entry }
+    }).chain(fields.iter().copied())
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
     pub architecture: u32,
@@ -123,33 +132,34 @@ fn container<B: Io>(io: &mut B, base: u16, size: u32) -> Result<(), NvStatus> {
     io.store_gpu(base + 0x24, 32, 0)
 }
 /// Caller supplies a retained logical CPU image base, never a dereferenceable
-/// native RM object. Only the recovered GV100 legacy PF profile is supported;
-/// other actual runtime/chip modes explicitly require their own construction.
+/// native RM object. Exact GV100 and GP104 PF3 CPU images are supported.
+/// GP104 is an explicit CPU-construction input only: from_normal_pci and
+/// the kernel HAL owner remain GV100-only. Not a runtime selection proof.
 pub fn construct<B: Io>(
     io: &mut B,
     base: NonZeroU64,
     profile: Profile,
     identity: &Identity,
 ) -> Result<Outcome, NvStatus> {
-    if profile
-        != (Profile {
-            architecture: 0x14,
-            implementation: 0,
-            hidrev: 0,
-            tegra_type: 0,
-            runtime: RuntimeVariant::PfMonolithic,
-            display_ip_version: 0,
-        })
+    if profile.hidrev != 0
+        || profile.tegra_type != 0
+        || profile.runtime != RuntimeVariant::PfMonolithic
+        || profile.display_ip_version != 0
     {
         return Err(NvStatus::NOT_SUPPORTED);
     }
+    let gp104 = match (profile.architecture, profile.implementation) {
+        (0x14, 0) => false,
+        (0x13, 4) => true,
+        _ => return Err(NvStatus::NOT_SUPPORTED),
+    };
     base.get()
         .checked_add(GPU_BYTES as u64)
         .ok_or(NvStatus(0x40))?;
     io.zero_gpu()?;
     // Original006647 zeroedroot/flags0 form. Rust retains the parent owner;
     // no native intrusive parent link or original C++ object is required.
-    for entry in GV100_PF_METADATA {
+    for entry in metadata(gp104) {
         let value = match entry.value {
             Value::Constant(value) => value,
             Value::Gpu(offset) => base.get().checked_add(offset).ok_or(NvStatus(0x40))?,
@@ -294,6 +304,113 @@ mod tests {
             assert_eq!(h, hash, "case{case}");
         }
     }
+
+    fn fnv(bytes: impl IntoIterator<Item = u8>) -> u64 {
+        bytes.into_iter().fold(14695981039346656037u64, |h, v| {
+            (h ^ u64::from(v)).wrapping_mul(1099511628211)
+        })
+    }
+
+    #[test]
+    fn gp104_and_gv100_ordered_prefixes_match_original_traces() {
+        for (gp104, count, expected) in [
+            (false, 381, 0x2cda802e6f54a54d),
+            (true, 376, 0x6f2ae49215863da8),
+        ] {
+            let entries: Vec<_> = metadata(gp104).collect();
+            assert_eq!(entries.len(), count);
+            // Independent FNV-1a vectors derived from the SHA-256 checked
+            // Unicorn JSON traces. Encode offset LE16, width, kind, value LE64.
+            let bytes = entries.into_iter().flat_map(|entry| {
+                let (kind, value) = match entry.value {
+                    Value::Constant(v) => (0u8, v),
+                    Value::Gpu(v) => (1u8, v),
+                };
+                entry.offset.to_le_bytes().into_iter()
+                    .chain([entry.width, kind])
+                    .chain(value.to_le_bytes())
+            });
+            assert_eq!(fnv(bytes), expected);
+        }
+    }
+
+    #[test]
+    fn gp104_and_gv100_match_six_original_base_constructor_cases_each() {
+        // Expected FNV values derived from independently reconstructed
+        // images and scratch regions, each SHA-256 matched to the observed
+        // original RM reports before deriving these compact test vectors.
+        for (architecture, implementation, gpu_hashes) in [
+            (0x14, 0, [0x39fbfd328d4a0e80, 0xb2f6a08d6abc4415, 0x28766a9d27ace43c]),
+            (0x13, 4, [0x4bbb232236a9da6c, 0xd705f98f329a21ad, 0x8766317fdb76a23c]),
+        ] {
+            let profile = Profile {
+                architecture, implementation, hidrev: 0, tegra_type: 0,
+                runtime: RuntimeVariant::PfMonolithic, display_ip_version: 0,
+            };
+            for (i, fail, attempts, used) in [(0, 0, 1, 0), (1, 1, 2, 160), (2, 99, 2, 208)] {
+                for (j, pattern) in [0u8, 0xa5].into_iter().enumerate() {
+                    let mut b = Backend {
+                        gpu: vec![0xa7; GPU_BYTES],
+                        arena: vec![pattern; 208],
+                        next: BASE + 0x10000,
+                        allocations: 0,
+                        fail,
+                        diagnostic: false,
+                    };
+                    let identity = Identity {
+                        word_c9c: 7, word_ca8: 119,
+                        owner_9d0: BASE + 0x30000, uuid: None,
+                    };
+                    let result = construct(&mut b, NonZeroU64::new(BASE).unwrap(), profile, &identity).unwrap();
+                    assert_eq!(matches!(result, Outcome::Constructed(_)), fail == 99);
+                    assert_eq!(b.allocations, attempts);
+                    assert_eq!(b.next - BASE - 0x10000, used as u64);
+                    assert_eq!(b.diagnostic, fail == 0);
+                    assert_eq!(fnv(b.gpu.iter().copied()), gpu_hashes[i]);
+                    let scratch = [
+                        [0xcbf29ce484222325, 0xcbf29ce484222325],
+                        [0x81b169c331cabfa5, 0x7b10a627f25e4c05],
+                        [0xb1e9f32be9d2d365, 0x5d8478ad9d6a4a61],
+                    ];
+                    assert_eq!(fnv(b.arena[..used].iter().copied()), scratch[i][j]);
+                    assert!(b.arena[used..].iter().all(|&v| v == pattern));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gp104_explicit_cpu_profile_does_not_widen_pci_selection() {
+        assert!(Profile::from_normal_pci(&PciSelection {
+            boot42: 0x13400000, boot4: 0,
+            virtualization_8f020: None, linux_is_virtfn: false,
+        }).is_err());
+        let profile = Profile {
+            architecture: 0x13, implementation: 4, hidrev: 0, tegra_type: 0,
+            runtime: RuntimeVariant::PfMonolithic, display_ip_version: 0,
+        };
+        let mut b = Backend {
+            gpu: vec![0xa7; GPU_BYTES], arena: vec![0xa5; 208],
+            next: BASE + 0x10000, allocations: 0, fail: 99, diagnostic: false,
+        };
+        let identity = Identity { word_c9c: 7, word_ca8: 119, owner_9d0: BASE + 0x30000, uuid: None };
+        for wrong in [
+            Profile { implementation: 6, ..profile },
+            Profile { hidrev: 1, ..profile },
+            Profile { tegra_type: 1, ..profile },
+            Profile { display_ip_version: 1, ..profile },
+        ] {
+            assert!(matches!(construct(&mut b, NonZeroU64::new(BASE).unwrap(), wrong, &identity),
+                Err(NvStatus::NOT_SUPPORTED)));
+        }
+        assert!(matches!(construct(&mut b, NonZeroU64::new(u64::MAX - 8).unwrap(), profile, &identity),
+            Err(NvStatus(0x40))));
+        assert_eq!(b.allocations, 0);
+        assert!(b.gpu.iter().all(|&v| v == 0xa7));
+        assert!(b.arena.iter().all(|&v| v == 0xa5));
+        assert!(!b.diagnostic);
+    }
+
     #[test]
     fn original_pci_virtual_predicate_and_explicit_profile_boundaries() {
         for kind in 0..4 {

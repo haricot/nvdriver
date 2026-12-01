@@ -154,3 +154,24 @@ and allocation counts/extent, but different GPU image hashes.
 Complete ordered prefix traces are needed before porting PF metadata.
 Do not enable PF selection, instantiate a GV100 HAL for GP104, or wire
 this CPU image into active runtime. No MMIO or firmware changes.
+
+#### GP104 CPU PF metadata integration
+
+The two complete constructor-observation reports (GV100/GP104) have
+identical root, prefix and base executed-function inventories. Both
+ordered trace SHA-256 digests and both root image digests were recomputed.
+The 291 binding rows contain 249 identical positions, 36 changed
+constants (including HAL index) and three adjacent-row permutations.
+Retain the original generated GV100 table unchanged; GP104 reuses its
+binding sequence with exact substitutions/permutations and an independent
+85-store field suffix. The existing base constructor/allocation logic was
+independently reconstructed with both prefixes and matched all 12
+observed GPU image digests and 12 scratch digests.
+
+New Rust tests check compact independently derived FNV vectors for both
+ordered traces, both architectures' six allocation scenarios, and refusal
+before effects for unsupported profiles/overflow. These are CPU image
+tests, not physical-device selection or authentication. GP104 construction
+accepts only explicit PF3 factors (0x13,4,0,0), display IP zero.
+Profile::from_normal_pci and the kernel GpuArchOwner remain GV100-only.
+No runtime routing, firmware, MMIO or HAL-owner change in this increment.
