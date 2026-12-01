@@ -64,3 +64,31 @@ Ten negative caller-policy cases are covered by the self-test.
 
 The updated oracle still awaits execution on the exact reference
 object; this is a fixture-coverage correction, not a parent PASS.
+
+
+## NV-I3.0A.2B.2a — Final HAL return and independent PMU bindings
+
+Owner A.2B.1-fix1 execution (a585a19f) passed ten lookups and six
+original decoder returns with matching independent hashes. Evidence:
+target/nvi3-0a/parent-fix1-jyTqjq/gp104-acr-parent.json. The final
+boundary selected _nv016950rm in ACR slot 1c8; it was not executed.
+
+The optional --reconcile-final --parent-json path re-executes A.2B.1
+and compares the complete prior report. It then executes the original
+parent through its actual final HAL call, with entry/return checks and
+no synthetic final HAL services. Writes during that method are limited
+to the private stack/GPU/ACR objects and reported by offset; prepared
+output bytes and allocation ownership/hashes must remain unchanged.
+A real original parent return with status zero is required.
+Unexpected dependencies refuse. Default A.2B.1 report remains unchanged.
+
+Afterwards the original _nv006035rm setter is executed independently
+for the five Pascal HAL IDs and GV100 (RMHAL2), observing PMU slot 3d8.
+The same-object historical GV100 control must select _nv052308rm.
+The method identities and relocated symbol hashes are recorded without
+exporting instructions. No PMU getter is executed, no fuse is injected,
+and no PMU policy or production/debug selection is claimed. This is
+the first subgate of A.2B.2, not the full PMU reconciliation. The exact
+GP104 getter and its actual dependencies must be examined before the
+next subgate. Context remains synthetic and all admission flags false.
+Owner validation of the new path is pending.

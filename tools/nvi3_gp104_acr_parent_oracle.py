@@ -18,6 +18,10 @@ import nvi3_gp104_acr_selector_oracle as selector
 PARENT = "_nv016905rm"
 PARENT_OFFSET = 0xa3cd60
 FINAL_CALL = 0xa3d1bd
+FINAL_SYMBOL = "_nv016950rm"
+FINAL_RETURN = FINAL_CALL + 5
+PMU_SETTER = "_nv006035rm"
+PMU_SLOT = 0x3d8
 LOOKUPS = (0x26, 0x1a, 0x23, 0x18, 0x3d, 0x39, 0x3b, 0x3a, 0x2e, 0x3c)
 OUTPUTS = {0x23: 0x08, 0x18: 0x30, 0x3d: 0x38,
            0x39: 0x40, 0x3b: 0x48, 0x3a: 0x50}
@@ -90,9 +94,14 @@ def validate_outputs(emu, output, records, live):
     return result
 
 
-def run(source, candidate, selector_report):
+def final_write_allowed(stack, gpu, acr, ptr, size):
+    return any(contains(base, length, ptr, size) for base, length in (
+        (stack, 0x100000), (gpu, 0x8000), (acr, 0x2000)))
+
+
+def run(source, candidate, selector_report, *, complete=False):
     import rmapi_binary_emulator as up
-    from unicorn import UC_HOOK_CODE
+    from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE
     from unicorn.x86_const import (UC_X86_REG_RAX, UC_X86_REG_RBX,
         UC_X86_REG_RBP, UC_X86_REG_RSP, UC_X86_REG_RIP, UC_X86_REG_RFLAGS,
         UC_X86_REG_R12, UC_X86_REG_R10, UC_X86_REG_R11,
@@ -165,6 +174,9 @@ def run(source, candidate, selector_report):
     descriptors = {int(r["tag"], 16): address(int(r["descriptor"], 16))
                    for r in actual["records"]}
     live, events, boundary_record = {}, [], {}
+    final_state = {"active": False, "entered": False, "returned": False}
+    final_writes = []
+    final_before = {}
     decode_active, decoded_tags = {}, []
     decode_entry = text + DECODE_ENTRY_LABEL - selector.TEXT_LABEL
     decode_returns = {text + label - selector.TEXT_LABEL: name
@@ -184,6 +196,7 @@ def run(source, candidate, selector_report):
         return op[0] == 0xe8 and pc + struct.unpack("<i", op[1:])[0] == target
 
     def event(kind, name):
+        require(not final_state["active"], "unexpected synthetic service in final HAL")
         require(len(events) < MAX_CALLS, "service event budget exhausted")
         events.append({"kind": kind, "caller": name})
 
@@ -320,7 +333,44 @@ def run(source, candidate, selector_report):
                     "unexpected final HAL ABI")
             boundary_record.update({"slot": "0x1c8", "symbol": emu.entry_names[target],
                                     "executed": False, "parent_returned": False})
-            cpu.emu_stop()
+            if not complete:
+                cpu.emu_stop()
+                return
+            require(target == emu.by_name[FINAL_SYMBOL]
+                    and not final_state["active"] and not final_state["entered"],
+                    "unexpected final HAL identity or repeated call")
+            require(not decode_active and tuple(decoded_tags) == tuple(OUTPUTS),
+                    "decoder not closed before final HAL")
+            validate_outputs(emu, output, actual["records"], live)
+            final_before.update({"gpu": emu.read(gpu, 0x8000),
+                                 "acr": emu.read(acr, 0x2000),
+                                 "output": emu.read(output, 0x70)})
+            final_state["active"] = True
+        if complete and pc == text + FINAL_RETURN:
+            require(final_state["active"] and final_state["entered"]
+                    and not final_state["returned"], "unmatched final HAL return")
+            final_state["active"] = False
+            final_state["returned"] = True
+            boundary_record["executed"] = True
+            boundary_record["method_rax"] = hex(cpu.reg_read(UC_X86_REG_RAX))
+
+    def final_entry(cpu, pc, _size, _user):
+        require(final_state["active"] and not final_state["entered"],
+                "unexpected final method entry")
+        require(emu.q(cpu.reg_read(UC_X86_REG_RSP)) == text + FINAL_RETURN,
+                "unexpected final method caller")
+        final_state["entered"] = True
+
+    def final_write(cpu, _access, ptr, size, _value, _user):
+        if not final_state["active"]:
+            return
+        require(final_write_allowed(up.STACK, gpu, acr, ptr, size),
+                f"final HAL write outside private objects: {ptr:#x}+{size:#x}")
+        for name, base, length in (("gpu", gpu, 0x8000), ("acr", acr, 0x2000)):
+            if contains(base, length, ptr, size):
+                require(len(final_writes) < MAX_CALLS, "final HAL write budget")
+                final_writes.append({"object": name, "offset": hex(ptr-base),
+                                     "size": size})
 
     hooks = [
         emu.install(selector.CONTEXT_SYMBOL, context),
@@ -338,19 +388,39 @@ def run(source, candidate, selector_report):
         emu.cpu.hook_add(UC_HOOK_CODE, parent_trace,
                          begin=text+PARENT_OFFSET, end=text+0xa3dec5),
     ]
+    if complete:
+        hooks.extend([
+            emu.cpu.hook_add(UC_HOOK_CODE, final_entry,
+                             begin=emu.by_name[FINAL_SYMBOL], end=emu.by_name[FINAL_SYMBOL]),
+            emu.cpu.hook_add(UC_HOOK_MEM_WRITE, final_write),
+        ])
     try:
         # Explicit CPU-only null-PMU branch, no fake fuse or MMIO service.
-        invoke(PARENT, gpu, acr, 1, output, boundary=True)
+        invoke(PARENT, gpu, acr, 1, output, boundary=not complete)
         require(boundary_record, "final HAL boundary not observed")
         require(not decode_active and tuple(decoded_tags) == tuple(OUTPUTS),
                 "original decoder coverage mismatch")
         outputs = validate_outputs(emu, output, actual["records"], live)
         require(sum(e["kind"] == "fallback_diagnostic" for e in events) == 1,
                 "missing fallback diagnostic")
+        if complete:
+            require(final_state["returned"] and not final_state["active"],
+                    "final HAL did not return")
+            status = emu.cpu.reg_read(UC_X86_REG_RAX) & 0xffffffff
+            require(status == 0, f"original parent returned {status:#x}")
+            require(emu.read(output, 0x70) == final_before["output"],
+                    "final HAL changed prepared output")
+            boundary_record.update({
+                "parent_returned": True, "parent_status": status,
+                "object_writes": final_writes,
+                "gpu_changed": emu.read(gpu, 0x8000) != final_before["gpu"],
+                "acr_changed": emu.read(acr, 0x2000) != final_before["acr"],
+                "output_unchanged": True, "synthetic_final_services": 0,
+            })
     finally:
         for hook in hooks:
             emu.cpu.hook_del(hook)
-    return {"source_sha256": DIGEST, "requested_chip": "gp104", "mode": 1,
+    report = {"source_sha256": DIGEST, "requested_chip": "gp104", "mode": 1,
             "rm_hal": 2, "pmu_present": False, "synthetic_context": True,
             "process_context_validated": False, "original_parent": PARENT,
             "lookup_sequence": [hex(tag) for tag in observed],
@@ -361,6 +431,33 @@ def run(source, candidate, selector_report):
             "role_closure": False, "chip_selection_proven": False,
             "firmware_admitted": False, "hardware_authenticated": False,
             "physical_gpu_access": False, "payload_exported": False}
+    if complete:
+        # Run the original PMU setter independently for each chip. No
+        # register/fuse read and no assumption that Pascal uses GV100 getter.
+        bindings = []
+        for chip, chip_hal in selector.CHIPS.items():
+            emu.reset()
+            pmu = emu.allocate(0x2000)
+            sel = emu.allocate(0x100)
+            emu.write(sel+0x10, struct.pack("<H", chip_hal))
+            emu.write(sel+0x30, struct.pack("<H", 2))
+            invoke(PMU_SETTER, pmu, sel)
+            target = emu.q(pmu+PMU_SLOT)
+            require(target in emu.entry_names, f"PMU slot unresolved for {chip}")
+            name = emu.entry_names[target]
+            size = next((n for a,n,s in emu.functions if a == target and s == name), 0)
+            require(0 < size <= 0x10000, "invalid PMU getter symbol size")
+            bindings.append({"chip": chip, "chip_hal": chip_hal, "rm_hal": 2,
+                             "slot": hex(PMU_SLOT), "symbol": name,
+                             "text_offset": hex(target-text),
+                             "symbol_size": size,
+                             "relocated_code_sha256": sha(emu.read(target, size)),
+                             "getter_executed": False})
+        require(next(r for r in bindings if r["chip"] == "gv100")["symbol"] ==
+                "_nv052308rm", "GV100 PMU control mismatch")
+        report.update({"scope": "original mode1 parent return with null-PMU fixture; independent original PMU setter bindings",
+                       "pmu_bindings": bindings, "pmu_policy_validated": False})
+    return report
 
 
 def self_test():
@@ -386,11 +483,19 @@ def self_test():
     assert allocation_allowed("_nv012101rm", False)
     print("NVDRIVER_NVI3_0A2B1_SELF_TEST=PASS sequence_negative_cases=3 "
           "helper_negative_cases=10")
+    assert final_write_allowed(0x100000, 0x400000, 0x500000, 0x400000, 8)
+    assert final_write_allowed(0x100000, 0x400000, 0x500000, 0x500000, 8)
+    assert not final_write_allowed(0x100000, 0x400000, 0x500000, 0x600000, 8)
+    assert not final_write_allowed(0x100000, 0x400000, 0x500000, 0x407fff, 2)
+    assert not final_write_allowed(0x100000, 0x400000, 0x500000, 0x4fffff, 2)
+    print("NVDRIVER_NVI3_0A2B2A_SELF_TEST=PASS final_write_negative_cases=3")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--reconcile-final", action="store_true")
+    parser.add_argument("--parent-json", type=Path)
     for option in ("rm-object", "candidate-json", "selector-json", "json-out"):
         parser.add_argument("--" + option, type=Path)
     a = parser.parse_args()
@@ -399,24 +504,39 @@ def main():
         return 0
     if not all((a.rm_object, a.candidate_json, a.selector_json, a.json_out)):
         parser.error("all four paths required")
+    if a.reconcile_final and not a.parent_json:
+        parser.error("--reconcile-final requires --parent-json")
+    marker = ("NVDRIVER_NVI3_0A2B2A_FINAL_HAL" if a.reconcile_final else
+              "NVDRIVER_NVI3_0A2B1_CPU_PREPARATION")
     try:
-        require(not a.json_out.exists() and a.json_out.resolve() not in {
-            a.rm_object.resolve(), a.candidate_json.resolve(), a.selector_json.resolve()},
+        inputs = {a.rm_object.resolve(), a.candidate_json.resolve(), a.selector_json.resolve()}
+        if a.parent_json:
+            inputs.add(a.parent_json.resolve())
+        require(not a.json_out.exists() and a.json_out.resolve() not in inputs,
             "output exists or aliases input")
         with a.rm_object.open("rb") as f:
             source = f.read(MAX_OBJECT+1)
         require(len(source) <= MAX_OBJECT, "object too large")
-        report = run(source, json.loads(a.candidate_json.read_text()),
-                     json.loads(a.selector_json.read_text()))
+        candidate = json.loads(a.candidate_json.read_text())
+        selected = json.loads(a.selector_json.read_text())
+        report = run(source, candidate, selected)
+        if a.reconcile_final:
+            require(report == json.loads(a.parent_json.read_text()),
+                    "parent boundary report differs from fresh A.2B.1 execution")
+            report = run(source, candidate, selected, complete=True)
         a.json_out.parent.mkdir(parents=True, exist_ok=True)
         with a.json_out.open("x") as f:
             json.dump(report, f, indent=2)
             f.write("\n")
-        print("NVDRIVER_NVI3_0A2B1_CPU_PREPARATION=PASS lookups=10 outputs=6 "
-              "final_hal_executed=false role_closure=false firmware_admitted=false")
+        if a.reconcile_final:
+            print(marker + "=PASS parent_status=0 final_hal_executed=true "
+                  "pmu_bindings=6 pmu_policy_validated=false role_closure=false firmware_admitted=false")
+        else:
+            print(marker + "=PASS lookups=10 outputs=6 "
+                  "final_hal_executed=false role_closure=false firmware_admitted=false")
         return 0
     except Exception as exc:
-        print(f"NVDRIVER_NVI3_0A2B1_CPU_PREPARATION=REFUSED reason={type(exc).__name__}: {exc}",
+        print(f"{marker}=REFUSED reason={type(exc).__name__}: {exc}",
               file=sys.stderr)
         return 1
 
