@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""NV-I3.0A.2B.1: original mode1 CPU preparation to final HAL boundary.
+
+No physical GPU, signature authentication, payload export or admission.
+The final HAL call is observed but not executed. Missing services refuse.
+"""
+import argparse
+import json
+from pathlib import Path
+import struct
+import sys
+
+from nvi3_gp104_firmware_provenance import (
+    ACR_ROOT, DIGEST, Image, MAX_OBJECT, Refusal, inventory, require, sha,
+)
+import nvi3_gp104_acr_selector_oracle as selector
+
+PARENT = "_nv016905rm"
+PARENT_OFFSET = 0xa3cd60
+FINAL_CALL = 0xa3d1bd
+LOOKUPS = (0x26, 0x1a, 0x23, 0x18, 0x3d, 0x39, 0x3b, 0x3a, 0x2e, 0x3c)
+OUTPUTS = {0x23: 0x08, 0x18: 0x30, 0x3d: 0x38,
+           0x39: 0x40, 0x3b: 0x48, 0x3a: 0x50}
+MAX_ALLOC = 4 * 1024 * 1024
+MAX_TOTAL = 32 * 1024 * 1024
+MAX_CALLS = 4096
+CONTEXT_CALLERS = {"_nv017872rm", "_nv017874rm", "_nv017881rm",
+                   "_nv017871rm", "_nv017875rm", "_nv017879rm"}
+# These are original CPU allocation/free boundaries from the prior unpack
+# oracle. Only reached from the parent/decoder graph during a single run.
+DECODER_CALLERS = CONTEXT_CALLERS | {
+    "_nv012101rm", "_nv059713rm", "_nv059715rm", "_nv059716rm",
+}
+
+
+def check_sequence(observed, expected):
+    require(tuple(observed) == tuple(expected), "parent lookup sequence mismatch")
+
+
+def contains(base, size, address, length):
+    return length >= 0 and base <= address and address + length <= base + size
+
+
+def validate_outputs(emu, output, records, live):
+    by_tag = {int(r["tag"], 16): r for r in records}
+    require(set(by_tag) == set(OUTPUTS), "unexpected descriptor set")
+    result = []
+    pointers = set()
+    for tag, off in OUTPUTS.items():
+        rec = by_tag[tag]
+        ptr = emu.q(output + off)
+        size = rec["decoded_size"]
+        expected_alloc = (size + 255) & ~255 if tag == 0x23 else size
+        require(ptr not in pointers and live.get(ptr) == expected_alloc,
+                f"unexpected output allocation tag={tag:#x}")
+        pointers.add(ptr)
+        require(rec["produced"] == size, "partial decoded inventory not accepted")
+        require(sha(emu.read(ptr, size)) == rec["decoded_prefix_sha256"],
+                f"decoded output mismatch tag={tag:#x}")
+        result.append({"tag": hex(tag), "output_offset": hex(off),
+                       "decoded_size": size, "allocation_size": expected_alloc,
+                       "decoded_sha256": rec["decoded_prefix_sha256"]})
+    require(emu.d(output) == ((by_tag[0x23]["decoded_size"] + 255) & ~255),
+            "primary size field mismatch")
+    require(emu.d(output + 0x58) == by_tag[0x39]["decoded_size"],
+            "auxiliary size field mismatch")
+    require(emu.d(output + 0x5c) == 1, "absent 0x2e default mismatch")
+    require(emu.read(output + 0x60, 12) == bytes(12),
+            "absent 0x3c default mismatch")
+    require(set(live) == pointers, "unexpected live decoder allocations")
+    return result
+
+
+def run(source, candidate, selector_report):
+    import rmapi_binary_emulator as up
+    from unicorn import UC_HOOK_CODE
+    from unicorn.x86_const import (UC_X86_REG_RAX, UC_X86_REG_RBX,
+        UC_X86_REG_RBP, UC_X86_REG_RSP, UC_X86_REG_RIP, UC_X86_REG_RFLAGS,
+        UC_X86_REG_R12, UC_X86_REG_R10, UC_X86_REG_R11,
+        UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15)
+
+    require(sha(source) == DIGEST == up.DIGEST, "wrong object digest")
+    actual = inventory(source, "gp104")
+    selector.validate_report(actual, candidate)
+    # Re-execute A.2A, rather than trusting an editable prior JSON report.
+    require(selector.run(source, candidate) == selector_report,
+            "selector report differs from fresh exact-object execution")
+    require(selector_report["gp104_mode1_default_getter_matches_candidate"],
+            "GP104 selector unresolved")
+    image = Image(source)
+    old = up.ORIGINAL
+    try:
+        up.ORIGINAL = selector.FrozenObject(source)
+        emu = up.Emulator()
+    finally:
+        up.ORIGINAL = old
+    text = up.BASES[".text"]
+
+    def address(label):
+        value = selector.translate(image, up.BASES, label, True)
+        require(value is not None, "invalid data label")
+        return value
+
+    def invoke(name, *args, boundary=False):
+        for reg in (*up.ARGS, UC_X86_REG_RAX, UC_X86_REG_RBX,
+                    UC_X86_REG_R10, UC_X86_REG_R11, UC_X86_REG_R12,
+                    UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15):
+            emu.cpu.reg_write(reg, 0)
+        for reg, value in zip(up.ARGS, args):
+            emu.cpu.reg_write(reg, value)
+        emu.cpu.reg_write(UC_X86_REG_RFLAGS, 2)
+        emu.write(up.STACK, bytes(0x100000))
+        emu.cpu.reg_write(UC_X86_REG_RBP, up.STACK + 0x80000)
+        rsp = up.STACK + 0xefff8
+        emu.cpu.reg_write(UC_X86_REG_RSP, rsp)
+        emu.wq(rsp, up.STOP)
+        try:
+            emu.cpu.emu_start(emu.by_name[name], up.STOP,
+                              timeout=30_000_000, count=80_000_000)
+        except Exception as exc:
+            rip = emu.cpu.reg_read(UC_X86_REG_RIP)
+            raise Refusal(f"{exc} at {rip:#x} {emu.function_at(rip)} "
+                          f"lookups={observed} recent={emu.calls[-12:]}") from exc
+        require(emu.cpu.reg_read(UC_X86_REG_RIP) ==
+                (text + FINAL_CALL if boundary else up.STOP),
+                "unexpected stop or execution budget exhausted")
+
+    observed, pending = [], {}
+    emu.trace_calls()
+    gpu = emu.allocate(0x8000)
+    acr = emu.allocate(0x2000)
+    hal = emu.allocate(0x100)
+    output = emu.allocate(0x70)
+    emu.write(hal + 0x10, struct.pack("<H", selector.CHIPS["gp104"]))
+    emu.write(hal + 0x30, struct.pack("<H", 2))
+    invoke("_nv005947rm", acr, hal)
+    invoke("_nv005809rm", acr, hal, hal + 0x20)
+    require(emu.q(acr + 0x1f0) == emu.by_name["_nv016888rm"]
+            and emu.b(acr + 0x383) == emu.b(acr + 0x384) == 0,
+            "unexpected mode1 HAL")
+    require(emu.by_name[PARENT] == text + PARENT_OFFSET
+            and emu.by_name[selector.LOOKUP_SYMBOL] == text + 0x9da0
+            and emu.by_name[selector.CONTEXT_SYMBOL] == text + 0x73b40,
+            "original symbol mismatch")
+    root = address(ACR_ROOT)
+    descriptors = {int(r["tag"], 16): address(int(r["descriptor"], 16))
+                   for r in actual["records"]}
+    live, events, boundary_record = {}, [], {}
+    total = 0
+
+    def caller():
+        pc = emu.q(emu.cpu.reg_read(UC_X86_REG_RSP))
+        return pc, emu.function_at(pc - 1)
+
+    def direct_call(pc, target):
+        op = emu.read(pc - 5, 5)
+        return op[0] == 0xe8 and pc + struct.unpack("<i", op[1:])[0] == target
+
+    def event(kind, name):
+        require(len(events) < MAX_CALLS, "service event budget exhausted")
+        events.append({"kind": kind, "caller": name})
+
+    def context(_args):
+        pc, name = caller()
+        require(name in CONTEXT_CALLERS
+                and direct_call(pc, emu.by_name[selector.CONTEXT_SYMBOL]),
+                "unexpected context caller")
+        if name == selector.LOOKUP_SYMBOL:
+            require(pc == text + 0x9db5 and len(pending) == 1
+                    and emu.cpu.reg_read(UC_X86_REG_R12) == root
+                    and emu.cpu.reg_read(UC_X86_REG_RBX) & 0xffffffff ==
+                    next(iter(pending.values())),
+                    "lookup context does not match pending original call")
+        event("synthetic_process_context", name)
+        return 0
+
+    def allocate(args):
+        nonlocal total
+        _, name = caller()
+        size = args[0]
+        require(name in DECODER_CALLERS, f"unexpected allocation caller {name}")
+        require(0 < size <= MAX_ALLOC and total + size <= MAX_TOTAL,
+                "CPU allocation budget exceeded")
+        ptr = emu.allocate(size)
+        require(ptr not in live, "duplicate allocation")
+        live[ptr] = size
+        total += size
+        event("cpu_allocate", name)
+        return ptr
+
+    def free(args):
+        _, name = caller()
+        require(name in DECODER_CALLERS, f"unexpected free caller {name}")
+        ptr = args[0]
+        require(ptr in live or ptr == 0, "unknown or duplicate free")
+        if ptr:
+            del live[ptr]
+        event("cpu_free", name)
+        return 0
+
+    def writable(ptr, size):
+        return contains(up.STACK, 0x100000, ptr, size) or any(
+            contains(base, n, ptr, size) for base, n in live.items())
+
+    def readable(ptr, size):
+        return writable(ptr, size) or any(
+            contains(up.BASES[name], len(raw), ptr, size)
+            for name, label in selector.LABEL_BASES.items()
+            for b, raw in image.regions.values() if b == label)
+
+    def copy(args):
+        dst, src, size = args[:3]
+        require(size <= MAX_ALLOC and writable(dst, size) and readable(src, size),
+                "CPU copy outside modeled memory")
+        emu.write(dst, emu.read(src, size))
+        event("cpu_copy", caller()[1])
+        return dst
+
+    def memset(args):
+        dst, value, size = args[:3]
+        require(size <= MAX_ALLOC and writable(dst, size),
+                "CPU memset outside modeled memory")
+        emu.write(dst, bytes([value & 255]) * size)
+        event("cpu_set", caller()[1])
+        return dst
+
+    def fallback_log(_args):
+        pc, name = caller()
+        require(name == PARENT and pc == text + 0xa3d66f
+                and observed == [0x26, 0x1a] and not pending,
+                "unexpected fallback diagnostic")
+        event("fallback_diagnostic", name)
+        return 0
+
+    def lookup_entry(cpu, pc, _size, _user):
+        ret, name = caller()
+        args = [cpu.reg_read(reg) for reg in up.ARGS]
+        require(name == PARENT and direct_call(ret, pc) and not pending,
+                "lookup not called directly by parent")
+        tag = args[1] & 0xffffffff
+        require(args[0] == root and len(observed) < len(LOOKUPS)
+                and tag == LOOKUPS[len(observed)], "unexpected parent lookup")
+        pending[ret] = tag
+
+    def parent_trace(cpu, pc, _size, _user):
+        if pc in pending:
+            tag = pending.pop(pc)
+            require(cpu.reg_read(UC_X86_REG_RAX) == descriptors.get(tag, 0),
+                    f"parent lookup result mismatch {tag:#x}")
+            observed.append(tag)
+        if pc == text + FINAL_CALL:
+            check_sequence(observed, LOOKUPS)
+            require(not pending, "lookup still pending")
+            target = cpu.reg_read(UC_X86_REG_RAX)
+            require(target == emu.q(acr + 0x1c8) and target in emu.entry_names,
+                    "unexpected final HAL target")
+            require([cpu.reg_read(r) for r in up.ARGS[:3]] == [gpu, acr, 1],
+                    "unexpected final HAL ABI")
+            boundary_record.update({"slot": "0x1c8", "symbol": emu.entry_names[target],
+                                    "executed": False, "parent_returned": False})
+            cpu.emu_stop()
+
+    hooks = [
+        emu.install(selector.CONTEXT_SYMBOL, context),
+        emu.install("_nv052687rm", allocate),
+        emu.install("_nv052701rm", free),
+        emu.install("os_mem_copy", copy),
+        emu.install("os_mem_set", memset),
+        emu.install("_nv047868rm", fallback_log),
+        emu.cpu.hook_add(UC_HOOK_CODE, lookup_entry,
+                         begin=text+0x9da0, end=text+0x9da0),
+        emu.cpu.hook_add(UC_HOOK_CODE, parent_trace,
+                         begin=text+PARENT_OFFSET, end=text+0xa3dec5),
+    ]
+    try:
+        # Explicit CPU-only null-PMU branch, no fake fuse or MMIO service.
+        invoke(PARENT, gpu, acr, 1, output, boundary=True)
+        require(boundary_record, "final HAL boundary not observed")
+        outputs = validate_outputs(emu, output, actual["records"], live)
+        require(sum(e["kind"] == "fallback_diagnostic" for e in events) == 1,
+                "missing fallback diagnostic")
+    finally:
+        for hook in hooks:
+            emu.cpu.hook_del(hook)
+    return {"source_sha256": DIGEST, "requested_chip": "gp104", "mode": 1,
+            "rm_hal": 2, "pmu_present": False, "synthetic_context": True,
+            "process_context_validated": False, "original_parent": PARENT,
+            "lookup_sequence": [hex(tag) for tag in observed],
+            "outputs": outputs, "final_hal_boundary": boundary_record,
+            "services": events, "cpu_allocation_total": total,
+            "scope": "original mode1 CPU preparation to unexecuted final HAL call; null-PMU fixture",
+            "role_closure": False, "chip_selection_proven": False,
+            "firmware_admitted": False, "hardware_authenticated": False,
+            "physical_gpu_access": False, "payload_exported": False}
+
+
+def self_test():
+    assert contains(0x1000, 16, 0x1000, 16)
+    assert not contains(0x1000, 16, 0x1000, 17)
+    assert not contains(0x1000, 16, 0xfff, 1)
+    assert not contains(0x1000, 16, 0x1000, -1)
+    check_sequence(LOOKUPS, LOOKUPS)
+    for wrong in (LOOKUPS[:-1], LOOKUPS[::-1], (*LOOKUPS, 0x23)):
+        try:
+            check_sequence(wrong, LOOKUPS)
+        except Refusal:
+            pass
+        else:
+            raise AssertionError("incorrect sequence accepted")
+    assert set(OUTPUTS) == selector.EXPECTED_TAGS
+    print("NVDRIVER_NVI3_0A2B1_SELF_TEST=PASS sequence_negative_cases=3")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true")
+    for option in ("rm-object", "candidate-json", "selector-json", "json-out"):
+        parser.add_argument("--" + option, type=Path)
+    a = parser.parse_args()
+    if a.self_test:
+        self_test()
+        return 0
+    if not all((a.rm_object, a.candidate_json, a.selector_json, a.json_out)):
+        parser.error("all four paths required")
+    try:
+        require(not a.json_out.exists() and a.json_out.resolve() not in {
+            a.rm_object.resolve(), a.candidate_json.resolve(), a.selector_json.resolve()},
+            "output exists or aliases input")
+        with a.rm_object.open("rb") as f:
+            source = f.read(MAX_OBJECT+1)
+        require(len(source) <= MAX_OBJECT, "object too large")
+        report = run(source, json.loads(a.candidate_json.read_text()),
+                     json.loads(a.selector_json.read_text()))
+        a.json_out.parent.mkdir(parents=True, exist_ok=True)
+        with a.json_out.open("x") as f:
+            json.dump(report, f, indent=2)
+            f.write("\n")
+        print("NVDRIVER_NVI3_0A2B1_CPU_PREPARATION=PASS lookups=10 outputs=6 "
+              "final_hal_executed=false role_closure=false firmware_admitted=false")
+        return 0
+    except Exception as exc:
+        print(f"NVDRIVER_NVI3_0A2B1_CPU_PREPARATION=REFUSED reason={type(exc).__name__}: {exc}",
+              file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
