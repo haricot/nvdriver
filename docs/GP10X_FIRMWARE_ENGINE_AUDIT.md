@@ -338,3 +338,43 @@ inspect section-relative/alias relocation candidates where needed.
 This discovery is OBSERVED, not selected-method or transport
 closure. No changes to runtime code, protection registers, or
 admission.
+
+#### NV-I3.0B.3b.2a — Static GP104 VPR method selection
+
+The complete constructor _nv005939rm at 0xbb9a50 (11029 bytes)
+loads two u16 fields at argument objects +0x10. The first is
+split into upper bits and a five-bit index. A restricted instruction
+replay of the supplied disassembly (symbolic relocation labels,
+not original machine-code execution) reaches return with 97 distinct
+slots for GP104 0x1f and GV100 0x23 for second words 0 and 2.
+Both install _nv046005rm at +0xea0 via 0xbb9df4. GP104 reaches
+that store through 0xbba15c, 0xbbb1a8, 0xbbb1b1: bit 31 is clear
+in 0x03000000 and set in 0xfc000000. The earlier nearby 0x1f
+comparison is not executed on this input path.
+For second words 0, 2 and 0xffff, first words 0x1d..0x23
+(all six Pascal profiles and GV100) select the same +0xea0 label.
+Control 0x3f selects _nv046006rm; 0x18/0x19 select .text+0xbbfa50.
+This is selection for explicit constructor inputs, not evidence that
+a physical GPU instantiated the corresponding owner.
+
+Three additional section-relative rel32 candidates to _nv045156rm
+at 0x48db64, 0x48db7b and 0x48db98 were found. Their containing
+function and executed roles remain unclassified.
+
+The read fallback is _nv015884rm at 0x5dece0 (365 bytes).
+It obtains a pointer through _nv030477rm, has a special 32-bit
+branch when GPU+0x927 is nonzero, and otherwise invokes
+_nv031156rm before .text+0x5dd310 and width-specific fallbacks.
+For 32-bit reads _nv049612rm is a downstream candidate. Error
+and alternate branches cannot be treated as ordinary MMIO.
+The _nv053913rm write wrapper dispatches through the same
+conditional object chain as read, but vtable+0x40; its alternate
+call resolves to .text+0x5de2c0. _nv049766rm contains a lookup
+via _nv031402rm or os_pci_init_handle; it is not a constant
+predicate. No implicit successful precheck is authorized.
+
+Next: classify the owner of the three section-relative reader
+references and the downstream register transport. Keep arithmetic
+decoding separate from observation provenance and memory ownership;
+the selected method does not establish physical VPR auto-increment,
+complete reservations, or allocator admission.
