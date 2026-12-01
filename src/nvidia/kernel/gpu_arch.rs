@@ -36,6 +36,19 @@ impl GpuArchOwner {
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(-11);
         }
+        // Core GpuArch image construction now also supports the observed
+        // GP104 root metadata. This owner still embeds a GV100-only HAL.
+        // Do not publish a mixed GP104/GV100 owner or allocate one.
+        if key
+            != (Key {
+                architecture: 0x14,
+                implementation: 0,
+                hidrev: 0,
+                tegra_type: 0,
+            })
+        {
+            return Err(-95);
+        }
         let image = Architecture::prepare_image(base, key).map_err(|_| -95)?;
         let hal = LegacyHal::gv100(
             NonZeroU64::new(base.get().checked_add(0x100).ok_or(-75)?).ok_or(-75)?,

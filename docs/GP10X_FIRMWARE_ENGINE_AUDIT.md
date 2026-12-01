@@ -129,3 +129,28 @@ ownership scaffolding, not GV100-specific object images or callbacks.
 A capacity-only observation cannot resolve WPR/VPR extent, memory training,
 exclusive ownership, or retirement. Keep the existing runtime path unwired
 until these dependencies are established; no hardware experiment authorized.
+
+### NV-I3.0B.2 — CPU constructor integration, first increment
+
+The original 580.178.04 CPU-only Unicorn probe completed for GV100 and
+GP104 using synthetic root-form/normal-PF factors. At logical base
+0x24030000 the 152-byte GpuArch images differ only at words 0x48
+(HAL 0x23 vs 0x1f) and 0x88 (architecture/implementation).
+The original GP104 image SHA-256 is
+cb8b7a6299d5855afb8082a6b74df4a137e6e8c78b60700423f16f664860b239;
+the four selected callback labels are unchanged. Reconstructing the
+image from the existing GV100 fixture and these two observed words
+reproduces that digest.
+
+Reuse Architecture::prepare_image for the exact GP104 key
+(0x13, 4, 0, 0). Its existing emission and method-value implementations
+remain shared. Do not widen the supported kernel GpuArchOwner: it still
+embeds LegacyHal::gv100, and must refuse GP104 before allocation.
+
+PF prefix observations: GV100 381 stores, GP104 376; both have 291
+binding stores. Identical counts are not proof of identical values.
+The observed six constructor scenarios per chip have matching status
+and allocation counts/extent, but different GPU image hashes.
+Complete ordered prefix traces are needed before porting PF metadata.
+Do not enable PF selection, instantiate a GV100 HAL for GP104, or wire
+this CPU image into active runtime. No MMIO or firmware changes.

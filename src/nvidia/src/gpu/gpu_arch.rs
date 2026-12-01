@@ -20,6 +20,7 @@ pub struct Architecture {
 pub struct ImageInitializer {
     base: NonZeroU64,
     key: Key,
+    hal_index: u64,
 }
 impl ImageInitializer {
     pub fn write(self, mut store: impl FnMut(usize, [u8; 8])) {
@@ -34,7 +35,7 @@ impl ImageInitializer {
             0,
             0x05ec6f10,
             base + 0x38,
-            0x23,
+            self.hal_index,
             base + 8,
             base + 0x38,
             base,
@@ -54,18 +55,31 @@ impl ImageInitializer {
 }
 impl Architecture {
     pub fn prepare_image(base: NonZeroU64, key: Key) -> Result<ImageInitializer, NvStatus> {
-        if key
-            != (Key {
+        // Exact root-form images observed in the original 580.178.04
+        // constructor. GP104 shares all four selected method labels with
+        // GV100 but has distinct HAL and architecture/implementation words.
+        // This is CPU metadata only, not a fully constructed LegacyHal/PF owner.
+        let hal_index = match key {
+            Key {
                 architecture: 0x14,
                 implementation: 0,
                 hidrev: 0,
                 tegra_type: 0,
-            })
-        {
-            return Err(NvStatus::NOT_SUPPORTED);
-        }
+            } => 0x23,
+            Key {
+                architecture: 0x13,
+                implementation: 4,
+                hidrev: 0,
+                tegra_type: 0,
+            } => 0x1f,
+            _ => return Err(NvStatus::NOT_SUPPORTED),
+        };
         base.get().checked_add(0x98).ok_or(NvStatus(0x40))?;
-        Ok(ImageInitializer { base, key })
+        Ok(ImageInitializer {
+            base,
+            key,
+            hal_index,
+        })
     }
     pub fn construct(base: NonZeroU64, key: Key) -> Result<Self, NvStatus> {
         let initializer = Self::prepare_image(base, key)?;
@@ -135,6 +149,82 @@ mod tests {
         }
         assert_eq!(arch.method_value(0x90), Err(NvStatus::NOT_SUPPORTED));
     }
+    #[test]
+    fn gp104_matches_observed_original_root_image() {
+        let key = Key {
+            architecture: 0x13,
+            implementation: 4,
+            hidrev: 0,
+            tegra_type: 0,
+        };
+        let base = NonZeroU64::new(0x24030000).unwrap();
+        // Reconstructed from the observed two-word delta against the existing
+        // original GV100 vector. Independent SHA-256:
+        // cb8b7a6299d5855afb8082a6b74df4a137e6e8c78b60700423f16f664860b239
+        let mut expected = ORIGINAL_ARCHITECTURE;
+        expected[0x48..0x50].copy_from_slice(&0x1fu64.to_le_bytes());
+        expected[0x88..0x90].copy_from_slice(&0x0000_0004_0000_0013u64.to_le_bytes());
+        let arch = Architecture::construct(base, key).unwrap();
+        assert_eq!(arch.image(), &expected);
+        assert_eq!(arch.key(), key);
+        for (offset, value) in [(0x68, 0x2f), (0x70, 0), (0x78, 0), (0x80, 0)] {
+            assert_eq!(arch.method_value(offset), Ok(value));
+        }
+        assert_eq!(arch.method_value(0x90), Err(NvStatus::NOT_SUPPORTED));
+
+        for pattern in [0, 0xa5] {
+            let mut in_place = [pattern; 0x98];
+            let mut visited = [false; 19];
+            Architecture::prepare_image(base, key)
+                .unwrap()
+                .write(|offset, word| {
+                    assert_eq!(offset % 8, 0);
+                    assert!(!visited[offset / 8]);
+                    visited[offset / 8] = true;
+                    in_place[offset..offset + 8].copy_from_slice(&word);
+                });
+            assert!(visited.into_iter().all(|written| written));
+            assert_eq!(in_place, expected);
+        }
+
+        // Check relocation of the image's own logical references separately.
+        let relocated_base = NonZeroU64::new(0x25000000).unwrap();
+        let relocated = Architecture::construct(relocated_base, key).unwrap();
+        for (offset, delta) in [(0x10, 8), (0x40, 0x38), (0x50, 8), (0x58, 0x38), (0x60, 0)] {
+            assert_eq!(
+                &relocated.image()[offset..offset + 8],
+                &(relocated_base.get() + delta).to_le_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn gp104_profile_is_not_a_generic_pascal_admission() {
+        let key = Key {
+            architecture: 0x13,
+            implementation: 4,
+            hidrev: 0,
+            tegra_type: 0,
+        };
+        let base = NonZeroU64::new(1).unwrap();
+        for wrong in [
+            Key { implementation: 2, ..key },
+            Key { implementation: 6, ..key },
+            Key { hidrev: 1, ..key },
+            Key { tegra_type: 1, ..key },
+            Key { architecture: 0x14, ..key },
+        ] {
+            assert!(matches!(
+                Architecture::prepare_image(base, wrong),
+                Err(NvStatus::NOT_SUPPORTED)
+            ));
+        }
+        assert!(matches!(
+            Architecture::prepare_image(NonZeroU64::new(u64::MAX - 8).unwrap(), key),
+            Err(NvStatus(0x40))
+        ));
+    }
+
     #[test]
     fn unknown_architecture_and_overflow_are_unavailable() {
         let key = Key {
