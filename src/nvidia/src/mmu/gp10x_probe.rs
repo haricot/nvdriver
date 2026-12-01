@@ -10,6 +10,7 @@ use crate::gpu::{acr_wpr_region::{self, Region}, legacy_hal::chip::ChipId};
 pub const WPR_INDEX: u32 = 0x100cd4;
 pub const VPR_INDEX: u32 = 0x100cd0;
 const SELECTOR_MASK: u32 = 0xf;
+const INDEXED_VPR_SELECTOR_MASK: u32 = 0x3;
 
 pub trait Io {
     type Error;
@@ -52,6 +53,7 @@ pub struct Gp104WprObservations {
 struct Pending {
     offset: u32,
     selector: u32,
+    mask: u32,
 }
 
 /// Stateful selector transaction. Keep this instance on the same serialized
@@ -81,11 +83,16 @@ fn select<I: Io>(io: &mut I, offset: u32, selector: u32) -> Result<(), Fault<I::
 }
 
 fn selected<I: Io>(io: &mut I, offset: u32, selector: u32) -> Result<u32, Fault<I::Error>> {
+    selected_masked(io, offset, selector, SELECTOR_MASK)
+}
+
+fn selected_masked<I: Io>(
+    io: &mut I, offset: u32, selector: u32, mask: u32,
+) -> Result<u32, Fault<I::Error>> {
     let raw = checked_read(io, offset)?;
-    // Conservative qualification check: low-nibble selector readback is
-    // assumed per the existing upstream indexed-register model. If the
-    // silicon does not echo it, refuse rather than trust the observation.
-    if raw & SELECTOR_MASK != selector {
+    // Refuse rather than retry indefinitely. The mask is a model policy,
+    // not proof of hardware readback or restoration semantics.
+    if raw & mask != selector {
         return Err(Fault::SelectorMismatch { offset, expected: selector, raw });
     }
     Ok(raw)
@@ -104,7 +111,7 @@ impl Probe {
     pub fn recover<I: Io>(&mut self, io: &mut I) -> Result<(), Fault<I::Error>> {
         if let Some(p) = self.pending {
             select(io, p.offset, p.selector)?;
-            selected(io, p.offset, p.selector)?;
+            selected_masked(io, p.offset, p.selector, p.mask)?;
             self.pending = None;
         }
         Ok(())
@@ -116,9 +123,22 @@ impl Probe {
         offset: u32,
         body: impl FnOnce(&mut I) -> Result<T, Fault<I::Error>>,
     ) -> Result<T, Error<I::Error>> {
-        let saved = checked_read(io, offset).map_err(Error::Access)? & SELECTOR_MASK;
+        self.query_masked(io, offset, SELECTOR_MASK, body)
+    }
+
+    fn query_masked<I: Io, T>(
+        &mut self,
+        io: &mut I,
+        offset: u32,
+        mask: u32,
+        body: impl FnOnce(&mut I) -> Result<T, Fault<I::Error>>,
+    ) -> Result<T, Error<I::Error>> {
+        if self.recovery_required() {
+            return Err(Error::RecoveryRequired);
+        }
+        let saved = checked_read(io, offset).map_err(Error::Access)? & mask;
         // A failed write can have reached hardware; record recovery first.
-        self.pending = Some(Pending { offset, selector: saved });
+        self.pending = Some(Pending { offset, selector: saved, mask });
         let result = body(io);
         match self.recover(io) {
             Ok(()) => result.map_err(Error::Access),
@@ -172,6 +192,34 @@ impl Probe {
             Ok([first, second])
         })?;
         Ok(Gp104WprObservations { capacity, regions })
+    }
+
+    /// GP104 indexed VPR diagnostic MODEL, using the original 0/1/2
+    /// acquisition order and two-bit readback check (_nv044833rm).
+    /// The synthetic backend must model two-bit selector save/restore.
+    /// This is NOT a qualified physical restore protocol; no live caller.
+    /// A zero flag or reversed bounds are not evidence of absence.
+    /// The original retry loop is replaced by bounded fail-closed refusal.
+    pub fn model_gp104_vpr_indexed<I: Io>(
+        &mut self,
+        chip: ChipId,
+        io: &mut I,
+    ) -> Result<vpr_decode::Indexed, Error<I::Error>> {
+        if self.recovery_required() {
+            return Err(Error::RecoveryRequired);
+        }
+        if chip != ChipId::Gp104 {
+            return Err(Error::Capacity(CapacityError::UnsupportedChip(chip)));
+        }
+        self.query_masked(io, VPR_INDEX, INDEXED_VPR_SELECTOR_MASK, |io| {
+            let mut raw = [0; 3];
+            for (index, word) in raw.iter_mut().enumerate() {
+                let selector = index as u32;
+                select(io, VPR_INDEX, selector)?;
+                *word = selected_masked(io, VPR_INDEX, selector, INDEXED_VPR_SELECTOR_MASK)?;
+            }
+            Ok(vpr_decode::indexed(raw))
+        })
     }
 
     /// Read capacity and raw WPR1/VPR observations, restoring each selector
