@@ -425,3 +425,33 @@ Remaining gates: original differential oracle on the two bodies,
 selected GP104 indexed-reader provenance, downstream write and
 read handling, WPR precheck ownership and physical continuity.
 No transport or runtime admission.
+
+Local result on 329b7f0: all six VPR unit tests and all 17 native
+reservation probe tests passed, and the freestanding Rust kernel build
+completed (five existing PMU dead-code warnings). B.3b.3a is PASS for
+the pure implementation and compilation only.
+
+#### NV-I3.0B.3b.3b — Original VPR arithmetic differential oracle
+
+tools/nvi3_vpr_arithmetic_oracle.py pins the ELF SHA-256, three
+function addresses/spans, ten PC32 call relocations and their targets.
+It maps one original text page and synthetic CPU-only objects.
+The actual _nv044833rm and _nv045156rm execute through normal return;
+the _nv046005rm arithmetic prefix stops at 0x48d2f3 before descriptor
+handling. The end-exclusive is observed before the fourth read
+(0x48d2ce), and start, wrapping size, flag and opaque are observed at
+the stop. Only transport call targets are replaced with synthetic
+write/read stubs, with the trace checked. Other calls are rejected.
+Indexed selector echoes are synthesized for indices 0/1/2, not a
+claim that hardware behaves that way. No device, descriptor lifecycle,
+or RM error recovery is executed.
+
+The generated TSV contains 1286 cases: six edge cases, all 256
+sub-MiB page offsets, and 1024 deterministic pseudorandom cases.
+The ignored integration test gp10x_vpr_arithmetic_oracle imports
+the actual Rust module and compares eight observed fields per case
+(10288 matches required), with checked size as an additional
+Rust policy test. No Python implementation of the Rust formulas
+is used as the expected result. The oracle and integration test
+are pending local execution; OBSERVED is extraction only and PASS
+requires the Rust comparison. No runtime source changes in this gate.
