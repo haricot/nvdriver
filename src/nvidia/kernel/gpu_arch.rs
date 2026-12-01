@@ -36,23 +36,17 @@ impl GpuArchOwner {
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(-11);
         }
-        // Core GpuArch image construction now also supports the observed
-        // GP104 root metadata. This owner still embeds a GV100-only HAL.
-        // Do not publish a mixed GP104/GV100 owner or allocate one.
-        if key
-            != (Key {
-                architecture: 0x14,
-                implementation: 0,
-                hidrev: 0,
-                tegra_type: 0,
-            })
-        {
-            return Err(-95);
-        }
+        // CPU-only owner: prepare_image admits exactly the recovered root
+        // factors. Select the corresponding OBJHAL before allocating Inner.
+        // This cache does not select a live PCI profile or authorize engines.
         let image = Architecture::prepare_image(base, key).map_err(|_| -95)?;
-        let hal = LegacyHal::gv100(
-            NonZeroU64::new(base.get().checked_add(0x100).ok_or(-75)?).ok_or(-75)?,
-        )
+        let hal_base =
+            NonZeroU64::new(base.get().checked_add(0x100).ok_or(-75)?).ok_or(-75)?;
+        let hal = match (key.architecture, key.implementation, key.hidrev, key.tegra_type) {
+            (0x14, 0, 0, 0) => LegacyHal::gv100(hal_base),
+            (0x13, 4, 0, 0) => LegacyHal::gp104(hal_base),
+            _ => return Err(-95),
+        }
         .map_err(|_| -95)?;
         let pointer = NonNull::new(
             unsafe { nv_rs_clock_store_alloc(mem::size_of::<Inner>()) }.cast::<Inner>(),

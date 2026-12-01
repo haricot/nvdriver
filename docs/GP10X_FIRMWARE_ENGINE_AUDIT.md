@@ -198,3 +198,27 @@ an original GP104 OBJHAL execution oracle or hardware qualification.
 The generated legacy_hal_data.rs is unchanged. Kernel GpuArchOwner
 and normal-PCI PF selection remain GV100-only until the next increment.
 No change to hardware access, firmware, or runtime activation.
+
+#### NV-I3.0B.2d — CPU owner composition
+
+Reuse the actual kernel ArchitectureRegistry and GpuArchOwner for the
+two exact recovered keys. Pair the prepared architecture image with
+the matching LegacyHal before allocating the immutable Inner. No change
+to the cache reference protocol, PF constructor, cleanup ordering or
+hardware-facing algorithms. The existing PfSoftware in-place constructor
+retains that owner and checks all four factors and logical identity.
+Mismatch retains partial allocations for cleanup, not a ready object.
+
+Extend the existing host PF ownership fixture: coexistence of GV100
+and GP104 in the same cache, exact selected descriptor, retained reference
+after cache close, allocation failure, in-place PF construction and
+selected BOOT/HAL binding, mismatch and cleanup. No register aperture
+attachment or MMIO. Run tools/test_pf_software.sh and existing manager,
+device-software and architecture-codegen tests.
+
+Profile::from_normal_pci and device_software::select_profile are unchanged.
+The latter is also called by admit_cold_irq; widening it would affect
+hardware admission, not merely CPU construction. GP104 live PCI selection,
+device graph publication, cold IRQ, memory protection and authentication
+remain unqualified. This increment is explicit CPU-only owner composition,
+not a native hardware bring-up or a replacement for the REA-first gate.

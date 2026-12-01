@@ -408,3 +408,158 @@ fn actual_named_registry_zero_is_required_for_cpu_shadow_policy() {
         assert_eq!(fixture_live(), 0);
     }
 }
+
+fn gp104_key() -> nv_rs_core::gpu::gpu_arch::Key {
+    nv_rs_core::gpu::gpu_arch::Key {
+        architecture: 0x13, implementation: 4, hidrev: 0, tegra_type: 0,
+    }
+}
+fn gp104_profile() -> Profile {
+    // Explicit observed PF3 factors, not a live PCI selection.
+    Profile { architecture: 0x13, implementation: 4, ..profile() }
+}
+
+#[test]
+fn gp104_and_gv100_cache_distinct_actual_cpu_hal_owners() {
+    let _lock = FIXTURE_LOCK.lock().unwrap();
+    unsafe {
+        fixture_process(true);
+        fixture_failure(0);
+        let mut cache = pf_software::ArchitectureRegistry::<2>::new(
+            NonZeroU64::new(0x24030000).unwrap());
+        let mut gv = cache.get_or_create(key()).unwrap();
+        let mut gp = cache.get_or_create(gp104_key()).unwrap();
+        let mut same = cache.get_or_create(gp104_key()).unwrap();
+        assert_eq!(fixture_live(), 2);
+        assert_ne!(gp.logical_base().unwrap(), gv.logical_base().unwrap());
+        assert_eq!(gp.logical_base().unwrap(), same.logical_base().unwrap());
+        assert_eq!(gp.key(), Ok(gp104_key()));
+        for (owner, expected_index, descriptor) in [
+            (&gv, 0x23u32, 0x0113b3f0u64),
+            (&gp, 0x1fu32, 0x0113b430u64),
+        ] {
+            let base = owner.logical_base().unwrap();
+            owner.with_image(|image| {
+                assert_eq!(u16::from_le_bytes(image[0x48..0x4a].try_into().unwrap()),
+                    expected_index as u16);
+            }).unwrap();
+            owner.with_legacy_hal(|hal| {
+                assert_eq!(hal.index(), expected_index);
+                assert_eq!(hal.logical_base().get(), base.get()+0x100);
+                assert_eq!(u64::from_le_bytes(hal.image()[0x48..0x50].try_into().unwrap()),
+                    descriptor);
+            }).unwrap();
+        }
+        assert!(cache.has_external_references().unwrap());
+        cache.close().unwrap();
+        assert!(matches!(cache.get_or_create(gp104_key()), Err(-19)));
+        gv.close().unwrap();
+        gp.close().unwrap();
+        assert_eq!(fixture_live(), 1);
+        assert_eq!(same.with_legacy_hal(|hal| hal.index()), Ok(0x1f));
+        fixture_process(false);
+        assert_eq!(same.close(), Err(-11));
+        fixture_process(true);
+        same.close().unwrap();
+        assert_eq!(fixture_live(), 0);
+
+        let mut cache = pf_software::ArchitectureRegistry::<1>::new(
+            NonZeroU64::new(0x25030000).unwrap());
+        assert!(matches!(cache.get_or_create(nv_rs_core::gpu::gpu_arch::Key {
+            implementation: 6, ..gp104_key()
+        }), Err(-95)));
+        assert_eq!(fixture_live(), 0);
+        fixture_failure(1);
+        assert!(matches!(cache.get_or_create(gp104_key()), Err(-12)));
+        assert_eq!(fixture_live(), 0);
+        fixture_failure(0);
+        drop(cache.get_or_create(gp104_key()).unwrap());
+        cache.close().unwrap();
+        assert_eq!(fixture_live(), 0);
+    }
+}
+
+#[test]
+fn gp104_in_place_pf_owner_binds_selected_hal_and_cleans_partial_allocations() {
+    let _lock = FIXTURE_LOCK.lock().unwrap();
+    unsafe {
+        fixture_process(true);
+        fixture_failure(0);
+        let mut cache = pf_software::ArchitectureRegistry::<1>::new(
+            NonZeroU64::new(0x24030000).unwrap());
+        // Retain one cached architecture, then inject failures only into PF.
+        drop(cache.get_or_create(gp104_key()).unwrap());
+        let base = NonZeroU64::new(0x24000000).unwrap();
+        for fail in [1, 2, 3, 0] {
+            fixture_failure(fail);
+            let mut storage = core::mem::MaybeUninit::<pf_software::PfSoftware>::uninit();
+            let result = pf_software::PfSoftware::construct_in_place(
+                storage.as_mut_ptr(), gp104_profile(), &identity(), base,
+                cache.get_or_create(gp104_key()).unwrap());
+            let mut owner = storage.assume_init();
+            if fail != 0 {
+                assert_eq!(result.err().unwrap().0, -12);
+                assert!(owner.with_image(|_| ()).is_err());
+                assert!(owner.bind_legacy_boot(0x13400000, 0x13400000, 0).is_err());
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(owner.profile(), Ok(gp104_profile()));
+                assert_eq!(fixture_live(), 4);
+                // Reject a foreign HAL before binding the correct one.
+                assert_eq!(owner.bind_legacy_boot(0x14000000, 0x14000000, 0),
+                    Ok(nv_rs_abi::NvStatus(0x56)));
+                assert_eq!(owner.bind_legacy_boot(0x13400000, 0x13400000, 0),
+                    Ok(nv_rs_abi::NvStatus::OK));
+                owner.with_image(|image| {
+                    let q = |off| u64::from_le_bytes(image[off..off+8].try_into().unwrap());
+                    assert_eq!(u16::from_le_bytes(image[0x48..0x4a].try_into().unwrap()), 0x1f);
+                    assert_eq!(q(0x9d0), identity().owner_9d0);
+                    assert_eq!(u32::from_le_bytes(image[0x9e8..0x9ec].try_into().unwrap()), 0x1f);
+                    assert_eq!(q(0x1e68), 0x24030100);
+                }).unwrap();
+                // No physical mapping or register aperture was attached.
+                assert_eq!(owner.construct_primary_register_access(), Err(-95));
+            }
+            fixture_process(false);
+            assert_eq!(owner.close(), Err(-11));
+            fixture_process(true);
+            owner.close().unwrap();
+            assert_eq!(fixture_live(), 1);
+        }
+        fixture_failure(0);
+        cache.close().unwrap();
+        assert_eq!(fixture_live(), 0);
+    }
+}
+
+#[test]
+fn explicit_gp104_owner_does_not_admit_pci_or_mixed_pf_identity() {
+    let _lock = FIXTURE_LOCK.lock().unwrap();
+    unsafe {
+        fixture_process(true);
+        fixture_failure(0);
+        assert!(Profile::from_normal_pci(&PciSelection {
+            boot42: 0x13400000, boot4: 0, virtualization_8f020: None,
+            linux_is_virtfn: false,
+        }).is_err());
+        let mut cache = pf_software::ArchitectureRegistry::<1>::new(
+            NonZeroU64::new(0x24030000).unwrap());
+        let base = NonZeroU64::new(0x24000000).unwrap();
+        for (profile, wrong_base) in [(profile(), false), (gp104_profile(), true)] {
+            let mut id = identity();
+            if wrong_base { id.owner_9d0 += 0x1000; }
+            let mut storage = core::mem::MaybeUninit::<pf_software::PfSoftware>::uninit();
+            let result = pf_software::PfSoftware::construct_in_place(
+                storage.as_mut_ptr(), profile, &id, base,
+                cache.get_or_create(gp104_key()).unwrap());
+            let mut owner = storage.assume_init();
+            assert_eq!(result, Err((-22, Some(nv_rs_abi::NvStatus(0x40)))));
+            assert!(owner.with_image(|_| ()).is_err());
+            assert!(owner.bind_legacy_boot(0x13400000, 0x13400000, 0).is_err());
+            owner.close().unwrap();
+            assert_eq!(fixture_live(), 1);
+        }
+        cache.close().unwrap();
+        assert_eq!(fixture_live(), 0);
+    }
+}

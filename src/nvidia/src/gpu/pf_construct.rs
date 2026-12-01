@@ -133,8 +133,8 @@ fn container<B: Io>(io: &mut B, base: u16, size: u32) -> Result<(), NvStatus> {
 }
 /// Caller supplies a retained logical CPU image base, never a dereferenceable
 /// native RM object. Exact GV100 and GP104 PF3 CPU images are supported.
-/// GP104 is an explicit CPU-construction input only: from_normal_pci and
-/// the kernel HAL owner remain GV100-only. Not a runtime selection proof.
+/// GP104 is an explicit CPU-construction input only: from_normal_pci
+/// remains GV100-only. Not a runtime selection proof.
 pub fn construct<B: Io>(
     io: &mut B,
     base: NonZeroU64,
