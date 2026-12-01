@@ -66,3 +66,30 @@ are emitted. No decoded bytes or word values are exported. No
 consumer is executed. No firmware or hardware policy is inferred.
 Full region schema, complete semantics and role_closure remain false.
 The production driver is unchanged. Owner validation remains pending.
+
+
+## A.2B.3-final — Scoped residual metadata and typed audit contract
+
+Owner A.2B.3b (15e48598) passed 24 anchors, 12 read sites, six observed
+words, metadata digest and observed address bounds. Evidence:
+target/nvi3-0a/metadata-contract-ipVT4t/gp104-acr-metadata-contract.json.
+
+The new final audit re-executes and compares the entire metadata
+report, verifies six selected read/store pairs in the original
+consumer against fresh disassembly (12 anchors including six previous
+read anchors), and runs six Rust synthetic tests. The local record
+transfers are not evidence of exhaustive indirect consumption or
+hardware ABI. No new semantic names are inferred from the transfer.
+
+The standalone no_std Rust audit module uses exact 36-byte input,
+little-endian private words, typed evidence classes, checked arithmetic
+and bounds. It preserves unknown words but exposes no raw getter,
+serialization or hardware operation. It is not linked to the driver.
+Synthetic Rust tests do not establish parity on the exact decoded
+metadata; the existing Python exact-object audit remains the separate
+provenance check. No real metadata is passed to the Rust test runner.
+No consumer execution, hardware access, signature placement, payload
+export or admission. A scoped audit PASS closes this consolidation
+only: full semantics, region schema, role_closure and admission remain
+false. Owner validation remains pending; no Rust compiler or reference
+object available to the author.
