@@ -175,3 +175,26 @@ tests, not physical-device selection or authentication. GP104 construction
 accepts only explicit PF3 factors (0x13,4,0,0), display IP zero.
 Profile::from_normal_pci and the kernel GpuArchOwner remain GV100-only.
 No runtime routing, firmware, MMIO or HAL-owner change in this increment.
+
+#### NV-I3.0B.2c — Selected GP104 OBJHAL CPU metadata
+
+The fixed-reference registration report found _nv054023rm loading
+index 0x1f and .rodata+0x1ddd0, then tail-jumping to _nv053989rm.
+The resulting GP104 setup descriptor is 0x0113b430, versus GV100
+0x0113b3f0. The original registration routine stores the descriptor
+at OBJHAL+0x48. Both setup callback pairs copy identical tables:
+205 words at 0x01137f20 (SHA-256 of LE64 words
+a7ac7735968ad48913864d758077a729205ef7ee02a5c0f892dcf523ae6314ca)
+and 67 at 0x0113afe0 (6fdf1f36e32e55bd265f9a262c266f9e47f650ee254603ade84e9ce3379e9659).
+GP104 callbacks are 0x06176580 and 0x061769a0.
+
+Reuse LegacyHal root construction and the existing primary interface
+table; expose one common secondary table. Parameterize bind_boot's
+one available factory slot by the selected HAL, preserving the
+original store sequence and refusal on missing matches. Host tests
+compare the derived root image, tables, relocations and synthetic
+selected-slot binding. These are static/derived CPU evidence, not
+an original GP104 OBJHAL execution oracle or hardware qualification.
+The generated legacy_hal_data.rs is unchanged. Kernel GpuArchOwner
+and normal-PCI PF selection remain GV100-only until the next increment.
+No change to hardware access, firmware, or runtime activation.

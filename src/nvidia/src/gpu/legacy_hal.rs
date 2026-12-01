@@ -14,19 +14,80 @@ pub trait Io {
     fn store_gpu(&mut self, offset: u16, width: u8, value: u64) -> Result<(), NvStatus>;
 }
 
+// Original GP104 registration wrapper _nv054023rm and its two setup
+// callbacks, RM 580.178.04. These labels are metadata, not callable pointers.
+const GP104_SETUP_IDENTITY: u64 = 0x0113b430;
+const GP104_SETUP: [u64; 2] = [0x06176580, 0x061769a0];
+
+// Both original secondary setup callbacks copy the same 67-word table
+// at analysis label 0x0113afe0. First 66 entries have stride 16; the
+// last entry is distinct. Keep one shared table, verified in host tests.
+const SECONDARY_INTERFACES: [u64; 67] = {
+    let mut entries = [0; 67];
+    let mut i = 0;
+    while i < 66 {
+        entries[i] = 0x0617d140 + (i as u64) * 16;
+        i += 1;
+    }
+    entries[66] = 0x0616f8f0;
+    entries
+};
+
+#[derive(Clone, Copy)]
+enum SelectedHal {
+    Gv100,
+    Gp104,
+}
+
+impl SelectedHal {
+    fn index(self) -> u32 {
+        match self {
+            Self::Gv100 => 0x23,
+            Self::Gp104 => 0x1f,
+        }
+    }
+
+    fn setup_identity(self) -> u64 {
+        match self {
+            Self::Gv100 => SETUP_IDENTITY,
+            Self::Gp104 => GP104_SETUP_IDENTITY,
+        }
+    }
+
+    fn setup_labels(self) -> &'static [u64; 2] {
+        match self {
+            Self::Gv100 => &SETUP,
+            Self::Gp104 => &GP104_SETUP,
+        }
+    }
+}
+
 pub struct LegacyHal {
     base: NonZeroU64,
     image: [u8; 0x50],
+    selected: SelectedHal,
 }
 
 impl LegacyHal {
     /// Original 006656 root-form object; typed shared Rust registry owns parent
     /// links and lifetime instead of a fabricated native C++ parent.
     pub fn gv100(base: NonZeroU64) -> Result<Self, NvStatus> {
+        Self::construct(base, SelectedHal::Gv100)
+    }
+
+    /// Explicit GP104 CPU metadata only. The shared constructor shape and
+    /// chip-specific registration descriptor are supported by the recovered
+    /// root-form and registration instructions; no physical admission.
+    pub fn gp104(base: NonZeroU64) -> Result<Self, NvStatus> {
+        Self::construct(base, SelectedHal::Gp104)
+    }
+
+    fn construct(base: NonZeroU64, selected: SelectedHal) -> Result<Self, NvStatus> {
         base.get().checked_add(0x50).ok_or(NvStatus(0x40))?;
         let mut object = Self {
             base,
             image: [0; 0x50],
+            selected,
         };
         for (offset, value) in [
             (0, 0x05ea39a0),
@@ -34,7 +95,7 @@ impl LegacyHal {
             (0x10, base.get() + 8),
             (0x38, base.get() + 8),
             (0x40, base.get()),
-            (0x48, SETUP_IDENTITY),
+            (0x48, selected.setup_identity()),
         ] {
             object.image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
         }
@@ -50,15 +111,20 @@ impl LegacyHal {
     }
 
     pub fn index(&self) -> u32 {
-        35
+        self.selected.index()
     }
 
     pub fn setup_labels(&self) -> &'static [u64; 2] {
-        &SETUP
+        self.selected.setup_labels()
     }
 
     pub fn interface_labels(&self) -> &'static [u64; 205] {
         &INTERFACES
+    }
+
+    /// Shared original second setup table; labels only, not runtime callbacks.
+    pub fn secondary_interface_labels(&self) -> &'static [u64; 67] {
+        &SECONDARY_INTERFACES
     }
 
     /// Exact 030179 store/order with 034616/034617 selection. Only this actual
@@ -75,11 +141,11 @@ impl LegacyHal {
         io.store_gpu(0xde0, 32, u64::from(boot0))?;
         io.store_gpu(0xde4, 32, u64::from(boot42))?;
         let mut slots = [false; 113];
-        slots[35] = true;
+        slots[self.index() as usize] = true;
         let Some(index) = crate::hardware::chip_dispatch(key, boot42, &slots) else {
             return Ok(NvStatus(0x56));
         };
-        if index != 35 {
+        if index != self.index() as usize {
             return Err(NvStatus(0x40));
         }
         io.store_gpu(0x9e8, 32, index as u64)?;
@@ -1593,6 +1659,78 @@ mod tests {
                     vec![0xde0, 0xde4]
                 }
             );
+        }
+    }
+
+    #[test]
+    fn gp104_root_metadata_reuses_both_observed_interface_tables() {
+        let base = NonZeroU64::new(0x24070000).unwrap();
+        let gv = LegacyHal::gv100(base).unwrap();
+        let gp = LegacyHal::gp104(base).unwrap();
+        let mut expected = ORIGINAL_HAL;
+        // Derived GP104 image: original common root constructor + observed
+        // _nv054023rm descriptor. Not a separately executed GP104 root oracle.
+        expected[0x48..0x50].copy_from_slice(&0x0113b430u64.to_le_bytes());
+        assert_eq!(gp.image(), &expected);
+        assert_eq!(gv.image(), &ORIGINAL_HAL);
+        assert_eq!(gp.logical_base(), base);
+        assert_eq!((gv.index(), gp.index()), (0x23, 0x1f));
+        assert_eq!(gv.setup_labels(), &[0x06176660, 0x06176a20]);
+        assert_eq!(gp.setup_labels(), &[0x06176580, 0x061769a0]);
+        assert_eq!(gp.interface_labels(), &ORIGINAL_INTERFACES);
+        assert_eq!(gv.interface_labels(), gp.interface_labels());
+        assert_eq!(gv.secondary_interface_labels(), gp.secondary_interface_labels());
+
+        // FNV-1a vectors independently derived from the exact observed
+        // little-endian interface arrays; first table also compared directly.
+        fn digest(words: &[u64]) -> u64 {
+            words.iter().flat_map(|w| w.to_le_bytes()).fold(
+                14695981039346656037u64,
+                |h, b| (h ^ u64::from(b)).wrapping_mul(1099511628211),
+            )
+        }
+        assert_eq!(digest(gp.interface_labels()), 0xe8d11a12de936c7a);
+        assert_eq!(digest(gp.secondary_interface_labels()), 0x9b7d4111f75aef61);
+        assert_eq!(gp.secondary_interface_labels()[66], 0x0616f8f0);
+        let other = NonZeroU64::new(0x25000000).unwrap();
+        let relocated = LegacyHal::gp104(other).unwrap();
+        for (off, delta) in [(0x10, 8), (0x38, 8), (0x40, 0)] {
+            assert_eq!(&relocated.image()[off..off+8], &(other.get()+delta).to_le_bytes());
+        }
+        assert!(matches!(LegacyHal::gp104(NonZeroU64::new(u64::MAX - 8).unwrap()),
+            Err(NvStatus(0x40))));
+    }
+
+    #[test]
+    fn selected_hal_binding_uses_only_its_registered_slot() {
+        let base = NonZeroU64::new(0x24070000).unwrap();
+        for (hal, index, good) in [
+            (LegacyHal::gv100(base).unwrap(), 0x23u32, 0x14000000u32),
+            (LegacyHal::gp104(base).unwrap(), 0x1fu32, 0x13400000u32),
+        ] {
+            // Static tuple dispatch and CPU-store tests, not live PCI selection.
+            for boot42 in [0, 0x13400000, 0x13600000, 0x14000000, u32::MAX] {
+                for pattern in [0u8, 0xa5] {
+                    let mut backend = Backend {
+                        bytes: vec![pattern; 0x6e70],
+                        offsets: Vec::new(),
+                    };
+                    let status = hal.bind_boot(&mut backend, good, boot42, 0).unwrap();
+                    let mut expected = vec![pattern; 0x6e70];
+                    expected[0xde0..0xde4].copy_from_slice(&good.to_le_bytes());
+                    expected[0xde4..0xde8].copy_from_slice(&boot42.to_le_bytes());
+                    if boot42 == good {
+                        expected[0x9e8..0x9ec].copy_from_slice(&index.to_le_bytes());
+                        expected[0x1e68..0x1e70].copy_from_slice(&base.get().to_le_bytes());
+                        assert_eq!(status, NvStatus::OK);
+                        assert_eq!(backend.offsets, vec![0xde0, 0xde4, 0x9e8, 0x1e68]);
+                    } else {
+                        assert_eq!(status, NvStatus(0x56));
+                        assert_eq!(backend.offsets, vec![0xde0, 0xde4]);
+                    }
+                    assert_eq!(backend.bytes, expected);
+                }
+            }
         }
     }
 
