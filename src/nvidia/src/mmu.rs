@@ -597,3 +597,4 @@ pub mod arena_tables;
 pub mod pramin;
 pub mod vram;
 pub mod gp10x_vram;
+pub mod gp10x_geometry;
