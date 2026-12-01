@@ -199,3 +199,51 @@ fn vpr_scrub_is_observation_not_automatic_action() {
     assert_eq!((io.wpr, io.vpr), (5, 7));
     assert_eq!(io.trace.len(), 13);
 }
+
+// Simulate provider scopes borrowing one persistent owner cell. No actual
+// kernel lease or MMIO is exercised by this host model.
+struct Owner {
+    probe: Probe,
+    io: Model,
+}
+impl Owner {
+    fn new() -> Self {
+        Self { probe: Probe::new(), io: Model::new() }
+    }
+    fn session(&mut self) -> (&mut Probe, &mut Model) {
+        (&mut self.probe, &mut self.io)
+    }
+}
+
+#[test]
+fn abandoned_session_does_not_clear_owner_recovery() {
+    let mut owner = Owner::new();
+    owner.io.fail = vec![7];
+    {
+        let (probe, io) = owner.session();
+        assert!(matches!(probe.capture(ChipId::Gp104, io), Err(Error::Restore { .. })));
+    }
+    {
+        let (probe, io) = owner.session();
+        let before = io.trace.len();
+        assert_eq!(probe.capture(ChipId::Gp104, io), Err(Error::RecoveryRequired));
+        assert_eq!(io.trace.len(), before);
+        probe.recover(io).unwrap();
+    }
+    let (probe, io) = owner.session();
+    assert!(probe.capture(ChipId::Gp104, io).is_ok());
+    assert_eq!((io.wpr, io.vpr), (5, 7));
+}
+
+#[test]
+fn independent_owner_is_not_poisoned_by_first_owner() {
+    let mut a = Owner::new();
+    let mut b = Owner::new();
+    a.io.fail = vec![12];
+    assert!(matches!(a.probe.capture(ChipId::Gp104, &mut a.io), Err(Error::Restore { .. })));
+    assert!(b.probe.capture(ChipId::Gp106, &mut b.io).is_ok());
+    assert!(a.probe.recovery_required());
+    assert!(!b.probe.recovery_required());
+    a.probe.recover(&mut a.io).unwrap();
+    assert!(!a.probe.recovery_required());
+}

@@ -205,3 +205,74 @@ pub fn plan_from_snapshot(
     }
     Ok(geometry)
 }
+
+/// Independently supplied protection evidence for the same capture. A WPR1
+/// read does not prove that no other WPR exists, and a clear scrub bit does
+/// not establish VPR extent. None means unknown; Some(&[]) means an explicit
+/// assertion of verified absence. These are modeled facts, not hardware proof.
+#[derive(Clone, Copy, Debug)]
+pub struct ProtectionEvidence<'a> {
+    pub id: CaptureId,
+    pub capacity: Gp10xCapacity,
+    pub additional_wpr: Option<&'a [Range]>,
+    pub vpr: Option<&'a [Range]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtectionKind {
+    AdditionalWpr,
+    Vpr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtectionClosureError {
+    CaptureMismatch,
+    CapacityMismatch,
+    Unknown(ProtectionKind),
+    TooManyRegions,
+    InvalidRange { kind: ProtectionKind, index: usize, range: Range },
+    MissingCoverage { kind: ProtectionKind, index: usize, range: Range },
+    Reservation(ReservationError),
+}
+
+/// Strict modeled closure gate for future runtime wiring. No hardware provider
+/// currently supplies the full evidence. Keep plan_from_snapshot as the
+/// earlier arithmetic/model API, not an activation authorization.
+pub fn plan_from_protection_evidence(
+    owner: OwnershipReport,
+    current_capacity: Gp10xCapacity,
+    snapshot: ReservationSnapshot<'_>,
+    evidence: ProtectionEvidence<'_>,
+    request: GeometryRequest,
+) -> Result<Gp10xGeometry, ProtectionClosureError> {
+    use ProtectionClosureError as E;
+    if evidence.id != snapshot.id || owner.id != snapshot.id {
+        return Err(E::CaptureMismatch);
+    }
+    if evidence.capacity != current_capacity || snapshot.capacity != current_capacity {
+        return Err(E::CapacityMismatch);
+    }
+    let wpr = evidence.additional_wpr.ok_or(E::Unknown(ProtectionKind::AdditionalWpr))?;
+    let vpr = evidence.vpr.ok_or(E::Unknown(ProtectionKind::Vpr))?;
+    let max = super::gp10x_geometry::MAX_RESERVATIONS;
+    if wpr.len() > max || vpr.len() > max - wpr.len() {
+        return Err(E::TooManyRegions);
+    }
+    // Validate the actual planner inventory before comparing its coverage.
+    let geometry = plan_from_snapshot(owner, current_capacity, snapshot, request)
+        .map_err(E::Reservation)?;
+    for (kind, observed, inventory) in [
+        (ProtectionKind::AdditionalWpr, wpr, snapshot.inventory.wpr),
+        (ProtectionKind::Vpr, vpr, snapshot.inventory.vpr),
+    ] {
+        for (index, &range) in observed.iter().enumerate() {
+            if range.start >= range.end || range.end > current_capacity.addressable_bytes() {
+                return Err(E::InvalidRange { kind, index, range });
+            }
+            if !covered(inventory, range) {
+                return Err(E::MissingCoverage { kind, index, range });
+            }
+        }
+    }
+    Ok(geometry)
+}

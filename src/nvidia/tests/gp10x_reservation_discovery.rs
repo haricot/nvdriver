@@ -193,3 +193,83 @@ fn complete_synthetic_snapshot_produces_bounded_geometry() {
     assert_eq!(p.user().start, VGA_GUARD_BYTES);
     assert_eq!(p.internal().end, 8 * GIB - VBIOS_GUARD_BYTES);
 }
+
+use nv_rs_core::mmu::gp10x_reservations::{
+    plan_from_protection_evidence, ProtectionClosureError, ProtectionEvidence, ProtectionKind,
+};
+
+fn protection() -> ProtectionEvidence<'static> {
+    ProtectionEvidence {
+        id: owner().id,
+        capacity: capacity(),
+        additional_wpr: Some(&[]),
+        vpr: Some(&[]),
+    }
+}
+
+#[test]
+fn protection_closure_requires_explicit_independent_observations() {
+    for (evidence, kind) in [
+        (ProtectionEvidence { additional_wpr: None, ..protection() }, ProtectionKind::AdditionalWpr),
+        (ProtectionEvidence { vpr: None, ..protection() }, ProtectionKind::Vpr),
+    ] {
+        assert_eq!(
+            plan_from_protection_evidence(owner(), capacity(), snapshot(), evidence, request()),
+            Err(ProtectionClosureError::Unknown(kind))
+        );
+    }
+    assert!(plan_from_protection_evidence(owner(), capacity(), snapshot(), protection(), request()).is_ok());
+}
+
+#[test]
+fn protection_closure_rejects_mismatched_capture_and_capacity() {
+    let e = ProtectionEvidence {
+        id: CaptureId { generation: NonZeroU64::new(2).unwrap(), ..owner().id },
+        ..protection()
+    };
+    assert_eq!(plan_from_protection_evidence(owner(), capacity(), snapshot(), e, request()),
+        Err(ProtectionClosureError::CaptureMismatch));
+    let e = ProtectionEvidence {
+        capacity: Gp10xCapacity::from_register(ChipId::Gp104, 0x108).unwrap(),
+        ..protection()
+    };
+    assert_eq!(plan_from_protection_evidence(owner(), capacity(), snapshot(), e, request()),
+        Err(ProtectionClosureError::CapacityMismatch));
+}
+
+#[test]
+fn protection_closure_requires_coverage_for_additional_wpr_and_vpr() {
+    let region = Range { start: 2 * GIB, end: 2 * GIB + MIB };
+    let ranges = [region];
+    for (evidence, kind) in [
+        (ProtectionEvidence { additional_wpr: Some(&ranges), ..protection() }, ProtectionKind::AdditionalWpr),
+        (ProtectionEvidence { vpr: Some(&ranges), ..protection() }, ProtectionKind::Vpr),
+    ] {
+        assert_eq!(plan_from_protection_evidence(owner(), capacity(), snapshot(), evidence, request()),
+            Err(ProtectionClosureError::MissingCoverage { kind, index: 0, range: region }));
+    }
+    let all_wpr = [WPR[0], region];
+    let mut s = snapshot();
+    s.inventory.wpr = Some(&all_wpr);
+    s.inventory.vpr = Some(&ranges);
+    let p = plan_from_protection_evidence(owner(), capacity(), s,
+        ProtectionEvidence { additional_wpr: Some(&ranges), vpr: Some(&ranges), ..protection() },
+        request()).unwrap();
+    for r in [p.user(), p.internal()] {
+        assert!(r.end <= region.start || region.end <= r.start);
+    }
+}
+
+#[test]
+fn protection_closure_rejects_malformed_and_excess_evidence() {
+    let region = Range { start: 0, end: 0 };
+    let ranges = [region];
+    let e = ProtectionEvidence { vpr: Some(&ranges), ..protection() };
+    assert_eq!(plan_from_protection_evidence(owner(), capacity(), snapshot(), e, request()),
+        Err(ProtectionClosureError::InvalidRange { kind: ProtectionKind::Vpr, index: 0, range: region }));
+    let many = [WPR[0]; 64];
+    let one = [WPR[0]];
+    let e = ProtectionEvidence { additional_wpr: Some(&many), vpr: Some(&one), ..protection() };
+    assert_eq!(plan_from_protection_evidence(owner(), capacity(), snapshot(), e, request()),
+        Err(ProtectionClosureError::TooManyRegions));
+}

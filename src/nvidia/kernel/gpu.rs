@@ -7,7 +7,11 @@ use core::{
     ptr::{self, NonNull},
     sync::atomic::{AtomicU32, Ordering},
 };
-use nv_rs_core::hardware::{self, BootRegisters};
+use nv_rs_core::{
+    gpu::legacy_hal::chip::ChipId,
+    hardware::{self, BootRegisters},
+    mmu::gp10x_probe,
+};
 extern "C" {
     fn nv_rs_pci_power_get(pci: *mut c_void) -> i32;
     fn nv_rs_pci_power_put(pci: *mut c_void);
@@ -70,6 +74,9 @@ pub struct KernelGpu {
     // Only the actual operation mutex grants mutable access while leases live.
     // The opaque CPU graph contains no GpuLease back to its own containing GPU.
     software: UnsafeCell<Option<SoftwareOwner>>,
+    // Persistent selector recovery for this exact probe generation. Only the
+    // operation mutex grants access; no self-pinning lease and no Drop MMIO.
+    gp10x_probe: UnsafeCell<gp10x_probe::Probe>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -571,6 +578,35 @@ impl LockedGpuRegisters {
     pub(crate) fn pci_token(&self) -> *mut c_void {
         self.registers.gpu.pci_token()
     }
+    /// Recovery lives in the retained GPU, not in a temporary provider.
+    /// The operation mutex is held by self, including across this read.
+    pub(crate) fn gp10x_recovery_required(&self) -> bool {
+        unsafe { (&*(*self.registers.gpu.raw.as_ptr()).gp10x_probe.get()).recovery_required() }
+    }
+
+    /// # Safety
+    /// Caller has established the actual GP10x HAL, power/access policy and
+    /// exclusive selector access, and must preserve hardware continuity.
+    /// No recursion into this probe cell or external callback is allowed.
+    pub(crate) unsafe fn gp10x_capture(
+        &mut self,
+        chip: ChipId,
+    ) -> Result<gp10x_probe::Observations, gp10x_probe::Error<i32>> {
+        // The probe cell is disjoint from the register guard. It lives in
+        // pinned KernelGpu storage, accessed only under this operation mutex.
+        let probe = (*self.registers.gpu.raw.as_ptr()).gp10x_probe.get();
+        (&mut *probe).capture(chip, &mut Gp10xRegisterIo(self))
+    }
+
+    /// # Safety
+    /// Same owner and selector-access contract as gp10x_capture. In
+    /// particular, do not replay a saved selector after an unverified reset
+    /// or power loss; the eventual runtime must quarantine/retire that GPU.
+    pub(crate) unsafe fn gp10x_recover(&mut self) -> Result<(), gp10x_probe::Fault<i32>> {
+        let probe = (*self.registers.gpu.raw.as_ptr()).gp10x_probe.get();
+        (&mut *probe).recover(&mut Gp10xRegisterIo(self))
+    }
+
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
         Ok((
             self.registers.gpu.pci_identity()?,
@@ -584,6 +620,20 @@ impl LockedGpuRegisters {
         self.registers.write(offset, value)
     }
 }
+// Private backend: preserve Linux errno and do not call the probe recursively.
+struct Gp10xRegisterIo<'a>(&'a mut LockedGpuRegisters);
+impl gp10x_probe::Io for Gp10xRegisterIo<'_> {
+    type Error = i32;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, i32> {
+        self.0.read(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        self.0.write(offset, value)
+    }
+}
+
 impl Drop for LockedGpuRegisters {
     fn drop(&mut self) {
         // Rust drops registers afterwards: release the embedded C mutex before
@@ -735,6 +785,7 @@ impl KernelGpu {
             implementation,
             pci_identity: None,
             software: UnsafeCell::new(None),
+            gp10x_probe: UnsafeCell::new(gp10x_probe::Probe::new()),
         })
     }
     pub fn close(&mut self) -> Result<(), i32> {
