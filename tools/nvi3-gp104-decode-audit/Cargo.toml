@@ -3,6 +3,7 @@ name = "nvi3-gp104-decode-audit"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "nvi3-gp104-decode-audit"
 
 [workspace]
 
@@ -14,3 +15,10 @@ sha2 = { version = "=0.10.9", default-features = false }
 [[bin]]
 name = "nvi3-gp104-decode-audit"
 path = "main.rs"
+
+[lib]
+path = "../nvi3_gp104_region_contract.rs"
+
+[[bin]]
+name = "nvi3-gp104-region-parity"
+path = "region-parity.rs"
