@@ -599,3 +599,4 @@ pub mod vram;
 pub mod gp10x_vram;
 pub mod gp10x_geometry;
 pub mod gp10x_reservations;
+pub mod gp10x_probe;

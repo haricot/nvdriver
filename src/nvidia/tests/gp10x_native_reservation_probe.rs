@@ -1,0 +1,201 @@
+use nv_rs_core::{
+    gpu::legacy_hal::chip::ChipId,
+    mmu::{
+        gp10x_probe::{Error, Fault, Io, Probe, VPR_INDEX, WPR_INDEX},
+        gp10x_reservations::{decode_wpr1, require_vpr_ready, ReservationError, Wpr1Observation},
+        gp10x_vram::{CapacityError, LOCAL_MEMORY_RANGE},
+        vram::Range,
+    },
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op { Read(u32), Write(u32, u32) }
+
+struct Model {
+    wpr: u32,
+    vpr: u32,
+    capacity: u32,
+    vpr_scrub: bool,
+    trace: Vec<Op>,
+    fail: Vec<usize>,
+    bad_read: Option<(usize, u32)>,
+}
+
+impl Model {
+    fn new() -> Self {
+        Self { wpr: 5, vpr: 7, capacity: 0x208, vpr_scrub: false,
+            trace: Vec::new(), fail: Vec::new(), bad_read: None }
+    }
+    fn op(&mut self, op: Op) -> Result<usize, i32> {
+        self.trace.push(op);
+        let n = self.trace.len();
+        if self.fail.contains(&n) { Err(-5) } else { Ok(n) }
+    }
+}
+
+impl Io for Model {
+    type Error = i32;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, i32> {
+        let n = self.op(Op::Read(offset))?;
+        if let Some((at, raw)) = self.bad_read {
+            if n == at { return Ok(raw); }
+        }
+        match offset {
+            LOCAL_MEMORY_RANGE => Ok(self.capacity),
+            WPR_INDEX => Ok(if self.wpr == 2 || self.wpr == 3 {
+                0x0100_0000 | self.wpr
+            } else { 0x0000_0500 | self.wpr }),
+            VPR_INDEX => Ok(self.vpr | if self.vpr == 2 && self.vpr_scrub { 0x10 } else { 0 }),
+            _ => panic!("unexpected register read"),
+        }
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        // Model a write that can reach hardware even if the transport fails.
+        assert!(value <= 0xf);
+        match offset {
+            WPR_INDEX => self.wpr = value,
+            VPR_INDEX => self.vpr = value,
+            _ => panic!("unexpected register write"),
+        }
+        self.op(Op::Write(offset, value)).map(|_| ())
+    }
+}
+
+#[test]
+fn exact_sequence_and_restore_for_five_chips() {
+    use Op::*;
+    for chip in [ChipId::Gp102, ChipId::Gp104, ChipId::Gp106, ChipId::Gp107, ChipId::Gp108] {
+        let mut io = Model::new();
+        let mut probe = Probe::new();
+        let o = probe.capture(chip, &mut io).unwrap();
+        assert_eq!(o.capacity.chip(), chip);
+        assert_eq!(o.wpr1, Wpr1Observation::Bounds {
+            start_word: 0x0100_0002, last_word: 0x0100_0003,
+        });
+        assert_eq!(decode_wpr1(o.capacity, o.wpr1), Ok(Some(Range {
+            start: 4 << 30, end: (4 << 30) + 0x20000,
+        })));
+        assert_eq!(o.vpr_status, 2);
+        assert_eq!(io.trace, [
+            Read(LOCAL_MEMORY_RANGE), Read(WPR_INDEX),
+            Write(WPR_INDEX, 2), Read(WPR_INDEX),
+            Write(WPR_INDEX, 3), Read(WPR_INDEX),
+            Write(WPR_INDEX, 5), Read(WPR_INDEX),
+            Read(VPR_INDEX), Write(VPR_INDEX, 2), Read(VPR_INDEX),
+            Write(VPR_INDEX, 7), Read(VPR_INDEX),
+        ]);
+        assert_eq!((io.wpr, io.vpr), (5, 7));
+        assert!(!probe.recovery_required());
+    }
+}
+
+#[test]
+fn unsupported_or_invalid_capacity_stops_before_selectors() {
+    let mut io = Model::new();
+    let mut p = Probe::new();
+    assert_eq!(p.capture(ChipId::Gp100, &mut io),
+        Err(Error::Capacity(CapacityError::UnsupportedChip(ChipId::Gp100))));
+    assert!(io.trace.is_empty());
+    io.capacity = u32::MAX;
+    assert_eq!(p.capture(ChipId::Gp104, &mut io),
+        Err(Error::Capacity(CapacityError::FallenOffBus)));
+    assert_eq!(io.trace, [Op::Read(LOCAL_MEMORY_RANGE)]);
+}
+
+#[test]
+fn transport_failure_at_every_operation_restores_or_retains_recovery() {
+    for fail in 1..=13 {
+        let mut io = Model::new();
+        io.fail = vec![fail];
+        let mut p = Probe::new();
+        let error = p.capture(ChipId::Gp104, &mut io).unwrap_err();
+        if [7, 8, 12, 13].contains(&fail) {
+            assert!(matches!(error, Error::Restore { .. }));
+            assert!(p.recovery_required());
+            let n = io.trace.len();
+            assert_eq!(p.capture(ChipId::Gp104, &mut io), Err(Error::RecoveryRequired));
+            assert_eq!(io.trace.len(), n);
+            p.recover(&mut io).unwrap();
+        } else {
+            assert!(matches!(error, Error::Access(Fault::Io { error: -5, .. })));
+        }
+        assert!(!p.recovery_required());
+        assert_eq!((io.wpr, io.vpr), (5, 7), "failure at {fail}");
+    }
+}
+
+#[test]
+fn preserves_primary_and_restore_error_and_retries_recovery() {
+    let mut io = Model::new();
+    io.fail = vec![3, 4, 5];
+    let mut p = Probe::new();
+    let expected = Fault::Io { offset: WPR_INDEX, write: true, error: -5 };
+    assert_eq!(p.capture(ChipId::Gp104, &mut io),
+        Err(Error::Restore { primary: Some(expected), failure: expected }));
+    assert!(p.recovery_required());
+    assert_eq!(p.recover(&mut io), Err(expected));
+    assert!(p.recovery_required());
+    p.recover(&mut io).unwrap();
+    assert!(!p.recovery_required());
+    assert_eq!((io.wpr, io.vpr), (5, 7));
+}
+
+#[test]
+fn invalid_saved_selector_never_writes_that_register() {
+    for (at, offset) in [(2, WPR_INDEX), (9, VPR_INDEX)] {
+        let mut io = Model::new();
+        io.bad_read = Some((at, 0xbadf_1201));
+        let mut p = Probe::new();
+        assert_eq!(p.capture(ChipId::Gp104, &mut io),
+            Err(Error::Access(Fault::InvalidWord { offset, raw: 0xbadf_1201 })));
+        assert!(!io.trace.iter().any(|op| matches!(op, Op::Write(reg, _) if *reg == offset)));
+        assert!(!p.recovery_required());
+    }
+}
+
+#[test]
+fn rejects_bad_data_and_selector_mismatch_with_restore() {
+    for (at, offset, selector) in [(4, WPR_INDEX, 2), (6, WPR_INDEX, 3), (11, VPR_INDEX, 2)] {
+        for raw in [u32::MAX, 0xbadf_1201, 0] {
+            let mut io = Model::new();
+            io.bad_read = Some((at, raw));
+            let mut p = Probe::new();
+            let fault = if raw == 0 {
+                Fault::SelectorMismatch { offset, expected: selector, raw }
+            } else {
+                Fault::InvalidWord { offset, raw }
+            };
+            assert_eq!(p.capture(ChipId::Gp104, &mut io), Err(Error::Access(fault)));
+            assert!(!p.recovery_required());
+            assert_eq!((io.wpr, io.vpr), (5, 7));
+        }
+    }
+}
+
+#[test]
+fn restore_readback_mismatch_blocks_new_capture() {
+    for (at, offset, expected) in [(8, WPR_INDEX, 5), (13, VPR_INDEX, 7)] {
+        let mut io = Model::new();
+        io.bad_read = Some((at, 0));
+        let mut p = Probe::new();
+        assert_eq!(p.capture(ChipId::Gp104, &mut io), Err(Error::Restore {
+            primary: None, failure: Fault::SelectorMismatch { offset, expected, raw: 0 },
+        }));
+        assert!(p.recovery_required());
+        p.recover(&mut io).unwrap();
+        assert!(!p.recovery_required());
+    }
+}
+
+#[test]
+fn vpr_scrub_is_observation_not_automatic_action() {
+    let mut io = Model::new();
+    io.vpr_scrub = true;
+    let o = Probe::new().capture(ChipId::Gp104, &mut io).unwrap();
+    assert_eq!(o.vpr_status, 0x12);
+    assert_eq!(require_vpr_ready(Some(o.vpr_status)), Err(ReservationError::VprScrubRequired));
+    assert_eq!((io.wpr, io.vpr), (5, 7));
+    assert_eq!(io.trace.len(), 13);
+}

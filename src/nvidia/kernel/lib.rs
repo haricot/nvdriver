@@ -45,6 +45,8 @@ mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;
 #[allow(dead_code)]
+mod gp10x_reservation_provider;
+#[allow(dead_code)]
 mod hypervisor;
 #[allow(dead_code)]
 mod instance;
