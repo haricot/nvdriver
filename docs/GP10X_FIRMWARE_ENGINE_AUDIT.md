@@ -378,3 +378,50 @@ references and the downstream register transport. Keep arithmetic
 decoding separate from observation provenance and memory ownership;
 the selected method does not establish physical VPR auto-increment,
 complete reservations, or allocator admission.
+
+#### NV-I3.0B.3b.2b — Transport discovery and independent indexed reader
+
+The local hash-pinned report resolves all five requested address roles
+to six distinct function bodies. The three rel32 references to
+_nv045156rm are calls within _nv044833rm (0x48db50, 94 bytes),
+with explicit index arguments 0, 1, 2. For raw words a,b,c the
+output structure receives u64(a >> 4) << 12 at +8,
+(u64(b >> 4) << 12) | 0xfffff at +0x10, and (c >> 4) & 1 at +0.
+This inclusive upper bound differs from the sequential reader's
+exclusive upper bound: after converting to exclusive, they agree
+only when the intermediate high address is 1 MiB aligned. Do not
+normalize the two formulas by assumption. The indexed reader's
+GP104 binding and executed caller remain unqualified.
+
+The write fallback is _nv015885rm, with context lookup, _nv031156rm
+precheck, intermediary at 0x5dd4c0, and width-32 fallback
+_nv049615rm. The read intermediary _nv013539rm traverses filtered
+callback entries with synchronization and deferred list cleanup.
+_nv030477rm resolves/caches an object context; index-zero fallback
+is GPU+0xe30. _nv049612rm calls _nv060447rm first; if its handled
+byte is clear and offset is within the context's limit, it reads
+a mapped dword at base + 4*(offset >> 2).
+_nv031155rm distinguishes all-ones and 0xbadxxxxx reads, using
+additional reads/recovery or GPU+0x2b8 callback on applicable paths.
+The existing Rust conservative refusal of these raw words is not
+a reproduction of the RM recovery path. None of these observations
+proves which transport branch is active on physical GP104.
+
+#### NV-I3.0B.3b.3a — Pure typed VPR arithmetic
+
+Add gp10x_probe::vpr_decode with separate Indexed and Sequential
+outputs retaining raw words, inclusive/exclusive upper bounds,
+unclassified flag and (sequential only) opaque 55-bit value.
+Preserve original wrapping size and expose checked subtraction
+separately. No conversion to Range, no implicit absence or
+readiness claim, no changes to Probe, selector mask, recovery,
+reservation planner or kernel hardware call sites. Six unit tests
+cover aligned and all 256 sub-MiB page offsets, maximum words,
+55-bit data and flag independence, reversed/zero sizes and low
+nibble independence. Tests are derived vectors, pending local Rust
+execution; not an original executable oracle.
+
+Remaining gates: original differential oracle on the two bodies,
+selected GP104 indexed-reader provenance, downstream write and
+read handling, WPR precheck ownership and physical continuity.
+No transport or runtime admission.
