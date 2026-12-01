@@ -4,14 +4,30 @@ Instruction execution is isolated private RAM; production uses generated Rust
 metadata, not proprietary executable code or a captured runtime heap.
 """
 from pathlib import Path
-import argparse,struct,json,hashlib,warnings
+import argparse,struct,json,hashlib,warnings,io
 warnings.filterwarnings('ignore',category=UserWarning,module='unicorn')
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc,UC_ARCH_X86,UC_MODE_64,UC_HOOK_CODE,UC_HOOK_MEM_WRITE,UC_HOOK_MEM_INVALID
 from unicorn.x86_const import *
-p=argparse.ArgumentParser();p.add_argument('--check',action='store_true');opt=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--check',action='store_true')
+p.add_argument('--cpu-owner-probe',choices=('gv100','gp104'),help='Read-only original CPU constructor experiment; does not generate Rust')
+p.add_argument('--rm-object',type=Path);p.add_argument('--json-out',type=Path)
+opt=p.parse_args()
+if opt.cpu_owner_probe:
+ if opt.check or not opt.rm_object or not opt.json_out:p.error('probe requires --rm-object and --json-out, without --check')
+ if opt.json_out.exists():p.error('output already exists')
+ if not __debug__:p.error('probe requires assertions enabled')
+elif opt.rm_object or opt.json_out:p.error('custom paths require --cpu-owner-probe')
 R=Path(__file__).resolve().parents[1];P=Path('/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary');TEXT=0x10000000;RO=0x18000000;DATA=0x21000000;BSS=0x22000000;GPU=0x24000000;STACK=0x40000000;STUB=0x50000000;STOP=0x60000000
-with P.open('rb') as f:
+REFERENCE_SHA='5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b'
+if opt.cpu_owner_probe:
+ P=opt.rm_object
+ with P.open('rb') as f: source=f.read((256<<20)+1)
+ if len(source)>256<<20 or hashlib.sha256(source).hexdigest()!=REFERENCE_SHA:raise SystemExit('REFUSED: original RM digest mismatch')
+ input_stream=io.BytesIO(source)
+else:
+ input_stream=P.open('rb')
+with input_stream as f:
  e=ELFFile(f);symbols=list(e.get_section_by_name('.symtab').iter_symbols());defined={s.name:s for s in symbols};bases={e.get_section_index('.text'):TEXT,e.get_section_index('.rodata'):RO,e.get_section_index('.data'):DATA,e.get_section_index('.bss'):BSS};buffers={name:bytearray(e.get_section_by_name(name).data()) for name in ['.text','.rodata','.data']};sizes={name:len(b) for name,b in buffers.items()};undefined={};hooks={};targets={};funcs={TEXT+s['st_value']:s.name for s in symbols if s['st_shndx']==e.get_section_index('.text') and s['st_info']['type']=='STT_FUNC'}
  for name,buffer in buffers.items():
   base=bases[e.get_section_index(name)]
@@ -72,6 +88,109 @@ def call(name,args):
 # Seventh stack argument needs room after return, so move stack start below top.
 # call uses a mapped extra page for this ABI slot.
 uc.mem_map(STACK+0x10000,4096)
+# Reuse the existing isolated emulator and original CPU allocation leaves.
+# Synthetic root/normal-PF factors only: no parent manager or live device.
+if opt.cpu_owner_probe:
+ arch,impl=(0x14,0) if opt.cpu_owner_probe=='gv100' else (0x13,4)
+ ARCH=GPU+0x30000;OUTPUT=GPU+0x40000
+ uc.mem_map(ARCH,0x2000);uc.mem_map(OUTPUT,0x1000)
+ def canonical_value(value):
+  for base,name,label in [(TEXT,'.text',0x0616f810),(RO,'.rodata',0x0111d660),(DATA,'.data',0x00f7e890)]:
+   if base<=value<base+sizes[name]:return value-base+label
+  if BSS<=value<BSS+0x19d688:return value-BSS+0x05fd2180
+  return value
+ def canonical_image(address,length):
+  image=bytearray(uc.mem_read(address,length))
+  for off in range(0,len(image)-7,8):
+   value=struct.unpack_from('<Q',image,off)[0]
+   struct.pack_into('<Q',image,off,canonical_value(value))
+  return bytes(image)
+ def digest(value):return hashlib.sha256(value).hexdigest()
+ def trace_digest(rows):
+  return digest(json.dumps(rows,separators=(',',':'),ensure_ascii=True).encode('ascii'))
+ root_images=[];root_raw=None;visited.clear()
+ for pattern in [0,0xa5]:
+  uc.mem_write(ARCH,bytes([pattern])*0x98);uc.mem_write(OUTPUT,bytes(8))
+  alloc_next=ARCH;alloc_fail=99;allocations=0
+  # The repeated four factors follow the root-form ABI used by the existing
+  # GV100 experiment, with the original031399 call-site ordering.
+  call('_nv006506rm',[OUTPUT,0,0,arch,impl,0,0,arch,impl,0,0])
+  status=uc.reg_read(UC_X86_REG_RAX)&0xffffffff
+  assert status==0,('GpuArch constructor status',hex(status))
+  assert allocations==1 and int.from_bytes(uc.mem_read(OUTPUT,8),'little')==ARCH
+  root_raw=bytes(uc.mem_read(ARCH,0x98))
+  assert struct.unpack_from('<4I',root_raw,0x88)==(arch,impl,0,0)
+  root_images.append(canonical_image(ARCH,0x98))
+ assert root_images[0]==root_images[1],'root image depends on initialization pattern'
+ root=root_images[0]
+ if opt.cpu_owner_probe=='gv100':
+  assert digest(root)=='a3d848c63bcb6069a696b3ee4cd577068350513c756dc50312399c5b17350daa','GV100 control image changed'
+ root_functions=sorted(visited);callbacks=[]
+ for off in (0x68,0x70,0x78,0x80):
+  pointer=struct.unpack_from('<Q',root_raw,off)[0]
+  callbacks.append({'offset':hex(off),'analysis_label':hex(canonical_value(pointer)),
+                    'symbol':funcs.get(pointer)})
+ print('NVDRIVER_NVI3_0B2_ROOT=OBSERVED chip='+opt.cpu_owner_probe+
+       ' image_sha256='+digest(root)+' patterns=2',flush=True)
+ # Ordered metadata stores: execute original setters, not the Rust GV100 table.
+ visited.clear();prefix=[]
+ for pattern in [0,0xa5]:
+  uc.mem_write(GPU,bytes([pattern])*0x6e70);stores=[]
+  allocations=0;alloc_next=GPU+0x10000;alloc_fail=99
+  call('_nv005722rm',[GPU,arch,impl,0,0,3,0]);binding_len=len(stores)
+  call('_nv005825rm',[GPU])
+  prefix.append((binding_len,stores.copy()))
+  assert allocations==0,'unexpected allocation in metadata prefix'
+ assert prefix[0]==prefix[1],'prefix store trace depends on initialization pattern'
+ binding_len,trace=prefix[0]
+ if opt.cpu_owner_probe=='gv100':assert (len(trace),binding_len)==(381,291),'GV100 control store counts changed'
+ rows=[]
+ for off,size,value in trace:
+  assert 0<=off and off+size<=0x6e70,'store crosses CPU object'
+  if GPU<=value<GPU+0x6e70:kind='Gpu';value-=GPU
+  else:kind='Constant';value=canonical_value(value)
+  rows.append([off,size*8,kind,value])
+ prefix_functions=sorted(visited)
+ print('NVDRIVER_NVI3_0B2_PREFIX=OBSERVED chip='+opt.cpu_owner_probe+
+       ' stores='+str(len(rows))+' bindings='+str(binding_len),flush=True)
+ # Execute the existing base constructor path with the actual emulated
+ # root object, covering both allocation failure points and success.
+ # Results are observations, not a claim that GP104 statuses equal GV100.
+ visited.clear();cases=[]
+ for failed in (0,1,99):
+  for pattern in (0,0xa5):
+   uc.mem_write(ARCH,root_raw);uc.mem_write(GPU,bytes(0x10000))
+   uc.mem_write(GPU+0x10000,bytes([pattern])*0x10000)
+   alloc_next=GPU+0x10000;alloc_fail=failed;allocations=0;stores=[]
+   call('_nv005722rm',[GPU,arch,impl,0,0,3,0])
+   call('_nv003368rm',[GPU,7,119,0,ARCH])
+   status=uc.reg_read(UC_X86_REG_RAX)&0xffffffff
+   used=alloc_next-(GPU+0x10000)
+   assert 0<=used<=0x10000,'scratch allocation extent outside probe'
+   if opt.cpu_owner_probe=='gv100':
+    assert (status,allocations)=={0:(0x51,1),1:(0x51,2),99:(0,2)}[failed],'GV100 control status/allocation mismatch'
+   cases.append({'allocation_failure_index':None if failed==99 else failed,
+                 'pattern':pattern,'status':hex(status),'allocation_attempts':allocations,
+                 'allocated_aligned_bytes':used,'gpu_image_sha256':digest(canonical_image(GPU,0x6e70)),
+                 'scratch_sha256':digest(bytes(uc.mem_read(GPU+0x10000,used))) if used else digest(b'')})
+ report={'schema':'nvdriver.cpu-owner-constructor-observation.v1','chip':opt.cpu_owner_probe,
+         'artifact_sha256':REFERENCE_SHA,'factors':[arch,impl,0,0],
+         'synthetic_pf_runtime':3,'root_form_parent_null':True,'root_patterns':2,
+         'root_image_sha256':digest(root),
+         'root_hal_word':hex(struct.unpack_from('<H',root,0x48)[0]),
+         'root_callbacks':callbacks,'root_executed_functions':root_functions,
+         'ordered_stores':len(rows),'binding_stores':binding_len,'field_initializer_stores':len(rows)-binding_len,
+         'prefix_store_trace_sha256':trace_digest(rows),'prefix_executed_functions':prefix_functions,
+         'base_constructor_cases':cases,'base_executed_functions':sorted(visited),
+         'scripted_leaves':['CPU allocation','memset','memcpy','diagnostics'],
+         'scope':'original CPU instruction execution on synthetic factors; not original parent-manager construction or runtime chip selection',
+         'physical_gpu_access':False,'runtime_integration':False,'firmware_admitted':False}
+ opt.json_out.parent.mkdir(parents=True,exist_ok=True)
+ with opt.json_out.open('x') as out:json.dump(report,out,indent=2);out.write('\n')
+ print('NVDRIVER_NVI3_0B2_CPU_OWNER_PROBE=COMPLETE chip='+opt.cpu_owner_probe+
+       ' root_patterns=2 prefix_patterns=2 base_cases='+str(len(cases))+' firmware_admitted=false')
+ raise SystemExit(0)
+
 outputs=[]
 for pattern in [0,0xa5]:
  uc.mem_write(GPU,bytes([pattern])*0x6e70);stores=[]
