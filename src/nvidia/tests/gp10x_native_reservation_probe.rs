@@ -299,3 +299,125 @@ fn capacity_only_refuses_pending_recovery_without_io() {
     assert!(owner.probe.read_capacity(ChipId::Gp104, &mut owner.io).is_ok());
     assert_eq!(&owner.io.trace[before..], &[Op::Read(LOCAL_MEMORY_RANGE)]);
 }
+
+/// Independent literal register model for the two-region original decoding.
+/// Reuses the existing failure injection and selector restoration fixture.
+struct WprModel {
+    inner: Model,
+    words: [u32; 6],
+}
+impl WprModel {
+    fn new() -> Self {
+        Self {
+            inner: Model::new(),
+            // Access nibbles (regions 1/2), then start/last pairs.
+            words: [0xa50, 0x5a1, 0x0100_0072, 0x0100_0083,
+                0x0120_0094, 0x0120_00a5],
+        }
+    }
+}
+impl Io for WprModel {
+    type Error = i32;
+    fn read32(&mut self, offset: u32) -> Result<u32, i32> {
+        let raw = self.inner.read32(offset)?;
+        if self.inner.bad_read.is_some_and(|(at, _)| at == self.inner.trace.len()) {
+            return Ok(raw);
+        }
+        if offset == WPR_INDEX {
+            return Ok(self.words[self.inner.wpr as usize]);
+        }
+        Ok(raw)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        assert_eq!(offset, WPR_INDEX);
+        assert!(value < 6);
+        self.inner.write32(offset, value)
+    }
+}
+
+#[test]
+fn gp104_original_wpr_two_regions_and_access_nibbles() {
+    use nv_rs_core::gpu::acr_wpr_region::Region;
+    use Op::*;
+    let mut io = WprModel::new();
+    let mut probe = Probe::new();
+    let observed = probe.observe_gp104_wpr(ChipId::Gp104, &mut io).unwrap();
+    assert_eq!(observed.capacity.chip(), ChipId::Gp104);
+    assert_eq!(observed.regions, [
+        Region { start: 0x1_0000_7000, end: 0x1_0002_7fff, third: 5, fourth: 10 },
+        Region { start: 0x1_2000_9000, end: 0x1_2002_9fff, third: 10, fourth: 5 },
+    ]);
+    assert_eq!(io.inner.trace, [
+        Read(LOCAL_MEMORY_RANGE), Read(WPR_INDEX),
+        Write(WPR_INDEX, 2), Read(WPR_INDEX),
+        Write(WPR_INDEX, 3), Read(WPR_INDEX),
+        Write(WPR_INDEX, 0), Read(WPR_INDEX),
+        Write(WPR_INDEX, 1), Read(WPR_INDEX),
+        Write(WPR_INDEX, 4), Read(WPR_INDEX),
+        Write(WPR_INDEX, 5), Read(WPR_INDEX),
+        Write(WPR_INDEX, 0), Read(WPR_INDEX),
+        Write(WPR_INDEX, 1), Read(WPR_INDEX),
+        Write(WPR_INDEX, 5), Read(WPR_INDEX),
+    ]);
+    assert_eq!((io.inner.wpr, io.inner.vpr), (5, 7));
+    assert!(!probe.recovery_required());
+}
+
+#[test]
+fn gp104_original_wpr_reversed_bounds_are_not_absence() {
+    let mut io = WprModel::new();
+    io.words[2] = 0x0100_0092;
+    io.words[3] = 0x0100_0023;
+    let observed = Probe::new().observe_gp104_wpr(ChipId::Gp104, &mut io).unwrap();
+    assert_eq!(observed.regions[0].start, 0);
+    assert_eq!(observed.regions[0].end, 0x1_0000_2000);
+    assert_eq!(observed.regions[0].third, 5);
+    assert_eq!(observed.regions[0].fourth, 10);
+}
+
+#[test]
+fn gp104_original_wpr_transport_failure_retains_existing_recovery() {
+    for fail in 1..=20 {
+        let mut io = WprModel::new();
+        io.inner.fail = vec![fail];
+        let mut probe = Probe::new();
+        let err = probe.observe_gp104_wpr(ChipId::Gp104, &mut io).unwrap_err();
+        if fail >= 19 {
+            assert!(matches!(err, Error::Restore { .. }));
+            assert!(probe.recovery_required());
+            let n = io.inner.trace.len();
+            assert_eq!(probe.observe_gp104_wpr(ChipId::Gp104, &mut io),
+                Err(Error::RecoveryRequired));
+            assert_eq!(probe.read_capacity(ChipId::Gp104, &mut io),
+                Err(Error::RecoveryRequired));
+            assert_eq!(io.inner.trace.len(), n);
+            probe.recover(&mut io).unwrap();
+        } else {
+            assert!(matches!(err, Error::Access(Fault::Io { error: -5, .. })));
+        }
+        assert!(!probe.recovery_required());
+        assert_eq!((io.inner.wpr, io.inner.vpr), (5, 7));
+    }
+}
+
+#[test]
+fn gp104_original_wpr_rejects_unqualified_chip_and_invalid_readback() {
+    let mut io = WprModel::new();
+    let mut probe = Probe::new();
+    assert_eq!(probe.observe_gp104_wpr(ChipId::Gp106, &mut io),
+        Err(Error::Capacity(CapacityError::UnsupportedChip(ChipId::Gp106))));
+    assert!(io.inner.trace.is_empty());
+    io.inner.bad_read = Some((12, 0xffffffff));
+    assert_eq!(probe.observe_gp104_wpr(ChipId::Gp104, &mut io),
+        Err(Error::Access(Fault::InvalidWord { offset: WPR_INDEX, raw: u32::MAX })));
+    assert_eq!(io.inner.wpr, 5);
+    assert!(!probe.recovery_required());
+
+    let mut io = WprModel::new();
+    io.inner.bad_read = Some((20, 0));
+    assert!(matches!(probe.observe_gp104_wpr(ChipId::Gp104, &mut io),
+        Err(Error::Restore { .. })));
+    assert!(probe.recovery_required());
+    probe.recover(&mut io).unwrap();
+    assert!(!probe.recovery_required());
+}

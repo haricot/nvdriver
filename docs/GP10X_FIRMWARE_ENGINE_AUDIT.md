@@ -222,3 +222,31 @@ hardware admission, not merely CPU construction. GP104 live PCI selection,
 device graph publication, cold IRQ, memory protection and authentication
 remain unqualified. This increment is explicit CPU-only owner composition,
 not a native hardware bring-up or a replacement for the REA-first gate.
+
+### NV-I3.0B.3a — Shared original WPR region decoder
+
+The GP104 fixed-reference selector report confirms OBJACR+148
+_nv016916rm and +150 _nv016745rm, identical to the existing GV100
+bindings. The former returns 2. The latter uses bits 31:4, shifts
+by 12, adds 0x1ffff to the inclusive last bound when ordered, and
+reads the two access nibbles. This differs from the earlier
+Nouveau-based GP10x WPR1 mask 0xffffff00. Reuse the original decoder
+and data-read order in acr_wpr_region, without changing its existing
+status precheck/diagnostic ordering. Do not mix the two conventions.
+
+The existing persistent Probe now offers an explicit GP104 diagnostic
+method, with one capacity read, one saved selector read, two sets of
+four selected reads and verified restoration (20 modeled operations).
+Its error handling and pending selector state are shared with the
+existing capture path. The result is original-format inclusive bounds
+and attributes, not a reservation inventory. Reversed bounds are not
+evidence of absence. No changes to the earlier capture or planner,
+no new register IO call site in the kernel, no runtime admission.
+The original _nv031156rm precheck and physical continuity remain
+unqualified; no successful original precondition is synthesized.
+
+The VPR literal scan found _nv046005rm and _nv045156rm. The supplied
+windows are partial. Recover complete bodies and selected caller
+context before translating VPR extent or changing selector semantics.
+The +1 MiB arithmetic in _nv046005rm is an observed instruction,
+not an established complete VPR inventory. No assumption of empty VPR.

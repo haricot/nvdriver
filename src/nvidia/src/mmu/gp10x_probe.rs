@@ -5,7 +5,7 @@ use super::{
     gp10x_reservations::Wpr1Observation,
     gp10x_vram::{supports_capacity_register, CapacityError, Gp10xCapacity, LOCAL_MEMORY_RANGE},
 };
-use crate::gpu::legacy_hal::chip::ChipId;
+use crate::gpu::{acr_wpr_region::{self, Region}, legacy_hal::chip::ChipId};
 
 pub const WPR_INDEX: u32 = 0x100cd4;
 pub const VPR_INDEX: u32 = 0x100cd0;
@@ -37,6 +37,15 @@ pub struct Observations {
     pub capacity: Gp10xCapacity,
     pub wpr1: Wpr1Observation,
     pub vpr_status: u32,
+}
+
+/// GP104 diagnostic only: inclusive-end original OBJACR outputs, not
+/// a normalized reservation inventory. Reversed bounds are preserved in
+/// the original output representation; never interpret them as absence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp104WprObservations {
+    pub capacity: Gp10xCapacity,
+    pub regions: [Region; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +142,36 @@ impl Probe {
         }
         let raw = read(io, LOCAL_MEMORY_RANGE).map_err(Error::Access)?;
         Gp10xCapacity::from_register(chip, raw).map_err(Error::Capacity)
+    }
+
+    /// Diagnostic GP104 WPR1/WPR2 observations using the two confirmed
+    /// original OBJACR bindings (HAL 0x1f). Reuse the same decoder as GV100,
+    /// but retain the existing GP10x checked selector/restore transaction.
+    /// No runtime caller: original access precheck _nv031156rm and hardware
+    /// continuity must be qualified before connecting to real register IO.
+    /// No inference of region enable/absence, VPR extent or memory readiness.
+    pub fn observe_gp104_wpr<I: Io>(
+        &mut self,
+        chip: ChipId,
+        io: &mut I,
+    ) -> Result<Gp104WprObservations, Error<I::Error>> {
+        if self.recovery_required() {
+            return Err(Error::RecoveryRequired);
+        }
+        if chip != ChipId::Gp104 {
+            return Err(Error::Capacity(CapacityError::UnsupportedChip(chip)));
+        }
+        let capacity = self.read_capacity(chip, io)?;
+        let regions = self.query(io, WPR_INDEX, |io| {
+            let mut data = |index| {
+                select(io, WPR_INDEX, index)?;
+                Ok(selected(io, WPR_INDEX, index)? >> 4)
+            };
+            let first = acr_wpr_region::read_region_data(1, &mut data)?;
+            let second = acr_wpr_region::read_region_data(2, &mut data)?;
+            Ok([first, second])
+        })?;
+        Ok(Gp104WprObservations { capacity, regions })
     }
 
     /// Read capacity and raw WPR1/VPR observations, restoring each selector

@@ -1,4 +1,4 @@
-//! GV100 OBJACR function at +150, _nv016745rm(gpu, acr, region, start, end,
+//! GV100 and GP104 selected OBJACR function at +150, _nv016745rm(gpu, acr, region, start, end,
 //! third, fourth): reads the bounds and two access nibbles of region 1 or 2
 //! through the indexed register 0x100cd4. The region count comes from the
 //! function at OBJACR+148, on GV100 the constant body _nv016916rm.
@@ -57,22 +57,34 @@ pub fn read_region<S: Services>(
         services.log_region(LOG_MODULE, LOG_LOCATION, region)?;
         return Ok(Err(NvStatus::INVALID_ARGUMENT));
     }
-    let mut start = u64::from(data(services, region * 2)?) << 12;
-    let mut end = u64::from(data(services, region * 2 + 1)?) << 12;
+    Ok(Ok(read_region_data(region, |index| data(services, index))?))
+}
+
+/// Shared original data-read order and decoding. The caller must establish
+/// the region number (1 or 2), and any required original access precondition.
+/// The callback returns register data with the selector nibble removed.
+/// This does not perform the original _nv031156rm precheck by itself.
+pub(crate) fn read_region_data<E>(
+    region: u32,
+    mut data: impl FnMut(u32) -> Result<u32, E>,
+) -> Result<Region, E> {
+    debug_assert!((1..=REGIONS).contains(&region));
+    let mut start = u64::from(data(region * 2)?) << 12;
+    let mut end = u64::from(data(region * 2 + 1)?) << 12;
     if end < start {
         start = 0;
     } else {
         end += 0x1_ffff;
     }
     let shift = region * 4 - 4;
-    let third = data(services, 0)? >> shift & 0xf;
-    let fourth = data(services, 1)? >> shift & 0xf;
-    Ok(Ok(Region {
+    let third = data(0)? >> shift & 0xf;
+    let fourth = data(1)? >> shift & 0xf;
+    Ok(Region {
         start,
         end,
         third,
         fourth,
-    }))
+    })
 }
 
 #[cfg(test)]
