@@ -93,3 +93,29 @@ export or admission. A scoped audit PASS closes this consolidation
 only: full semantics, region schema, role_closure and admission remain
 false. Owner validation remains pending; no Rust compiler or reference
 object available to the author.
+
+
+## A.3a — Exact-chip provenance and admission prerequisite ledger
+
+Owner A.2B.3-final (70c2e9f0) passed six Rust synthetic tests and
+six original selected transfers. Evidence:
+target/nvi3-0a/metadata-final-fv0cO4/gp104-acr-metadata-final.json.
+
+The read-only prerequisite audit verifies six reviewed Git blob
+identities, the historical GV100 manifest (85 entries, no GP104
+candidate bundle entries), the exact source inventory and a fresh
+cumulative final report. Blob SHA-1 is a source identity check,
+not firmware authentication. The SHA-256-pinned RM object remains
+the independent provenance reference. The reviewed parser checks
+layout, not stored digest or explicit chip identity. The reviewed
+Linux loader requests GV100. GP104 and GP106 share a static bundle
+reference; that is not runtime chip identity. The historical manifest
+is not a verification of any installed file.
+
+Eight unresolved requirement categories are recorded. The report
+always says BLOCKED and never grants admission, regardless of input.
+There is no runtime admission API, no new catalog, no extraction,
+no payload export, no loader change and no hardware operation.
+Eight synthetic rejection tests cover altered or overstated evidence.
+A PASS means that the prerequisite inventory was reconciled, not
+that firmware is eligible for execution. Owner validation pending.
