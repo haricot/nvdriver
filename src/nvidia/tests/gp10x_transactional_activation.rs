@@ -23,7 +23,7 @@ fn binding(gen:u64, raw:u32)->Binding {
 fn current()->Binding { binding(1,0x208) }
 fn evidence(b:Binding)->Evidence {
     Evidence{binding:b,ownership_and_continuity:true,reservations_closed:true,recovery_clear:true,
-        firmware_and_golden_context:true,native_scrub_and_retirement:true,memory_and_mapping_abi:true,
+        firmware_protocol_ready:true,native_scrub_and_retirement:true,memory_and_mapping_abi:true,
         power_policy:true}
 }
 // Use actual FECS Gate and Projection::preflight to obtain a Discovery.
@@ -88,7 +88,7 @@ impl Backend for Model {
             Step::StageConsumers=>{assert!(self.engines);self.staged=true;},
             Step::Publish=>{assert!(self.staged);self.visible=self.fail!=Some(s);},
         }
-        if self.lose_at==Some(s){self.binding.set(None);}
+        if self.lose_at==Some(s){self.binding.set(None);self.visible=false;}
         if self.fail==Some(s){Err(PRIMARY)}else{Ok(())}
     }
     fn undo(&mut self,s:Undo,p:&Plan)->Result<(),NvStatus>{
@@ -113,7 +113,7 @@ fn actual_discovery_and_all_evidence_required(){
         (Evidence{ownership_and_continuity:false,..e},Requirement::OwnershipAndContinuity),
         (Evidence{reservations_closed:false,..e},Requirement::ReservationsClosed),
         (Evidence{recovery_clear:false,..e},Requirement::RecoveryClear),
-        (Evidence{firmware_and_golden_context:false,..e},Requirement::FirmwareAndGoldenContext),
+        (Evidence{firmware_protocol_ready:false,..e},Requirement::FirmwareProtocolReady),
         (Evidence{native_scrub_and_retirement:false,..e},Requirement::NativeScrubAndRetirement),
         (Evidence{memory_and_mapping_abi:false,..e},Requirement::MemoryAndMappingAbi),
         (Evidence{power_policy:false,..e},Requirement::PowerPolicy),
@@ -244,4 +244,21 @@ fn existing_live_path_remains_unwired(){
     for s in [engine,node,adapter]{assert!(!s.contains("gp10x_activation"));}
     assert!(node.contains("last: 0x3_dfff_ffff,"));
     assert!(engine.contains("self.vram_cursor = 0x3_fd00_0000;"));
+}
+
+#[test]
+fn active_admission_refuses_lost_binding_before_retirement(){
+    let mut t=Transaction::new(plan(),Model::new());
+    t.activate().unwrap();
+    assert!(t.is_active());
+    // Simulate external owner invalidation. An actual native shared gate
+    // must synchronize this observation with admissions and hardware IO.
+    t.backend().binding.set(None);
+    assert!(!t.is_active());
+    let n=t.backend().trace.len();
+    assert_eq!(t.retire(),Err(RetirementError::Cleanup(CleanupFailure{
+        step:Undo::CloseAdmission,cause:Cause::BindingLost})));
+    assert_eq!(t.phase(),Phase::Quarantined);
+    assert_eq!(t.backend().trace.len(),n);
+    assert!(t.backend().reserved);
 }

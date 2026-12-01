@@ -29,7 +29,9 @@ owner must enforce unique boot generation and one transaction per owner.
 
 Transaction owns its backend and keeps an explicit phase and rollback
 cursor. Prepare order: reserve all ranges and private engine slot;
-initialize internal resources with visibility; prepare engines; stage
+initialize internal resources with visibility; prepare engines (including
+construction/validation of the golden context, not a pre-reservation
+assertion); stage
 RMAPI/framebuffer/UVM/modeset privately; one shared publish commit.
 No provider implementation is supplied. Every forward step must be
 fallible; attempted operations can have partial side effects. Publication
@@ -48,6 +50,9 @@ No automatic Drop writes or hardware cleanup. Native owner must keep the
 transaction alive through retirement or verified terminal device removal.
 
 Check current binding before and after each forward and cleanup call.
+Model is_active also checks current binding, so invalidation after commit
+refuses admission even before explicit retirement. This is not a native
+synchronization primitive.
 If continuity/geometry is lost, no further IO until independently
 established continuity; never replay saved state across unverified reset
 or power loss. A binding getter is a modeled assertion; actual provider
@@ -58,12 +63,12 @@ retry must be idempotent, not a second release.
 ## Validation
 cargo test --locked --release -p nv-rs-core --test gp10x_transactional_activation -- --nocapture
 
-Ten tests use actual FECS discovery through host mock, typed preflight,
+Eleven tests use actual FECS discovery through host mock, typed preflight,
 all seven missing evidence conditions, successful activation/retirement,
 all five forward failures, all 25 forward+rollback failure pairs,
 all five normal retirement failures, stale/foreign binding, continuity
-loss at each forward and undo step, independent transactions and source
-exclusion. Expected cumulative 107 integration tests. No kernel production
+loss at each forward and undo step, active invalidation, independent
+transactions and source exclusion. Expected cumulative 108 integration tests. No kernel production
 file changed. No actual firmware, native scrub, golden context, allocation,
 runtime publication, quarantine or hardware retirement proof.
 

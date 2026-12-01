@@ -20,7 +20,7 @@ pub enum Requirement {
     OwnershipAndContinuity,
     ReservationsClosed,
     RecoveryClear,
-    FirmwareAndGoldenContext,
+    FirmwareProtocolReady,
     NativeScrubAndRetirement,
     MemoryAndMappingAbi,
     PowerPolicy,
@@ -34,7 +34,7 @@ pub struct Evidence {
     pub ownership_and_continuity: bool,
     pub reservations_closed: bool,
     pub recovery_clear: bool,
-    pub firmware_and_golden_context: bool,
+    pub firmware_protocol_ready: bool,
     pub native_scrub_and_retirement: bool,
     pub memory_and_mapping_abi: bool,
     pub power_policy: bool,
@@ -66,7 +66,7 @@ impl Plan {
             (OwnershipAndContinuity, evidence.ownership_and_continuity),
             (ReservationsClosed, evidence.reservations_closed),
             (RecoveryClear, evidence.recovery_clear),
-            (FirmwareAndGoldenContext, evidence.firmware_and_golden_context),
+            (FirmwareProtocolReady, evidence.firmware_protocol_ready),
             (NativeScrubAndRetirement, evidence.native_scrub_and_retirement),
             (MemoryAndMappingAbi, evidence.memory_and_mapping_abi),
             (PowerPolicy, evidence.power_policy),
@@ -111,7 +111,8 @@ pub const UNDO: [Undo; 5] = [
 ///   None includes loss of power/continuity or unavailable owner.
 /// - Reserve owns all plan ranges and a private engine slot, or fails.
 /// - InitializeInternal initializes all mandatory resources, including
-///   padding, and confirms visibility. PrepareEngines proves readiness.
+///   padding, and confirms visibility. PrepareEngines constructs and validates
+///   the golden context and proves actual engine readiness.
 /// - StageConsumers prepares RMAPI/framebuffer/UVM/modeset privately.
 /// - Publish is a single visibility commit, with all admissions sharing
 ///   the same gate. A failed publish may have partially executed, but
@@ -179,7 +180,7 @@ impl<B: Backend> Transaction<B> {
     pub const fn backend(&self) -> &B { &self.backend }
     /// Model visibility only; the native provider must implement the
     /// actual shared publication gate and lifecycle synchronization.
-    pub const fn is_active(&self) -> bool { matches!(self.phase, Phase::Active) }
+    pub fn is_active(&self) -> bool { self.phase == Phase::Active && self.bound() }
     pub fn pending_cleanup(&self) -> Option<Undo> {
         if matches!(self.phase, Phase::Retiring | Phase::Quarantined) {
             UNDO.get(self.next_undo).copied()
