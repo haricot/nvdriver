@@ -100,3 +100,32 @@ python3 tools/nvi3_pascal_firmware_audit.py --source-root "$PWD" --json-out targ
 
 No new Rust tests. Previous 108 remain applicable. No module compilation,
 loading, clock changes or upstream submission.
+
+## NV-I3.0B — First memory-bootstrap integration increment
+
+Resume the original dependency gates; do not rebuild the NV-I2 capacity,
+reservation, geometry, FECS or transactional activation models.
+NV-I3.0A completed scoped GP104 offline provenance and policy qualification;
+runtime identity, complete catalog qualification, and authentication remain open.
+
+The existing ReservationProvider now exposes a capacity-only observation
+through LockedGpuRegisters and the persistent Probe. Full capture uses
+the same read_capacity implementation and retains its previous 13-operation
+sequence. Pending selector recovery refuses either observation before IO.
+Existing owner-derived chip selection and capacity decoding are reused.
+There is no new runtime caller, no new register address or value, no
+allocation, and no authority to use the returned capacity as a memory map.
+
+Three new host tests in gp10x_native_reservation_probe cover exact one-read
+capacity observation for five chips, matching full capture, unsupported
+chip/transport/invalid-word handling, and refusal during persistent recovery.
+Run with the existing capacity tests and compile the existing kernel adapter.
+Neither test establishes hardware readiness.
+
+Next: recover the original GP104 normal-PCI CPU construction and HAL
+binding evidence. Architecture::prepare_image and PF Profile/construct
+currently accept GV100 only. Reuse the native lifetime and manager
+ownership scaffolding, not GV100-specific object images or callbacks.
+A capacity-only observation cannot resolve WPR/VPR extent, memory training,
+exclusive ownership, or retirement. Keep the existing runtime path unwired
+until these dependencies are established; no hardware experiment authorized.

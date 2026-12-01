@@ -10,7 +10,7 @@ use core::{
 use nv_rs_core::{
     gpu::legacy_hal::chip::ChipId,
     hardware::{self, BootRegisters},
-    mmu::gp10x_probe,
+    mmu::{gp10x_probe, gp10x_vram::Gp10xCapacity},
 };
 extern "C" {
     fn nv_rs_pci_power_get(pci: *mut c_void) -> i32;
@@ -582,6 +582,19 @@ impl LockedGpuRegisters {
     /// The operation mutex is held by self, including across this read.
     pub(crate) fn gp10x_recovery_required(&self) -> bool {
         unsafe { (&*(*self.registers.gpu.raw.as_ptr()).gp10x_probe.get()).recovery_required() }
+    }
+
+    /// Capacity-only observation on the retained owner, under the same
+    /// operation mutex. A pending selector recovery refuses even this read.
+    /// # Safety
+    /// Same owner, actual HAL, runtime power/access policy and continuity
+    /// requirements as gp10x_capture. No recursive probe access or callbacks.
+    pub(crate) unsafe fn gp10x_read_capacity(
+        &mut self,
+        chip: ChipId,
+    ) -> Result<Gp10xCapacity, gp10x_probe::Error<i32>> {
+        let probe = (*self.registers.gpu.raw.as_ptr()).gp10x_probe.get();
+        (&*probe).read_capacity(chip, &mut Gp10xRegisterIo(self))
     }
 
     /// # Safety

@@ -247,3 +247,55 @@ fn independent_owner_is_not_poisoned_by_first_owner() {
     a.probe.recover(&mut a.io).unwrap();
     assert!(!a.probe.recovery_required());
 }
+
+#[test]
+fn capacity_only_reads_once_without_selector_changes() {
+    for chip in [ChipId::Gp102, ChipId::Gp104, ChipId::Gp106, ChipId::Gp107, ChipId::Gp108] {
+        let mut io = Model::new();
+        let probe = Probe::new();
+        let capacity = probe.read_capacity(chip, &mut io).unwrap();
+        assert_eq!(capacity.chip(), chip);
+        assert_eq!(capacity.raw(), io.capacity);
+        assert_eq!(io.trace, [Op::Read(LOCAL_MEMORY_RANGE)]);
+        assert_eq!((io.wpr, io.vpr), (5, 7));
+        assert!(!probe.recovery_required());
+        let mut full = Probe::new();
+        let mut full_io = Model::new();
+        assert_eq!(full.capture(chip, &mut full_io).unwrap().capacity, capacity);
+        assert_eq!(full_io.trace.len(), 13);
+    }
+}
+
+#[test]
+fn capacity_only_preserves_transport_and_capacity_errors() {
+    let probe = Probe::new();
+    let mut io = Model::new();
+    assert_eq!(probe.read_capacity(ChipId::Gp100, &mut io),
+        Err(Error::Capacity(CapacityError::UnsupportedChip(ChipId::Gp100))));
+    assert!(io.trace.is_empty());
+    io.fail = vec![1];
+    assert_eq!(probe.read_capacity(ChipId::Gp104, &mut io),
+        Err(Error::Access(Fault::Io { offset: LOCAL_MEMORY_RANGE, write: false, error: -5 })));
+    assert_eq!(io.trace, [Op::Read(LOCAL_MEMORY_RANGE)]);
+    io.fail.clear();
+    io.trace.clear();
+    io.capacity = u32::MAX;
+    assert_eq!(probe.read_capacity(ChipId::Gp104, &mut io),
+        Err(Error::Capacity(CapacityError::FallenOffBus)));
+    assert_eq!(io.trace, [Op::Read(LOCAL_MEMORY_RANGE)]);
+    assert_eq!((io.wpr, io.vpr), (5, 7));
+}
+
+#[test]
+fn capacity_only_refuses_pending_recovery_without_io() {
+    let mut owner = Owner::new();
+    owner.io.fail = vec![7];
+    assert!(matches!(owner.probe.capture(ChipId::Gp104, &mut owner.io), Err(Error::Restore { .. })));
+    let before = owner.io.trace.len();
+    assert_eq!(owner.probe.read_capacity(ChipId::Gp104, &mut owner.io), Err(Error::RecoveryRequired));
+    assert_eq!(owner.io.trace.len(), before);
+    owner.probe.recover(&mut owner.io).unwrap();
+    let before = owner.io.trace.len();
+    assert!(owner.probe.read_capacity(ChipId::Gp104, &mut owner.io).is_ok());
+    assert_eq!(&owner.io.trace[before..], &[Op::Read(LOCAL_MEMORY_RANGE)]);
+}

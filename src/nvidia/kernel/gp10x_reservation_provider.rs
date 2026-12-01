@@ -5,7 +5,7 @@ use nv_rs_core::{
     gpu::legacy_hal::chip::{profile_for_arch_impl, ChipId},
     mmu::{
         gp10x_probe::{self, Observations},
-        gp10x_vram::supports_capacity_register,
+        gp10x_vram::{supports_capacity_register, Gp10xCapacity},
     },
 };
 
@@ -50,6 +50,13 @@ impl<'a> ReservationProvider<'a> {
 
     pub(crate) fn matches_gpu(&self, lease: &GpuLease) -> bool {
         self.lease.same_owner(lease) && self.guard.matches_gpu(lease)
+    }
+
+    /// Capacity-only diagnostic on the same live lease and operation guard.
+    /// Does not query WPR/VPR, authorize allocation, or establish memory readiness.
+    /// The caller still owes the unsafe constructor's power/access/continuity contract.
+    pub(crate) fn read_capacity(&mut self) -> Result<Gp10xCapacity, gp10x_probe::Error<i32>> {
+        unsafe { self.guard.gp10x_read_capacity(self.chip) }
     }
 
     /// Diagnostic data only. It is not a transferable ownership capability.

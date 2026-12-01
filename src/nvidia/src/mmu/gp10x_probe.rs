@@ -117,6 +117,24 @@ impl Probe {
         }
     }
 
+    /// Observe only capacity through the same persistent probe. Exactly one
+    /// register read on a supported, non-poisoned owner; no selector writes.
+    /// No assertion of initialized memory, protection closure or allocation rights.
+    pub fn read_capacity<I: Io>(
+        &self,
+        chip: ChipId,
+        io: &mut I,
+    ) -> Result<Gp10xCapacity, Error<I::Error>> {
+        if self.recovery_required() {
+            return Err(Error::RecoveryRequired);
+        }
+        if !supports_capacity_register(chip) {
+            return Err(Error::Capacity(CapacityError::UnsupportedChip(chip)));
+        }
+        let raw = read(io, LOCAL_MEMORY_RANGE).map_err(Error::Access)?;
+        Gp10xCapacity::from_register(chip, raw).map_err(Error::Capacity)
+    }
+
     /// Read capacity and raw WPR1/VPR observations, restoring each selector
     /// before returning or starting another query. Never claims disabled WPR,
     /// complete reservations, VPR scrub completion or hardware ownership.
@@ -125,14 +143,7 @@ impl Probe {
         chip: ChipId,
         io: &mut I,
     ) -> Result<Observations, Error<I::Error>> {
-        if self.recovery_required() {
-            return Err(Error::RecoveryRequired);
-        }
-        if !supports_capacity_register(chip) {
-            return Err(Error::Capacity(CapacityError::UnsupportedChip(chip)));
-        }
-        let raw = read(io, LOCAL_MEMORY_RANGE).map_err(Error::Access)?;
-        let capacity = Gp10xCapacity::from_register(chip, raw).map_err(Error::Capacity)?;
+        let capacity = self.read_capacity(chip, io)?;
         let (start_word, last_word) = self.query(io, WPR_INDEX, |io| {
             select(io, WPR_INDEX, 2)?;
             let start = selected(io, WPR_INDEX, 2)?;
