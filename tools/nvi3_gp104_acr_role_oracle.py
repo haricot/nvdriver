@@ -72,7 +72,11 @@ CLOSED_FALSE = ("role_closure", "chip_selection_proven", "firmware_admitted",
 
 def normalize(s):
     s = re.sub(r"\s+", "", s.lower())
-    return s.replace("cmovnz", "cmovne").replace("*0x4", "*4")
+    s = s.replace("cmovnz", "cmovne").replace("*0x4", "*4")
+    # GNU objdump prints the encoded zero displacement for rbp/r13;
+    # REA may omit it. Only canonicalize an entire base-only operand,
+    # never nonzero offsets, scaled indexes, operand widths or registers.
+    return re.sub(r"\[(rbp|r13)\+0x0\]", r"[\1]", s)
 
 
 def parse_disassembly(raw):
@@ -97,7 +101,8 @@ def verify_anchors(ins, expected):
             ok = actual.startswith("call ") or actual.startswith("call\t")
         else:
             ok = normalize(actual) == normalize(wanted)
-        require(ok, f"consumer instruction mismatch at ELF offset {off:#x}")
+        require(ok, f"consumer instruction mismatch at ELF offset {off:#x}: "
+                    f"expected={wanted!r} observed={actual!r}")
 
 
 def verify_call(reloc, label, name):
@@ -191,7 +196,24 @@ def self_test():
     ins, rel = parse_disassembly(sample)
     verify_anchors(ins, {TEXT_LABEL+0xa3: "mov rdx,QWORD PTR [rax+0x8]"})
     verify_call(rel, TEXT_LABEL+0xa3, WORD_CONSUMER)
+    zero_ins, _ = parse_disassembly(
+        "  a3cc36: mov    edx,DWORD PTR [r13+0x0]\n"
+        "  a3cc40: mov    eax,DWORD PTR [rbp+0x0]")
+    verify_anchors(zero_ins, {
+        0x06bac446: "mov edx,DWORD PTR [r13]",
+        TEXT_LABEL+0xa3cc40: "mov eax,DWORD PTR [rbp]",
+    })
     for check in (
+        lambda: verify_anchors({0xa3cc36: "mov edx,DWORD PTR [r13+0x1]"},
+                               {0x06bac446: "mov edx,DWORD PTR [r13]"}),
+        lambda: verify_anchors({0xa3cc36: "mov edx,DWORD PTR [r13+0x10]"},
+                               {0x06bac446: "mov edx,DWORD PTR [r13]"}),
+        lambda: verify_anchors({0xa3cc36: "mov edx,DWORD PTR [r12+0x0]"},
+                               {0x06bac446: "mov edx,DWORD PTR [r13]"}),
+        lambda: verify_anchors({0xa3cc36: "mov edx,WORD PTR [r13+0x0]"},
+                               {0x06bac446: "mov edx,DWORD PTR [r13]"}),
+        lambda: verify_anchors({0xa3cc36: "mov edx,DWORD PTR [r13+rdx*4+0x0]"},
+                               {0x06bac446: "mov edx,DWORD PTR [r13]"}),
         lambda: verify_anchors(ins, {TEXT_LABEL+0xa3: "mov rdx,QWORD PTR [rax+0x9]"}),
         lambda: verify_anchors(ins, {TEXT_LABEL+0xa5: "call"}),
         lambda: verify_call(rel, TEXT_LABEL+0xa3, "_nv016905rm"),
@@ -206,7 +228,7 @@ def self_test():
             raise AssertionError("invalid evidence accepted")
     require({tag: off for tag, (off, _, _) in ROLES.items()} == parent.OUTPUTS,
             "role contract and parent layout diverged")
-    print("NVDRIVER_NVI3_0A2B3A_SELF_TEST=PASS negative_cases=5")
+    print("NVDRIVER_NVI3_0A2B3A_SELF_TEST=PASS negative_cases=10 zero_displacement_cases=2")
 
 
 def main():

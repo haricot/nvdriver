@@ -27,3 +27,19 @@ The static contract can pass while role_closure remains false.
 Dynamic consumer reachability and real metadata interpretation remain
 separate gates; admission and authentication remain false.
 The new self-test and exact-object audit await owner execution.
+
+
+## A.2B.3a-fix1 — GNU zero displacement notation
+
+Owner execution of deaa9355 passed the five self-test negative cases,
+then refused at ELF offset a3cc36 (REA 06bac446). The expected operand
+is DWORD PTR [r13]. An independent GNU as/objdump synthetic instruction
+reproduces the notation DWORD PTR [r13+0x0]. The exact original object
+has not been re-run by the author; this is a narrowly scoped notation
+correction based on that reproduction. Only base-only rbp/r13 operands
+with explicit +0x0 are normalized. Register identity, width, scale,
+nonzero displacements, instruction addresses, call relocations and
+object digest checks remain strict. Two positive notation cases and
+five extra negative cases are added. Future mismatches include both
+expected and observed disassembly. All 31 anchors remain required.
+No consumer execution or admission changes.
