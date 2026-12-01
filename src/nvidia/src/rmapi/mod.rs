@@ -30,6 +30,7 @@ pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
 pub mod gp10x_layout;
+pub mod gp10x_scrub;
 pub mod gpu;
 pub mod memory;
 pub mod node;
