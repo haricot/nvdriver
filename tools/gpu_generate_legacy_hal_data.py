@@ -63,7 +63,6 @@ def registration_probe(source_path, output):
             if off+5+struct.unpack_from('<i',text,off+1)[0]==target:
                 candidates[off]='resolved_rel32_candidate'
         off=text.find(b'\xe8',off+1)
-    need(bool(candidates),'no direct call candidates found')
     need(len(candidates)<=4096,'unexpected candidate count')
 
     # Known GV100 descriptor is an independent control of the label mapping.
@@ -88,6 +87,51 @@ def registration_probe(source_path, output):
     funcs=[(int(x['st_value']),int(x['st_size']),x.name) for x in symbols
            if x['st_shndx']==text_index and x['st_info']['type']=='STT_FUNC'
            and x['st_size']>0]
+    # Search all RELA sections for references to the entry and the known
+    # GV100 descriptor. A relocation candidate is not a decoded call.
+    anchors={(text_index,target):'registration_entry',
+             (ro_index,0x0113b3f0-bases[ro_index]):'gv100_setup_descriptor'}
+    references=[]
+    from elftools.elf.relocation import RelocationSection
+    def reference_scan(wanted):
+        found=[]
+        for sec in elf.iter_sections():
+            if not isinstance(sec,RelocationSection) or not sec.is_RELA():
+                continue
+            linked=elf.get_section(sec['sh_link'])
+            origin=elf.get_section(sec['sh_info'])
+            for rel in sec.iter_relocations():
+                sym=linked.get_symbol(rel['r_info_sym'])
+                idx=sym['st_shndx']
+                if not isinstance(idx,int):
+                    continue
+                typ=int(rel['r_info_type'])
+                value=int(sym['st_value'])+int(rel['r_addend'])
+                # Absolute targets use S+A. PC-relative candidates preserve
+                # raw S+A and possible trailing instruction bytes. Only the
+                # decoded instruction can establish its actual RIP base.
+                adjustments=(0,) if typ in (1,10,11) else (0,4,5,6,7,8) if typ in (2,4) else ()
+                for adjustment in adjustments:
+                    label=wanted.get((idx,value+adjustment))
+                    if label is not None:
+                        found.append({'anchor':label,'section':origin.name,
+                            'section_index':int(sec['sh_info']),
+                            'offset':hex(int(rel['r_offset'])),
+                            'relocation_type':typ,'symbol':sym.name,
+                            'symbol_section':elf.get_section(idx).name,
+                            'symbol_value':hex(int(sym['st_value'])),
+                            'addend':int(rel['r_addend']),'candidate_adjustment':adjustment})
+                if len(found)>4096:
+                    need(False,'reference candidate bound exceeded')
+        return found
+    references=reference_scan(anchors)
+    # One additional hop through absolute pointer slots, not a claim that
+    # these slots are called or belong to a HAL table.
+    slots={(row['section_index'],int(row['offset'],16)):
+           row['anchor']+'@'+row['section']+':'+row['offset']
+           for row in references if row['relocation_type']==1 and row['section_index']!=text_index}
+    need(len(slots)<=128,'pointer slot bound exceeded')
+    slot_references=reference_scan(slots) if slots else []
     rows=[]
     unresolved=[]
     cache={}
@@ -126,20 +170,52 @@ def registration_probe(source_path, output):
             rows.append({'caller':name,'caller_text_offset':hex(start),'caller_size':size,
                          'call_text_offset':hex(off),'analysis_label':hex(off+bases[text_index]),
                          'target_evidence':kind,'window':lines[max(0,i-24):i+8]})
-    need(bool(rows),'no confirmed direct registration call sites')
+        # Include disassembly around text relocation fields, whether calls,
+        # jumps, address loads, or another instruction. Preserve uncertainty.
+        for row in references+slot_references:
+            if row['section_index']!=text_index:
+                continue
+            off=int(row['offset'],16)
+            owners=sorted((x for x in funcs if x[0]<=off<x[0]+x[1]),
+                          key=lambda x:(x[1],x[0],x[2]))
+            if not owners:
+                row['window_status']='no sized enclosing function'
+                continue
+            start,size,name=owners[0]
+            need(size<=1<<20,'caller disassembly bound exceeded')
+            key=(start,size)
+            if key not in cache:
+                proc=subprocess.run(['objdump','-dr','-M','intel','--no-show-raw-insn',
+                    '-j','.text',f'--start-address={start}',f'--stop-address={start+size}',str(frozen)],
+                    check=True,capture_output=True,text=True,timeout=90)
+                cache[key]=proc.stdout.splitlines()
+            lines=cache[key]
+            hits=[i for i,line in enumerate(lines) if
+                  (m:=address_re.fullmatch(line)) and int(m[1],16)==off and
+                  m[2].startswith('R_X86_64_')]
+            row['caller']=name
+            row['window_status']='relocation_line_found' if len(hits)==1 else 'relocation_line_not_unique'
+            if len(hits)==1:
+                i=hits[0]
+                row['window']=lines[max(0,i-24):i+12]
+    # Empty direct-call inventories are a valid observation, not an admission.
+    # Preserve the report even if the bounded reference scan finds nothing.
     report={'schema':'nvdriver.legacy-hal-registration-observation.v1',
             'artifact_sha256':REFERENCE,'registration_symbol':'_nv053989rm',
             'registration_target':hex(target+bases[text_index]),
             'gv100_control':{'index':35,'setup_identity':'0x0113b3f0','setup_labels':[hex(v) for v in control]},
             'confirmed_direct_calls':len(rows),'unresolved_candidates':unresolved,'calls':rows,
+            'reference_candidates':references,'pointer_slot_reference_candidates':slot_references,
+            'direct_call_candidates':len(candidates),
             'gp104_setup_identity_established':False,
-            'scope':'direct registration call windows only; no argument dataflow closure or indirect-call coverage',
+            'scope':'direct calls and bounded relocation candidates including known GV100 descriptor and one pointer-slot hop; no argument dataflow closure or indirect-call proof',
             'runtime_integration':False,'physical_gpu_access':False,'firmware_admitted':False}
     output.parent.mkdir(parents=True,exist_ok=True)
     with output.open('x') as out:
         json.dump(report,out,indent=2);out.write('\n')
     print(f'NVDRIVER_NVI3_0B2C_HAL_REGISTRATION=OBSERVED direct_calls={len(rows)} '
-          f'unresolved={len(unresolved)} gv100_control=true gp104_setup_identity_established=false')
+          f'unresolved={len(unresolved)} references={len(references)} slot_references={len(slot_references)} '
+          'gv100_control=true gp104_setup_identity_established=false')
 
 if a.registration_probe:
     if a.check or not a.rm_object or not a.json_out:
