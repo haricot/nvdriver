@@ -488,3 +488,55 @@ not infer absence from a zero flag or reversed bounds. The sequential
 arithmetic oracle does not prove hardware auto-increment.
 No allocator, MMIO backend, firmware admission or runtime activation
 changes in this discovery gate.
+
+Local discovery: three R_X86_64_32S references to _nv044833rm
+at 0xbc35fe, 0xbc46b0 and 0xbc61e5 belong to _nv005936rm
+(0xbc1600, 21851 bytes). All feed slot +0xca0, via stores
+0xbc361e or 0xbc46c5. Restricted static instruction replay of
+the block from 0xbc3052 (reload of first input word) to 0xbc3874
+(before the next nested constructor call), with symbolic relocations,
+writes 88 distinct slots per tested input. For GP104 0x1f the
+381-instruction trace reaches 0xbc40b9, 0xbc46a8 and 0xbc46c5:
+bit 31 is clear in 0x0f000000 and set in 0xf0000000. The final
++0xca0 label in this block is _nv044833rm. All six Pascal indices
+0x1d..0x22 and GV100 0x23 agree; GM206 0x1c also agrees.
+Controls 0x18..0x1b select .text+0xbbf660, and 0x3f selects
+_nv044834rm. This is a bounded static replay, not execution of
+the original whole constructor; nested calls and final object
+ownership remain unqualified.
+
+The write intermediary is _nv013540rm: context lookup, filtered
+callback list with callback pointer +0x20, synchronization and
+deferred cleanup. _nv049615rm invokes _nv060448rm first, then
+writes the mapped dword only when the handled byte is clear and
+the offset is within the context limit. _nv060447rm has an
+alternate read branch gated by GPU+0x1e90, GPU/global flags,
+a callback at the pointed object's +0x228, address range, and
+GPU+0x9f0. It can return a value via _nv049768rm. Neither its
+applicability to 0x100cd0 on GP104 nor the corresponding
+write interception is established. _nv031156rm still depends on
+the unresolved GP104 GPU+0x2c8 callback. Discovery is complete
+for requested bodies, not transport qualification.
+
+#### NV-I3.0B.3b.4b.1 — Typed indexed VPR observation model
+
+Reuse Probe's persistent recovery record with an explicit mask
+stored alongside offset and selector. Existing WPR and legacy
+VPR capture retain the original four-bit policy. The new
+model_gp104_vpr_indexed is GP104-only, synthetic transport only,
+with index sequence 0,1,2 and the original two-bit echo check.
+The modeled saved selector is raw & 3; physical restoration
+semantics are NOT established. No retries on selector mismatch,
+no automatic scrub, no allocator conversion, no interpretation
+of flag clear or inverted bounds as absence. No live caller.
+
+Five added integration tests exercise nine operations, all
+operation failures, both primary/restore errors, repeated
+recovery, invalid and mismatched readback, unrelated low bits,
+unsupported chip and raw inverted bounds with clear flag.
+Pending local compilation and tests: 22 integration tests
+expected (17 existing + 5 new). The arithmetic module is
+unchanged. Follow-up gates: original executable selection
+oracle including nested constructors, selected access callback
+and read/write transport provenance, hardware-specific selector
+restoration and ownership. No physical GPU activation.
