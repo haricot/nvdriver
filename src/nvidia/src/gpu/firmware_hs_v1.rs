@@ -47,9 +47,11 @@ fn matches_words(file: &[u8], offset: usize, expected: &[u32]) -> bool {
         return false;
     };
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .zip(expected)
-        .all(|(word, value)| word == value.to_le_bytes())
+        .all(|(word, value)| *word == value.to_le_bytes())
 }
 
 impl<'a> Gp104Scrubber<'a> {
@@ -219,10 +221,7 @@ mod tests {
             );
         }
         file.push(0);
-        assert_eq!(
-            Gp104Scrubber::parse(&file).unwrap_err(),
-            Error::Length
-        );
+        assert_eq!(Gp104Scrubber::parse(&file).unwrap_err(), Error::Length);
     }
 
     #[test]
