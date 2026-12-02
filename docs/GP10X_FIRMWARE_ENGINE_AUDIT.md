@@ -670,3 +670,57 @@ GP104 MC/FIFO lookup semantics, determine actual firmware provenance
 and whether the existing RM loader can be reused directly. Do not
 copy GV100 constants or execute either firmware yet. No runtime
 source or allocation policy change; local extraction pending.
+
+##### NV-I3.0B.3c.4b.6a.2 — Static classification of extracted bodies
+
+Reviewed local delta report SHA-256
+1ff70ebb031a171c610f3392216dff58e096f7abd01237b715a97edb32a0bdcc
+(25 bodies, source 580.178.04).
+- OBJBSP+260 GP104 _nv018229rm returns .rodata+298b8
+  (R_X86_64_32S at 14307), analysis address 0x1146f18 using the
+  existing .rodata base 0x111d660. GV100 root 0x1146eb0 agrees
+  with the existing extractor. GP104+270 _nv018225rm returns NULL.
+- MemorySystem+dc8 GP104 _nv044494rm is a void no-op, not a clear
+  of +8cc5. GV100 reads 0x1180fc bits 24:20 and sets +8cc5 if <=6.
+- Correction to the preceding audit: GP104+423 is explicitly zeroed
+  by the overlapping 16-bit store at b28f6d in _nv005811rm, for
+  chip HAL 0x1f. The byte-oriented observation missed that write.
+  _nv006624rm also requests a zero fill of the entire 0x4f8-byte
+  allocation before binding. +f9 has no observed explicit store.
+- MemorySystem+cc0 GP104 _nv045386rm checks nonnull GPU+1f70,
+  byte +190a clear, and qword at [GPU+1ed0]+828 <= 0x9ff.
+  GV100 returns one. Do not assign semantics or fabricate these
+  owner facts; the common scrub predicate calls this in its
+  flag-clear branch, not unconditionally.
+- KernelFifo+170 GP104 _nv040327rm returns 2. +1b8 _nv040255rm
+  is the common base lookup used by GV100 _nv040256rm; the latter
+  adds a special input-type-4 translation. NVDEC MC lookup uses
+  input type 8 and output type 6, not type 4.
+- OBJMC+158 _nv043618rm versus _nv043619rm: Pascal direct
+  engine type 0xd maps to 0x20, Volta calls +148; type 0x0e
+  maps to 0x2000 in both. Several other types use FIFO lookup.
+  No GP104 NVDEC PMC mask inferred without actual engine records.
+- Common OBJBSP+3c8 writes base 0x84000, secondary 0x84600,
+  flag one; +3d8 returns !(read32(0x21644)&1). This is not
+  the signature debug fuse. GP104 PMU +3d8 binding is not
+  established by this report. Nouveau's NVDEC debug register
+  and RM's GV100 PMU debug register remain distinct references.
+- Common _nv045174rm calls the selected +dc8, prepares the bundle,
+  applies signature placement, invokes Falcon +228 or +230,
+  then waits through MemorySystem+c80. Common _nv046026rm checks
+  VPR after halt unless argument bit 0x20 is set. No execution
+  or transport qualification by static disassembly.
+
+##### NV-I3.0B.3c.4b.6b.1 — Native NVDEC bundle inventory
+
+New tools/nvi3_gp104_nvdec_bundle_audit.py reuses the bounded
+ELF reader and descriptor inventory from nvi3_gp104_firmware_provenance.
+Pins the observed delta, exact original object and local HS v1 hashes.
+Compares original GP104 and normal GV100 bundles, candidate image/layout
+pairs, segment hashes/equality and signature equality against the HS v1
+scrubber. Does not export payloads or infer missing decoded padding.
+The first seven layout words follow nvdec_hs_run::Layout; remaining
+words preserved without new semantics. No production extractor or
+runtime change. Next: use actual tag inventory to decide whether
+nvdec_hs_run::prepare can be reused, then validate in Rust.
+Local execution pending; not hardware authentication or admission.
