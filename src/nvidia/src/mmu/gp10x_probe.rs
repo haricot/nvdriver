@@ -47,6 +47,10 @@ pub struct Observations {
 pub struct Gp104WprObservations {
     pub capacity: Gp10xCapacity,
     pub regions: [Region; 2],
+    /// Original read order: 2, 3, 0, 1, 4, 5, 0, 1.
+    /// Preserve repeated attribute reads independently.
+    /// These words do not establish protection enablement.
+    pub raw_reads: [u32; 8],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,16 +186,29 @@ impl Probe {
             return Err(Error::Capacity(CapacityError::UnsupportedChip(chip)));
         }
         let capacity = self.read_capacity(chip, io)?;
-        let regions = self.query(io, WPR_INDEX, |io| {
+        let (regions, raw_reads) = self.query(io, WPR_INDEX, |io| {
+            let mut raw_reads = [0u32; 8];
+            let mut next = 0usize;
+
             let mut data = |index| {
                 select(io, WPR_INDEX, index)?;
-                Ok(selected(io, WPR_INDEX, index)? >> 4)
+                let raw = selected(io, WPR_INDEX, index)?;
+                raw_reads[next] = raw;
+                next += 1;
+                Ok(raw >> 4)
             };
+
             let first = acr_wpr_region::read_region_data(1, &mut data)?;
             let second = acr_wpr_region::read_region_data(2, &mut data)?;
-            Ok([first, second])
+
+            Ok(([first, second], raw_reads))
         })?;
-        Ok(Gp104WprObservations { capacity, regions })
+
+        Ok(Gp104WprObservations {
+            capacity,
+            regions,
+            raw_reads,
+        })
     }
 
     /// GP104 indexed VPR diagnostic MODEL, using the original 0/1/2

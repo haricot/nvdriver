@@ -343,6 +343,12 @@ fn gp104_original_wpr_two_regions_and_access_nibbles() {
     let mut probe = Probe::new();
     let observed = probe.observe_gp104_wpr(ChipId::Gp104, &mut io).unwrap();
     assert_eq!(observed.capacity.chip(), ChipId::Gp104);
+    assert_eq!(observed.raw_reads, [
+        io.words[2], io.words[3],
+        io.words[0], io.words[1],
+        io.words[4], io.words[5],
+        io.words[0], io.words[1],
+    ]);
     assert_eq!(observed.regions, [
         Region { start: 0x1_0000_7000, end: 0x1_0002_7fff, third: 5, fourth: 10 },
         Region { start: 0x1_2000_9000, end: 0x1_2002_9fff, third: 10, fourth: 5 },
@@ -369,6 +375,14 @@ fn gp104_original_wpr_reversed_bounds_are_not_absence() {
     io.words[2] = 0x0100_0092;
     io.words[3] = 0x0100_0023;
     let observed = Probe::new().observe_gp104_wpr(ChipId::Gp104, &mut io).unwrap();
+    assert_eq!(observed.raw_reads[0], 0x0100_0092);
+    assert_eq!(observed.raw_reads[1], 0x0100_0023);
+
+    // Reversed raw bounds remain available even when OBJACR
+    // normalizes the returned start to zero.
+    assert!(observed.raw_reads[0] >> 4
+        > observed.raw_reads[1] >> 4);
+
     assert_eq!(observed.regions[0].start, 0);
     assert_eq!(observed.regions[0].end, 0x1_0000_2000);
     assert_eq!(observed.regions[0].third, 5);
