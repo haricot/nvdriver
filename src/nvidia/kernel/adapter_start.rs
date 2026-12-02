@@ -1607,6 +1607,8 @@ const NOTE_LEGACY_ACR: u32 = 0x4c47_0003;
 const NOTE_LEGACY_FECS_SZ: u32 = 0x4c47_0004;
 const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
+const NOTE_LEGACY_WPR1_LO: u32 = 0x4c47_0007;
+const NOTE_LEGACY_WPR1_HI: u32 = 0x4c47_0008;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -1890,7 +1892,24 @@ fn boot_maxwell_pascal_pre_gsp(
         Ok(plan) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
             let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
-            let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
+
+            // Preserve the existing four-operation WPR query.
+            // These are pre-ACR observations, not reservation admission.
+            let wpr_lo =
+                exec_legacy_mmio_ops(&mut guard, &wpr_ops[..2])?;
+            let wpr_hi =
+                exec_legacy_mmio_ops(&mut guard, &wpr_ops[2..])?;
+
+            if unsafe { nv_rs_hardware_inventory() } {
+                unsafe {
+                    nv_rs_bringup_note(
+                        pci, NOTE_LEGACY_WPR1_LO, wpr_lo,
+                    );
+                    nv_rs_bringup_note(
+                        pci, NOTE_LEGACY_WPR1_HI, wpr_hi,
+                    );
+                }
+            }
             if let Ok(loaded) = &legacy_fw {
                 if let Ok(pack) = loaded.pack() {
                     if let Ok(mb0) =
