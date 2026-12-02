@@ -724,3 +724,82 @@ words preserved without new semantics. No production extractor or
 runtime change. Next: use actual tag inventory to decide whether
 nvdec_hs_run::prepare can be reused, then validate in Rust.
 Local execution pending; not hardware authentication or admission.
+
+### Checkpoint — 2026-12-02 evening — NV-I3.0B.3c.4b.6b.1 complete (offline)
+
+Resume here before changing the native runtime. Branch:
+`feature/pascal-upstream-wave7-reconciliation`.
+Previous source checkpoint: 4fd337ff27e7bae0cb31d8cfdb7f367208087b2d.
+
+Evidence received and reviewed:
+- Original RM 580.178.04 SHA-256:
+  5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b.
+- Local nvdec-bundle-inventory.json SHA-256:
+  0ce938c24decaa8389a8dbdab0587c2dfee157eabdf6a3bd13e1558382032b3d.
+  The report is retained locally, not committed.
+- HAL convergence: 30 rows, 0 GV100 baseline mismatches, 21 same,
+  7 divergent function bindings, one property difference subsequently
+  explained by overlapping initialization, one unobserved property.
+  Delta extraction: 25 original function bodies.
+- GP104 RM bundle 0x1146f18 and GV100 normal bundle 0x1146eb0
+  both contain the six tags consumed by the native NVDEC preparer.
+  GP104 records observed:
+
+| Tag | Descriptor | Decoded bytes | Stored bytes | Consumed bytes |
+|---|---|---:|---:|---:|
+| 0x23 | 0x114b318 | 3584 | 2038 | 2030 |
+| 0x18 | 0x114b330 | 36 | 25 | 17 |
+| 0x31 | 0x114b348 | 4 | 4 | 4 |
+| 0x32 | 0x114b360 | 4 | 4 | 4 |
+| 0x0d | 0x114b378 | 16 | 16 | 16 |
+| 0x0e | 0x114b390 | 16 | 16 | 16 |
+
+All six records produced their declared decoded length. Compressed image
+and layout each retain eight trailing stored bytes. GP104 layout words:
+[0, 256, 3328, 256, 1, 256, 3072, 256, 0].
+Patch location 3328 (0xd00), patch index 0. No explicit count/version
+tags observed; qualify the existing preparer's default policy.
+GP104 RM image SHA-256:
+c581260c32738792a606c437d4b25b55014de6969f7d3aa084a54d3a5e434dc2.
+GP104 RM requires 13 IMEM pages and one DMEM page; GV100 RM 14+1;
+Linux HS v1 12+1. Both IMEM segments and both signature records differ
+from Linux HS v1. The original 256-byte DMEM agrees. These are different
+signed firmware images: do not mix signatures, layout or patch offsets.
+The report's generic descriptor roles and admission flags remain
+unqualified; no hardware authentication or firmware execution occurred.
+
+Decision for resumption: prefer the exact GP104 original RM bundle,
+using existing NVRSFW01 extraction, firmware_unpack, nvdec_hs_run::prepare
+and firmware_signature services. Keep HS v1 as a separately qualified
+offline reference, not an automatic fallback. Do not change the default
+GP10x family pack or GV100 behavior until parity is established.
+
+**Next step: B.3c.4b.6b.2 — Native Firmware Decoder Parity.**
+1. Add an exact-GP104 offline extraction/packing option using existing
+   descriptor infrastructure; preserve previous family packs and provenance.
+2. Run the actual Rust preparer against all six records; compare decoded
+   hashes, nine layout words, signature lengths, patch words and the
+   production/debug prepared image independently. Refuse mismatched
+   image/signature provenance. Do not export firmware into Git.
+3. Re-run fmt, strict clippy, core regressions and kernel module gate.
+   HS v1 synthetic tests/core and module gate were reported passing;
+   post-fix fmt/clippy and the real HS v1 test were not explicitly reported.
+4. Then qualify GP104 hardware facts: TOP/MC/FIFO engine ownership,
+   IMEM/DMEM capacities (13+1 pages for RM), actual signature selection,
+   memory predicates and transport. Reuse Falcon PIO primitives with
+   checked bounds, bounded waits, failure propagation and verified reset.
+5. Only after simulated transaction and recovery validation, consider
+   controlled physical VPR scrub using the existing dedicated laboratory
+   boot. Native memory bootstrap follows that proof.
+
+Earlier cumulative offline validation: 1135 passed, 0 failed, QEMU
+normal/IOMMU and module codegen gates passed at the Wave 7 reconciliation
+checkpoint. That result is historical, not a fresh run of this commit.
+The later HS adapter module gate passed (maximum stack 1000 bytes,
+zero unsupported GOT relocations). No new physical run authorized here.
+
+This checkpoint is documentation only. No raw proprietary payload,
+signature bytes, local paths, private laboratory script or machine
+logs are added. No module installation/loading, GRUB modification,
+runtime admission change or hardware access. Original extraction and
+physical test evidence should remain local.
