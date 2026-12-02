@@ -53,10 +53,7 @@ pub enum GeometryError {
     NoSpace,
 }
 
-fn known(
-    kind: ReservationKind,
-    ranges: Option<&[Range]>,
-) -> Result<&[Range], GeometryError> {
+fn known(kind: ReservationKind, ranges: Option<&[Range]>) -> Result<&[Range], GeometryError> {
     ranges.ok_or(GeometryError::UnknownReservations(kind))
 }
 
@@ -187,9 +184,7 @@ impl Gp10xGeometry {
                 let start = rounded & !mask;
                 let end = next_reserved & !mask;
                 if let Some(bytes) = end.checked_sub(start) {
-                    if bytes >= required
-                        && best.is_none_or(|old| bytes > old.end - old.start)
-                    {
+                    if bytes >= required && best.is_none_or(|old| bytes > old.end - old.start) {
                         best = Some(Range { start, end });
                     }
                 }

@@ -83,7 +83,7 @@ pub struct Facts {
 }
 
 fn kib(bytes: u64) -> Result<u32, Error> {
-    if bytes % 1024 != 0 {
+    if !bytes.is_multiple_of(1024) {
         return Err(Error::UnrepresentableSize);
     }
     u32::try_from(bytes / 1024).map_err(|_| Error::UnrepresentableSize)
@@ -142,8 +142,12 @@ impl Facts {
                 return Err(Error::InvalidBar1);
             }
             kib(bar.bytes)?;
-            if let Some(v) = bar.available_bytes { kib(v)?; }
-            if let Some(v) = bar.max_contiguous_bytes { kib(v)?; }
+            if let Some(v) = bar.available_bytes {
+                kib(v)?;
+            }
+            if let Some(v) = bar.max_contiguous_bytes {
+                kib(v)?;
+            }
         }
         let t = observations.topology;
         if t.bus_width_bits.is_some_and(|v| v == 0 || v % 8 != 0)
@@ -232,6 +236,9 @@ impl Facts {
 
 fn get(params: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
-        params[offset], params[offset + 1], params[offset + 2], params[offset + 3],
+        params[offset],
+        params[offset + 1],
+        params[offset + 2],
+        params[offset + 3],
     ])
 }

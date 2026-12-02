@@ -127,10 +127,7 @@ pub struct LegacyVramLayout {
 }
 
 impl LegacyVramLayout {
-    pub fn from_detected(
-        detected: u64,
-        limit_mb: u32,
-    ) -> Option<Self> {
+    pub fn from_detected(detected: u64, limit_mb: u32) -> Option<Self> {
         let bytes = clamp_vram_bytes(detected, limit_mb);
         let reserved = (bytes / 8).min(512 * 1024 * 1024);
 
@@ -142,7 +139,11 @@ impl LegacyVramLayout {
             return None;
         }
 
-        Some(Self { bytes, floor, cursor })
+        Some(Self {
+            bytes,
+            floor,
+            cursor,
+        })
     }
 
     pub const fn bytes(self) -> u64 {

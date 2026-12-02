@@ -1,7 +1,10 @@
 //! Offline Pascal CE zero-fill packets and allocation admission model.
 //! No channel creation, submission, physical access or live RMAPI wiring.
 //! A modeled completion is not a hardware fence or ownership proof.
-use super::{gp10x_layout::Projection, memory::{Video, FRAME}};
+use super::{
+    gp10x_layout::Projection,
+    memory::{Video, FRAME},
+};
 use crate::{
     gpu::{gv100_ce_scrub::method_inc, legacy_hal::chip::profile_for_chip},
     mmu::{gp10x_reservations::CaptureId, vram::Range},
@@ -38,9 +41,15 @@ pub struct Chunk {
 }
 
 impl Chunk {
-    pub const fn owner(self) -> CaptureId { self.owner }
-    pub const fn range(self) -> Range { self.range }
-    pub const fn sequence(self) -> u32 { self.sequence }
+    pub const fn owner(self) -> CaptureId {
+        self.owner
+    }
+    pub const fn range(self) -> Range {
+        self.range
+    }
+    pub const fn sequence(self) -> u32 {
+        self.sequence
+    }
 
     /// C1B5 physical LOCAL_FB zero-fill, one bounded 8-byte-element transfer.
     /// Uses the shared GPFIFO incrementing header encoding only, not the
@@ -50,12 +59,21 @@ impl Chunk {
         let start = self.range.start;
         let elements = ((self.range.end - start) / 8) as u32;
         [
-            method_inc(SUBCH, 0x0000, 1), CLASS_PASCAL_DMA_COPY_B,
-            method_inc(SUBCH, 0x0264, 1), 0, // LOCAL_FB
-            method_inc(SUBCH, 0x0700, 3), 0, 0, 0x0103_0054,
-            method_inc(SUBCH, 0x0408, 2), (start >> 32) as u32, start as u32,
-            method_inc(SUBCH, 0x0418, 1), elements,
-            method_inc(SUBCH, 0x0300, 1), 0x0000_2582,
+            method_inc(SUBCH, 0x0000, 1),
+            CLASS_PASCAL_DMA_COPY_B,
+            method_inc(SUBCH, 0x0264, 1),
+            0, // LOCAL_FB
+            method_inc(SUBCH, 0x0700, 3),
+            0,
+            0,
+            0x0103_0054,
+            method_inc(SUBCH, 0x0408, 2),
+            (start >> 32) as u32,
+            start as u32,
+            method_inc(SUBCH, 0x0418, 1),
+            elements,
+            method_inc(SUBCH, 0x0300, 1),
+            0x0000_2582,
         ]
     }
 
@@ -65,7 +83,7 @@ impl Chunk {
     /// slot, and implement the required host/CE ordering and fault checks.
     /// Do not concatenate fragments and assume hardware completion.
     pub fn release(self, semaphore_va: u64) -> Result<[u32; RELEASE_DWORDS], Error> {
-        if semaphore_va == 0 || semaphore_va >= ADDRESS_LIMIT || semaphore_va % 4 != 0 {
+        if semaphore_va == 0 || semaphore_va >= ADDRESS_LIMIT || !semaphore_va.is_multiple_of(4) {
             return Err(Error::InvalidSemaphore);
         }
         Ok([
@@ -130,7 +148,12 @@ impl Gate {
         if profile_for_chip(projection.capacity().chip()).copy_class != CLASS_PASCAL_DMA_COPY_B {
             return Err(Error::UnsupportedCopyClass);
         }
-        Ok(Self { owner, projection, last_sequence: 0, state: State::Idle })
+        Ok(Self {
+            owner,
+            projection,
+            last_sequence: 0,
+            state: State::Idle,
+        })
     }
 
     pub const fn phase(&self) -> Phase {
@@ -150,24 +173,46 @@ impl Gate {
             return Err(Error::Busy);
         }
         let region = self.projection.user_region();
-        let end = video.offset.checked_add(video.size).ok_or(Error::InvalidRange)?;
-        if video.size == 0 || video.offset % FRAME != 0 || video.size % FRAME != 0
-            || video.offset < region.base || end - 1 > region.last
+        let end = video
+            .offset
+            .checked_add(video.size)
+            .ok_or(Error::InvalidRange)?;
+        if video.size == 0
+            || !video.offset.is_multiple_of(FRAME)
+            || !video.size.is_multiple_of(FRAME)
+            || video.offset < region.base
+            || end - 1 > region.last
         {
             return Err(Error::InvalidRange);
         }
-        self.state = State::Dirty(Job { video, end, cursor: video.offset });
+        self.state = State::Dirty(Job {
+            video,
+            end,
+            cursor: video.offset,
+        });
         Ok(())
     }
 
     /// Mark a chunk in flight BEFORE handing it to a submission provider.
     /// Failed/uncertain submission must be treated as potentially executed.
     pub fn next_chunk(&mut self) -> Result<Chunk, Error> {
-        let State::Dirty(job) = &self.state else { return Err(Error::NotReady); };
+        let State::Dirty(job) = &self.state else {
+            return Err(Error::NotReady);
+        };
         let job = *job;
-        let sequence = self.last_sequence.checked_add(1).ok_or(Error::SequenceExhausted)?;
+        let sequence = self
+            .last_sequence
+            .checked_add(1)
+            .ok_or(Error::SequenceExhausted)?;
         let end = job.cursor + (job.end - job.cursor).min(MAX_CHUNK_BYTES);
-        let chunk = Chunk { owner: self.owner, range: Range { start: job.cursor, end }, sequence };
+        let chunk = Chunk {
+            owner: self.owner,
+            range: Range {
+                start: job.cursor,
+                end,
+            },
+            sequence,
+        };
         self.last_sequence = sequence;
         self.state = State::InFlight(job, chunk);
         Ok(chunk)
@@ -176,7 +221,9 @@ impl Gate {
     /// Advance only on exact identity, payload, fault-free completion and
     /// visibility. Unrelated or stale observations cannot advance this job.
     pub fn complete(&mut self, report: Completion) -> Result<(), Error> {
-        let State::InFlight(job, expected) = &self.state else { return Err(Error::NotReady); };
+        let State::InFlight(job, expected) = &self.state else {
+            return Err(Error::NotReady);
+        };
         if report.chunk != *expected || report.semaphore_payload != expected.sequence {
             return Err(Error::MismatchedCompletion);
         }
@@ -186,14 +233,22 @@ impl Gate {
         }
         let mut job = *job;
         job.cursor = expected.range.end;
-        self.state = if job.cursor == job.end { State::Clean(job.video) } else { State::Dirty(job) };
+        self.state = if job.cursor == job.end {
+            State::Clean(job.video)
+        } else {
+            State::Dirty(job)
+        };
         Ok(())
     }
 
     /// Timeout or uncertain write: no CPU fallback or publication allowed.
     pub fn fail(&mut self, chunk: Chunk) -> Result<(), Error> {
-        let State::InFlight(_, expected) = &self.state else { return Err(Error::NotReady); };
-        if chunk != *expected { return Err(Error::MismatchedCompletion); }
+        let State::InFlight(_, expected) = &self.state else {
+            return Err(Error::NotReady);
+        };
+        if chunk != *expected {
+            return Err(Error::MismatchedCompletion);
+        }
         self.state = State::Quarantined(chunk);
         Ok(())
     }
@@ -203,9 +258,15 @@ impl Gate {
     /// modeled failed job; it NEVER certifies that its range is clean.
     /// Subsequent use requires a new complete scrub, not just the tail.
     pub fn retire_failed(&mut self, chunk: Chunk, retirement_confirmed: bool) -> Result<(), Error> {
-        let State::Quarantined(expected) = &self.state else { return Err(Error::NotReady); };
-        if chunk != *expected { return Err(Error::MismatchedCompletion); }
-        if !retirement_confirmed { return Err(Error::RetirementUnproven); }
+        let State::Quarantined(expected) = &self.state else {
+            return Err(Error::NotReady);
+        };
+        if chunk != *expected {
+            return Err(Error::MismatchedCompletion);
+        }
+        if !retirement_confirmed {
+            return Err(Error::RetirementUnproven);
+        }
         self.state = State::Idle;
         Ok(())
     }
@@ -214,7 +275,9 @@ impl Gate {
     /// This is not a transferable hardware capability or authorization for
     /// class 0x40; the kernel must still verify ownership and publish atomically.
     pub fn take_clean(&mut self) -> Result<Video, Error> {
-        let State::Clean(video) = &self.state else { return Err(Error::NotReady); };
+        let State::Clean(video) = &self.state else {
+            return Err(Error::NotReady);
+        };
         let video = *video;
         self.state = State::Idle;
         Ok(video)

@@ -63,10 +63,7 @@ pub fn read_region<S: Services>(
 /// Ordered inclusive bounds from selector-stripped RM WPR data.
 /// No enable-state, capacity, transport or ownership assertion.
 /// Reversed bounds remain distinct from an absent region.
-pub(crate) const fn ordered_bounds_from_data(
-    lo: u32,
-    hi: u32,
-) -> Option<(u64, u64)> {
+pub(crate) const fn ordered_bounds_from_data(lo: u32, hi: u32) -> Option<(u64, u64)> {
     let start = (lo as u64) << 12;
     let last_base = (hi as u64) << 12;
 
@@ -90,8 +87,7 @@ pub(crate) fn read_region_data<E>(
     let hi = data(region * 2 + 1)?;
 
     // Preserve the original output even for reversed bounds.
-    let (start, end) = ordered_bounds_from_data(lo, hi)
-        .unwrap_or((0, u64::from(hi) << 12));
+    let (start, end) = ordered_bounds_from_data(lo, hi).unwrap_or((0, u64::from(hi) << 12));
     let shift = region * 4 - 4;
     let third = data(0)? >> shift & 0xf;
     let fourth = data(1)? >> shift & 0xf;
@@ -193,37 +189,23 @@ mod tests {
                             1 => 0x5a,
                             _ => unreachable!(),
                         })
-                    }).unwrap();
+                    })
+                    .unwrap();
 
                     let expected_start = u64::from(lo) * 4096;
                     let expected_last = u64::from(hi) * 4096;
 
-                    assert_eq!(
-                        trace,
-                        [region * 2, region * 2 + 1, 0, 1]
-                    );
+                    assert_eq!(trace, [region * 2, region * 2 + 1, 0, 1]);
 
-                    assert_eq!(
-                        decoded.third,
-                        (0xa5 >> (region * 4 - 4)) & 0xf
-                    );
-                    assert_eq!(
-                        decoded.fourth,
-                        (0x5a >> (region * 4 - 4)) & 0xf
-                    );
+                    assert_eq!(decoded.third, (0xa5 >> (region * 4 - 4)) & 0xf);
+                    assert_eq!(decoded.fourth, (0x5a >> (region * 4 - 4)) & 0xf);
 
-                    let legacy = pre_gsp_boot::decode_wpr_bounds(
-                        (lo << 4) | 2,
-                        (hi << 4) | 3,
-                    );
+                    let legacy = pre_gsp_boot::decode_wpr_bounds((lo << 4) | 2, (hi << 4) | 3);
 
                     if hi >= lo {
                         assert_eq!(decoded.start, expected_start);
                         assert_eq!(decoded.end, expected_last + 131071);
-                        assert_eq!(
-                            legacy,
-                            Some((decoded.start, decoded.end))
-                        );
+                        assert_eq!(legacy, Some((decoded.start, decoded.end)));
                     } else {
                         assert_eq!(decoded.start, 0);
                         assert_eq!(decoded.end, expected_last);
@@ -235,10 +217,7 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            ordered_bounds_from_data(0, 0),
-            Some((0, 0x1ffff))
-        );
+        assert_eq!(ordered_bounds_from_data(0, 0), Some((0, 0x1ffff)));
         assert_eq!(pre_gsp_boot::decode_wpr_bounds(2, 3), None);
         assert_eq!(pre_gsp_boot::decode_wpr_bounds(0x1234, 0x1235), None);
         assert_eq!(ordered_bounds_from_data(1, 0), None);
@@ -250,9 +229,7 @@ mod tests {
 
         assert_eq!(cases, 512);
 
-        std::println!(
-            "NVDRIVER_NVSYNC1C1D_WPR_PARITY=PASS cases={cases}"
-        );
+        std::println!("NVDRIVER_NVSYNC1C1D_WPR_PARITY=PASS cases={cases}");
     }
 
     #[test]

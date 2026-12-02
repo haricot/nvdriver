@@ -90,10 +90,16 @@ pub enum RegisterWord {
 pub enum ReservationError {
     CaptureMismatch,
     CapacityMismatch,
-    Ownership { gate: OwnershipGate, evidence: Evidence },
+    Ownership {
+        gate: OwnershipGate,
+        evidence: Evidence,
+    },
     UnknownWpr1,
     UnknownVprStatus,
-    InvalidRegister { register: RegisterWord, raw: u32 },
+    InvalidRegister {
+        register: RegisterWord,
+        raw: u32,
+    },
     InvalidWpr1Bounds,
     VprScrubRequired,
     Wpr1NotCovered,
@@ -121,13 +127,18 @@ pub fn decode_wpr1(
     let (start_word, last_word) = match observation {
         Wpr1Observation::Unknown => return Err(ReservationError::UnknownWpr1),
         Wpr1Observation::DisabledVerified => return Ok(None),
-        Wpr1Observation::Bounds { start_word, last_word } => (start_word, last_word),
+        Wpr1Observation::Bounds {
+            start_word,
+            last_word,
+        } => (start_word, last_word),
     };
     let start_word = valid_word(RegisterWord::Wpr1Start, start_word)?;
     let last_word = valid_word(RegisterWord::Wpr1Last, last_word)?;
     let start = u64::from(start_word & 0xffff_ff00) << 8;
     let last = u64::from(last_word & 0xffff_ff00) << 8;
-    let end = last.checked_add(WPR_GRANULE).ok_or(ReservationError::InvalidWpr1Bounds)?;
+    let end = last
+        .checked_add(WPR_GRANULE)
+        .ok_or(ReservationError::InvalidWpr1Bounds)?;
     if last < start || end > capacity.addressable_bytes() {
         return Err(ReservationError::InvalidWpr1Bounds);
     }
@@ -158,7 +169,9 @@ pub struct ReservationSnapshot<'a> {
 /// whole observation. Split coverage may be merged by the evidence supplier.
 fn covered(ranges: Option<&[Range]>, required: Range) -> bool {
     ranges.is_some_and(|ranges| {
-        ranges.iter().any(|r| r.start <= required.start && r.end >= required.end)
+        ranges
+            .iter()
+            .any(|r| r.start <= required.start && r.end >= required.end)
     })
 }
 
@@ -193,14 +206,23 @@ pub fn plan_from_snapshot(
     }
     // Require explicit coverage of the Nouveau GP102 VGA/VBIOS guards.
     // These are minimum conservative guards, not an exhaustive firmware map.
-    if !covered(snapshot.inventory.firmware, Range { start: 0, end: VGA_GUARD_BYTES }) {
+    if !covered(
+        snapshot.inventory.firmware,
+        Range {
+            start: 0,
+            end: VGA_GUARD_BYTES,
+        },
+    ) {
         return Err(ReservationError::VgaGuardNotCovered);
     }
     let top = current_capacity.addressable_bytes();
-    if !covered(snapshot.inventory.firmware, Range {
-        start: top - VBIOS_GUARD_BYTES,
-        end: top,
-    }) {
+    if !covered(
+        snapshot.inventory.firmware,
+        Range {
+            start: top - VBIOS_GUARD_BYTES,
+            end: top,
+        },
+    ) {
         return Err(ReservationError::VbiosGuardNotCovered);
     }
     Ok(geometry)
@@ -230,8 +252,16 @@ pub enum ProtectionClosureError {
     CapacityMismatch,
     Unknown(ProtectionKind),
     TooManyRegions,
-    InvalidRange { kind: ProtectionKind, index: usize, range: Range },
-    MissingCoverage { kind: ProtectionKind, index: usize, range: Range },
+    InvalidRange {
+        kind: ProtectionKind,
+        index: usize,
+        range: Range,
+    },
+    MissingCoverage {
+        kind: ProtectionKind,
+        index: usize,
+        range: Range,
+    },
     Reservation(ReservationError),
 }
 
@@ -252,15 +282,17 @@ pub fn plan_from_protection_evidence(
     if evidence.capacity != current_capacity || snapshot.capacity != current_capacity {
         return Err(E::CapacityMismatch);
     }
-    let wpr = evidence.additional_wpr.ok_or(E::Unknown(ProtectionKind::AdditionalWpr))?;
+    let wpr = evidence
+        .additional_wpr
+        .ok_or(E::Unknown(ProtectionKind::AdditionalWpr))?;
     let vpr = evidence.vpr.ok_or(E::Unknown(ProtectionKind::Vpr))?;
     let max = super::gp10x_geometry::MAX_RESERVATIONS;
     if wpr.len() > max || vpr.len() > max - wpr.len() {
         return Err(E::TooManyRegions);
     }
     // Validate the actual planner inventory before comparing its coverage.
-    let geometry = plan_from_snapshot(owner, current_capacity, snapshot, request)
-        .map_err(E::Reservation)?;
+    let geometry =
+        plan_from_snapshot(owner, current_capacity, snapshot, request).map_err(E::Reservation)?;
     for (kind, observed, inventory) in [
         (ProtectionKind::AdditionalWpr, wpr, snapshot.inventory.wpr),
         (ProtectionKind::Vpr, vpr, snapshot.inventory.vpr),
@@ -276,7 +308,6 @@ pub fn plan_from_protection_evidence(
     }
     Ok(geometry)
 }
-
 
 /// Arithmetic projection only. No variant asserts region enablement,
 /// verified absence, memory readiness or allocation permission.
@@ -321,18 +352,17 @@ fn validate_candidate_words(
     mask: u32,
     wpr: bool,
 ) -> Result<(), CandidateError> {
-    for (index, (&raw, &expected)) in
-        words.iter().zip(selectors.iter()).enumerate()
-    {
+    for (index, (&raw, &expected)) in words.iter().zip(selectors.iter()).enumerate() {
         if raw == u32::MAX || raw >> 20 == 0xbad {
-            return Err(CandidateError::InvalidWord {
-                wpr, index, raw,
-            });
+            return Err(CandidateError::InvalidWord { wpr, index, raw });
         }
 
         if raw & mask != expected {
             return Err(CandidateError::SelectorMismatch {
-                wpr, index, expected, raw,
+                wpr,
+                index,
+                expected,
+                raw,
             });
         }
     }
@@ -340,10 +370,7 @@ fn validate_candidate_words(
     Ok(())
 }
 
-fn classify_candidate(
-    capacity: Gp10xCapacity,
-    range: Range,
-) -> ProtectionCandidate {
+fn classify_candidate(capacity: Gp10xCapacity, range: Range) -> ProtectionCandidate {
     if range.end > capacity.addressable_bytes() {
         ProtectionCandidate::OutsideCapacity(range)
     } else {
@@ -351,11 +378,7 @@ fn classify_candidate(
     }
 }
 
-fn project_rm_wpr(
-    capacity: Gp10xCapacity,
-    lo: u32,
-    hi: u32,
-) -> ProtectionCandidate {
+fn project_rm_wpr(capacity: Gp10xCapacity, lo: u32, hi: u32) -> ProtectionCandidate {
     use crate::gpu::acr_wpr_region::ordered_bounds_from_data;
 
     match ordered_bounds_from_data(lo >> 4, hi >> 4) {
@@ -376,52 +399,37 @@ impl Gp104ProtectionCandidates {
         wpr_words: [u32; 8],
         vpr_words: [u32; 3],
     ) -> Result<Self, CandidateError> {
-        use crate::gpu::legacy_hal::chip::ChipId;
         use super::gp10x_probe::vpr_decode;
+        use crate::gpu::legacy_hal::chip::ChipId;
 
         if capacity.chip() != ChipId::Gp104 {
             return Err(CandidateError::UnsupportedChip);
         }
 
-        validate_candidate_words(
-            &wpr_words,
-            &[2, 3, 0, 1, 4, 5, 0, 1],
-            0xf,
-            true,
-        )?;
+        validate_candidate_words(&wpr_words, &[2, 3, 0, 1, 4, 5, 0, 1], 0xf, true)?;
 
-        validate_candidate_words(
-            &vpr_words,
-            &[0, 1, 2],
-            0x3,
-            false,
-        )?;
+        validate_candidate_words(&vpr_words, &[0, 1, 2], 0x3, false)?;
 
         let wpr_bounds = [
-            project_rm_wpr(
-                capacity, wpr_words[0], wpr_words[1],
-            ),
-            project_rm_wpr(
-                capacity, wpr_words[4], wpr_words[5],
-            ),
+            project_rm_wpr(capacity, wpr_words[0], wpr_words[1]),
+            project_rm_wpr(capacity, wpr_words[4], wpr_words[5]),
         ];
 
         let vpr = vpr_decode::indexed(vpr_words);
 
         // A reversed raw endpoint pair remains ambiguous, even
         // when inclusive-end rounding produces an ordered interval.
-        let vpr_bounds =
-            if vpr_words[1] >> 4 < vpr_words[0] >> 4 {
-                ProtectionCandidate::ReversedRawBounds
-            } else {
-                classify_candidate(
-                    capacity,
-                    Range {
-                        start: vpr.start,
-                        end: vpr.last_inclusive + 1,
-                    },
-                )
-            };
+        let vpr_bounds = if vpr_words[1] >> 4 < vpr_words[0] >> 4 {
+            ProtectionCandidate::ReversedRawBounds
+        } else {
+            classify_candidate(
+                capacity,
+                Range {
+                    start: vpr.start,
+                    end: vpr.last_inclusive + 1,
+                },
+            )
+        };
 
         Ok(Self {
             capacity,

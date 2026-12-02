@@ -4,11 +4,7 @@
 //! LiveEngine::activate_legacy body. Future channel/MMU/FECS allocations
 //! need separate qualification; a successful preflight is not readiness.
 use super::memory::{VideoRegion, FRAME};
-use crate::mmu::{
-    gp10x_geometry::Gp10xGeometry,
-    gp10x_vram::Gp10xCapacity,
-    vram::Range,
-};
+use crate::mmu::{gp10x_geometry::Gp10xGeometry, gp10x_vram::Gp10xCapacity, vram::Range};
 
 /// Existing RMAPI frame granularity; not a new Pascal page-format claim.
 pub const USER_GRANULE: u64 = FRAME;
@@ -51,10 +47,12 @@ impl Projection {
         let user = geometry.user();
         let internal = geometry.internal();
         // Do not widen or silently trim a caller's approved geometry.
-        if user.start % USER_GRANULE != 0 || user.end % USER_GRANULE != 0 {
+        if !user.start.is_multiple_of(USER_GRANULE) || !user.end.is_multiple_of(USER_GRANULE) {
             return Err(Error::UserAlignment);
         }
-        if internal.start % INTERNAL_GRANULE != 0 || internal.end % INTERNAL_GRANULE != 0 {
+        if !internal.start.is_multiple_of(INTERNAL_GRANULE)
+            || !internal.end.is_multiple_of(INTERNAL_GRANULE)
+        {
             return Err(Error::InternalAlignment);
         }
         Ok(Self { geometry })
@@ -67,7 +65,10 @@ impl Projection {
     pub const fn user_region(self) -> VideoRegion {
         let user = self.geometry.user();
         // The geometry invariant proves the interval is nonempty.
-        VideoRegion { base: user.start, last: user.end - 1 }
+        VideoRegion {
+            base: user.start,
+            last: user.end - 1,
+        }
     }
 
     pub const fn user_bytes(self) -> u64 {
@@ -84,8 +85,7 @@ impl Projection {
     /// claim that these bytes are all physically reserved or unaddressable.
     pub const fn outside_heaps_bytes(self) -> u64 {
         let internal = self.internal();
-        self.capacity().addressable_bytes() - self.user_bytes()
-            - (internal.end - internal.start)
+        self.capacity().addressable_bytes() - self.user_bytes() - (internal.end - internal.start)
     }
 
     /// Numerically preflight the observed 32-bit FECS size word.
@@ -127,19 +127,17 @@ impl Projection {
             runlists,
             main_context,
             main_context_word,
-            remaining: Range { start: heap.start, end: cursor },
+            remaining: Range {
+                start: heap.start,
+                end: cursor,
+            },
         })
     }
 }
 
 /// All requests in this private routine are nonzero and <= u32::MAX.
 /// With aligned cursor and floor, each reservation consumes whole pages.
-fn reserve(
-    heap: Range,
-    cursor: &mut u64,
-    bytes: u64,
-    resource: Resource,
-) -> Result<Range, Error> {
+fn reserve(heap: Range, cursor: &mut u64, bytes: u64, resource: Resource) -> Result<Range, Error> {
     let required = bytes.div_ceil(INTERNAL_GRANULE) * INTERNAL_GRANULE;
     let remaining = *cursor - heap.start;
     if required > remaining {

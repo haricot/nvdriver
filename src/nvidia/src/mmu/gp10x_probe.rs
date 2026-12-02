@@ -5,7 +5,10 @@ use super::{
     gp10x_reservations::Wpr1Observation,
     gp10x_vram::{supports_capacity_register, CapacityError, Gp10xCapacity, LOCAL_MEMORY_RANGE},
 };
-use crate::gpu::{acr_wpr_region::{self, Region}, legacy_hal::chip::ChipId};
+use crate::gpu::{
+    acr_wpr_region::{self, Region},
+    legacy_hal::chip::ChipId,
+};
 
 pub const WPR_INDEX: u32 = 0x100cd4;
 pub const VPR_INDEX: u32 = 0x100cd0;
@@ -20,9 +23,20 @@ pub trait Io {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault<E> {
-    Io { offset: u32, write: bool, error: E },
-    InvalidWord { offset: u32, raw: u32 },
-    SelectorMismatch { offset: u32, expected: u32, raw: u32 },
+    Io {
+        offset: u32,
+        write: bool,
+        error: E,
+    },
+    InvalidWord {
+        offset: u32,
+        raw: u32,
+    },
+    SelectorMismatch {
+        offset: u32,
+        expected: u32,
+        raw: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +44,10 @@ pub enum Error<E> {
     RecoveryRequired,
     Capacity(CapacityError),
     Access(Fault<E>),
-    Restore { primary: Option<Fault<E>>, failure: Fault<E> },
+    Restore {
+        primary: Option<Fault<E>>,
+        failure: Fault<E>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +87,11 @@ pub struct Probe {
 }
 
 fn read<I: Io>(io: &mut I, offset: u32) -> Result<u32, Fault<I::Error>> {
-    io.read32(offset).map_err(|error| Fault::Io { offset, write: false, error })
+    io.read32(offset).map_err(|error| Fault::Io {
+        offset,
+        write: false,
+        error,
+    })
 }
 
 fn checked_read<I: Io>(io: &mut I, offset: u32) -> Result<u32, Fault<I::Error>> {
@@ -82,8 +103,11 @@ fn checked_read<I: Io>(io: &mut I, offset: u32) -> Result<u32, Fault<I::Error>> 
 }
 
 fn select<I: Io>(io: &mut I, offset: u32, selector: u32) -> Result<(), Fault<I::Error>> {
-    io.write32(offset, selector)
-        .map_err(|error| Fault::Io { offset, write: true, error })
+    io.write32(offset, selector).map_err(|error| Fault::Io {
+        offset,
+        write: true,
+        error,
+    })
 }
 
 fn selected<I: Io>(io: &mut I, offset: u32, selector: u32) -> Result<u32, Fault<I::Error>> {
@@ -91,13 +115,20 @@ fn selected<I: Io>(io: &mut I, offset: u32, selector: u32) -> Result<u32, Fault<
 }
 
 fn selected_masked<I: Io>(
-    io: &mut I, offset: u32, selector: u32, mask: u32,
+    io: &mut I,
+    offset: u32,
+    selector: u32,
+    mask: u32,
 ) -> Result<u32, Fault<I::Error>> {
     let raw = checked_read(io, offset)?;
     // Refuse rather than retry indefinitely. The mask is a model policy,
     // not proof of hardware readback or restoration semantics.
     if raw & mask != selector {
-        return Err(Fault::SelectorMismatch { offset, expected: selector, raw });
+        return Err(Fault::SelectorMismatch {
+            offset,
+            expected: selector,
+            raw,
+        });
     }
     Ok(raw)
 }
@@ -142,11 +173,18 @@ impl Probe {
         }
         let saved = checked_read(io, offset).map_err(Error::Access)? & mask;
         // A failed write can have reached hardware; record recovery first.
-        self.pending = Some(Pending { offset, selector: saved, mask });
+        self.pending = Some(Pending {
+            offset,
+            selector: saved,
+            mask,
+        });
         let result = body(io);
         match self.recover(io) {
             Ok(()) => result.map_err(Error::Access),
-            Err(failure) => Err(Error::Restore { primary: result.err(), failure }),
+            Err(failure) => Err(Error::Restore {
+                primary: result.err(),
+                failure,
+            }),
         }
     }
 
@@ -248,10 +286,7 @@ impl Probe {
         &mut self,
         chip: ChipId,
         io: &mut I,
-    ) -> Result<
-        (Gp104WprObservations, vpr_decode::Indexed),
-        Error<I::Error>,
-    > {
+    ) -> Result<(Gp104WprObservations, vpr_decode::Indexed), Error<I::Error>> {
         let wpr = self.observe_gp104_wpr(chip, io)?;
         let vpr = self.model_gp104_vpr_indexed(chip, io)?;
         Ok((wpr, vpr))
@@ -279,7 +314,10 @@ impl Probe {
         })?;
         Ok(Observations {
             capacity,
-            wpr1: Wpr1Observation::Bounds { start_word, last_word },
+            wpr1: Wpr1Observation::Bounds {
+                start_word,
+                last_word,
+            },
             vpr_status,
         })
     }
@@ -374,8 +412,10 @@ pub mod vpr_decode {
                 let a = indexed([0, last, 2]);
                 let b = sequential([0, last, 2, 3]);
                 assert_eq!(a.last_inclusive, 0x200f_ffff);
-                assert_eq!(b.end_exclusive - (a.last_inclusive + 1),
-                    u64::from(page) * 4096);
+                assert_eq!(
+                    b.end_exclusive - (a.last_inclusive + 1),
+                    u64::from(page) * 4096
+                );
             }
         }
 

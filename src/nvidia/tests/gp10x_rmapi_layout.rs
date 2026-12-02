@@ -40,13 +40,12 @@ fn geometry(
             internal_bytes,
             min_user_bytes: USER_GRANULE.max(alignment),
         },
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn projected(internal_bytes: u64) -> Projection {
-    Projection::new(geometry(
-        ChipId::Gp104, 0x208, &[], internal_bytes, PAGE,
-    )).unwrap()
+    Projection::new(geometry(ChipId::Gp104, 0x208, &[], internal_bytes, PAGE)).unwrap()
 }
 
 fn assert_layout(p: Projection, a: &InitialAllocations) {
@@ -72,17 +71,31 @@ fn assert_layout(p: Projection, a: &InitialAllocations) {
     for r in a.runlists().iter().flatten() {
         assert_eq!(r.end - r.start, 128 * KIB);
     }
-    assert_eq!(a.remaining(), Range { start: heap.start, end: cursor });
+    assert_eq!(
+        a.remaining(),
+        Range {
+            start: heap.start,
+            end: cursor
+        }
+    );
     assert_eq!(a.consumed_bytes(), heap.end - cursor);
-    assert_eq!(a.main_context().end - a.main_context().start,
-        u64::from(a.main_context_word()).div_ceil(PAGE) * PAGE);
+    assert_eq!(
+        a.main_context().end - a.main_context().start,
+        u64::from(a.main_context_word()).div_ceil(PAGE) * PAGE
+    );
 }
 
 #[test]
 fn projects_nonzero_user_base_and_explicit_capacity() {
     let reserved = [
-        Range { start: 0, end: 4 * GIB },
-        Range { start: 7 * GIB, end: 8 * GIB },
+        Range {
+            start: 0,
+            end: 4 * GIB,
+        },
+        Range {
+            start: 7 * GIB,
+            end: 8 * GIB,
+        },
     ];
     let g = geometry(ChipId::Gp104, 0x208, &reserved, 64 * MIB, 2 * MIB);
     let p = Projection::new(g).unwrap();
@@ -99,7 +112,10 @@ fn projects_nonzero_user_base_and_explicit_capacity() {
 
 #[test]
 fn rejects_partial_rmapi_frames_without_changing_geometry() {
-    let leading = [Range { start: 0, end: PAGE }];
+    let leading = [Range {
+        start: 0,
+        end: PAGE,
+    }];
     let g = geometry(ChipId::Gp104, 0x208, &leading, 64 * MIB, PAGE);
     assert_eq!(g.user().start, PAGE);
     assert_eq!(Projection::new(g), Err(Error::UserAlignment));
@@ -118,20 +134,32 @@ fn all_initial_blocks_match_independent_descending_arithmetic() {
     assert_eq!(RUNLIST_BYTES, 128 * KIB);
     assert_eq!(DUMMY_BYTES, PAGE);
     assert_eq!(INTERNAL_GRANULE, PAGE);
-    assert_eq!(a.dummy(), Range { start: top - PAGE, end: top });
+    assert_eq!(
+        a.dummy(),
+        Range {
+            start: top - PAGE,
+            end: top
+        }
+    );
     for i in 0..16usize {
         for j in 0..2usize {
             let n = (i * 2 + j) as u64;
-            assert_eq!(a.runlists()[i][j], Range {
-                start: top - PAGE - (n + 1) * 128 * KIB,
-                end: top - PAGE - n * 128 * KIB,
-            });
+            assert_eq!(
+                a.runlists()[i][j],
+                Range {
+                    start: top - PAGE - (n + 1) * 128 * KIB,
+                    end: top - PAGE - n * 128 * KIB,
+                }
+            );
         }
     }
-    assert_eq!(a.main_context(), Range {
-        start: top - FIXED - 0x18_0000,
-        end: top - FIXED,
-    });
+    assert_eq!(
+        a.main_context(),
+        Range {
+            start: top - FIXED - 0x18_0000,
+            end: top - FIXED,
+        }
+    );
     assert_eq!(a.consumed_bytes(), FIXED + 0x18_0000);
     assert_layout(p, &a);
 }
@@ -143,7 +171,10 @@ fn exact_fit_and_context_padding() {
     let context = (5 * MIB - FIXED - 1) as u32;
     let a = p.preflight(context).unwrap();
     assert_eq!(a.main_context_word(), context);
-    assert_eq!(a.main_context().end - a.main_context().start, u64::from(context) + 1);
+    assert_eq!(
+        a.main_context().end - a.main_context().start,
+        u64::from(context) + 1
+    );
     assert_eq!(a.consumed_bytes(), 5 * MIB);
     assert_eq!(a.remaining().start, a.remaining().end);
     assert_layout(p, &a);
@@ -152,23 +183,38 @@ fn exact_fit_and_context_padding() {
 #[test]
 fn failure_identifies_first_missing_resource_without_partial_result() {
     let p = projected(USER_GRANULE);
-    assert_eq!(p.preflight(4096), Err(Error::InsufficientSpace {
-        resource: Resource::Runlist { index: 0, buffer: 0 },
-        required_bytes: 128 * KIB,
-        remaining_bytes: USER_GRANULE - PAGE,
-    }));
+    assert_eq!(
+        p.preflight(4096),
+        Err(Error::InsufficientSpace {
+            resource: Resource::Runlist {
+                index: 0,
+                buffer: 0
+            },
+            required_bytes: 128 * KIB,
+            remaining_bytes: USER_GRANULE - PAGE,
+        })
+    );
     let p = projected(4 * MIB);
-    assert_eq!(p.preflight(4096), Err(Error::InsufficientSpace {
-        resource: Resource::Runlist { index: 15, buffer: 1 },
-        required_bytes: 128 * KIB,
-        remaining_bytes: 128 * KIB - PAGE,
-    }));
+    assert_eq!(
+        p.preflight(4096),
+        Err(Error::InsufficientSpace {
+            resource: Resource::Runlist {
+                index: 15,
+                buffer: 1
+            },
+            required_bytes: 128 * KIB,
+            remaining_bytes: 128 * KIB - PAGE,
+        })
+    );
     let p = projected(5 * MIB);
-    assert_eq!(p.preflight((5 * MIB - FIXED + 1) as u32), Err(Error::InsufficientSpace {
-        resource: Resource::MainContext,
-        required_bytes: 5 * MIB - FIXED + PAGE,
-        remaining_bytes: 5 * MIB - FIXED,
-    }));
+    assert_eq!(
+        p.preflight((5 * MIB - FIXED + 1) as u32),
+        Err(Error::InsufficientSpace {
+            resource: Resource::MainContext,
+            required_bytes: 5 * MIB - FIXED + PAGE,
+            remaining_bytes: 5 * MIB - FIXED,
+        })
+    );
     // A previous failure cannot consume the projected heap.
     assert!(p.preflight(4096).is_ok());
 }
@@ -180,20 +226,36 @@ fn invalid_fecs_words_do_not_use_fallback() {
         assert_eq!(p.preflight(word), Err(Error::InvalidContextWord(word)));
     }
     // A large non-sentinel value is still rejected if the heap cannot fit it.
-    assert!(matches!(p.preflight(0xffff_fffe), Err(Error::InsufficientSpace {
-        resource: Resource::MainContext, required_bytes: 0x1_0000_0000, ..
-    })));
+    assert!(matches!(
+        p.preflight(0xffff_fffe),
+        Err(Error::InsufficientSpace {
+            resource: Resource::MainContext,
+            required_bytes: 0x1_0000_0000,
+            ..
+        })
+    ));
 }
 
 #[test]
 fn sixty_chip_capacity_pairs_use_same_bounded_projection() {
-    for chip in [ChipId::Gp102, ChipId::Gp104, ChipId::Gp106, ChipId::Gp107, ChipId::Gp108] {
-        for raw in [0x048, 0x088, 0x0c8, 0x108, 0x148, 0x188,
-                    0x208, 0x2c8, 0x308, 0x209, 0x309, 0x20a] {
+    for chip in [
+        ChipId::Gp102,
+        ChipId::Gp104,
+        ChipId::Gp106,
+        ChipId::Gp107,
+        ChipId::Gp108,
+    ] {
+        for raw in [
+            0x048, 0x088, 0x0c8, 0x108, 0x148, 0x188, 0x208, 0x2c8, 0x308, 0x209, 0x309, 0x20a,
+        ] {
             let c = Gp10xCapacity::from_register(chip, raw).unwrap();
             let top = c.addressable_bytes();
-            let reserved = [Range { start: top - MIB, end: top }];
-            let p = Projection::new(geometry(chip, raw, &reserved, 64 * MIB, USER_GRANULE)).unwrap();
+            let reserved = [Range {
+                start: top - MIB,
+                end: top,
+            }];
+            let p =
+                Projection::new(geometry(chip, raw, &reserved, 64 * MIB, USER_GRANULE)).unwrap();
             assert_eq!(p.capacity(), c);
             assert_eq!(p.internal().end, top - MIB);
             assert_eq!(p.outside_heaps_bytes(), MIB);
@@ -205,8 +267,13 @@ fn sixty_chip_capacity_pairs_use_same_bounded_projection() {
 #[test]
 fn ecc_and_independent_geometry_are_not_reconstructed_from_heap() {
     let ecc = Projection::new(geometry(
-        ChipId::Gp104, 0x4000_0208, &[], 64 * MIB, USER_GRANULE,
-    )).unwrap();
+        ChipId::Gp104,
+        0x4000_0208,
+        &[],
+        64 * MIB,
+        USER_GRANULE,
+    ))
+    .unwrap();
     let normal = projected(64 * MIB);
     assert_eq!(ecc.capacity().reported_bytes(), 8 * GIB);
     assert_eq!(ecc.capacity().addressable_bytes(), 7680 * MIB);
@@ -229,7 +296,9 @@ fn matches_reviewed_legacy_activation_source_inventory() {
     assert!(source.contains("const RUNLIST_BYTES: u64 = 0x2_0000;"));
     let start = source.find("    pub fn activate_legacy(").unwrap();
     let tail = &source[start..];
-    let end = tail.find("    /// Configures MIG hardware capability").unwrap();
+    let end = tail
+        .find("    /// Configures MIG hardware capability")
+        .unwrap();
     let body = &tail[..end];
     assert!(body.contains("self.alloc_vram(0x1000, 0x1000)"));
     assert!(body.contains("for rl in 0..MAX_RUNLISTS"));

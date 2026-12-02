@@ -23,8 +23,14 @@ fn geometry() -> Gp10xGeometry {
     // These are synthetic inputs, not a physical board map.
     let capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x208).unwrap();
     let reserved = [
-        Range { start: 0, end: 4 * GIB },
-        Range { start: 7 * GIB, end: 8 * GIB },
+        Range {
+            start: 0,
+            end: 4 * GIB,
+        },
+        Range {
+            start: 7 * GIB,
+            end: 8 * GIB,
+        },
     ];
     Gp10xGeometry::plan(
         capacity,
@@ -41,13 +47,17 @@ fn geometry() -> Gp10xGeometry {
             internal_bytes: 64 * MIB,
             min_user_bytes: GIB,
         },
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 // Test-only translation: production integration must keep explicit capacity.
 fn region(g: Gp10xGeometry) -> VideoRegion {
     let r = g.user();
-    VideoRegion { base: r.start, last: r.end - 1 }
+    VideoRegion {
+        base: r.start,
+        last: r.end - 1,
+    }
 }
 
 fn put32(b: &mut [u8], offset: usize, value: u32) {
@@ -91,7 +101,10 @@ fn half_open_geometry_to_inclusive_rmapi_region() {
 #[test]
 fn actual_video_allocators_respect_nonzero_base() {
     let r = region(geometry());
-    let held = [Extent { base: r.base, last: r.base + 4 * MIB - 1 }];
+    let held = [Extent {
+        base: r.base,
+        last: r.base + 4 * MIB - 1,
+    }];
     let mut a = request(0);
     let mut b = a;
     let v = memory::video(&mut a, &r, &|i| held.get(i).copied()).unwrap();
@@ -106,7 +119,10 @@ fn actual_video_allocators_respect_nonzero_base() {
 #[test]
 fn actual_reverse_allocators_respect_exclusive_end() {
     let r = region(geometry());
-    let held = [Extent { base: r.last + 1 - 4 * MIB, last: r.last }];
+    let held = [Extent {
+        base: r.last + 1 - 4 * MIB,
+        last: r.last,
+    }];
     let mut a = request(memory::FLAG_REVERSE);
     let mut b = a;
     let v = memory::video(&mut a, &r, &|i| held.get(i).copied()).unwrap();
@@ -124,7 +140,10 @@ fn fixed_outside_heap_is_refused_without_reply_mutation() {
         let mut b = request(memory::FLAG_FIXED);
         put64(&mut b, 80, offset);
         let before = b;
-        assert_eq!(memory::video_sorted(&mut b, &r, &[]), Err(status::INVALID_STATE));
+        assert_eq!(
+            memory::video_sorted(&mut b, &r, &[]),
+            Err(status::INVALID_STATE)
+        );
         assert_eq!(b, before);
     }
 }
@@ -132,10 +151,16 @@ fn fixed_outside_heap_is_refused_without_reply_mutation() {
 #[test]
 fn fully_occupied_user_heap_cannot_spill_into_internal_heap() {
     let r = region(geometry());
-    let used = [Extent { base: r.base, last: r.last }];
+    let used = [Extent {
+        base: r.base,
+        last: r.last,
+    }];
     for flags in [0, memory::FLAG_REVERSE] {
         let mut b = request(flags);
-        assert_eq!(memory::video_sorted(&mut b, &r, &used), Err(status::NO_MEMORY));
+        assert_eq!(
+            memory::video_sorted(&mut b, &r, &used),
+            Err(status::NO_MEMORY)
+        );
     }
 }
 
@@ -143,9 +168,12 @@ fn fully_occupied_user_heap_cannot_spill_into_internal_heap() {
 fn current_fb_reporting_is_not_geometry_accounting() {
     let g = geometry();
     let bars = PciBars {
-        bar0: 0, bar0_size: 16 * MIB,
-        bar1: 0, bar1_size: 256 * MIB,
-        bar2: 0, bar2_size: 0,
+        bar0: 0,
+        bar0_size: 16 * MIB,
+        bar1: 0,
+        bar1_size: 256 * MIB,
+        bar2: 0,
+        bar2_size: 0,
     };
     let mut b = [0u8; 1028];
     let ids = [0x5, 0x8, 0x9, 0x16, 0xb, 0xd];
@@ -153,7 +181,10 @@ fn current_fb_reporting_is_not_geometry_accounting() {
     for (i, id) in ids.into_iter().enumerate() {
         put32(&mut b, 4 + 8 * i, id);
     }
-    assert_eq!(fb_info_v2_with_usable(&bars, g.capacity().addressable_bytes(), 4 * MIB, &mut b), status::OK);
+    assert_eq!(
+        fb_info_v2_with_usable(&bars, g.capacity().addressable_bytes(), 4 * MIB, &mut b),
+        status::OK
+    );
     let values = |i: usize| get32(&b, 8 + 8 * i);
     assert_eq!(values(0), 256 * 1024);
     assert_eq!(values(1), 8 * 1024 * 1024);

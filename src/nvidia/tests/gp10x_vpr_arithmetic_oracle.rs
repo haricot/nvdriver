@@ -12,7 +12,11 @@ fn original_vpr_arithmetic_parity() {
         .expect("set NVDRIVER_VPR_ORACLE_TSV to the fresh original oracle corpus");
     let text = std::fs::read_to_string(path).expect("read oracle corpus");
     let mut lines = text.lines();
-    assert_eq!(lines.next(), Some(HEADER), "oracle version/reference mismatch");
+    assert_eq!(
+        lines.next(),
+        Some(HEADER),
+        "oracle version/reference mismatch"
+    );
     let mut cases = 0usize;
     for (i, line) in lines.enumerate() {
         let v: Vec<u64> = line
@@ -36,11 +40,21 @@ fn original_vpr_arithmetic_parity() {
             "case {i}: indexed mismatch, words {idx:x?}"
         );
         assert_eq!(
-            [b.start, b.end_exclusive, b.original_size, u64::from(b.flag), b.opaque],
+            [
+                b.start,
+                b.end_exclusive,
+                b.original_size,
+                u64::from(b.flag),
+                b.opaque
+            ],
             v[10..15],
             "case {i}: sequential mismatch, words {raw:x?}"
         );
-        assert_eq!(b.checked_size(), v[11].checked_sub(v[10]), "case {i}: checked size");
+        assert_eq!(
+            b.checked_size(),
+            v[11].checked_sub(v[10]),
+            "case {i}: checked size"
+        );
         cases += 1;
     }
     assert_eq!(cases, 1286, "incomplete oracle corpus");

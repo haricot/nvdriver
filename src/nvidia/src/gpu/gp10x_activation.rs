@@ -55,10 +55,15 @@ pub struct Plan {
 impl Plan {
     /// Correlate actual typed FECS/preflight output, not an arbitrary size
     /// or synthesized fallback. Evidence is still a caller assertion.
-    pub fn new(binding: Binding, discovery: Discovery, evidence: Evidence)
-        -> Result<Self, PlanError> {
-        if binding != evidence.binding || binding.id != discovery.id()
-            || binding.projection != discovery.allocations().projection() {
+    pub fn new(
+        binding: Binding,
+        discovery: Discovery,
+        evidence: Evidence,
+    ) -> Result<Self, PlanError> {
+        if binding != evidence.binding
+            || binding.id != discovery.id()
+            || binding.projection != discovery.allocations().projection()
+        {
             return Err(PlanError::BindingMismatch);
         }
         use Requirement::*;
@@ -67,17 +72,29 @@ impl Plan {
             (ReservationsClosed, evidence.reservations_closed),
             (RecoveryClear, evidence.recovery_clear),
             (FirmwareProtocolReady, evidence.firmware_protocol_ready),
-            (NativeScrubAndRetirement, evidence.native_scrub_and_retirement),
+            (
+                NativeScrubAndRetirement,
+                evidence.native_scrub_and_retirement,
+            ),
             (MemoryAndMappingAbi, evidence.memory_and_mapping_abi),
             (PowerPolicy, evidence.power_policy),
         ] {
-            if !established { return Err(PlanError::Missing(requirement)); }
+            if !established {
+                return Err(PlanError::Missing(requirement));
+            }
         }
-        Ok(Self { binding, allocations: *discovery.allocations() })
+        Ok(Self {
+            binding,
+            allocations: *discovery.allocations(),
+        })
     }
 
-    pub const fn binding(&self) -> Binding { self.binding }
-    pub const fn allocations(&self) -> &InitialAllocations { &self.allocations }
+    pub const fn binding(&self) -> Binding {
+        self.binding
+    }
+    pub const fn allocations(&self) -> &InitialAllocations {
+        &self.allocations
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,8 +106,11 @@ pub enum Step {
     Publish,
 }
 pub const STEPS: [Step; 5] = [
-    Step::Reserve, Step::InitializeInternal, Step::PrepareEngines,
-    Step::StageConsumers, Step::Publish,
+    Step::Reserve,
+    Step::InitializeInternal,
+    Step::PrepareEngines,
+    Step::StageConsumers,
+    Step::Publish,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,8 +122,11 @@ pub enum Undo {
     ReleaseReservations,
 }
 pub const UNDO: [Undo; 5] = [
-    Undo::CloseAdmission, Undo::DrainConsumers, Undo::QuiesceHardware,
-    Undo::DiscardPrivateState, Undo::ReleaseReservations,
+    Undo::CloseAdmission,
+    Undo::DrainConsumers,
+    Undo::QuiesceHardware,
+    Undo::DiscardPrivateState,
+    Undo::ReleaseReservations,
 ];
 
 /// Provider contract (no native implementation):
@@ -131,10 +154,20 @@ pub trait Backend {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase { Fresh, Preparing, Active, Retiring, Quarantined, Retired }
+pub enum Phase {
+    Fresh,
+    Preparing,
+    Active,
+    Retiring,
+    Quarantined,
+    Retired,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cause { BindingLost, Provider(NvStatus) }
+pub enum Cause {
+    BindingLost,
+    Provider(NvStatus),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CleanupFailure {
@@ -173,18 +206,31 @@ pub struct Transaction<B: Backend> {
 
 impl<B: Backend> Transaction<B> {
     pub fn new(plan: Plan, backend: B) -> Self {
-        Self { plan, backend, phase: Phase::Fresh, next_undo: 0 }
+        Self {
+            plan,
+            backend,
+            phase: Phase::Fresh,
+            next_undo: 0,
+        }
     }
 
-    pub const fn phase(&self) -> Phase { self.phase }
-    pub const fn backend(&self) -> &B { &self.backend }
+    pub const fn phase(&self) -> Phase {
+        self.phase
+    }
+    pub const fn backend(&self) -> &B {
+        &self.backend
+    }
     /// Model visibility only; the native provider must implement the
     /// actual shared publication gate and lifecycle synchronization.
-    pub fn is_active(&self) -> bool { self.phase == Phase::Active && self.bound() }
+    pub fn is_active(&self) -> bool {
+        self.phase == Phase::Active && self.bound()
+    }
     pub fn pending_cleanup(&self) -> Option<Undo> {
         if matches!(self.phase, Phase::Retiring | Phase::Quarantined) {
             UNDO.get(self.next_undo).copied()
-        } else { None }
+        } else {
+            None
+        }
     }
 
     fn bound(&self) -> bool {
@@ -192,8 +238,12 @@ impl<B: Backend> Transaction<B> {
     }
 
     pub fn activate(&mut self) -> Result<(), ActivationError> {
-        if self.phase != Phase::Fresh { return Err(ActivationError::InvalidState); }
-        if !self.bound() { return Err(ActivationError::BindingMismatch); }
+        if self.phase != Phase::Fresh {
+            return Err(ActivationError::InvalidState);
+        }
+        if !self.bound() {
+            return Err(ActivationError::BindingMismatch);
+        }
         self.phase = Phase::Preparing;
         for step in STEPS {
             // Validate continuity before and after each potentially
@@ -209,7 +259,11 @@ impl<B: Backend> Transaction<B> {
             };
             if let Err(cause) = result {
                 let cleanup = self.cleanup().err();
-                return Err(ActivationError::Failed { step, cause, cleanup });
+                return Err(ActivationError::Failed {
+                    step,
+                    cause,
+                    cleanup,
+                });
             }
         }
         self.phase = Phase::Active;

@@ -1380,10 +1380,7 @@ pub mod pre_gsp_boot {
         {
             return None;
         }
-        match crate::gpu::acr_wpr_region::ordered_bounds_from_data(
-            lo_raw >> 4,
-            hi_raw >> 4,
-        ) {
+        match crate::gpu::acr_wpr_region::ordered_bounds_from_data(lo_raw >> 4, hi_raw >> 4) {
             Some((start, last)) if start != 0 => Some((start, last)),
             _ => None,
         }
@@ -1840,15 +1837,20 @@ mod tests {
         assert_eq!(gp.setup_labels(), &[0x06176580, 0x061769a0]);
         assert_eq!(gp.interface_labels(), &ORIGINAL_INTERFACES);
         assert_eq!(gv.interface_labels(), gp.interface_labels());
-        assert_eq!(gv.secondary_interface_labels(), gp.secondary_interface_labels());
+        assert_eq!(
+            gv.secondary_interface_labels(),
+            gp.secondary_interface_labels()
+        );
 
         // FNV-1a vectors independently derived from the exact observed
         // little-endian interface arrays; first table also compared directly.
         fn digest(words: &[u64]) -> u64 {
-            words.iter().flat_map(|w| w.to_le_bytes()).fold(
-                14695981039346656037u64,
-                |h, b| (h ^ u64::from(b)).wrapping_mul(1099511628211),
-            )
+            words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .fold(14695981039346656037u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(1099511628211)
+                })
         }
         assert_eq!(digest(gp.interface_labels()), 0xe8d11a12de936c7a);
         assert_eq!(digest(gp.secondary_interface_labels()), 0x9b7d4111f75aef61);
@@ -1856,10 +1858,15 @@ mod tests {
         let other = NonZeroU64::new(0x25000000).unwrap();
         let relocated = LegacyHal::gp104(other).unwrap();
         for (off, delta) in [(0x10, 8), (0x38, 8), (0x40, 0)] {
-            assert_eq!(&relocated.image()[off..off+8], &(other.get()+delta).to_le_bytes());
+            assert_eq!(
+                &relocated.image()[off..off + 8],
+                &(other.get() + delta).to_le_bytes()
+            );
         }
-        assert!(matches!(LegacyHal::gp104(NonZeroU64::new(u64::MAX - 8).unwrap()),
-            Err(NvStatus(0x40))));
+        assert!(matches!(
+            LegacyHal::gp104(NonZeroU64::new(u64::MAX - 8).unwrap()),
+            Err(NvStatus(0x40))
+        ));
     }
 
     #[test]

@@ -594,9 +594,9 @@ pub mod system_os;
 pub mod nbsi_prefix;
 
 pub mod arena_tables;
+pub mod gp10x_geometry;
+pub mod gp10x_probe;
+pub mod gp10x_reservations;
+pub mod gp10x_vram;
 pub mod pramin;
 pub mod vram;
-pub mod gp10x_vram;
-pub mod gp10x_geometry;
-pub mod gp10x_reservations;
-pub mod gp10x_probe;

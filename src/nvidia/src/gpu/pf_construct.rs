@@ -22,9 +22,18 @@ include!("pf_gp104_metadata.rs");
 fn metadata(gp104: bool) -> impl Iterator<Item = Store> {
     let (bindings, gv100_fields) = GV100_PF_METADATA.split_at(291);
     let fields = if gp104 { GP104_PF_FIELDS } else { gv100_fields };
-    bindings.iter().copied().enumerate().map(move |(index, entry)| {
-        if gp104 { gp104_binding(index, entry) } else { entry }
-    }).chain(fields.iter().copied())
+    bindings
+        .iter()
+        .copied()
+        .enumerate()
+        .map(move |(index, entry)| {
+            if gp104 {
+                gp104_binding(index, entry)
+            } else {
+                entry
+            }
+        })
+        .chain(fields.iter().copied())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -326,7 +335,10 @@ mod tests {
                     Value::Constant(v) => (0u8, v),
                     Value::Gpu(v) => (1u8, v),
                 };
-                entry.offset.to_le_bytes().into_iter()
+                entry
+                    .offset
+                    .to_le_bytes()
+                    .into_iter()
                     .chain([entry.width, kind])
                     .chain(value.to_le_bytes())
             });
@@ -340,12 +352,24 @@ mod tests {
         // images and scratch regions, each SHA-256 matched to the observed
         // original RM reports before deriving these compact test vectors.
         for (architecture, implementation, gpu_hashes) in [
-            (0x14, 0, [0x39fbfd328d4a0e80, 0xb2f6a08d6abc4415, 0x28766a9d27ace43c]),
-            (0x13, 4, [0x4bbb232236a9da6c, 0xd705f98f329a21ad, 0x8766317fdb76a23c]),
+            (
+                0x14,
+                0,
+                [0x39fbfd328d4a0e80, 0xb2f6a08d6abc4415, 0x28766a9d27ace43c],
+            ),
+            (
+                0x13,
+                4,
+                [0x4bbb232236a9da6c, 0xd705f98f329a21ad, 0x8766317fdb76a23c],
+            ),
         ] {
             let profile = Profile {
-                architecture, implementation, hidrev: 0, tegra_type: 0,
-                runtime: RuntimeVariant::PfMonolithic, display_ip_version: 0,
+                architecture,
+                implementation,
+                hidrev: 0,
+                tegra_type: 0,
+                runtime: RuntimeVariant::PfMonolithic,
+                display_ip_version: 0,
             };
             for (i, fail, attempts, used) in [(0, 0, 1, 0), (1, 1, 2, 160), (2, 99, 2, 208)] {
                 for (j, pattern) in [0u8, 0xa5].into_iter().enumerate() {
@@ -358,10 +382,14 @@ mod tests {
                         diagnostic: false,
                     };
                     let identity = Identity {
-                        word_c9c: 7, word_ca8: 119,
-                        owner_9d0: BASE + 0x30000, uuid: None,
+                        word_c9c: 7,
+                        word_ca8: 119,
+                        owner_9d0: BASE + 0x30000,
+                        uuid: None,
                     };
-                    let result = construct(&mut b, NonZeroU64::new(BASE).unwrap(), profile, &identity).unwrap();
+                    let result =
+                        construct(&mut b, NonZeroU64::new(BASE).unwrap(), profile, &identity)
+                            .unwrap();
                     assert_eq!(matches!(result, Outcome::Constructed(_)), fail == 99);
                     assert_eq!(b.allocations, attempts);
                     assert_eq!(b.next - BASE - 0x10000, used as u64);
@@ -382,29 +410,66 @@ mod tests {
     #[test]
     fn gp104_explicit_cpu_profile_does_not_widen_pci_selection() {
         assert!(Profile::from_normal_pci(&PciSelection {
-            boot42: 0x13400000, boot4: 0,
-            virtualization_8f020: None, linux_is_virtfn: false,
-        }).is_err());
+            boot42: 0x13400000,
+            boot4: 0,
+            virtualization_8f020: None,
+            linux_is_virtfn: false,
+        })
+        .is_err());
         let profile = Profile {
-            architecture: 0x13, implementation: 4, hidrev: 0, tegra_type: 0,
-            runtime: RuntimeVariant::PfMonolithic, display_ip_version: 0,
+            architecture: 0x13,
+            implementation: 4,
+            hidrev: 0,
+            tegra_type: 0,
+            runtime: RuntimeVariant::PfMonolithic,
+            display_ip_version: 0,
         };
         let mut b = Backend {
-            gpu: vec![0xa7; GPU_BYTES], arena: vec![0xa5; 208],
-            next: BASE + 0x10000, allocations: 0, fail: 99, diagnostic: false,
+            gpu: vec![0xa7; GPU_BYTES],
+            arena: vec![0xa5; 208],
+            next: BASE + 0x10000,
+            allocations: 0,
+            fail: 99,
+            diagnostic: false,
         };
-        let identity = Identity { word_c9c: 7, word_ca8: 119, owner_9d0: BASE + 0x30000, uuid: None };
+        let identity = Identity {
+            word_c9c: 7,
+            word_ca8: 119,
+            owner_9d0: BASE + 0x30000,
+            uuid: None,
+        };
         for wrong in [
-            Profile { implementation: 6, ..profile },
-            Profile { hidrev: 1, ..profile },
-            Profile { tegra_type: 1, ..profile },
-            Profile { display_ip_version: 1, ..profile },
+            Profile {
+                implementation: 6,
+                ..profile
+            },
+            Profile {
+                hidrev: 1,
+                ..profile
+            },
+            Profile {
+                tegra_type: 1,
+                ..profile
+            },
+            Profile {
+                display_ip_version: 1,
+                ..profile
+            },
         ] {
-            assert!(matches!(construct(&mut b, NonZeroU64::new(BASE).unwrap(), wrong, &identity),
-                Err(NvStatus::NOT_SUPPORTED)));
+            assert!(matches!(
+                construct(&mut b, NonZeroU64::new(BASE).unwrap(), wrong, &identity),
+                Err(NvStatus::NOT_SUPPORTED)
+            ));
         }
-        assert!(matches!(construct(&mut b, NonZeroU64::new(u64::MAX - 8).unwrap(), profile, &identity),
-            Err(NvStatus(0x40))));
+        assert!(matches!(
+            construct(
+                &mut b,
+                NonZeroU64::new(u64::MAX - 8).unwrap(),
+                profile,
+                &identity
+            ),
+            Err(NvStatus(0x40))
+        ));
         assert_eq!(b.allocations, 0);
         assert!(b.gpu.iter().all(|&v| v == 0xa7));
         assert!(b.arena.iter().all(|&v| v == 0xa5));

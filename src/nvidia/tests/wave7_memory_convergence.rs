@@ -26,28 +26,20 @@ fn admitted_capacity_agrees_with_upstream() {
                 for ecc in [0u32, 1 << 30] {
                     let raw = (magnitude << 4) | exponent | ecc;
 
-                    let Ok(capacity) =
-                        Gp10xCapacity::from_register(chip, raw)
-                    else {
+                    let Ok(capacity) = Gp10xCapacity::from_register(chip, raw) else {
                         continue;
                     };
 
                     let mut reads = 0;
 
-                    let upstream = vram::read_vram_bytes_for_family(
-                        ArchFamily::Pascal,
-                        |offset| {
-                            assert_eq!(offset, 0x100ce0);
-                            reads += 1;
-                            Some(raw)
-                        },
-                    );
+                    let upstream = vram::read_vram_bytes_for_family(ArchFamily::Pascal, |offset| {
+                        assert_eq!(offset, 0x100ce0);
+                        reads += 1;
+                        Some(raw)
+                    });
 
                     assert_eq!(reads, 1);
-                    assert_eq!(
-                        upstream,
-                        Some(capacity.addressable_bytes())
-                    );
+                    assert_eq!(upstream, Some(capacity.addressable_bytes()));
 
                     admitted += 1;
                 }
@@ -57,9 +49,7 @@ fn admitted_capacity_agrees_with_upstream() {
 
     assert!(admitted > 0);
 
-    println!(
-        "NVDRIVER_NVSYNC1C1_CAPACITY_PARITY=PASS admitted={admitted}"
-    );
+    println!("NVDRIVER_NVSYNC1C1_CAPACITY_PARITY=PASS admitted={admitted}");
 }
 
 #[test]
@@ -79,16 +69,12 @@ fn upstream_vram_clamp_never_expands_capacity() {
         assert!(clamped <= bytes);
     }
 
-    println!(
-        "NVDRIVER_NVSYNC1C1_CLAMP=PASS cases=32769"
-    );
+    println!("NVDRIVER_NVSYNC1C1_CLAMP=PASS cases=32769");
 }
 
 #[test]
 fn wpr_conventions_are_not_interchangeable() {
-    let capacity =
-        Gp10xCapacity::from_register(ChipId::Gp104, 0x208)
-            .unwrap();
+    let capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x208).unwrap();
 
     let mut equal = 0usize;
     let mut different = 0usize;
@@ -107,8 +93,7 @@ fn wpr_conventions_are_not_interchangeable() {
         .unwrap()
         .unwrap();
 
-        let (start, last) =
-            pre_gsp_boot::decode_wpr_bounds(lo, hi).unwrap();
+        let (start, last) = pre_gsp_boot::decode_wpr_bounds(lo, hi).unwrap();
 
         let end = last.checked_add(1).unwrap();
         let delta = u64::from(nibble) * 4096;
@@ -127,10 +112,7 @@ fn wpr_conventions_are_not_interchangeable() {
 
     // The upstream helper refuses a zero-based region.
     // This is a policy difference, not evidence of absence.
-    assert_eq!(
-        pre_gsp_boot::decode_wpr_bounds(2, 3),
-        None
-    );
+    assert_eq!(pre_gsp_boot::decode_wpr_bounds(2, 3), None);
 
     println!(
         "NVDRIVER_NVSYNC1C1_WPR_DIVERGENCE=OBSERVED \
@@ -141,9 +123,7 @@ fn wpr_conventions_are_not_interchangeable() {
 
 #[test]
 fn legacy_layout_exact_gp104_8gib() {
-    let layout =
-        vram::LegacyVramLayout::from_detected(8 << 30, 0)
-            .unwrap();
+    let layout = vram::LegacyVramLayout::from_detected(8 << 30, 0).unwrap();
 
     assert_eq!(layout.bytes(), 0x2_0000_0000);
     assert_eq!(layout.user_last(), 0x1_dfff_ffff);
@@ -159,9 +139,7 @@ fn legacy_layout_preserves_valid_upstream_geometry() {
         let bytes = mib << 20;
         let reserved = (bytes / 8).min(512 << 20);
 
-        let layout =
-            vram::LegacyVramLayout::from_detected(bytes, 0)
-                .unwrap();
+        let layout = vram::LegacyVramLayout::from_detected(bytes, 0).unwrap();
 
         assert_eq!(layout.bytes(), bytes);
         assert_eq!(layout.user_last(), bytes - reserved - 1);
@@ -174,9 +152,7 @@ fn legacy_layout_preserves_valid_upstream_geometry() {
         cases += 1;
     }
 
-    println!(
-        "NVDRIVER_NVSYNC1C1C_LAYOUT_PARITY=PASS cases={cases}"
-    );
+    println!("NVDRIVER_NVSYNC1C1C_LAYOUT_PARITY=PASS cases={cases}");
 }
 
 #[test]
@@ -185,8 +161,7 @@ fn legacy_layout_preserves_opt_in_limit() {
 
     for limit in 0..=16384u32 {
         let bytes = vram::clamp_vram_bytes(detected, limit);
-        let layout =
-            vram::LegacyVramLayout::from_detected(detected, limit);
+        let layout = vram::LegacyVramLayout::from_detected(detected, limit);
 
         if bytes <= 384 << 20 {
             assert!(layout.is_none());
@@ -199,27 +174,16 @@ fn legacy_layout_preserves_opt_in_limit() {
         }
     }
 
-    println!(
-        "NVDRIVER_NVSYNC1C1C_LIMIT_PARITY=PASS cases=16385"
-    );
+    println!("NVDRIVER_NVSYNC1C1C_LIMIT_PARITY=PASS cases=16385");
 }
 
 #[test]
 fn legacy_layout_never_fabricates_capacity() {
     for mib in 0..=384u64 {
-        assert!(
-            vram::LegacyVramLayout::from_detected(mib << 20, 0)
-                .is_none()
-        );
+        assert!(vram::LegacyVramLayout::from_detected(mib << 20, 0).is_none());
     }
 
-    assert!(
-        vram::LegacyVramLayout::from_detected(0, 16384)
-            .is_none()
-    );
+    assert!(vram::LegacyVramLayout::from_detected(0, 16384).is_none());
 
-    assert!(
-        vram::LegacyVramLayout::from_detected(8 << 30, 128)
-            .is_none()
-    );
+    assert!(vram::LegacyVramLayout::from_detected(8 << 30, 128).is_none());
 }

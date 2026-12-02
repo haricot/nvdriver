@@ -208,11 +208,23 @@ mod tests {
         };
         let base = NonZeroU64::new(1).unwrap();
         for wrong in [
-            Key { implementation: 2, ..key },
-            Key { implementation: 6, ..key },
+            Key {
+                implementation: 2,
+                ..key
+            },
+            Key {
+                implementation: 6,
+                ..key
+            },
             Key { hidrev: 1, ..key },
-            Key { tegra_type: 1, ..key },
-            Key { architecture: 0x14, ..key },
+            Key {
+                tegra_type: 1,
+                ..key
+            },
+            Key {
+                architecture: 0x14,
+                ..key
+            },
         ] {
             assert!(matches!(
                 Architecture::prepare_image(base, wrong),

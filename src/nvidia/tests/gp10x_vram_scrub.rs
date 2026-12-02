@@ -18,49 +18,102 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
 fn projection(chip: ChipId) -> Projection {
-    let reserved = [Range { start: 0, end: 4 * GIB }, Range { start: 7 * GIB, end: 8 * GIB }];
-    Projection::new(Gp10xGeometry::plan(
-        Gp10xCapacity::from_register(chip, 0x208).unwrap(),
-        ReservationInventory {
-            wpr: Some(&reserved), vpr: Some(&[]), firmware: Some(&[]),
-            display: Some(&[]), existing_allocations: Some(&[]), other: Some(&[]),
+    let reserved = [
+        Range {
+            start: 0,
+            end: 4 * GIB,
         },
-        GeometryRequest { alignment: FRAME, internal_bytes: 64 * MIB, min_user_bytes: GIB },
-    ).unwrap()).unwrap()
+        Range {
+            start: 7 * GIB,
+            end: 8 * GIB,
+        },
+    ];
+    Projection::new(
+        Gp10xGeometry::plan(
+            Gp10xCapacity::from_register(chip, 0x208).unwrap(),
+            ReservationInventory {
+                wpr: Some(&reserved),
+                vpr: Some(&[]),
+                firmware: Some(&[]),
+                display: Some(&[]),
+                existing_allocations: Some(&[]),
+                other: Some(&[]),
+            },
+            GeometryRequest {
+                alignment: FRAME,
+                internal_bytes: 64 * MIB,
+                min_user_bytes: GIB,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap()
 }
 fn owner(gpu_id: u32, generation: u64) -> CaptureId {
-    CaptureId { gpu_id, generation: NonZeroU64::new(generation).unwrap() }
+    CaptureId {
+        gpu_id,
+        generation: NonZeroU64::new(generation).unwrap(),
+    }
 }
 fn gate() -> Gate {
     Gate::new(owner(1, 1), projection(ChipId::Gp104)).unwrap()
 }
 fn video(offset: u64, size: u64) -> Video {
-    Video { offset, size, page: FRAME, pte_kind: 0 }
+    Video {
+        offset,
+        size,
+        page: FRAME,
+        pte_kind: 0,
+    }
 }
 fn done(chunk: Chunk) -> Completion {
-    Completion { chunk, semaphore_payload: chunk.sequence(), visibility_confirmed: true, no_fault: true }
+    Completion {
+        chunk,
+        semaphore_payload: chunk.sequence(),
+        visibility_confirmed: true,
+        no_fault: true,
+    }
 }
 
 #[test]
 fn exact_pascal_packet_vectors_for_five_chips() {
     // Independent literal vector from NVIDIA C1B5 field definitions and
     // Maxwell memset_8 / Pascal semaphore_release source. Not a hardware trace.
-    for chip in [ChipId::Gp102, ChipId::Gp104, ChipId::Gp106, ChipId::Gp107, ChipId::Gp108] {
+    for chip in [
+        ChipId::Gp102,
+        ChipId::Gp104,
+        ChipId::Gp106,
+        ChipId::Gp107,
+        ChipId::Gp108,
+    ] {
         assert_eq!(profile_for_chip(chip).copy_class, 0xc1b5);
         let mut g = Gate::new(owner(1, 1), projection(chip)).unwrap();
         g.begin(video(4 * GIB, FRAME)).unwrap();
         let c = g.next_chunk().unwrap();
-        assert_eq!(c.transfer(), [
-            0x2001_8000, 0xc1b5,
-            0x2001_8099, 0,
-            0x2003_81c0, 0, 0, 0x0103_0054,
-            0x2002_8102, 1, 0,
-            0x2001_8106, 8192,
-            0x2001_80c0, 0x2582,
-        ]);
-        assert_eq!(c.release(0x1_0000_1000), Ok([
-            0x2003_8090, 1, 0x1000, 1, 0x2001_80c0, 0xc,
-        ]));
+        assert_eq!(
+            c.transfer(),
+            [
+                0x2001_8000,
+                0xc1b5,
+                0x2001_8099,
+                0,
+                0x2003_81c0,
+                0,
+                0,
+                0x0103_0054,
+                0x2002_8102,
+                1,
+                0,
+                0x2001_8106,
+                8192,
+                0x2001_80c0,
+                0x2582,
+            ]
+        );
+        assert_eq!(
+            c.release(0x1_0000_1000),
+            Ok([0x2003_8090, 1, 0x1000, 1, 0x2001_80c0, 0xc,])
+        );
     }
 }
 
@@ -80,10 +133,12 @@ fn bounds_and_overflow_refused_before_any_submission() {
     let mut g = gate();
     let p = projection(ChipId::Gp104);
     for v in [
-        video(4 * GIB, 0), video(4 * GIB - FRAME, FRAME),
+        video(4 * GIB, 0),
+        video(4 * GIB - FRAME, FRAME),
         video(p.user_region().last + 1, FRAME),
         video(p.user_region().last + 1 - FRAME, 2 * FRAME),
-        video(4 * GIB + 1, FRAME), video(4 * GIB, FRAME - 1),
+        video(4 * GIB + 1, FRAME),
+        video(4 * GIB, FRAME - 1),
         video(u64::MAX - FRAME + 1, FRAME),
     ] {
         assert_eq!(g.begin(v), Err(Error::InvalidRange));
@@ -136,7 +191,13 @@ fn stale_foreign_or_wrong_payload_cannot_complete() {
         assert_eq!(g.complete(done(foreign)), Err(Error::MismatchedCompletion));
     }
     assert_eq!(g.complete(done(first)), Err(Error::MismatchedCompletion));
-    assert_eq!(g.complete(Completion { semaphore_payload: 0, ..done(next) }), Err(Error::MismatchedCompletion));
+    assert_eq!(
+        g.complete(Completion {
+            semaphore_payload: 0,
+            ..done(next)
+        }),
+        Err(Error::MismatchedCompletion)
+    );
     assert_eq!(g.phase(), Phase::InFlight);
     g.complete(done(next)).unwrap();
     assert_eq!(g.take_clean(), Ok(v));
@@ -156,7 +217,10 @@ fn timeout_requires_retirement_and_whole_range_rescrub() {
     assert_eq!(g.take_clean(), Err(Error::NotReady));
     assert_eq!(g.next_chunk(), Err(Error::NotReady));
     assert_eq!(g.begin(v), Err(Error::Busy));
-    assert_eq!(g.retire_failed(first, true), Err(Error::MismatchedCompletion));
+    assert_eq!(
+        g.retire_failed(first, true),
+        Err(Error::MismatchedCompletion)
+    );
     assert_eq!(g.retire_failed(last, false), Err(Error::RetirementUnproven));
     g.retire_failed(last, true).unwrap();
     assert_eq!(g.take_clean(), Err(Error::NotReady));
@@ -173,8 +237,14 @@ fn completion_without_visibility_or_fault_free_status_quarantines() {
         let mut g = gate();
         g.begin(video(4 * GIB, FRAME)).unwrap();
         let c = g.next_chunk().unwrap();
-        assert_eq!(g.complete(Completion { visibility_confirmed, no_fault, ..done(c) }),
-            Err(Error::CompletionUnproven));
+        assert_eq!(
+            g.complete(Completion {
+                visibility_confirmed,
+                no_fault,
+                ..done(c)
+            }),
+            Err(Error::CompletionUnproven)
+        );
         assert_eq!(g.phase(), Phase::Quarantined);
         assert_eq!(g.take_clean(), Err(Error::NotReady));
     }
