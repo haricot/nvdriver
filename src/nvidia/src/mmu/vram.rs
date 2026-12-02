@@ -213,14 +213,17 @@ impl Probe {
             // executed005947+148→016916 and016731 constructor result.
             io.write32(0x100cd4, (index as u32 + 1) * 2)
                 .map_err(Error::Register)?;
-            let start = u64::from(io.read32(0x100cd4).map_err(Error::Register)? >> 4) << 12;
+            let lo = io.read32(0x100cd4).map_err(Error::Register)? >> 4;
             io.write32(0x100cd4, (index as u32 + 1) * 2 + 1)
                 .map_err(Error::Register)?;
-            let last = u64::from(io.read32(0x100cd4).map_err(Error::Register)? >> 4) << 12;
-            if start <= last {
+            let hi = io.read32(0x100cd4).map_err(Error::Register)? >> 4;
+
+            if let Some((start, last)) =
+                crate::gpu::acr_wpr_region::ordered_bounds_from_data(lo, hi)
+            {
                 *slot = Some(Range {
                     start,
-                    end: last.checked_add(0x20000).ok_or(Error::Geometry)?,
+                    end: last.checked_add(1).ok_or(Error::Geometry)?,
                 });
             }
         }

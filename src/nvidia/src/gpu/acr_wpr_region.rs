@@ -60,6 +60,23 @@ pub fn read_region<S: Services>(
     Ok(Ok(read_region_data(region, |index| data(services, index))?))
 }
 
+/// Ordered inclusive bounds from selector-stripped RM WPR data.
+/// No enable-state, capacity, transport or ownership assertion.
+/// Reversed bounds remain distinct from an absent region.
+pub(crate) const fn ordered_bounds_from_data(
+    lo: u32,
+    hi: u32,
+) -> Option<(u64, u64)> {
+    let start = (lo as u64) << 12;
+    let last_base = (hi as u64) << 12;
+
+    if last_base < start {
+        None
+    } else {
+        Some((start, last_base + 0x1_ffff))
+    }
+}
+
 /// Shared original data-read order and decoding. The caller must establish
 /// the region number (1 or 2), and any required original access precondition.
 /// The callback returns register data with the selector nibble removed.
@@ -69,13 +86,12 @@ pub(crate) fn read_region_data<E>(
     mut data: impl FnMut(u32) -> Result<u32, E>,
 ) -> Result<Region, E> {
     debug_assert!((1..=REGIONS).contains(&region));
-    let mut start = u64::from(data(region * 2)?) << 12;
-    let mut end = u64::from(data(region * 2 + 1)?) << 12;
-    if end < start {
-        start = 0;
-    } else {
-        end += 0x1_ffff;
-    }
+    let lo = data(region * 2)?;
+    let hi = data(region * 2 + 1)?;
+
+    // Preserve the original output even for reversed bounds.
+    let (start, end) = ordered_bounds_from_data(lo, hi)
+        .unwrap_or((0, u64::from(hi) << 12));
     let shift = region * 4 - 4;
     let third = data(0)? >> shift & 0xf;
     let fourth = data(1)? >> shift & 0xf;
@@ -152,6 +168,90 @@ mod tests {
                 "w:100cd4:1",
                 "r:100cd4:8000001"
             ]
+        );
+    }
+
+    #[test]
+    fn shared_wpr_decoder_preserves_consumer_semantics() {
+        use crate::gpu::legacy_hal::pre_gsp_boot;
+
+        let mut cases = 0usize;
+
+        for region in [1u32, 2] {
+            for low in 0..16u32 {
+                for high in 0..16u32 {
+                    let lo = 0x1230 | low;
+                    let hi = 0x1230 | high;
+                    let mut trace = Vec::new();
+
+                    let decoded = read_region_data(region, |index| {
+                        trace.push(index);
+                        Ok::<u32, ()>(match index {
+                            i if i == region * 2 => lo,
+                            i if i == region * 2 + 1 => hi,
+                            0 => 0xa5,
+                            1 => 0x5a,
+                            _ => unreachable!(),
+                        })
+                    }).unwrap();
+
+                    let expected_start = u64::from(lo) * 4096;
+                    let expected_last = u64::from(hi) * 4096;
+
+                    assert_eq!(
+                        trace,
+                        [region * 2, region * 2 + 1, 0, 1]
+                    );
+
+                    assert_eq!(
+                        decoded.third,
+                        (0xa5 >> (region * 4 - 4)) & 0xf
+                    );
+                    assert_eq!(
+                        decoded.fourth,
+                        (0x5a >> (region * 4 - 4)) & 0xf
+                    );
+
+                    let legacy = pre_gsp_boot::decode_wpr_bounds(
+                        (lo << 4) | 2,
+                        (hi << 4) | 3,
+                    );
+
+                    if hi >= lo {
+                        assert_eq!(decoded.start, expected_start);
+                        assert_eq!(decoded.end, expected_last + 131071);
+                        assert_eq!(
+                            legacy,
+                            Some((decoded.start, decoded.end))
+                        );
+                    } else {
+                        assert_eq!(decoded.start, 0);
+                        assert_eq!(decoded.end, expected_last);
+                        assert_eq!(legacy, None);
+                    }
+
+                    cases += 1;
+                }
+            }
+        }
+
+        assert_eq!(
+            ordered_bounds_from_data(0, 0),
+            Some((0, 0x1ffff))
+        );
+        assert_eq!(pre_gsp_boot::decode_wpr_bounds(2, 3), None);
+        assert_eq!(pre_gsp_boot::decode_wpr_bounds(0x1234, 0x1235), None);
+        assert_eq!(ordered_bounds_from_data(1, 0), None);
+
+        assert_eq!(
+            ordered_bounds_from_data(0x0fff_ffff, 0x0fff_ffff),
+            Some((0xff_ffff_f000, 0x100_0001_efff))
+        );
+
+        assert_eq!(cases, 512);
+
+        std::println!(
+            "NVDRIVER_NVSYNC1C1D_WPR_PARITY=PASS cases={cases}"
         );
     }
 

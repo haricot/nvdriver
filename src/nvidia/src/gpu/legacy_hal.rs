@@ -1380,12 +1380,13 @@ pub mod pre_gsp_boot {
         {
             return None;
         }
-        let start = ((lo_raw >> 4) as u64) << 12;
-        let last_base = ((hi_raw >> 4) as u64) << 12;
-        if start == 0 || last_base < start {
-            return None;
+        match crate::gpu::acr_wpr_region::ordered_bounds_from_data(
+            lo_raw >> 4,
+            hi_raw >> 4,
+        ) {
+            Some((start, last)) if start != 0 => Some((start, last)),
+            _ => None,
         }
-        Some((start, last_base + 0x1_ffff))
     }
 
     /// Discovered GR & CE runlist IDs from `NV_PTOP_DEVICE_INFO` (`0x22700`, `_nv028142rm`).
