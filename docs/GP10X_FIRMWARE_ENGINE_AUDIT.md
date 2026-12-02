@@ -560,3 +560,70 @@ VPR state change or allocator admission. Existing Falcon execution
 paths remain unchanged. Four ordinary tests and one ignored real-file
 test; 736 single-bit header mutations and every truncated length are
 covered. Local compile, format and real-file parity remain pending.
+
+#### NV-I3.0B.3c.4b.6a — GP104/GV100 Falcon execution convergence
+
+Source audit at fbe20783002b8c6711d008c4b1c264227660a3e9. External comparison is Nouveau Linux
+v6.19-rc8-185-g2687c848e578 (source reference, not a dependency):
+
+- drivers/gpu/drm/nouveau/nvkm/engine/device/base.c: nv134_chipset selects
+  gp102_fb_new, gm107_nvdec_new, gp100_mc_new and gk104_top_new.
+- engine/nvdec/gm107.c: engine reset via MC; Falcon debug offset 0xd00,
+  GM200 IMEM/DMEM PIO and reset-memory-scrub primitives. The base is
+  discovered from TOP (falcon/base.c), not a constant from the V100 trace.
+- falcon/base.c: HWCFG1 +0x12c supplies port counts and security capability;
+  HWCFG +0x108 supplies IMEM/DMEM limits. The observed image requires
+  12 IMEM pages and one DMEM page. Actual hardware facts remain unknown.
+- falcon/gm200.c: port-zero IMEM PIO and DMEM PIO agree with the relative
+  register semantics of the existing Rust transfers for aligned segments.
+  Direct image load uses no instance binding and writes the local +0x624
+  configuration before DMACTL. GM200 boot requires HALT and mailbox0
+  success for this scrubber; its deadline is 2 s, memory scrub wait 10 ms.
+  These are reference policies, not measured GP104 deadlines.
+- falcon/fw.c: firmware signature selection precedes reset/load/boot;
+  ownership release is not hardware reset. An older gp102 secboot
+  implementation explicitly resets NVDEC after halt and checks VPR again
+  (Linux bbfe0d6b8b730af4954a0e0e741217eb3e1c58bc).
+- subdev/fb/gp102.c: the VPR predicate is index 2, bit 0x10.
+
+Rust baseline findings:
+- falcon_imem::load is a reuse candidate for the fixed aligned, port-zero
+  transfers (64 + 704 data dwords, 12 tags, two control writes = 782
+  writes). DMEM is 64 data dwords + one control write = 65. This is
+  arithmetic for a transfer model, not an executed trace.
+- nvdec_hs_run::direct_load combines GV100 owner/reset/clock policy,
+  image transfer and start. Extract/reuse primitives rather than reuse
+  that wrapper unmodified. Its dmem helper is private. The existing
+  imem wrapper ignores Empty/Unaligned; the new adapter path must refuse
+  those before IO. Existing falcon_boot::bootloader path is VM/DMA
+  oriented and is not the direct PIO HS loader.
+- nvdec_hs_run::run selects original RM bundles 0x1146eb0/0x1146be8,
+  uses the PMU debug register 0x10ac08, waits for halt and checks VPR.
+  This is not a GP104 NVDEC debug-fuse proof. Nouveau's NVDEC-relative
+  0xd00 bit 20 is a candidate for the GP104 scrubber; actual read,
+  base, accessibility and security mode need qualification.
+- kernel/nvdec_bringup.rs uses the traced GV100 PMC bit 15, GPU/OBJLSFM,
+  FIFO and clock-gating inputs. It already calls falcon_slot_220(false)
+  for cleanup after the run. Do not copy GV100 constants, gate tables,
+  stub answers, or cleanup success semantics to GP104.
+- Existing direct_load discards some inner statuses and scrub_wait can
+  return success following a nonzero timeout status. Preserve existing
+  parity path; new GP104 execution must fail closed on all transport,
+  timeout, mailbox and cleanup errors with explicit persistent ownership.
+  HALT alone is insufficient. Verify the VPR flag and a post-reset
+  state under the same serialized owner; no VPR range programming.
+
+Added tools/nvi3_gp104_nvdec_binding_audit.py. It reuses the pinned
+upstream constructor trace definitions only, substitutes the exact
+local reference ELF path, and replays OBJBSP, MemorySystem, OBJMC,
+KernelFifo, OBJSEC2 for HAL 0x23 and 0x1f (RM index 2, Tegra 0,
+display 20). GV100 selected slots/properties are checked against the
+committed report. Missing slots are retained as unobserved, not zeros.
+The original tracer stubs non-constructor callees; this is static
+constructor binding evidence, not an original runtime oracle.
+Local execution and comparison are pending. No firmware data,
+hardware access, runtime integration or allocation policy change.
+
+Next: inspect differing original bodies, then qualify actual TOP
+mapping, per-engine MC ownership, debug selection and IMEM/DMEM limits.
+Do not start any Falcon in this audit.
