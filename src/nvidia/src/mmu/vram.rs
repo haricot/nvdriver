@@ -115,6 +115,53 @@ pub const fn clamp_vram_bytes(detected_bytes: u64, limit_mb: u32) -> u64 {
     }
 }
 
+/// Shared legacy runtime geometry.
+///
+/// Preserves the existing Maxwell/Pascal placement policy.
+/// This is not a WPR/VPR inventory or memory-readiness proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LegacyVramLayout {
+    bytes: u64,
+    floor: u64,
+    cursor: u64,
+}
+
+impl LegacyVramLayout {
+    pub fn from_detected(
+        detected: u64,
+        limit_mb: u32,
+    ) -> Option<Self> {
+        let bytes = clamp_vram_bytes(detected, limit_mb);
+        let reserved = (bytes / 8).min(512 * 1024 * 1024);
+
+        let floor = bytes.checked_sub(reserved)?;
+        let cursor = bytes.checked_sub(48 * 1024 * 1024)?;
+
+        // The descending internal allocator needs a nonempty arena.
+        if floor == 0 || cursor <= floor {
+            return None;
+        }
+
+        Some(Self { bytes, floor, cursor })
+    }
+
+    pub const fn bytes(self) -> u64 {
+        self.bytes
+    }
+
+    pub const fn user_last(self) -> u64 {
+        self.floor - 1
+    }
+
+    pub const fn internal_floor(self) -> u64 {
+        self.floor
+    }
+
+    pub const fn internal_cursor(self) -> u64 {
+        self.cursor
+    }
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,
