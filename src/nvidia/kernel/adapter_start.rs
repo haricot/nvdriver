@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     fn nv_rs_hardware_inventory() -> bool;
+    fn nv_rs_gp104_protection_diagnostic() -> bool;
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
@@ -1610,6 +1611,13 @@ const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_WPR1_LO: u32 = 0x4c47_0007;
 const NOTE_LEGACY_WPR1_HI: u32 = 0x4c47_0008;
 
+const NOTE_GP104_PROTECTION_STATUS: u32 = 0x4c47_0100;
+const NOTE_GP104_PROTECTION_PENDING: u32 = 0x4c47_0101;
+const NOTE_GP104_PROTECTION_CAPACITY: u32 = 0x4c47_0102;
+const NOTE_GP104_PROTECTION_ERRNO: u32 = 0x4c47_0103;
+const NOTE_GP104_PROTECTION_WPR: u32 = 0x4c47_0110;
+const NOTE_GP104_PROTECTION_VPR: u32 = 0x4c47_0120;
+
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
 struct LegacyAcrScratch {
@@ -1809,6 +1817,73 @@ fn exec_legacy_mmio_ops(
     Ok(last_read)
 }
 
+/// Experimental pre-ACR diagnostic using the persistent owner.
+fn run_gp104_protection_diagnostic(
+    lease: &GpuLease,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    use crate::gp10x_reservation_provider::ReservationProvider;
+    use nv_rs_core::mmu::{
+        gp10x_probe::{Error, Fault},
+        gp10x_reservations::Gp104ProtectionCandidates,
+    };
+
+    let pci = guard.pci_token();
+
+    let mut provider = unsafe {
+        ReservationProvider::new(lease, guard)?
+    };
+
+    // Do not automatically replay recovery across first-open attempts.
+    if provider.recovery_required() {
+        return Err(-16);
+    }
+
+    let (wpr, vpr) = unsafe {
+        provider.capture_grouped_experimental()
+    }.map_err(|error| match error {
+        Error::Access(Fault::Io { error, .. }) => error,
+        Error::RecoveryRequired => -16,
+        Error::Capacity(_) => -22,
+        _ => -5,
+    })?;
+
+    let candidates = Gp104ProtectionCandidates::from_raw(
+        wpr.capacity,
+        wpr.raw_reads,
+        vpr.raw,
+    ).map_err(|_| -22)?;
+
+    // Never publish a successful observation with pending recovery.
+    provider.finish().map_err(|_| -5)?;
+
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GP104_PROTECTION_CAPACITY,
+            candidates.capacity.raw(),
+        );
+
+        for (index, word) in candidates.wpr_words.iter().enumerate() {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GP104_PROTECTION_WPR + index as u32,
+                *word,
+            );
+        }
+
+        for (index, word) in candidates.vpr.raw.iter().enumerate() {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GP104_PROTECTION_VPR + index as u32,
+                *word,
+            );
+        }
+    }
+
+    Ok(())
+}
+
 /// Live pre-GSP bring-up for Maxwell (`GM107`–`GM206`) and Pascal (`GP100`–`GP108`),
 /// wired directly to `nv_rs_core::gpu::legacy_hal::{chip, mmu_v1, mmu_v2_pascal, pre_gsp_boot, fifo}`.
 ///
@@ -1850,6 +1925,45 @@ fn boot_maxwell_pascal_pre_gsp(
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
+
+    // Explicit experimental mode only. Normal Wave 7 is unchanged.
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+        && unsafe { nv_rs_gp104_protection_diagnostic() }
+    {
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_GP104_PROTECTION_STATUS, 1);
+        }
+
+        let result = run_gp104_protection_diagnostic(lease, &mut guard);
+
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GP104_PROTECTION_PENDING,
+                guard.gp10x_recovery_required() as u32,
+            );
+
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GP104_PROTECTION_STATUS,
+                if result.is_ok() { 2 } else { 3 },
+            );
+
+            if let Err(error) = result {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_GP104_PROTECTION_ERRNO,
+                    error as u32,
+                );
+            }
+        }
+
+        result?;
+
+        // Deliberate diagnostic termination: do not advertise runtime
+        // readiness or enter ACR, FECS or RMAPI activation.
+        return Err(-95);
+    }
 
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.

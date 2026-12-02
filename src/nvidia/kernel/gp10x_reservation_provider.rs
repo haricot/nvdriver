@@ -65,6 +65,25 @@ impl<'a> ReservationProvider<'a> {
         unsafe { self.guard.gp10x_capture(self.chip) }
     }
 
+    /// Experimental diagnostic, not allocator admission.
+    ///
+    /// # Safety
+    /// The caller must additionally establish exclusive access to both
+    /// indexed registers and continuity throughout the experiment.
+    pub(crate) unsafe fn capture_grouped_experimental(
+        &mut self,
+    ) -> Result<
+        (
+            gp10x_probe::Gp104WprObservations,
+            gp10x_probe::vpr_decode::Indexed,
+        ),
+        gp10x_probe::Error<i32>,
+    > {
+        unsafe {
+            self.guard.gp104_protection_diagnostic(self.chip)
+        }
+    }
+
     pub(crate) fn recovery_required(&self) -> bool {
         self.guard.gp10x_recovery_required()
     }

@@ -52,6 +52,17 @@ static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
 MODULE_PARM_DESC(hardware_inventory, "Log a read-only register inventory at first open");
 bool nv_rs_hardware_inventory(void) { return hardware_inventory; }
+
+static bool gp104_protection_diagnostic;
+module_param(gp104_protection_diagnostic, bool, 0400);
+MODULE_PARM_DESC(gp104_protection_diagnostic,
+    "Experimental GP104 indexed WPR/VPR diagnostic; "
+    "performs selector writes and stops before ACR/runtime activation");
+
+bool nv_rs_gp104_protection_diagnostic(void)
+{
+    return gp104_protection_diagnostic;
+}
 static unsigned int bringup;
 module_param(bringup, uint, 0400);
 MODULE_PARM_DESC(bringup, "Faithful first-open stage bring-up bound (stage::pre_init -> stage::init -> stage::load): 0 software-only gate (no register writes), 1 MC engine enable, 2 adds timer init, 3 pre-stage engine reset first, 4 adds BAR2 setup, 5 adds NVDEC HS Falcon run + reset, 6 adds PFIFO host load + unload, 7 adds Graphics InitLocked/StateLoad/StateUnload with BAR2 bound, 8 adds OBJACR Load/Unload on SEC2/PMU, 9 adds LS PMU/SEC2/FECS/GPCCS + golden GR context + reverse-order unload");

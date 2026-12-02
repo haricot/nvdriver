@@ -667,6 +667,33 @@ impl LockedGpuRegisters {
         }
     }
 
+    /// Experimental grouped protection observation.
+    ///
+    /// # Safety
+    /// Caller holds power and exclusive selector access on this owner.
+    /// Physical continuity and VPR restoration remain unqualified.
+    /// No recursive access to the persistent probe is permitted.
+    pub(crate) unsafe fn gp104_protection_diagnostic(
+        &mut self,
+        chip: ChipId,
+    ) -> Result<
+        (
+            gp10x_probe::Gp104WprObservations,
+            gp10x_probe::vpr_decode::Indexed,
+        ),
+        gp10x_probe::Error<i32>,
+    > {
+        unsafe {
+            let probe =
+                (*self.registers.gpu.raw.as_ptr()).gp10x_probe.get();
+
+            (&mut *probe).model_gp104_protections(
+                chip,
+                &mut Gp10xRegisterIo(self),
+            )
+        }
+    }
+
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
         Ok((
             self.registers.gpu.pci_identity()?,
@@ -804,6 +831,31 @@ impl KernelGpu {
     /// pci is an owning Linux nv_rs_pci lease for the device described by info.
     /// The caller serializes probe/remove and has not enabled engine DMA/IRQs.
     pub unsafe fn prepare(pci: *mut c_void, info: ProbeInfo) -> Result<Self, i32> {
+        let mut storage = mem::MaybeUninit::<Self>::uninit();
+
+        unsafe {
+            Self::prepare_into(
+                pci, info, storage.as_mut_ptr(), None,
+            )?;
+
+            Ok(storage.assume_init())
+        }
+    }
+
+    /// Initialize directly in the final, uninitialized storage.
+    ///
+    /// # Safety
+    /// The caller provides valid, aligned, exclusive storage.
+    /// PCI ownership and serialization follow prepare's contract.
+    /// Any cleanup callbacks must remain valid for the owner lifetime.
+    /// On error, no fields of storage have been initialized.
+    #[inline(never)]
+    unsafe fn prepare_into(
+        pci: *mut c_void,
+        info: ProbeInfo,
+        storage: *mut Self,
+        cleanup: Option<Cleanup>,
+    ) -> Result<(), i32> {
         unsafe {
             if pci.is_null()
                 || info.vendor != 0x10de
@@ -834,24 +886,49 @@ impl KernelGpu {
             // Original PCI probe begins with a conservative 32-bit DMA mask. A
             // verified chip/platform capability must widen it before wider use.
             let dma = LinuxDma::from_owned_pci(pci, 32).map_err(|e| e.0)?;
-            Ok(Self {
-                lifetime: AtomicU32::new(1),
-                pm: PmState::new(),
-                cleanup: None,
-                pci: NonNull::new_unchecked(pci),
-                dma: Some(dma),
-                boot: BootRegisters {
+            // No fallible operation follows the first field write.
+            // Raw field pointers do not create references to uninitialized Self.
+            ptr::addr_of_mut!((*storage).lifetime)
+                .write(AtomicU32::new(1));
+
+            ptr::addr_of_mut!((*storage).pm)
+                .write(PmState::new());
+
+            ptr::addr_of_mut!((*storage).cleanup)
+                .write(cleanup);
+
+            ptr::addr_of_mut!((*storage).pci)
+                .write(NonNull::new_unchecked(pci));
+
+            ptr::addr_of_mut!((*storage).dma)
+                .write(Some(dma));
+
+            ptr::addr_of_mut!((*storage).boot)
+                .write(BootRegisters {
                     boot0: info.boot0,
                     boot1: info.boot1,
                     boot42: info.boot42,
-                },
-                device: info.device,
-                architecture,
-                implementation,
-                pci_identity: None,
-                software: UnsafeCell::new(None),
-                gp10x_probe: UnsafeCell::new(gp10x_probe::Probe::new()),
-            })
+                });
+
+            ptr::addr_of_mut!((*storage).device)
+                .write(info.device);
+
+            ptr::addr_of_mut!((*storage).architecture)
+                .write(architecture);
+
+            ptr::addr_of_mut!((*storage).implementation)
+                .write(implementation);
+
+            ptr::addr_of_mut!((*storage).pci_identity)
+                .write(None);
+
+            ptr::addr_of_mut!((*storage).software)
+                .write(UnsafeCell::new(None));
+
+            ptr::addr_of_mut!((*storage).gp10x_probe)
+                .write(UnsafeCell::new(gp10x_probe::Probe::new()));
+
+            Ok(())
         }
     }
     pub fn close(&mut self) -> Result<(), i32> {
@@ -966,11 +1043,10 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare(
         if !valid(info) || !valid(storage) {
             return -22;
         }
-        match KernelGpu::prepare(pci, ptr::read(info)) {
-            Ok(gpu) => {
-                ptr::write(storage, gpu);
-                0
-            }
+        match KernelGpu::prepare_into(
+            pci, ptr::read(info), storage, None,
+        ) {
+            Ok(()) => 0,
             Err(error) => error,
         }
     }
@@ -1003,17 +1079,17 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
             (None, None) => None,
             _ => return -22,
         };
-        match KernelGpu::prepare(pci, ptr::read(info)) {
-            Ok(mut gpu) => {
-                gpu.cleanup = Some(Cleanup {
-                    owner,
-                    destroy,
-                    retry,
-                    operation,
-                });
-                ptr::write(storage, gpu);
-                0
-            }
+        let cleanup = Some(Cleanup {
+            owner,
+            destroy,
+            retry,
+            operation,
+        });
+
+        match KernelGpu::prepare_into(
+            pci, ptr::read(info), storage, cleanup,
+        ) {
+            Ok(()) => 0,
             Err(error) => error,
         }
     }
