@@ -591,3 +591,200 @@ fn gp104_indexed_vpr_no_absence_or_other_chip_inference() {
     assert_eq!(o.raw, [0x0020_000c, 0x0010_000d, 0xe]);
     assert_eq!(io.inner.vpr, 3);
 }
+
+/// Combined synthetic backend using the existing fault-injection model.
+/// This is not a physical GP104 transport.
+struct CombinedProtectionModel {
+    inner: Model,
+    wpr_words: [u32; 6],
+    vpr_words: [u32; 4],
+}
+
+impl CombinedProtectionModel {
+    fn new() -> Self {
+        let mut inner = Model::new();
+        inner.vpr = 3;
+
+        Self {
+            inner,
+            wpr_words: WprModel::new().words,
+            vpr_words: IndexedVprModel::new().words,
+        }
+    }
+}
+
+impl Io for CombinedProtectionModel {
+    type Error = i32;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, i32> {
+        let raw = self.inner.read32(offset)?;
+
+        if self.inner.bad_read.is_some_and(
+            |(at, _)| at == self.inner.trace.len()
+        ) {
+            return Ok(raw);
+        }
+
+        match offset {
+            WPR_INDEX => Ok(
+                self.wpr_words[self.inner.wpr as usize]
+            ),
+            VPR_INDEX => Ok(
+                self.vpr_words[self.inner.vpr as usize]
+            ),
+            LOCAL_MEMORY_RANGE => Ok(raw),
+            _ => panic!("unexpected register"),
+        }
+    }
+
+    fn write32(
+        &mut self,
+        offset: u32,
+        value: u32,
+    ) -> Result<(), i32> {
+        match offset {
+            WPR_INDEX => assert!(value < 6),
+            VPR_INDEX => assert!(value < 4),
+            _ => panic!("unexpected register"),
+        }
+
+        self.inner.write32(offset, value)
+    }
+}
+
+#[test]
+fn gp104_grouped_capture_projects_three_candidates() {
+    use nv_rs_core::mmu::gp10x_reservations::{
+        Gp104ProtectionCandidates,
+        ProtectionCandidate,
+    };
+
+    let mut io = CombinedProtectionModel::new();
+    let mut probe = Probe::new();
+
+    let (wpr, vpr) = probe
+        .model_gp104_protections(ChipId::Gp104, &mut io)
+        .unwrap();
+
+    let candidates = Gp104ProtectionCandidates::from_raw(
+        wpr.capacity,
+        wpr.raw_reads,
+        vpr.raw,
+    ).unwrap();
+
+    assert_eq!(candidates.wpr_words, wpr.raw_reads);
+    assert_eq!(candidates.vpr, vpr);
+
+    assert!(matches!(
+        candidates.wpr_bounds[0],
+        ProtectionCandidate::Bounds(_)
+    ));
+    assert!(matches!(
+        candidates.wpr_bounds[1],
+        ProtectionCandidate::Bounds(_)
+    ));
+    assert!(matches!(
+        candidates.vpr_bounds,
+        ProtectionCandidate::Bounds(_)
+    ));
+
+    assert_eq!(io.inner.trace.len(), 29);
+
+    assert_eq!(
+        io.inner.trace.iter().filter(
+            |op| **op == Op::Read(LOCAL_MEMORY_RANGE)
+        ).count(),
+        1
+    );
+
+    assert_eq!(
+        &io.inner.trace[18..21],
+        &[
+            Op::Write(WPR_INDEX, 5),
+            Op::Read(WPR_INDEX),
+            Op::Read(VPR_INDEX),
+        ]
+    );
+
+    assert_eq!((io.inner.wpr, io.inner.vpr), (5, 3));
+    assert!(!probe.recovery_required());
+}
+
+#[test]
+fn gp104_grouped_capture_failure_at_every_operation() {
+    for fail in 1..=29 {
+        let mut io = CombinedProtectionModel::new();
+        io.inner.fail = vec![fail];
+
+        let mut probe = Probe::new();
+
+        let error = probe
+            .model_gp104_protections(ChipId::Gp104, &mut io)
+            .unwrap_err();
+
+        // A failed WPR observation must never begin VPR.
+        if fail <= 20 {
+            assert!(!io.inner.trace.iter().any(|op| {
+                matches!(
+                    *op,
+                    Op::Read(VPR_INDEX)
+                        | Op::Write(VPR_INDEX, _)
+                )
+            }));
+        }
+
+        if [19, 20, 28, 29].contains(&fail) {
+            assert!(matches!(error, Error::Restore { .. }));
+            assert!(probe.recovery_required());
+
+            let count = io.inner.trace.len();
+
+            assert_eq!(
+                probe.model_gp104_protections(
+                    ChipId::Gp104, &mut io,
+                ),
+                Err(Error::RecoveryRequired)
+            );
+
+            assert_eq!(io.inner.trace.len(), count);
+
+            probe.recover(&mut io).unwrap();
+        } else {
+            assert!(matches!(
+                error,
+                Error::Access(Fault::Io { error: -5, .. })
+            ));
+        }
+
+        assert!(!probe.recovery_required());
+        assert_eq!(
+            (io.inner.wpr, io.inner.vpr),
+            (5, 3),
+            "failure at {fail}"
+        );
+    }
+
+    println!(
+        "NVDRIVER_NVI3_0B3C3A_FAILURE_MATRIX=PASS \
+         operations=29 restore_failure_cases=4"
+    );
+}
+
+#[test]
+fn gp104_grouped_capture_refuses_foreign_chip_before_io() {
+    let mut io = CombinedProtectionModel::new();
+
+    let mut probe = Probe::new();
+
+    assert_eq!(
+        probe.model_gp104_protections(
+            ChipId::Gp106, &mut io,
+        ),
+        Err(Error::Capacity(
+            CapacityError::UnsupportedChip(ChipId::Gp106)
+        ))
+    );
+
+    assert!(io.inner.trace.is_empty());
+    assert!(!probe.recovery_required());
+}

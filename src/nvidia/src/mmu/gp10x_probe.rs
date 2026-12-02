@@ -239,6 +239,24 @@ impl Probe {
         })
     }
 
+    /// Group the original GP104 WPR and indexed VPR models.
+    /// Both observations use the same persistent probe and IO provider.
+    /// No partial result is returned if either transaction fails.
+    /// The caller still owes physical continuity and exclusive access.
+    /// This does not qualify the modeled VPR restore protocol.
+    pub fn model_gp104_protections<I: Io>(
+        &mut self,
+        chip: ChipId,
+        io: &mut I,
+    ) -> Result<
+        (Gp104WprObservations, vpr_decode::Indexed),
+        Error<I::Error>,
+    > {
+        let wpr = self.observe_gp104_wpr(chip, io)?;
+        let vpr = self.model_gp104_vpr_indexed(chip, io)?;
+        Ok((wpr, vpr))
+    }
+
     /// Read capacity and raw WPR1/VPR observations, restoring each selector
     /// before returning or starting another query. Never claims disabled WPR,
     /// complete reservations, VPR scrub completion or hardware ownership.
