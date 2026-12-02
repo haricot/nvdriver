@@ -627,3 +627,46 @@ hardware access, runtime integration or allocation policy change.
 Next: inspect differing original bodies, then qualify actual TOP
 mapping, per-engine MC ownership, debug selection and IMEM/DMEM limits.
 Do not start any Falcon in this audit.
+
+##### NV-I3.0B.3c.4b.6a.2 — Observed bindings and divergent-body evidence
+
+User-reported execution of the constructor oracle at 7cf141e: 10
+constructor executions, 30 rows, GV100 baseline mismatches 0, exit 0.
+21 equal observations, 7 different function-pointer bindings, one
+different property observation (OBJBSP+423 stored zero on GV100, no
+store observed on GP104), one property unobserved on both (OBJBSP+f9).
+These are reported results, not an independently read full JSON here.
+
+| Owner/slot | GV100 | GP104 |
+|---|---|---|
+| OBJBSP+260 | _nv018230rm | _nv018229rm |
+| OBJBSP+270 | _nv018224rm | _nv018225rm |
+| MemorySystem+cc0 | _nv045387rm | _nv045386rm |
+| MemorySystem+dc8 | _nv044493rm | _nv044494rm |
+| OBJMC+158 | _nv043619rm | _nv043618rm |
+| KernelFifo+170 | _nv040326rm | _nv040327rm |
+| KernelFifo+1b8 | _nv040256rm | _nv040255rm |
+
+Common MemorySystem+cb8/c78/c80/c88 and OBJBSP+3c8/1e0/238
+bindings reinforce reuse of original NVDEC HS orchestration. Equal
+function pointers do not prove equal executed branches or register
+traces. The GP104 property +423 must not be interpreted as false
+merely because no store was observed. Same for +f9 until allocation
+and initialization closure.
+
+The new offline tool consumes the actual local binding report, checks
+the exact observed divergence inventory and source identity, extracts
+14 divergent bodies and 11 context bodies with ELF relocations.
+Context bodies include known GV100 consumers or producers; inclusion
+alone is not evidence that a GP104 untraced slot selects them.
+The bundle getters are especially relevant: their data references
+may identify the RM's native Pascal scrubber, allowing a later
+comparison with linux-firmware's HS v1 image rather than assuming
+equivalence. The current three-bundle gp10x pack contains ACR/PMU,
+not an admitted NVDEC image.
+
+Next: classify these bodies, close the +423 initialization and
+GP104 MC/FIFO lookup semantics, determine actual firmware provenance
+and whether the existing RM loader can be reused directly. Do not
+copy GV100 constants or execute either firmware yet. No runtime
+source or allocation policy change; local extraction pending.
