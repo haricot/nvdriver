@@ -194,3 +194,45 @@ fn exact_chip_scope_of_observation_model() {
         Err(CandidateError::UnsupportedChip)
     );
 }
+
+#[test]
+fn physical_gp104_pre_acr_observation() {
+    // Physical GP104 pre-ACR observation.
+    // These are candidates, not an admitted reservation inventory.
+    let wpr = [
+        0x1fff_fe02,
+        0x0000_0003,
+        0x0800_0000,
+        0x0800_0001,
+        0x001d_3004,
+        0x01ef_fe05,
+        0x0800_0000,
+        0x0800_0001,
+    ];
+
+    let vpr = [0x001d_3000, 0x01ef_f001, 0x0000_003a];
+
+    let c = Gp104ProtectionCandidates::from_raw(capacity(), wpr, vpr).unwrap();
+
+    let shared = Bounds(Range {
+        start: 0x1d30_0000,
+        end: 0x1_f000_0000,
+    });
+
+    assert_eq!(c.wpr_words, wpr);
+    assert_eq!(c.vpr.raw, vpr);
+    assert_eq!(c.wpr_bounds[0], ReversedRawBounds);
+    assert_eq!(c.wpr_bounds[1], shared);
+    assert_eq!(c.vpr_bounds, shared);
+    assert!(c.vpr.flag);
+
+    assert_eq!((0x1_f000_0000u64 - 0x1d30_0000) >> 20, 7469);
+
+    println!(
+        "NVDRIVER_GP104_PHYSICAL_REGRESSION=PASS \
+         vram_mib=8192 \
+         shared_candidate_mib=7469 \
+         vpr_raw=0x3a \
+         absence_inferred=false"
+    );
+}
