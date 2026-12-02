@@ -26,3 +26,11 @@ __pycache__/
 
 /_stage/
 /tmp/
+
+/captures/.build/
+/captures/ours/
+/captures/stock/
+/captures/baseline/
+/captures/*.jsonl
+/captures/*.stdout
+/captures/*.stderr

@@ -770,7 +770,16 @@ pub fn prepare_gsp_boot(
     let fwimage_bytes = fwimage.len() as u64;
     let signature_bytes = signature.len() as u64;
     let radix3 = GspRadix3Layout::compute(fwimage_bytes).ok_or(NvStatus(0x5b))?;
-    let gsp_fw_heap_size = calculate_wpr_heap_size(cfg.fb_size, 0, 64, 512, u32::MAX, 0, 0);
+    let params = crate::gpu::gsp_boot::wpr_params_for_profile(&profile, false);
+    let gsp_fw_heap_size = calculate_wpr_heap_size(
+        cfg.fb_size,
+        0,
+        params.heap_min_mb,
+        params.heap_max_mb,
+        u32::MAX,
+        params.heap_extra_bytes,
+        0,
+    );
 
     *wpr_meta_out = match profile.family {
         ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => {
@@ -779,7 +788,7 @@ pub fn prepare_gsp_boot(
                 vga_workspace_offset: None,
                 fb_cap_offset: None,
                 top_reserved_size: 0,
-                frts_size: 0x10_0000,
+                frts_size: params.frts_size,
                 sysmem_addr_of_radix3_elf: cfg.radix3_elf_dma,
                 size_of_radix3_elf: fwimage_bytes,
                 sysmem_addr_of_bootloader: cfg.bootloader_dma,
@@ -789,7 +798,7 @@ pub fn prepare_gsp_boot(
                 bootloader_manifest_offset: bootloader.map_or(0, |u| u64::from(u.manifest_offset)),
                 sysmem_addr_of_signature: cfg.signature_dma,
                 size_of_signature: signature_bytes,
-                non_wpr_heap_size: 0x10_0000,
+                non_wpr_heap_size: params.non_wpr_heap_size,
                 gsp_fw_heap_size,
                 sysmem_addr_of_crash_report: cfg.crash_report_dma,
                 size_of_crash_report: cfg.crash_report_size,
@@ -803,7 +812,7 @@ pub fn prepare_gsp_boot(
         | ArchFamily::Blackwell2
         | ArchFamily::Rubin => {
             let inp = Gh100WprInputs {
-                pmu_reserved_size: 0x40_0000,
+                pmu_reserved_size: params.pmu_reserved_size as u32,
                 sysmem_addr_of_radix3_elf: cfg.radix3_elf_dma,
                 size_of_radix3_elf: fwimage_bytes,
                 sysmem_addr_of_bootloader: cfg.bootloader_dma,
@@ -813,9 +822,9 @@ pub fn prepare_gsp_boot(
                 bootloader_manifest_offset: bootloader.map_or(0, |u| u64::from(u.manifest_offset)),
                 sysmem_addr_of_signature: cfg.signature_dma,
                 size_of_signature: signature_bytes,
-                non_wpr_heap_size: 0x10_0000,
+                non_wpr_heap_size: params.non_wpr_heap_size,
                 gsp_fw_heap_size,
-                frts_size: 0x10_0000,
+                frts_size: params.frts_size,
                 vf_partition_count: 0,
                 sysmem_addr_of_crash_report: cfg.crash_report_dma,
                 size_of_crash_report: cfg.crash_report_size,
@@ -938,8 +947,16 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
         }
     };
 
-    // 2. Enqueue initial boot RPCs before GSP-RM completes early init.
-    let sys_info = [0u8; 16];
+    // 2. Enqueue initial boot RPCs before GSP-RM completes early init:
+    //    populate real `GspSystemInfo` (gpuPhysAddr, fbSize, chipId, bus/dev) instead of zeros.
+    let mut sys_info = [0u8; 64];
+    sys_info[0..8].copy_from_slice(&cfg.fb_size.to_le_bytes());
+    sys_info[8..12].copy_from_slice(&cfg.boot_id.chip_id.to_le_bytes());
+    sys_info[12..16].copy_from_slice(&cfg.boot_id.architecture.to_le_bytes());
+    sys_info[16..20].copy_from_slice(&cfg.boot_id.implementation.to_le_bytes());
+    sys_info[20..24].copy_from_slice(&u32::from(cfg.confidential_compute).to_le_bytes());
+    sys_info[24..32].copy_from_slice(&cfg.wpr_meta_dma.to_le_bytes());
+    sys_info[32..40].copy_from_slice(&cfg.radix3_elf_dma.to_le_bytes());
     send_boot_rpc(
         host,
         &mut indices,
@@ -1002,6 +1019,46 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
         sequencer_cmds_executed,
         init_done_received,
     })
+}
+
+/// GSP RPC `CONTINUATION_RECORD` function ID (`NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD = 0x47`,
+/// REA `_nv013893rm`). Multi-element RPC replies larger than a single queue element are split
+/// into an initial record followed by one or more `CONTINUATION_RECORD` chunks.
+pub const GSP_FUNC_CONTINUATION_RECORD: u32 = 0x47;
+
+/// Zero-allocation reassembler for fragmented GSP-RM RPC responses (`_nv013893rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspContinuationAssembler {
+    pub expected_len: usize,
+    pub written: usize,
+    pub chunks: u32,
+}
+
+impl GspContinuationAssembler {
+    pub const fn new(expected_len: usize) -> Self {
+        Self {
+            expected_len,
+            written: 0,
+            chunks: 0,
+        }
+    }
+
+    /// Appends either the initial RPC payload or a `CONTINUATION_RECORD` (`0x47`) chunk into `out`.
+    pub fn push_chunk(&mut self, chunk: &[u8], out: &mut [u8]) -> Result<bool, NvStatus> {
+        let remaining = self.expected_len.saturating_sub(self.written);
+        let take = chunk.len().min(remaining);
+        if self.written + take > out.len() {
+            return Err(NvStatus(0x03)); // NV_ERR_BUFFER_TOO_SMALL
+        }
+        out[self.written..self.written + take].copy_from_slice(&chunk[..take]);
+        self.written += take;
+        self.chunks += 1;
+        Ok(self.written >= self.expected_len)
+    }
+
+    pub const fn is_complete(&self) -> bool {
+        self.written >= self.expected_len
+    }
 }
 
 /// Full end-to-end GSP-RM boot pipeline: validates ELF + ABI-scoped `.fwversion`, builds

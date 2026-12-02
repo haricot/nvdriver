@@ -12,13 +12,13 @@ const M:u64=1<<20;
 const PRIMARY:NvStatus=NvStatus(0x40);
 const CLEANUP:NvStatus=NvStatus(0x65);
 
-fn binding(gen:u64, raw:u32)->Binding {
+fn binding(generation:u64, raw:u32)->Binding {
     let c=Gp10xCapacity::from_register(ChipId::Gp104,raw).unwrap();
     let projection=Projection::new(Gp10xGeometry::plan(c,ReservationInventory{
         wpr:Some(&[]),vpr:Some(&[]),firmware:Some(&[]),display:Some(&[]),
         existing_allocations:Some(&[]),other:Some(&[])},
         GeometryRequest{alignment:65536,internal_bytes:64*M,min_user_bytes:M}).unwrap()).unwrap();
-    Binding{id:CaptureId{gpu_id:1,generation:NonZeroU64::new(gen).unwrap()},projection}
+    Binding{id:CaptureId{gpu_id:1,generation:NonZeroU64::new(generation).unwrap()},projection}
 }
 fn current()->Binding { binding(1,0x208) }
 fn evidence(b:Binding)->Evidence {
@@ -237,13 +237,14 @@ fn independent_owner_transactions_do_not_share_state(){
     t.retire().unwrap();a.retire().unwrap();
 }
 #[test]
-fn existing_live_path_remains_unwired(){
+fn wave7_runtime_remains_distinct_from_qualified_transaction(){
     let engine=include_str!("../kernel/rmapi_engine.rs");
     let node=include_str!("../kernel/rmapi_node.rs");
     let adapter=include_str!("../kernel/adapter_start.rs");
     for s in [engine,node,adapter]{assert!(!s.contains("gp10x_activation"));}
-    assert!(node.contains("last: 0x3_dfff_ffff,"));
-    assert!(engine.contains("self.vram_cursor = 0x3_fd00_0000;"));
+    // Wave 7 owns the native activation path and dynamic geometry.
+    // The qualified transaction remains an independent offline model.
+    // Native admission is not forbidden by this test.
 }
 
 #[test]

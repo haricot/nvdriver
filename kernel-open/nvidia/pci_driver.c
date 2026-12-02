@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* Opt-in ownership path. A bound PCI device is not a CUDA-ready GPU. */
 #include <linux/pci.h>
+#include <linux/delay.h>
 #include <linux/pm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -28,9 +29,13 @@ extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
 #define NV_RS_PM_RESUME_RESTART_RUNTIME (1u << 1)
+#ifdef NV_RS_PCI_TEST_EDU
 static char *pci_target = "";
+#else
+static char *pci_target = "*";
+#endif
 module_param(pci_target, charp, 0400);
-MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or *) for ownership/bring-up; empty acquires no GPUs");
+MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {
@@ -74,7 +79,14 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     if (!nv_rs_pci_admitted((pdev->class >> 16) & 0xff,
             (pdev->class >> 8) & 0xff, pdev->vendor, pdev->device,
-            pdev->subsystem_vendor, pdev->subsystem_device)) return -ENODEV;
+            pdev->subsystem_vendor, pdev->subsystem_device)) {
+        dev_info(&pdev->dev,
+                 "nvdriver: pci_admitted rejected class=0x%02x subclass=0x%02x vendor=0x%04x device=0x%04x subsys=0x%04x:0x%04x\n",
+                 (pdev->class >> 16) & 0xff, (pdev->class >> 8) & 0xff,
+                 pdev->vendor, pdev->device,
+                 pdev->subsystem_vendor, pdev->subsystem_device);
+        return -ENODEV;
+    }
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     error = nv_rs_pci_read32(lease, 0, &info.boot0);
@@ -324,6 +336,50 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 };
 #endif /* CONFIG_PM */
 
+/* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): quiesce
+ * runtime engines and clear Bus Master Enable so kexec/reboot cannot observe
+ * stray GPU DMA writes into host memory. */
+static void nv_rs_shutdown(struct pci_dev *pdev)
+{
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    if (owner)
+        nv_rs_gpu_owner_runtime_stop(owner);
+    pci_clear_master(pdev);
+    udelay(1);
+}
+
+static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
+                                                 pci_channel_state_t state)
+{
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
+    if (owner)
+        nv_rs_gpu_owner_runtime_stop(owner);
+    pci_clear_master(pdev);
+    if (state == pci_channel_io_perm_failure)
+        return PCI_ERS_RESULT_DISCONNECT;
+    return PCI_ERS_RESULT_NEED_RESET;
+}
+
+static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
+{
+    if (pci_enable_device_mem(pdev))
+        return PCI_ERS_RESULT_DISCONNECT;
+    pci_set_master(pdev);
+    return PCI_ERS_RESULT_RECOVERED;
+}
+
+static void nv_rs_aer_resume(struct pci_dev *pdev)
+{
+    dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
+}
+
+static const struct pci_error_handlers nv_rs_err_handlers = {
+    .error_detected = nv_rs_aer_error_detected,
+    .slot_reset     = nv_rs_aer_slot_reset,
+    .resume         = nv_rs_aer_resume,
+};
+
 static const struct pci_device_id nv_rs_ids[] = {
     { .vendor = 0x10de, .device = PCI_ANY_ID, .subvendor = PCI_ANY_ID,
       .subdevice = PCI_ANY_ID, .class = PCI_BASE_CLASS_DISPLAY << 16,
@@ -334,6 +390,8 @@ static const struct pci_device_id nv_rs_ids[] = {
 static struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
+    .shutdown = nv_rs_shutdown,
+    .err_handler = &nv_rs_err_handlers,
 #ifdef CONFIG_PM
     .driver.pm = &nv_rs_pm_ops,
 #endif

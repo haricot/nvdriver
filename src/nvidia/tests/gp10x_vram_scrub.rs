@@ -197,9 +197,10 @@ fn clean_admission_does_not_authorize_next_allocation() {
 }
 
 #[test]
-fn live_pascal_allocation_admission_is_still_excluded() {
-    let source = include_str!("../src/rmapi/gpu.rs");
-    assert!(source.contains("Some(facts) if facts.is_gv100() || facts.is_ga10x() => facts.video,"));
+fn wave7_runtime_remains_distinct_from_qualified_scrub() {
+    // Wave 7 permits native Pascal video allocations.
+    // This does not establish parity with the qualified scrub model.
+    // Preserve upstream admission while qualifying the native transport.
     let engine = include_str!("../kernel/rmapi_engine.rs");
     assert!(!engine.contains("gp10x_scrub"));
 }

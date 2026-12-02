@@ -4,10 +4,14 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT="$ROOT/target/vm"
 FS="$OUT/root"
 mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
-cp /usr/bin/busybox "$FS/bin/busybox"
+cp "${BUSYBOX:-/usr/bin/busybox}" "$FS/bin/busybox"
 cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
-sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"
+# Kernel image: NV_RS_VMLINUZ if set, else the copy next to the modules (Arch family,
+# world-readable), else /boot/vmlinuz-<release> (Debian/Ubuntu/Fedora, root-only on some).
+if [ -n "${NV_RS_VMLINUZ:-}" ]; then cat "$NV_RS_VMLINUZ" > "$OUT/vmlinuz"
+elif [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then cat "/usr/lib/modules/$(uname -r)/vmlinuz" > "$OUT/vmlinuz"
+else sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"; fi
 if [ ! -e "$FS/dev/console" ]; then sudo -n mknod "$FS/dev/console" c 5 1; fi
 cat > "$FS/init" <<'INIT'
 #!/bin/busybox sh
@@ -35,4 +39,15 @@ sync
 poweroff -f
 INIT
 chmod +x "$FS/init"
-(cd "$FS" && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > "$OUT/initramfs.cpio.gz")
+# Check each writer before publishing the archive. A POSIX pipeline only
+# returns the last command's status, so gzip can hide a failed archive build.
+stage=$(mktemp -d "$OUT/.initramfs.XXXXXXXX")
+trap 'rm -f "$stage/files" "$stage/archive" "$stage/archive.gz"; rmdir "$stage"' 0
+trap 'exit 1' HUP INT TERM
+(
+    cd "$FS"
+    find . -print0 > "$stage/files"
+    cpio --null -o -H newc < "$stage/files" > "$stage/archive"
+)
+gzip -n -1 < "$stage/archive" > "$stage/archive.gz"
+mv "$stage/archive.gz" "$OUT/initramfs.cpio.gz"

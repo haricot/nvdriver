@@ -186,5 +186,10 @@ fn old_runtime_is_not_wired_to_new_protocol() {
     assert!(legacy.contains("NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0: u32 = 0x0040_9040"));
     let runtime=include_str!("../kernel/adapter_start.rs");
     assert!(!runtime.contains("gp10x_fecs"));
-    assert!(runtime.contains("let main_ctx_size = if fecs_size >= 0x1000 && fecs_size != u32::MAX"));
+    // Wave 7 reconciliation: ignore formatting differences.
+    // The old runtime remains distinct from the qualified GP10x gate.
+    let normalized = runtime.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(normalized.contains(
+        "let main_ctx_size = if fecs_size >= 0x1000 && fecs_size != u32::MAX"
+    ));
 }

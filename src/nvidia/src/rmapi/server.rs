@@ -201,6 +201,9 @@ struct Resource {
     high_priority: bool,
     /// Destroyed as a dependant of another resource; the handle is still assigned.
     invalidated: bool,
+    /// Explicit cross-client share policy (`NV_ESC_RM_SHARE` / `_nv000663rm`).
+    shared_all: bool,
+    shared_pid: u32,
 }
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
@@ -224,6 +227,53 @@ pub const fn is_null_command(cmd: u32) -> bool {
     cmd & 0x3fff == 0
 }
 
+/// R620 (620.73.04) resized RM controls whose parameter struct size changed relative to
+/// the 580.178.04 export table (`captures/golden/controls.tsv`).
+pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
+    match cmd {
+        0x0073_010c => Some(20),
+        0x2080_0102 => Some(588),
+        0x2080_0110 => Some(68),
+        0x2080_019f => Some(688),
+        0x2080_121b => Some(10_264),
+        0x2080_3002 => Some(27_704),
+        0x2080_852e => Some(1_432),
+        0x2080_a612 => Some(54_352),
+        0x2080_a618 => Some(20_512),
+        0x2081_0108 => Some(1_376),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `size` matches either the 580.178.04 table size, the 620.73.04
+/// resized control size, or the deprecated `0x101` (40-byte) build-version converter.
+pub fn control_size_matches(cmd: u32, size: u32) -> bool {
+    if cmd == client::CMD_BUILD_VERSION {
+        return size == 40;
+    }
+    control_info(cmd)
+        .is_some_and(|m| m.param_size == size || r620_resized_control(cmd) == Some(size))
+}
+
+/// Static synthetic descriptors for controls handled outside the 580 class export table
+/// (`0x3d0f` OS-Unix 620 control, `0x20801802` bus info v1).
+const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
+    class: 0,
+    id: 0x0000_3d0f,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 4,
+    handler: 0,
+};
+const SYNTH_CMD_2080_1802: ControlMethod = ControlMethod {
+    class: 0x4b01b3,
+    id: 0x2080_1802,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 16,
+    handler: 0,
+};
+
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
 /// and only that class's own export table is searched.
 pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
@@ -232,7 +282,14 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
             return Some(method);
         }
     }
-    METHODS.iter().find(|method| method.id == cmd)
+    if let Some(method) = METHODS.iter().find(|method| method.id == cmd) {
+        return Some(method);
+    }
+    match cmd {
+        0x0000_3d0f => Some(&SYNTH_CMD_3D0F),
+        0x2080_1802 => Some(&SYNTH_CMD_2080_1802),
+        _ => None,
+    }
 }
 
 fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
@@ -327,6 +384,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
+        // Enforce cross-process share policy (`_nv000655rm` -> `serverDupResource` ->
+        // `clientCanShareResource`): same owner, same non-zero PID, admin, or explicitly
+        // shared via `NV_ESC_RM_SHARE` (`_nv000663rm`).
+        let src_owner = self.client_owner(src_client);
+        let src_pid = self
+            .client_slot(src_client)
+            .and_then(|s| self.clients[s])
+            .map_or(0, |c| c.pid);
+        let allowed = src_owner == Some(caller.owner)
+            || caller.admin
+            || (caller.pid != 0 && src_pid == caller.pid)
+            || src.shared_all
+            || (src.shared_pid != 0 && caller.pid != 0 && src.shared_pid == caller.pid);
+        if !allowed {
+            return Err(status::INSUFFICIENT_PERMISSIONS);
+        }
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {
@@ -352,9 +425,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: src.internal_class,
             high_priority: src.high_priority,
             invalidated: false,
+            shared_all: false,
+            shared_pid: 0,
         };
         self.resources[slot] = Some(dup);
         Ok(dup.object())
+    }
+
+    /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`.
+    pub fn share_resource(
+        &mut self,
+        caller: &Caller,
+        client: u32,
+        handle: u32,
+        target: u32,
+        share_type: u16,
+        action: u16,
+    ) -> NvStatus {
+        if self.client_owner(client) != Some(caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let Some(res) = self.resources[slot].as_mut() else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        // RS_SHARE_ACTION_FLAG_SHARE = 1, RS_SHARE_ACTION_FLAG_REVOKE = 2.
+        // RS_SHARE_TYPE_PID = 5 (target = PID); other share types grant broad share.
+        if action == 2 {
+            res.shared_all = false;
+            res.shared_pid = 0;
+        } else if share_type == 5 && target != 0 {
+            res.shared_pid = target;
+        } else {
+            res.shared_all = true;
+        }
+        status::OK
     }
 
     /// Returns `(class, internal_class, high_priority)` for a live resource handle.
@@ -411,6 +518,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class,
             high_priority,
             invalidated: false,
+            shared_all: false,
+            shared_pid: 0,
         };
         self.resources[slot] = Some(dup);
         Ok(dup.object())
@@ -627,6 +736,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: descriptor.internal_class,
             high_priority: descriptor.free_priority != 0,
             invalidated: false,
+            shared_all: false,
+            shared_pid: 0,
         };
         let clients = &self.clients;
         let owner_of = |handle: u32| {
@@ -712,6 +823,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 internal_class: descriptor.internal_class,
                 high_priority: descriptor.free_priority != 0,
                 invalidated: false,
+                shared_all: false,
+                shared_pid: 0,
             });
         }
         status::OK
@@ -1041,8 +1154,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.clients[slot].is_some_and(|client| client.owner != caller.owner) {
             return ControlPlan::Done(status::INVALID_CLIENT);
         }
-        if control_info(request.cmd).is_some_and(|method| method.param_size != request.params_size)
-            || (request.params_size != 0) != request.pointer_nonnull
+        if control_info(request.cmd).is_some_and(|method| {
+            method.param_size != request.params_size
+                && r620_resized_control(request.cmd) != Some(request.params_size)
+        }) || (request.params_size != 0) != request.pointer_nonnull
         {
             return ControlPlan::Done(status::INVALID_ARGUMENT);
         }

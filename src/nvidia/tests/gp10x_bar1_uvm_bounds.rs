@@ -8,8 +8,8 @@ use nv_rs_core::{
 };
 const M:u64=1<<20;
 const G:u64=1<<30;
-fn id(gpu:u32,gen:u64)->CaptureId {
-    CaptureId{gpu_id:gpu,generation:NonZeroU64::new(gen).unwrap()}
+fn id(gpu:u32,generation:u64)->CaptureId {
+    CaptureId{gpu_id:gpu,generation:NonZeroU64::new(generation).unwrap()}
 }
 fn p(raw:u32)->Projection {
     let c=Gp10xCapacity::from_register(ChipId::Gp104,raw).unwrap();
