@@ -540,3 +540,23 @@ unchanged. Follow-up gates: original executable selection
 oracle including nested constructors, selected access callback
 and read/write transport provenance, hardware-specific selector
 restoration and ownership. No physical GPU activation.
+
+#### NV-I3.0B.3c.4b.5 — Typed HS firmware adapter
+
+Based on the observed GP102/GP104 NVIDIA linux-firmware scrubber (3840
+bytes, SHA-256 0f70a43c184d6db4c4c4f1821bc51576decc9e3d61f45349ed113621df1e06e7).
+The new gpu::firmware_hs_v1::Gp104Scrubber accepts only the observed
+magic 0x10de/v1 and exact interpreted header words. The 8 remaining
+load-header bytes are not interpreted. Layout acceptance is deliberately
+not a hash or authentication decision. The independent file SHA check
+must precede the real-file test. The adapter exposes borrowed IMEM
+segments (256 nonsecure, 2816 secure), and 256-byte DMEM, with no heap
+allocation in the library. It reuses firmware_signature::apply on caller
+scratch with explicit production/debug selection and no fallback. Patch
+location is payload-relative 0xc00, DMEM-relative zero; patch selection
+is zero. No real signature bytes or proprietary firmware are committed.
+No device access, fuse discovery, engine reset, MMIO, authentication,
+VPR state change or allocator admission. Existing Falcon execution
+paths remain unchanged. Four ordinary tests and one ignored real-file
+test; 736 single-bit header mutations and every truncated length are
+covered. Local compile, format and real-file parity remain pending.

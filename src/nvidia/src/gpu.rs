@@ -59,6 +59,7 @@ pub mod falcon_imem;
 pub mod falcon_ls_start;
 pub mod fan_cooler;
 pub mod fecs_mailbox;
+pub mod firmware_hs_v1;
 pub mod firmware_pack;
 pub mod firmware_signature;
 pub mod firmware_unpack;
