@@ -276,3 +276,159 @@ pub fn plan_from_protection_evidence(
     }
     Ok(geometry)
 }
+
+
+/// Arithmetic projection only. No variant asserts region enablement,
+/// verified absence, memory readiness or allocation permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtectionCandidate {
+    Bounds(Range),
+    ReversedRawBounds,
+    OutsideCapacity(Range),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidateError {
+    UnsupportedChip,
+    InvalidWord {
+        wpr: bool,
+        index: usize,
+        raw: u32,
+    },
+    SelectorMismatch {
+        wpr: bool,
+        index: usize,
+        expected: u32,
+        raw: u32,
+    },
+}
+
+/// Lossless grouping of supplied GP104 observations.
+/// The caller has not established that they belong to the same hardware
+/// epoch. No conversion to a complete reservation inventory is implied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp104ProtectionCandidates {
+    pub capacity: Gp10xCapacity,
+    pub wpr_words: [u32; 8],
+    pub wpr_bounds: [ProtectionCandidate; 2],
+    pub vpr: super::gp10x_probe::vpr_decode::Indexed,
+    pub vpr_bounds: ProtectionCandidate,
+}
+
+fn validate_candidate_words(
+    words: &[u32],
+    selectors: &[u32],
+    mask: u32,
+    wpr: bool,
+) -> Result<(), CandidateError> {
+    for (index, (&raw, &expected)) in
+        words.iter().zip(selectors.iter()).enumerate()
+    {
+        if raw == u32::MAX || raw >> 20 == 0xbad {
+            return Err(CandidateError::InvalidWord {
+                wpr, index, raw,
+            });
+        }
+
+        if raw & mask != expected {
+            return Err(CandidateError::SelectorMismatch {
+                wpr, index, expected, raw,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn classify_candidate(
+    capacity: Gp10xCapacity,
+    range: Range,
+) -> ProtectionCandidate {
+    if range.end > capacity.addressable_bytes() {
+        ProtectionCandidate::OutsideCapacity(range)
+    } else {
+        ProtectionCandidate::Bounds(range)
+    }
+}
+
+fn project_rm_wpr(
+    capacity: Gp10xCapacity,
+    lo: u32,
+    hi: u32,
+) -> ProtectionCandidate {
+    use crate::gpu::acr_wpr_region::ordered_bounds_from_data;
+
+    match ordered_bounds_from_data(lo >> 4, hi >> 4) {
+        Some((start, last)) => classify_candidate(
+            capacity,
+            Range {
+                start,
+                end: last + 1,
+            },
+        ),
+        None => ProtectionCandidate::ReversedRawBounds,
+    }
+}
+
+impl Gp104ProtectionCandidates {
+    pub fn from_raw(
+        capacity: Gp10xCapacity,
+        wpr_words: [u32; 8],
+        vpr_words: [u32; 3],
+    ) -> Result<Self, CandidateError> {
+        use crate::gpu::legacy_hal::chip::ChipId;
+        use super::gp10x_probe::vpr_decode;
+
+        if capacity.chip() != ChipId::Gp104 {
+            return Err(CandidateError::UnsupportedChip);
+        }
+
+        validate_candidate_words(
+            &wpr_words,
+            &[2, 3, 0, 1, 4, 5, 0, 1],
+            0xf,
+            true,
+        )?;
+
+        validate_candidate_words(
+            &vpr_words,
+            &[0, 1, 2],
+            0x3,
+            false,
+        )?;
+
+        let wpr_bounds = [
+            project_rm_wpr(
+                capacity, wpr_words[0], wpr_words[1],
+            ),
+            project_rm_wpr(
+                capacity, wpr_words[4], wpr_words[5],
+            ),
+        ];
+
+        let vpr = vpr_decode::indexed(vpr_words);
+
+        // A reversed raw endpoint pair remains ambiguous, even
+        // when inclusive-end rounding produces an ordered interval.
+        let vpr_bounds =
+            if vpr_words[1] >> 4 < vpr_words[0] >> 4 {
+                ProtectionCandidate::ReversedRawBounds
+            } else {
+                classify_candidate(
+                    capacity,
+                    Range {
+                        start: vpr.start,
+                        end: vpr.last_inclusive + 1,
+                    },
+                )
+            };
+
+        Ok(Self {
+            capacity,
+            wpr_words,
+            wpr_bounds,
+            vpr,
+            vpr_bounds,
+        })
+    }
+}
