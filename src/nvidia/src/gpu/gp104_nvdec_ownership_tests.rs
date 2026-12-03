@@ -1,0 +1,200 @@
+use super::*;
+use core::num::NonZeroU64;
+
+fn capture_id(generation: u64) -> CaptureId {
+    CaptureId {
+        gpu_id: 1,
+        generation: NonZeroU64::new(generation).unwrap(),
+    }
+}
+
+fn top(reset: u32) -> Result<Topology, Error> {
+    let mut words = [0; 64];
+    words[0] = 0x8000_0000 | NVDEC_BASE | (31 << 3) | 5;
+    words[1] = 0x8000_0000 | (2 << 21) | (reset << 9) | 0x3e;
+    words[2] = (16 << 2) | 3;
+    Topology::decode(0x1340_00a1, 2, &[4, 4], &words)
+}
+
+fn row(desc: u32, fault: u32, mc: u32, reset: u32) -> EngineRecord {
+    let mut bytes = [0u8; 100];
+    for (i, value) in [
+        (0, desc),
+        (3, 2),
+        (4, fault),
+        (6, reset),
+        (8, mc),
+        (9, 16),
+        (12, 1),
+        (17, 1),
+        (20, 2),
+    ] {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    EngineRecord::from_bytes(&bytes).unwrap()
+}
+
+fn supplied<T>(value: T) -> Observation<T> {
+    Observation::Supplied {
+        id: capture_id(1),
+        origin: Origin::OwnerAssertion,
+        value,
+    }
+}
+
+fn inputs() -> Inputs {
+    let topology = top(7).unwrap();
+    let fifo = FifoProjection::correlate(
+        topology,
+        &[row(nvdec_hs_run::NVDEC_ENGINE, 31, 0x42, 7)],
+    )
+    .unwrap();
+    assert_eq!(fifo.mc_index(), 0x42);
+    Inputs {
+        id: capture_id(1),
+        topology: supplied(topology),
+        fifo: supplied(fifo),
+        capacity: supplied(Capacity::decode(13 | (1 << 9), 0x1132).unwrap()),
+        lsfm: supplied(LsfmObservation::new(4, 0, LsfmOwner::HostControlled).unwrap()),
+        claims: supplied(OwnerClaims {
+            exclusive_driver: Evidence::Confirmed,
+            serialized_access: Evidence::Confirmed,
+            engine_quiesced: Evidence::Confirmed,
+            lsfm_identity: Evidence::Confirmed,
+            mc_policy: Evidence::Confirmed,
+            capacity_semantics: Evidence::Confirmed,
+            recovery_clear: Evidence::Confirmed,
+        }),
+    }
+}
+
+#[test]
+fn raw_capacity_and_identity_fail_closed() {
+    assert_eq!(Capacity::decode(12 | (1 << 9), 0), Err(Error::InsufficientCapacity));
+    assert_eq!(Capacity::decode(13, 0), Err(Error::InsufficientCapacity));
+    assert_eq!(Capacity::decode(u32::MAX, 0), Err(Error::InvalidWord));
+    assert_eq!(Capacity::decode(13 | (1 << 9), 0xbad0_0200), Err(Error::InvalidWord));
+    assert_eq!(Capacity::decode(13 | (1 << 9), 0).unwrap().pages(), (13, 1));
+    assert_eq!(LsfmObservation::new(32, 1, LsfmOwner::Unknown), Err(Error::InvalidFalconId));
+    assert!(original_lsfm_mask_query(1, 32));
+}
+
+#[test]
+fn fifo_correlates_without_gv100_default() {
+    let t = top(7).unwrap();
+    let valid = row(nvdec_hs_run::NVDEC_ENGINE, 31, 0x42, 7);
+    assert_eq!(t.enum_reset_mask(), 128);
+    assert_eq!(FifoProjection::correlate(t, &[valid]).unwrap().mc_index(), 0x42);
+    assert_eq!(FifoProjection::correlate(t, &[valid, valid]), Err(Error::Ambiguous));
+    let wrong_reset = row(nvdec_hs_run::NVDEC_ENGINE, 31, 0x42, 3);
+    assert_eq!(FifoProjection::correlate(t, &[wrong_reset]), Err(Error::FifoMismatch));
+    let duplicate_index = row(0xd334_df00, 0, 0x42, 2);
+    assert_eq!(FifoProjection::correlate(t, &[valid, duplicate_index]), Err(Error::Ambiguous));
+    assert_eq!(modeled_mc_update(&[valid], 0x42, true, 0), Err(Error::UnknownMcPolicy));
+}
+
+#[test]
+fn no_admission_even_with_all_assertions() {
+    let mut i = inputs();
+    assert_eq!(review(i), Ok(Blocker::NativeProviderAbsent));
+    i.capacity = Observation::Refused;
+    assert_eq!(review(i), Ok(Blocker::Capacity));
+    i = inputs();
+    i.topology = Observation::Supplied {
+        id: i.id,
+        origin: Origin::PhysicalDiagnostic,
+        value: top(7).unwrap(),
+    };
+    assert_eq!(review(i), Ok(Blocker::NonOwnerSource));
+    i.topology = Observation::Supplied {
+        id: capture_id(2),
+        origin: Origin::OwnerAssertion,
+        value: top(7).unwrap(),
+    };
+    assert_eq!(review(i), Err(Error::ForeignCapture));
+    i = inputs();
+    i.topology = supplied(top(3).unwrap());
+    assert_eq!(review(i), Err(Error::FifoMismatch));
+    i = inputs();
+    i.lsfm = supplied(LsfmObservation::new(4, 0, LsfmOwner::LsfmManaged).unwrap());
+    assert_eq!(review(i), Ok(Blocker::Lsfm));
+}
+
+#[test]
+fn every_owner_claim_is_required() {
+    let base = inputs();
+    let Observation::Supplied { value: claims, .. } = base.claims else {
+        panic!("fixture");
+    };
+    for evidence in [Evidence::Unknown, Evidence::Refused] {
+        for (claim, expected) in [
+            (OwnerClaims { exclusive_driver: evidence, ..claims }, Blocker::ExclusiveDriver),
+            (OwnerClaims { serialized_access: evidence, ..claims }, Blocker::SerializedAccess),
+            (OwnerClaims { engine_quiesced: evidence, ..claims }, Blocker::EngineQuiesced),
+            (OwnerClaims { lsfm_identity: evidence, ..claims }, Blocker::LsfmIdentity),
+            (OwnerClaims { mc_policy: evidence, ..claims }, Blocker::McPolicy),
+            (OwnerClaims { capacity_semantics: evidence, ..claims }, Blocker::CapacitySemantics),
+            (OwnerClaims { recovery_clear: evidence, ..claims }, Blocker::RecoveryClear),
+        ] {
+            assert_eq!(review(Inputs { claims: supplied(claim), ..base }), Ok(expected));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires hash-pinned local body receipt projection"]
+fn original_body_parity() {
+    extern crate std;
+    let path = std::env::var_os("NV_RS_GP104_OWNERSHIP_VECTORS").expect("run receipt adapter");
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut counts = [0; 4];
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let kind = parts.next().unwrap();
+        let values: std::vec::Vec<u32> = parts.map(|p| p.parse().unwrap()).collect();
+        match (kind, values.as_slice()) {
+            ("D", [raw, instance, status, result]) => {
+                let actual = decode_data(*raw);
+                if *status == 0 {
+                    assert_eq!(actual, Ok((*instance as u8, *result as u8)));
+                } else {
+                    assert_eq!(actual, Err(NvStatus(*status)));
+                    assert_eq!(*result, 0xa5a5_a5a5);
+                }
+                counts[0] += 1;
+            }
+            ("F", [reset, ty, input, col, status, result]) => {
+                let records = [
+                    row(0xd334_df00, 0x10, 1, 3),
+                    row(nvdec_hs_run::NVDEC_ENGINE, 0x11, 0x41, *reset),
+                    row(0x793c_eb00, 0x12, 0x15, 5),
+                ];
+                let actual = lookup(&records, *ty, *input, *col);
+                if *status == 0 {
+                    assert_eq!(actual, Ok(*result));
+                } else {
+                    assert_eq!(actual, Err(NvStatus(*status)));
+                    assert_eq!(*result, 0xaabb_ccdd);
+                }
+                counts[1] += 1;
+            }
+            ("M", [index, enable, initial, reset, result]) => {
+                let records = [
+                    row(nvdec_hs_run::NVDEC_ENGINE, 0x11, 0x41, *reset),
+                    row(0x793c_eb00, 0x12, 0x15, 5),
+                ];
+                assert_eq!(
+                    modeled_mc_update(&records, *index, *enable != 0, *initial),
+                    Ok(*result)
+                );
+                counts[2] += 1;
+            }
+            ("L", [mask, identifier, expected]) => {
+                assert_eq!(original_lsfm_mask_query(*mask, *identifier), *expected != 0);
+                counts[3] += 1;
+            }
+            _ => panic!("malformed vector: {line}"),
+        }
+    }
+    assert_eq!(counts, [1536, 12, 36, 35]);
+}

@@ -961,3 +961,25 @@ Pure capacity interpretation follows Nouveau falcon/base.c (HWCFG
 used by native falcon_imem::bootloader_transfer. External references
 are corroboration, not RM or hardware admission. HWCFG acquisition
 is deferred to c.1c.2 after transport and engine state review.
+
+##### NV-I3.0B.3c.4b.6c.1d.1 — Typed GP104 NVDEC evidence contract
+
+6c.1c.1 synthetic tests passed (10 topology, 3 capacity and 6 BDF
+negative cases, 2 positive BDF cases). Physical transport refused EINVAL
+on 7.3.7-1-MANJARO, GP104BM 10de:1be0, D0/active, nvidia bound;
+16 MiB BAR0 db000000-dbffffff reserved by nvidia; IO_STRICT_DEVMEM=y.
+No register reads completed. Exclusivity is strongly supported, not
+instrumented proof of the exact kernel refusal branch. Do not weaken
+kernel policy. Defer 6c.1c.2 to a qualified diagnostic owner or dedicated
+boot session if necessary. No driver rebind/mmiotrace now.
+
+New no_std GP104 evidence model: candidate PTOP, unique correlated FIFO
+records, capacity reference interpretation, separate LSFM identity and
+owner claims, capture generation matching, explicit observation origin.
+MC subset 0x41/0x15 is only the synthetic original-body vector policy,
+never a physical MC assignment. No owner token or runtime admission:
+review always returns a blocker, even with all asserted evidence.
+The receipt adapter tests 1,619 Pascal/shared vectors from the exact
+6c.1b local SHA-256 receipt, excluding Volta-only vectors and constructor
+and configuration stores (not part of this contract). Native Rust tests
+and kernel build pending local execution. No hardware provider added.
