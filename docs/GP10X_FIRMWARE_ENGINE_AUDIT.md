@@ -924,3 +924,21 @@ new hardware admission. Next classify actual selected bodies and
 separately obtain physical PTOP/HWCFG and owner-lifetime evidence.
 The V100 MC index, reset bit and LSFM identifier must not be used as
 GP104 defaults. Local constructor inventory execution pending.
+
+##### NV-I3.0B.3c.4b.6c.1b — Original engine and ownership body oracle
+
+6c.1a local inventory observed 68 rows and 54 bodies, no GV100 baseline
+drift. GP104/GP106 share all 43 selected function bindings; two property
+observations differ (OBJBSP+423 missing distinct write, OBJFIFO+7ce width).
+The exact local receipt is pinned by SHA-256 b472a5dd846f436677c51b4079c2809fd81e1b01f362aef2e1af38be9d3e58bc.
+
+Execute the selected original bodies with the existing isolated Unicorn
+harness: 5-bit/7-bit DATA extraction with invalid-output preservation,
+constructor final-state and overlapping-store observations, direct FIFO
+vs GV100 GR normalization with synthetic subcontext count, MC projection
+with synthetic FIFO records and intercepted bit-list services, NVDEC
+configuration, and LSFM mask query. In particular MC input 0x41 is a
+synthetic lookup key, not an admitted GP104 MC index; 0x15 distinguishes
+selected Pascal and Volta dynamic lookup ranges. MC policy outside these
+vectors remains unqualified. No MMIO or physical topology, no firmware
+execution, no Rust runtime changes. Local original-object run pending.
