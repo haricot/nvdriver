@@ -983,3 +983,29 @@ The receipt adapter tests 1,619 Pascal/shared vectors from the exact
 6c.1b local SHA-256 receipt, excluding Volta-only vectors and constructor
 and configuration stores (not part of this contract). Native Rust tests
 and kernel build pending local execution. No hardware provider added.
+
+##### NV-I3.0B.3c.4b.6c.2a — Signature selector evidence and upstream cross-check
+
+6c.1d.1 local fmt, clippy, workspace and exact 1,619-vector Rust parity PASS
+at 8d510ff. Kernel gate and physical ownership remain outstanding.
+Upstream snapshot 4e46f44 (2026-12-03 18:27 UTC): #432 GP102 copy-class/PTOP
+and #454 GP106 oracle gate merged; #388 scatterlist/UC/WC affects future
+reconciliation. Review open #433 randomchaos7800-hub/gp102-vpr-scrub
+225f06c, #456 LN-NG/gp106-runtime 4f7cdac, #453 Selten23/pascal-p100-p104
+437b5bb, #332 mstsirkin/gp107-runtime 64f2d58, #358 festeraeb/gp10x-cuda-runtime
+38e29d9. No upstream or fork merge in this commit. #433 reports live GP102
+VPR release with Nouveau/linux-firmware scrubber; no GP104 silicon proof.
+It selects signature using NVDEC+0xd00 bit20, distinct from the original
+RM NVDEC image-selector _nv046969rm at 0x21644 and GV100 PMU signature
+service at 0x10ac08. Never substitute registers or mix firmware formats.
+#456 reports offline GP106 SEC2 owner/cleanup and explicitly defers #433.
+#453 reports experimental GP104/P104 work; not Max-Q qualification.
+
+New offline oracle verifies original GP104 OBJBSP+3d8 body over 260 synthetic
+register words and exact _nv053907rm transport arguments. Invalid response
+arithmetic is recorded, not accepted as a live selection. Trace PMU+3d8
+bindings on GP104/GP106/GV100, then inventory original signature consumer
+_nv016965rm and transport bodies for the next classification. No presumption
+that GP104 PMU matches GV100. 6c.2b will qualify exact signature call chain
+and bounded transport; 6c.3 compare native scrub/recovery with #433 before
+any physical activation. Physical PTOP/HWCFG gate stays blocked.
