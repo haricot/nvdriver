@@ -166,7 +166,8 @@ impl Gate {
         }
     }
 
-    /// Accept an already selected RMAPI extent for scrub planning.
+    /// Accept an already selected contiguous RMAPI extent for scrub planning.
+    /// Scatter allocations require separate segment-aware qualification.
     /// No page/PTE-kind qualification is implied by this function.
     pub fn begin(&mut self, video: Video) -> Result<(), Error> {
         if self.phase() != Phase::Idle {
@@ -177,7 +178,8 @@ impl Gate {
             .offset
             .checked_add(video.size)
             .ok_or(Error::InvalidRange)?;
-        if video.size == 0
+        if video.scatter_id != 0
+            || video.size == 0
             || !video.offset.is_multiple_of(FRAME)
             || !video.size.is_multiple_of(FRAME)
             || video.offset < region.base

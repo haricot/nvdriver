@@ -434,6 +434,8 @@ fn independent_gpu_capacity_reports_and_existing_dispatch_unchanged() {
     // old video-heap-plus-512-MiB compatibility fallback.
     let normalized = source.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(normalized.contains("if gpu.vram_total_bytes != 0"));
-    assert!(normalized.contains("fb_info_v2_with_heap(bars, usable_vram, explicit_heap, used, params)"));
+    assert!(
+        normalized.contains("fb_info_v2_with_heap(bars, usable_vram, explicit_heap, used, params)")
+    );
     assert!(normalized.contains("v.last.saturating_add(1).saturating_add(0x2000_0000)"));
 }

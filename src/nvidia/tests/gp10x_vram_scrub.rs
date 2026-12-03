@@ -64,6 +64,7 @@ fn video(offset: u64, size: u64) -> Video {
         size,
         page: FRAME,
         pte_kind: 0,
+        scatter_id: 0,
     }
 }
 fn done(chunk: Chunk) -> Completion {
@@ -145,6 +146,24 @@ fn bounds_and_overflow_refused_before_any_submission() {
         assert_eq!(g.phase(), Phase::Idle);
         assert_eq!(g.next_chunk(), Err(Error::NotReady));
     }
+}
+
+#[test]
+fn noncontiguous_video_refused_before_any_submission() {
+    let mut g = gate();
+    let contiguous = video(4 * GIB, FRAME);
+    for scatter_id in [1, u32::MAX] {
+        let scatter = Video {
+            scatter_id,
+            ..contiguous
+        };
+        assert_eq!(g.begin(scatter), Err(Error::InvalidRange));
+        assert_eq!(g.phase(), Phase::Idle);
+        assert_eq!(g.next_chunk(), Err(Error::NotReady));
+        assert_eq!(g.take_clean(), Err(Error::NotReady));
+    }
+    g.begin(contiguous).unwrap();
+    assert_eq!(g.next_chunk().unwrap().sequence(), 1);
 }
 
 #[test]
