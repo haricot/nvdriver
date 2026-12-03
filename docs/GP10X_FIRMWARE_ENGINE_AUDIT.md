@@ -884,3 +884,22 @@ workspace tests, kernel archive/module and offline QEMU gates on the
 target host before loading anything. Recheck historical GP104 original
 WPR/VPR and NVDEC parity. No new firmware, local logs, or laboratory
 script included. The previous Wave 7 branch remains unchanged.
+
+##### NV-I3.0B.3c.4b.6b.2 — Native Firmware Decoder Parity (candidate)
+
+Wave 8 local user report at 89bb337: strict clippy, targeted GP10x
+regression, release workspace and kernel module build exit 0. No new
+physical admission. Diff/fmt exit values not separately reported.
+
+The exact GP104 NVDEC bundle at 0x1146f18 already matches the public
+nvdec_hs_run::prepare contract, shared with the GP106 preparation
+infrastructure. Add a separate offline parity tool using the bounded
+ELF/zlib reader, pinned inventory and existing NVRSFW01 pack writer.
+No change to the family extractor defaults, production runtime, or
+GV100/GP106 behavior. Temporary private fixtures are removed on exit;
+only the hash/accounting report persists. The Rust integration test
+compares all six records with the independent oracle, checks both
+image-selection inputs and both signature-placement branches, and
+rejects wrong source, foreign bundle and changed signature bytes.
+This establishes no real fuse selection, signature authentication,
+VPR ownership or Falcon execution. Local real-object run pending.
