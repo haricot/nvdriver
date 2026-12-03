@@ -2703,7 +2703,11 @@ impl GpuFacts {
     }
 
     pub const fn new(boot0: u32, device_id: u32, subsystem_id: u32, revision: u8) -> Self {
+        let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+        let imp = (boot0 >> 20) & 0xf;
         let (base_gpc_khz, _, default_mclk_khz) = Self::arch_clock_defaults(boot0);
+        let default_pwr_mw =
+            crate::rmapi::nvml_ctrl::pwr_limits_for_arch([arch, imp, 0]).default_mw;
         Self {
             boot0,
             pci_device_id: device_id,
@@ -2736,7 +2740,7 @@ impl GpuFacts {
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_mclk_khz: default_mclk_khz,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
-            power_limit_mw: crate::rmapi::nvml_ctrl::PMGR_PWR_LIMIT_DEFAULT_MW,
+            power_limit_mw: default_pwr_mw,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
@@ -4634,6 +4638,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         offset: u64,
         bytes: u64,
         write_only: bool,
+        bar1: bool,
     ) -> NvStatus {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
@@ -4660,6 +4665,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     offset,
                     bytes,
                     write_only,
+                    bar1,
                 },
                 p2p: 0,
                 duped: false,
@@ -5017,6 +5023,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 Some(Backing::Virtual { .. }) => return status::INVALID_ARGUMENT,
                 None => return status::INVALID_STATE,
             },
+            Kind::Channel => {
+                let Some((gpu, _, aperture)) = self.classes.channels.channel_userd(client, handle)
+                else {
+                    return status::INVALID_STATE;
+                };
+                if aperture != Aperture::Video
+                    || !self
+                        .gpus
+                        .facts(gpu)
+                        .is_some_and(|facts| facts.arch()[0] == 0x130)
+                {
+                    return status::NOT_SUPPORTED;
+                }
+                // A framebuffer-backed Pascal channel maps its USERD through BAR1.
+                memory::ADDR_SPACE_FBMEM
+            }
             // An object without a GPU behind it.
             Kind::ConfidentialCompute => return status::INVALID_OBJECT,
             _ => return status::NOT_SUPPORTED,
@@ -5493,12 +5515,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0xc9c0
                 | 0xcbc0
                 | 0xcdc0
+                | 0xcec0
                 | 0xc597
                 | 0xc697
                 | 0xc797
                 | 0xc997
                 | 0xcb97
                 | 0xcd97
+                | 0xce97
                 | 0xc5b5
                 | 0xc6b5
                 | 0xc7b5
@@ -5615,14 +5639,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // BAR0 offset is a GPU architecture property (0x81_0000 on Volta, 0xbb_0000 =
             // NV_VIRTUAL_FUNCTION + 0x30000 on Turing–Blackwell GSP-RM GPUs) regardless of
             // whether the client allocates VOLTA_USERMODE_A (0xc361), TURING_USERMODE_A (0xc461),
-            // AMPERE_USERMODE_A (0xc561), or HOPPER_USERMODE_A (0xc661).
-            memory::CLASS_USERMODE | 0xc461 | 0xc561 | 0xc661 => {
+            // AMPERE_USERMODE_A (0xc561), HOPPER_USERMODE_A (0xc661), or BLACKWELL_USERMODE_A (0xc761).
+            memory::CLASS_USERMODE | 0xc461 | 0xc561 | 0xc661 | 0xc761 => {
                 let is_gsp = self
                     .device_above(object)
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))
                     .is_some_and(|f| f.is_gsp_rm());
                 let base = if is_gsp { 0xbb_0000 } else { 0x81_0000 };
-                self.register_window(object, base, 0x1_0000, true)
+                // NV_HOPPER_USERMODE_A_PARAMS: bBar1Mapping, bPriv
+                let bar1 = object.class >= 0xc661 && params.first().is_some_and(|b| *b != 0);
+                self.register_window(object, base, 0x1_0000, true, bar1)
             }
             // `RM_USER_SHARED_DATA` (`0xde`): 16 KiB shared-data sysmem buffer.
             0xde => {
@@ -5638,9 +5664,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if !scope.caller.admin {
                     return status::INSUFFICIENT_PERMISSIONS;
                 }
-                self.register_window(object, 0, 0x100_0000, false)
+                self.register_window(object, 0, 0x100_0000, false, false)
             }
-            memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
+            memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL
@@ -5651,6 +5677,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COMPUTE_MAXWELL_B
             | channel::CLASS_COMPUTE_PASCAL_A
             | channel::CLASS_COMPUTE_PASCAL_B
+            | channel::CLASS_3D_VOLTA
+            | channel::CLASS_TWOD
             | channel::CLASS_COPY
             | channel::CLASS_COPY_MAXWELL
             | channel::CLASS_COPY_PASCAL_A
@@ -5691,6 +5719,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             Some(Kind::Channel) => {
                 let channel = self.classes.channels.channel(object.client, object.handle);
+                if channel.is_some_and(|channel| channel.pascal_bar1_userd) {
+                    let os = &mut *self.os;
+                    self.classes
+                        .memory
+                        .drop_mappings(object.client, object.handle, |mapping| {
+                            os.unmap_pascal_userd(mapping.userd_cookie);
+                        });
+                }
                 self.classes.channels.channel_free_with_memory(
                     &mut *self.engine,
                     &mut self.classes.memory,
@@ -5702,7 +5738,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
                 if let Some(channel) = channel {
-                    if channel.userd_aperture != Aperture::Video || channel.userd_memory == 0 {
+                    if channel.userd_aperture != Aperture::Video
+                        || (!channel.internal_userd && channel.userd_memory == 0)
+                    {
                         channel::release_userd_orphan(
                             &self.classes.channels,
                             &mut self.classes.memory,
@@ -6252,21 +6290,38 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
             }
-            CMD_PMGR_PWR_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info(params),
+            CMD_PMGR_PWR_POLICY_GET_INFO => {
+                let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_for_limits(limits, params)
+            }
             CMD_PMGR_PWR_POLICY_GET_CONTROL => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control_mw(gpu.power_limit_mw, params)
+                let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control_for_limits(
+                    limits,
+                    gpu.power_limit_mw,
+                    params,
+                )
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get_mw(
+                let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get_for_limits(
+                    limits,
                     gpu.power_limit_mw,
                     params,
                 )
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_mw(gpu.power_limit_mw, params)
+                let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_for_limits(
+                    limits,
+                    gpu.power_limit_mw,
+                    params,
+                )
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set(
+                let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_arch(gpu.arch());
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set_for_limits(
+                    limits,
                     &mut gpu.power_limit_mw,
                     params,
                 )
@@ -6950,6 +7005,35 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 params[11] = 0x71;
                 params[16] = 0x75;
                 status::OK
+            }
+            0x80_1c01 => {
+                // `_nv012973rm` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS`, 24 B): requires
+                // `capsTblSize == NV0080_CTRL_NVDEC_CAPS_TBL_SIZE (8)` and non-null `capsTbl`,
+                // then forwards to `0x80_1c02` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2`).
+                if params.len() < 24 || get(params, 0) != 8 || quad(params, 8) == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
+                clear(self.nested);
+                if self.nested.len() >= 8 {
+                    self.nested[0] = 0x01;
+                    self.nested[4] = 0x16;
+                }
+                status::OK
+            }
+            0x2080_2002 => {
+                // `_nv012984rm` (`NV2080_CTRL_CMD_PERF_GET_LEVEL_INFO`, 24 B): deprecated v1
+                // wrapper around `0x2080_200b` (`NV2080_CTRL_CMD_PERF_GET_LEVEL_INFO_V2`).
+                // Rejects `perfGetClkInfoListSize > 32` or non-zero size with null pointer,
+                // then delegates to `0x2080_200b` (NOT_SUPPORTED on GV100).
+                if params.len() < 24 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let list_ptr = quad(params, 8);
+                let list_size = get(params, 16);
+                if list_size > 32 || (list_size != 0 && list_ptr == 0) {
+                    return status::INVALID_ARGUMENT;
+                }
+                status::NOT_SUPPORTED
             }
             0x80_1c02 => {
                 clear(params);

@@ -151,6 +151,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     void *gpu;
     u32 gpu_id = 0;
     int decision;
+    bool lost;
 
     if (!owner)
         return 0;
@@ -167,7 +168,9 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
 
     /* Notify modeset first (nv.c:4527), then quiesce runtime engines/channels. */
     nv_rs_modeset_notify_suspend(gpu_id);
-    if (nv_rs_gpu_pm_verify_alive(gpu) == 0)
+    lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
+    nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
+    if (!lost)
         nv_rs_gpu_owner_runtime_stop(owner);
     else
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
@@ -212,6 +215,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
         nv_rs_gpu_pm_resume_finish(gpu);
         return -EIO;
     }
+    nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
     if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
         if (lease)

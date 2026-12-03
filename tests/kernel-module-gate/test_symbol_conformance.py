@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import struct
 import subprocess
 import sys
 import tempfile
@@ -146,12 +147,98 @@ class TestSymbolConformance(unittest.TestCase):
         )
         for mod in (uvm_check, ms_check):
             err_buf = io.StringIO()
-            with mock.patch.object(mod.subprocess, "run", return_value=fake_fail):
-                with mock.patch.object(mod, "has_modversions_section", return_value=True):
-                    with redirect_stderr(err_buf):
-                        with self.assertRaises(subprocess.CalledProcessError):
-                            mod.parse_modversions(Path("/fake.ko"))
+            with (
+                mock.patch.object(mod.subprocess, "run", return_value=fake_fail),
+                mock.patch.object(mod, "has_modversions_section", return_value=True),
+                mock.patch.object(mod, "read_section_bytes", return_value=None),
+                redirect_stderr(err_buf),
+            ):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    mod.parse_modversions(Path("/fake.ko"))
             self.assertIn("malformed __versions section", err_buf.getvalue())
+
+    def test_parse_versions_section_compact_classic_padding_and_truncated(self) -> None:
+        def pack_compact(entries: list[tuple[int, bytes]], trailing_zeros: int = 0) -> bytes:
+            chunks = []
+            for crc, name in entries:
+                # 8-byte header + NUL-terminated name padded to 4-byte boundary.
+                raw_name = name + b"\x00"
+                rec_len = (8 + len(raw_name) + 3) & ~3
+                chunks.append(struct.pack("<II", rec_len, crc) + raw_name.ljust(rec_len - 8, b"\x00"))
+            return b"".join(chunks) + (b"\x00" * trailing_zeros)
+
+        def pack_classic(entries: list[tuple[int, bytes]], trailing_zeros: int = 0) -> bytes:
+            ulong_sz = struct.calcsize("N")
+            chunks = []
+            for crc, name in entries:
+                chunks.append(crc.to_bytes(ulong_sz, "little") + name.ljust(64 - ulong_sz, b"\x00"))
+            return b"".join(chunks) + (b"\x00" * trailing_zeros)
+
+        expected = {
+            "module_layout": "0x12345678",
+            "nvUvmInterfaceSessionCreate": "0xabcdef01",
+            "nvidia_get_rm_ops": "0x00fedcba",
+        }
+        entries = [
+            (0x12345678, b"module_layout"),
+            (0xABCDEF01, b"nvUvmInterfaceSessionCreate"),
+            (0x00FEDCBA, b"nvidia_get_rm_ops"),
+        ]
+        compact_blob = pack_compact(entries, trailing_zeros=16)
+        classic_blob = pack_classic(entries, trailing_zeros=64)
+        # Truncated compact record (declares length 32 but only 12 bytes remain) + < 64 bytes total.
+        truncated_blob = struct.pack("<II", 32, 0x11223344) + b"short"
+
+        for mod in (uvm_check, ms_check):
+            self.assertEqual(mod.parse_versions_section(compact_blob), expected)
+            self.assertEqual(mod.parse_versions_section(classic_blob), expected)
+            self.assertEqual(mod.parse_versions_section(truncated_blob), {})
+            self.assertEqual(mod.parse_versions_section(b"\x00" * 16), {})
+
+    def test_parse_modversions_falls_back_to_compact_elf_section_on_modprobe_einval(self) -> None:
+        # Build a real ELF object containing a compact __versions section with 2 records + zero padding.
+        def compact_bytes(crc: int, name: str) -> bytes:
+            raw = name.encode("ascii") + b"\x00"
+            rec_len = (8 + len(raw) + 3) & ~3
+            return struct.pack("<II", rec_len, crc) + raw.ljust(rec_len - 8, b"\x00")
+
+        blob = (
+            compact_bytes(0xDEADBEEF, "nvidia_get_rm_ops")
+            + compact_bytes(0x01020304, "nvUvmInterfaceSessionCreate")
+            + b"\x00" * 8
+        )
+        asm_bytes = ", ".join(f"0x{b:02x}" for b in blob)
+        fake_einval = subprocess.CompletedProcess(
+            args=["modprobe", "--dump-modversions", "/fake.ko"],
+            returncode=1,
+            stdout="",
+            stderr="modprobe: ERROR: could not dump modversions: Invalid argument\n",
+        )
+        with tempfile.TemporaryDirectory(prefix="nvrs-compact-modver-") as tmpdir:
+            src = Path(tmpdir) / "compact.s"
+            obj = Path(tmpdir) / "compact.ko"
+            src.write_text(
+                ".text\n.globl dummy\ndummy:\n  ret\n"
+                f'.section __versions,"a"\n.byte {asm_bytes}\n'
+            )
+            subprocess.check_call(["as", "-o", str(obj), str(src)])
+            for mod in (uvm_check, ms_check):
+                real_run = mod.subprocess.run
+
+                def fake_run(cmd, *args, _real=real_run, **kwargs):
+                    if cmd and Path(cmd[0]).name == "modprobe":
+                        return fake_einval
+                    return _real(cmd, *args, **kwargs)
+
+                with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                    parsed = mod.parse_modversions(obj)
+                self.assertEqual(
+                    parsed,
+                    {
+                        "nvidia_get_rm_ops": "0xdeadbeef",
+                        "nvUvmInterfaceSessionCreate": "0x01020304",
+                    },
+                )
 
     def test_parse_modversions_detects_extended_modversions_sections_in_real_elf(self) -> None:
         cases = (

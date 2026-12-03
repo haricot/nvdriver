@@ -13,6 +13,7 @@ use crate::dma::LinuxDma;
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
 
 unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
@@ -340,26 +341,25 @@ pub(crate) fn vas_kernel_side(
         .position(|v| v.handle == 0)
         .ok_or(ENOSPC)?;
     let mut p = crate::ga10x_mem::params(0xb8)?;
-    let mut pd = [0u64; 4];
-    g.mem.vas_server_pdes(&mut p.get()[..0xb8], &mut pd)?;
+    let root = g.mem.vas_server_pdes(&mut p.get()[..0xb8])?;
     let st = match g.rm_control(client, object, 0x90f1_0106, &mut p.get()[..0xb8]) {
         Ok(st) => st,
         Err(e) => {
-            free_tree(g, pd[0], 0);
+            free_space(g, root);
             return Err(e);
         }
     };
     if st != 0 {
-        free_tree(g, pd[0], 0);
+        free_space(g, root);
         return Ok((st, 0));
     }
     g.objs.vas[slot] = Vas {
         client,
         handle: object,
         gsp_handle: object,
-        root: pd[0],
+        root,
     };
-    Ok((0, pd[0]))
+    Ok((0, root))
 }
 
 /// Returns the PD3 root physical address for a kernel-managed VA space (`FERMI_VASPACE_A` handle
@@ -437,31 +437,37 @@ pub(crate) fn ensure_device_vas_kernel_side(
     }
 }
 
+/// Frees the tables of the kernel-managed space with root `root` (`free_tree`).
+fn free_space(g: &mut Ga10xGpu, root: u64) {
+    let level = if g.mem.v3 { 4 } else { 3 };
+    free_tree(g, root, level);
+}
+
 /// Frees a kernel-managed space's tables: every directory and page table reached from `table` that is in the
-/// kernel-side area (GSP-RM's own tables below its reserved range are not ours and stay). `level` 0 = PD3.
+/// kernel-side area (GSP-RM's own tables below its reserved range are not ours and stay). `level`: 4 = PD4 (the root
+/// in MMU format version 3) .. 0 = PD0.
 #[inline(never)]
 fn free_tree(g: &mut Ga10xGpu, table: u64, level: u32) {
     if table < g.mem.int_floor || table >= g.mem.int_top {
         return;
     }
     let (entries, stride) = match level {
-        0 => (4u64, 8u64),
-        1 | 2 => (512, 8),
-        3 => (256, 16),
+        4 => (2u64, 8u64),
+        3 if !g.mem.v3 => (4, 8),
+        1..=3 => (512, 8),
+        0 => (256, 16),
         _ => (0, 0),
     };
     for i in 0..entries {
         let off = i * stride;
         // PD0: the small-page table pointer is the upper half; the lower half is a big-page table or a 2 MiB PTE
-        let halves: &[u64] = if level == 3 { &[0, 8] } else { &[0] };
+        let halves: &[u64] = if level == 0 { &[0, 8] } else { &[0] };
         for &h in halves {
-            let e = g.mem.rd64(table + off + h);
-            if e & 1 != 0 || (e >> 1) & 3 == 0 {
+            let Some(child) = g.mem.pde_target(g.mem.rd64(table + off + h)) else {
                 continue; // a PTE, or nothing
-            }
-            let child = ((e >> 8) & ((1 << 46) - 1)) << 12;
-            if level < 3 {
-                free_tree(g, child, level + 1);
+            };
+            if level > 0 {
+                free_tree(g, child, level - 1);
             } else if child >= g.mem.int_floor && child < g.mem.int_top {
                 g.mem.free(child, 0x1000);
             }
@@ -511,7 +517,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         root: 0,
     };
     if root != 0 && !g.objs.vas.iter().any(|v| v.handle != 0 && v.root == root) {
-        free_tree(g, root, 0);
+        free_space(g, root);
     }
 }
 
@@ -1168,6 +1174,23 @@ fn golden_run(
     if ctx[2] > GVA[2] - GVA[1] {
         gva[1] = 0x1_2500_0000;
     }
+    // those addresses fit a GA102's sizes: by the GPU's own sizes here, each aligned to its size (the attribute CB
+    // must be, `kgraphicsMapCtxBuffer`)
+    if g.mem.v3 {
+        let mut va = GVA[6];
+        for i in 0..9 {
+            let size = match GID[i] {
+                0 => ctx[0],
+                2 => ctx[2],
+                id => g.gr_global_size[id as usize],
+            };
+            if gva[i] != 0 && size != 0 {
+                let size = size.next_power_of_two();
+                gva[i] = fw::align_up(va, size);
+                va = gva[i] + size;
+            }
+        }
+    }
     let mut pb = crate::ga10x_mem::params(0x230)?;
     let fail = |g: &Ga10xGpu, what: &'static [u8], st: u32| {
         ga10x_gsp::error(g.pci, what, u64::from(st), 0, 0, 0);
@@ -1783,7 +1806,9 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
     if engine >= g.runlist.len() || !g.runlist_valid[engine] {
         return None;
     }
-    let token = u32::from(g.runlist[engine]) << 16 | (ch.chid & 0xfff);
+    // GB20x: RUNLIST_DOORBELL (30) as well (`kfifoGenerateWorkSubmitTokenHal_GB202`); without it the work never starts
+    let gb20x = g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2);
+    let token = u32::from(gb20x) << 30 | u32::from(g.runlist[engine]) << 16 | (ch.chid & 0xfff);
     let notif_off = u64::from(ch.notif_index.max(1)) * 16;
     if ch.err != 0
         && notif_off.checked_add(16).is_some_and(|end| end <= ch.err_size)
@@ -1813,17 +1838,27 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
 
 /// UVM stops a channel before it unmaps the channel's context buffers (`uvm_va_space_destroy` ->
 /// `remove_gpu_va_space`). NVIDIA's UVM (`nvGpuOpsStopChannel`) sends `NVA06F_CTRL_CMD_STOP_CHANNEL` (0xa06f0112,
-/// bImmediate = 1) on the channel, then for a GR channel `NV2080_CTRL_CMD_GPU_EVICT_CTX` (0x2080012c: engineType GR0,
-/// hClient, ChID 0, hChanClient, hObject; 20 bytes) on its session's subdevice, so the engine saves the context while
-/// the buffers are still mapped. Here on the channel's own client and subdevice. Returns the first RM error.
+/// the caller's bImmediate: 580.178.04 nv_gpu_ops.c:10960; one NvBool, ctrla06fgpfifo.h:241-243) on the channel, then
+/// for a GR channel `NV2080_CTRL_CMD_GPU_EVICT_CTX` (0x2080012c: engineType GR0, hClient, ChID 0, hChanClient, hObject;
+/// 20 bytes) on its session's subdevice, so the engine saves the context while the buffers are still mapped. Here on
+/// the channel's own client and subdevice (`channel_stop::gsp_stop_channel`). EVICT_CTX goes out whatever
+/// STOP_CHANNEL returned, as in stock (each control is only `NV_ASSERT_OK`, nv_gpu_ops.c:10961-10988).
+///
+/// `Unconfirmed` when neither control was answered: nothing shows that GSP-RM finished the stop, and the integrated
+/// UVM then keeps the channel's GPU VA space instead of unmapping it (`VaSpace::remove_gpu_va_space`). Logged once
+/// here. A channel the kernel side no longer has was freed in GSP-RM (`obj_free` runs only after GSP-RM freed it):
+/// `Stopped`.
 #[inline(never)]
 pub(crate) fn stop_channel(
     g: &mut Ga10xGpu,
     client: u32,
     subdevice: u32,
     handle: u32,
-) -> Result<u32, i32> {
-    let c = g.objs.chan(client, handle).ok_or(EINVAL)?;
+    immediate: bool,
+) -> ChannelStop {
+    let Some(c) = g.objs.chan(client, handle) else {
+        return ChannelStop::Stopped;
+    };
     let ch = g.objs.chan[c];
     let engine = if ch.tsg != 0 {
         g.objs.tsg(client, ch.tsg).map_or(1, |t| {
@@ -1838,16 +1873,19 @@ pub(crate) fn stop_channel(
     } else {
         1
     };
-    let mut p = [1u8];
-    let st = g.rm_control(client, handle, 0xa06f_0112, &mut p)?;
-    let mut st2 = 0u32;
-    if engine == 1 && subdevice != 0 {
-        let mut e = [0u8; 20];
-        for (o, v) in [(0usize, 1u32), (4, client), (12, client), (16, handle)] {
-            fw::wr32(&mut e, o, v).map_err(|_| EINVAL)?;
-        }
-        st2 = g.rm_control(client, subdevice, 0x2080_012c, &mut e)?;
-    }
+    // A STOP_CHANNEL whose reply wait timed out here (bImmediate = 0 may wait for a busy channel) does not skip
+    // EVICT_CTX. GSP-RM answers in order (620.73.04 kernel_gsp.c:3957-3961, :1852-1854), so EVICT_CTX's reply
+    // comes only after GSP-RM has finished the stop; the late STOP_CHANNEL reply is dropped as stale
+    // (`Ga10xGsp::wait`).
+    let r = channel_stop::gsp_stop_channel(
+        &mut |object, cmd, p: &mut [u8]| g.rm_control(client, object, cmd, p),
+        client,
+        subdevice,
+        handle,
+        engine == 1,
+        immediate,
+    );
+    let (st, st2) = (r.stop.unwrap_or(0), r.evict.map_or(0, |e| e.unwrap_or(0)));
     if st != 0 || st2 != 0 {
         ga10x_gsp::error(
             g.pci,
@@ -1858,7 +1896,19 @@ pub(crate) fn stop_channel(
             0,
         );
     }
-    Ok(if st != 0 { st } else { st2 })
+    let outcome = r.outcome();
+    if outcome == ChannelStop::Unconfirmed {
+        let errno = |reply: Result<u32, i32>| reply.err().map_or(0, |e| u64::from(e.unsigned_abs()));
+        ga10x_gsp::error(
+            g.pci,
+            b"stop channel: no answer to STOP_CHANNEL or EVICT_CTX, not confirmed stopped (errno, errno, handle)\0",
+            errno(r.stop),
+            r.evict.map_or(0, errno),
+            u64::from(handle),
+            0,
+        );
+    }
+    outcome
 }
 
 /// UVM_REGISTER_CHANNEL: runlist, group index, and the context buffers UVM maps into the VA space, by PROMOTE_CTX
@@ -1991,7 +2041,7 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
 
 /// `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY` (0x00801813 on the device: physAddress, numEntries, flags (APERTURE 1:0
 /// 0 = video memory, 1 = coherent system; ALL_CHANNELS 3), hVASpace, chId, subDeviceId (instance + 1), pasid; 0x20
-/// bytes; as NVIDIA's UVM: 4 entries, flags 8, subDeviceId 1, pasid 0xffffffff).
+/// bytes; as NVIDIA's UVM: 4 PDE3 entries, or 2 PDE4 entries in MMU format version 3, flags 8, subDeviceId 1, pasid 0xffffffff).
 #[inline(never)]
 pub(crate) fn set_page_directory(
     g: &mut Ga10xGpu,
@@ -2004,7 +2054,7 @@ pub(crate) fn set_page_directory(
     let mut p = [0u8; 0x20];
     let e = |_| EINVAL;
     fw::wr64(&mut p, 0, root).map_err(e)?;
-    fw::wr32(&mut p, 0x08, 4).map_err(e)?;
+    fw::wr32(&mut p, 0x08, if g.mem.v3 { 2 } else { 4 }).map_err(e)?;
     fw::wr32(&mut p, 0x0c, (1 << 3) | u32::from(sysmem)).map_err(e)?;
     fw::wr32(&mut p, 0x10, vas).map_err(e)?;
     fw::wr32(&mut p, 0x18, 1).map_err(e)?;

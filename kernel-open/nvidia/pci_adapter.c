@@ -277,6 +277,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     error = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
     if (error) goto fail_mapping;
     p->dma_bits = 32;
+    /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
+    dma_set_max_seg_size(&pdev->dev, U32_MAX);
     mutex_init(&p->access);
     raw_spin_lock_init(&p->timer_irq);
     raw_spin_lock_init(&p->fifo_irq);
@@ -375,6 +377,39 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     mutex_unlock(&p->access);
     return error;
 }
+int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
+{
+    u16 command, status;
+    int error;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !pci_is_pcie(p->pdev)) {
+        error = -ENODEV;
+        goto unlock;
+    }
+    pci_clear_master(p->pdev);
+    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) ||
+        command == U16_MAX || (command & PCI_COMMAND_MASTER)) {
+        error = -EIO;
+        goto unlock;
+    }
+    if (!pci_wait_for_pending_transaction(p->pdev)) {
+        error = -ETIMEDOUT;
+        goto unlock;
+    }
+    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &status) ||
+        status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND)) {
+        error = -EIO;
+        goto unlock;
+    }
+    error = 0;
+unlock:
+    mutex_unlock(&p->access);
+    return error;
+}
+
 int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present)
 {

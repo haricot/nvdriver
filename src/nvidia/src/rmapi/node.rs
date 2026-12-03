@@ -779,6 +779,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: len as usize,
             });
         }
+        // 0x0080_1c01 NV0080_CTRL_CMD_NVDEC_GET_CAPS (`_nv012973rm`, 24 B):
+        // { u32 capsTblSize @ 0, u32 pad @ 4, NvP64 capsTbl @ 8, u32 instanceId @ 16 }.
+        if cmd == 0x80_1c01 && params.len() == 24 {
+            let len = word(params, 0);
+            let ptr = quad(params, 8);
+            return (len == 8 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: len as usize,
+            });
+        }
         None
     }
 
@@ -917,7 +928,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `rm_create_mmap_context` `_nv054155rm`. The reply holds the address and the flags.
     fn map_memory(&mut self, os: &mut dyn OsMemory, caller: &Caller, top: &mut [u8]) -> NvStatus {
         let (client, device, handle) = (word(top, 0), word(top, 4), word(top, 8));
-        let (offset, length) = (quad(top, 16), quad(top, 24));
+        let (mut offset, mut length) = (quad(top, 16), quad(top, 24));
         let descriptor = word(top, 48) as i32;
         let sent = word(top, 44);
         // The dispatcher forces the caching type to the default before the call.
@@ -938,6 +949,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if !matches!(parent.kind, Kind::Device | Kind::Subdevice) {
             return status::INVALID_OBJECT_PARENT;
         }
+        let mut userd_block = None;
         let object = match target.kind {
             Kind::Memory => match self.classes.memory.find(client, handle) {
                 Some(object) => object,
@@ -945,24 +957,49 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             },
             // Maxwell (`0xb06f`) / Pascal (`0xc06f`) pre-Volta CUDA maps the channel handle
             // directly via NV_ESC_RM_MAP_MEMORY to get its BAR1 USERD doorbell page.
-            Kind::Channel => match self.classes.channels.channel_userd(client, handle) {
-                Some((gpu, userd, Aperture::Video)) if userd != 0 => memory::Object {
+            Kind::Channel => {
+                let Some(channel) = self.classes.channels.channel(client, handle) else {
+                    return status::NOT_SUPPORTED;
+                };
+                if channel.gpu != parent.gpu_id {
+                    return status::INVALID_OBJECT_PARENT;
+                }
+                let size = if channel.pascal_bar1_userd {
+                    userd_block = Some(channel.id / channel::CHID_BLOCK);
+                    crate::fifo::USERD_BYTES as u64
+                } else {
+                    if channel.userd_aperture != Aperture::Video
+                        || (!channel.internal_userd && channel.userd == 0)
+                        || self
+                            .gpus
+                            .facts(channel.gpu)
+                            .is_some_and(|gpu| matches!(gpu.arch(), [0x130, 0 | 4, _]))
+                    {
+                        // Only the driver-owned Pascal pool has an established BAR1 route.
+                        return status::NOT_SUPPORTED;
+                    }
+                    if channel.internal_userd {
+                        crate::fifo::USERD_BYTES as u64
+                    } else {
+                        0x1000
+                    }
+                };
+                memory::Object {
                     client,
                     handle,
-                    gpu,
-                    size: 0x1000,
+                    gpu: channel.gpu,
+                    size,
                     backing: Backing::Video {
-                        offset: userd & !0x1ff,
-                        bytes: 0x1000,
+                        offset: channel.userd & !0x1ff,
+                        bytes: size,
                         page: 0x1000,
                         pte_kind: 0,
                         scatter_id: 0,
                     },
                     p2p: 0,
                     duped: false,
-                },
-                _ => return status::NOT_SUPPORTED,
-            },
+                }
+            }
             Kind::Device | Kind::Subdevice => return status::INVALID_OBJECT_PARENT,
             // A class without a CPU mapping.
             _ => return status::NOT_SUPPORTED,
@@ -977,6 +1014,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(flags) => flags,
             Err(status) => return status,
         };
+        if target.kind == Kind::Channel && (flags & (1 << 17)) != 0 {
+            offset = 0;
+            length = object.size;
+        }
         if let Err(status) = memory::map_range(object.size, offset, length) {
             return status;
         }
@@ -1029,6 +1070,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     memory: handle,
                     address,
                     video: false,
+                    userd_cookie: 0,
                 });
                 status::OK
             }
@@ -1040,34 +1082,52 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if seg_avail < length {
                     return status::NOT_SUPPORTED;
                 }
-                let address = match os.map_video(object.gpu, phys, length, descriptor) {
-                    Ok(address) => address,
+                let result = if let Some(block) = userd_block {
+                    os.map_pascal_userd(object.gpu, phys, length, descriptor, caller.owner, block)
+                } else {
+                    os.map_video(object.gpu, phys, length, descriptor)
+                        .map(|address| (address, 0))
+                };
+                let (address, userd_cookie) = match result {
+                    Ok(values) => values,
                     Err(status) => return status,
                 };
                 top[32..40].copy_from_slice(&address.to_le_bytes());
-                // A BAR1 mapping is reflected and write-combined (observed on the original:
-                // the workload's request 0xc0000 comes back as 0x010d0000).
-                set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
-                let _ = self.classes.memory.add_mapping(memory::Mapping {
+                if target.kind == Kind::Channel {
+                    set_word(top, 44, flags);
+                } else {
+                    // A BAR1 mapping is reflected and write-combined (observed on the original:
+                    // the workload's request 0xc0000 comes back as 0x010d0000).
+                    set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
+                }
+                if let Err(error) = self.classes.memory.add_mapping(memory::Mapping {
                     client,
                     memory: handle,
                     address,
                     video: true,
-                });
+                    userd_cookie,
+                }) {
+                    if userd_cookie != 0 {
+                        os.unmap_pascal_userd(userd_cookie);
+                    }
+                    return error;
+                }
                 status::OK
             }
             Backing::Register {
                 offset: base,
                 write_only,
+                bar1,
                 ..
             } => {
-                let address = match os.map_register(
-                    object.gpu,
-                    base + offset,
-                    length,
-                    write_only,
-                    descriptor,
-                ) {
+                let in_bar1 = if bar1 {
+                    os.map_doorbell(object.gpu, offset, length, descriptor)
+                } else {
+                    Err(status::NOT_SUPPORTED)
+                };
+                let address = match in_bar1.or_else(|_| {
+                    os.map_register(object.gpu, base + offset, length, write_only, descriptor)
+                }) {
                     Ok(address) => address,
                     Err(status) => return status,
                 };
@@ -1080,6 +1140,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     memory: handle,
                     address,
                     video: false,
+                    userd_cookie: 0,
                 });
                 status::OK
             }
@@ -1097,6 +1158,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(mapping) = self.classes.memory.take_mapping(client, handle, address) else {
             return status::OBJECT_NOT_FOUND;
         };
+        if mapping.userd_cookie != 0 {
+            os.unmap_pascal_userd(mapping.userd_cookie);
+            return status::OK;
+        }
         match self
             .classes
             .memory
@@ -1735,6 +1800,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             memory: new,
             address,
             video: false,
+            userd_cookie: 0,
         });
         status::OK
     }
@@ -3017,11 +3083,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         });
         let mut words = [0u32; kernel_ce::REGISTERS.len()];
         words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
-        let arch = facts.arch();
-        facts.ce = match CeMapping::from_registers_for_arch(arch, &words) {
-            Some(mapping) => CeState::Loaded(mapping),
-            None => CeState::Unknown,
-        };
         let mut fs_words = [0u32; 9];
         fs_words.copy_from_slice(&values[13..22]);
         facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
@@ -3035,6 +3096,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         facts.active_nvlink_mask = active_nvlink_mask;
+        let arch = facts.arch();
+        let mapping = if facts.pci_device_id == 0x15f8_10de
+            && arch[..2] == [0x130, 0]
+            && active_nvlink_mask == 0
+            && CeMapping::gp100_topology_unreadable(&words)
+        {
+            // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
+            // Publish one mapping for the CE caps and engine/class enumeration.
+            Some(CeMapping::from_present_mask(0x07, 0))
+        } else {
+            CeMapping::from_registers_for_arch(arch, &words)
+        };
+        facts.ce = match mapping {
+            Some(mapping) => CeState::Loaded(mapping),
+            None => CeState::Unknown,
+        };
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         let tsense = values[29];
         if (tsense >> 20) != 0xbad && tsense != u32::MAX {

@@ -1259,7 +1259,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
         if let Some((_va_space, user_client, user_channel)) =
             iface.retained_channel_info(retained_channel)
         {
-            crate::rmapi_node::stop_channel_context(user_client, user_channel);
+            // the stock UVM module's own bImmediate, as nvGpuOpsStopChannel sends it (nv_gpu_ops.c:10960); stock
+            // nvUvmInterfaceStopChannel returns void, so the stock module gets no confirmation either way
+            let _ = crate::rmapi_node::stop_channel_context(user_client, user_channel, immediate);
         }
         iface.stop_channel(retained_channel, immediate).0
     }

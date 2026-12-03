@@ -52,6 +52,8 @@ pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
 pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
 pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
+pub const CLASS_3D_VOLTA: u32 = 0xc397;
+pub const CLASS_TWOD: u32 = 0x902d;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
@@ -65,6 +67,11 @@ pub const fn is_compute_class(class: u32) -> bool {
             | CLASS_COMPUTE_PASCAL_A
             | CLASS_COMPUTE_PASCAL_B
     )
+}
+
+#[inline]
+pub const fn is_gr_class(class: u32) -> bool {
+    is_compute_class(class) || class == CLASS_3D_VOLTA || class == CLASS_TWOD
 }
 
 #[inline]
@@ -330,6 +337,21 @@ pub trait Engine {
         clear: u32,
         set: u32,
     ) -> NvStatus;
+
+    /// A page containing eight CHIDs may still be mapped by another RM owner.
+    fn userd_block_available(&self, _gpu: u32, _block: u32, _owner: u64) -> bool {
+        true
+    }
+
+    /// The reserved VRAM pool and the slot's framebuffer address, if backed.
+    fn pascal_userd_slot(&self, _gpu: u32, _channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
+        Ok(None)
+    }
+
+    /// Scrub every slot before a free USERD page can be assigned to a new owner.
+    fn clear_pascal_userd_block(&mut self, _gpu: u32, _userd: u64) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
 
     /// `kfifoSetupUserD_GM107` `_nv040419rm`: `memmgrMemSet(userd, 0, 0x200)` on the
     /// channel's USERD inside the client's video memory, at framebuffer physical address
@@ -881,6 +903,10 @@ pub struct Channel {
     /// keeps the frames, as the original's descriptor reference does), the framebuffer
     /// offset of that allocation, and the framebuffer address of the 512 bytes.
     pub userd_memory: u32,
+    /// Driver-assigned USERD, including synthetic slots on non-hardware providers.
+    pub internal_userd: bool,
+    /// This channel's slot was allocated from the bound Pascal BAR1 VRAM pool.
+    pub pascal_bar1_userd: bool,
     pub userd_base: u64,
     pub userd: u64,
     pub userd_aperture: Aperture,
@@ -1228,11 +1254,13 @@ impl<A: RmAlloc> Table<A> {
         owner: u64,
         kernel: &KernelIds,
         owner_of: &dyn Fn(u32) -> Option<u64>,
+        engine: &dyn Engine,
     ) -> Option<u32> {
         let mut id = 0;
         while id < kernel.channels {
             let block = id / CHID_BLOCK;
-            let foreign = (block < 64 && kernel.channel_blocks >> block & 1 != 0)
+            let foreign = !engine.userd_block_available(gpu, block, owner)
+                || (block < 64 && kernel.channel_blocks >> block & 1 != 0)
                 || self.channels.iter().flatten().any(|channel| {
                     channel.gpu == gpu
                         && channel.id / CHID_BLOCK == block
@@ -1622,6 +1650,17 @@ impl<A: RmAlloc> Table<A> {
         };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
+        // Pascal's six-bit TSG length is checked before allocating a CHID
+        // or modifying any channel/runlist state.
+        let max_members = if request.class == CLASS_CHANNEL_PASCAL {
+            63
+        } else {
+            MAX_GROUP_CHANNELS
+        };
+        if members >= max_members {
+            cleanup_rm_group(self, engine);
+            return status::INSUFFICIENT_RESOURCES;
+        }
         if members != 0 && group.legacy != (share_handle == 0) {
             cleanup_rm_group(self, engine);
             return status::INVALID_ARGUMENT;
@@ -1738,7 +1777,8 @@ impl<A: RmAlloc> Table<A> {
         };
         // kchannelAllocHwID.
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) = self.allocate_channel_id(request.gpu, request.owner, &kernel, owner_of)
+        let Some(id) =
+            self.allocate_channel_id(request.gpu, request.owner, &kernel, owner_of, engine)
         else {
             cleanup_rm_group(self, engine);
             return status::NO_MEMORY;
@@ -1747,12 +1787,28 @@ impl<A: RmAlloc> Table<A> {
         // Maxwell/Pascal allocate 512-byte BAR1 USERD slots internally when hUserdMemory == 0).
         let userd_memory = word(request.params, 0x20);
         let userd_offset = quad(request.params, 0x40);
+        let mut pascal_bar1_userd = false;
         let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) = if userd_memory
             == 0
         {
             if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
                 let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                (slot_off, slot_off, Aperture::Video, 0, 0, None)
+                let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
+                    match engine.pascal_userd_slot(request.gpu, id) {
+                        Ok(Some(slot)) => {
+                            pascal_bar1_userd = true;
+                            slot
+                        }
+                        Ok(None) => (slot_off, slot_off),
+                        Err(error) => {
+                            cleanup_rm_group(self, engine);
+                            return error;
+                        }
+                    }
+                } else {
+                    (slot_off, slot_off)
+                };
+                (base, userd, Aperture::Video, 0, 0, None)
             } else {
                 cleanup_rm_group(self, engine);
                 return status::NOT_SUPPORTED;
@@ -1823,6 +1879,17 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         };
+        if pascal_bar1_userd
+            && !self.channels.iter().flatten().any(|channel| {
+                channel.gpu == request.gpu && channel.id / CHID_BLOCK == id / CHID_BLOCK
+            })
+        {
+            let cleared = engine.clear_pascal_userd_block(request.gpu, userd);
+            if cleared != status::OK {
+                cleanup_rm_group(self, engine);
+                return cleared;
+            }
+        }
         let Ok(userd_words) = fifo::userd_words(userd & !0x1ff, userd_aperture) else {
             cleanup_rm_group(self, engine);
             return status::INVALID_ADDRESS;
@@ -1831,11 +1898,6 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::INSUFFICIENT_RESOURCES;
         };
-        // kchangrpAddChannel.
-        if members == MAX_GROUP_CHANNELS {
-            cleanup_rm_group(self, engine);
-            return status::INSUFFICIENT_RESOURCES;
-        }
         let instance = match engine.instance_alloc(request.gpu, id) {
             Ok(instance) => instance,
             Err(status) => {
@@ -1916,6 +1978,8 @@ impl<A: RmAlloc> Table<A> {
             notifier,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
+            internal_userd: userd_memory == 0,
+            pascal_bar1_userd,
             userd_base: base,
             userd,
             userd_aperture,
@@ -2187,7 +2251,7 @@ impl<A: RmAlloc> Table<A> {
             // Without full parameters the class is looked up by its id alone
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
-            c if is_compute_class(c) => (ENGDESC_GR0, ENGINE_GR0),
+            c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
             CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
@@ -2234,13 +2298,13 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
-        if is_compute_class(request.class) {
+        if is_gr_class(request.class) {
             let Some(group) = self.group(request.client, ch_group) else {
                 return status::INVALID_STATE;
             };
             let first_in_group = !self.objects.iter().flatten().any(|object| {
                 object.client == request.client
-                    && is_compute_class(object.class)
+                    && is_gr_class(object.class)
                     && self
                         .channels
                         .iter()
@@ -2301,7 +2365,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(channel) = self.channel(client, object.channel) else {
             return;
         };
-        if !is_compute_class(object.class) {
+        if !is_gr_class(object.class) {
             // kcectxDestruct -> chandesIsolateOnDestruct.
             engine.channel_idle(channel.gpu, channel.id);
             return;
@@ -2311,7 +2375,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let last = !self.objects.iter().flatten().any(|other| {
             other.client == client
-                && is_compute_class(other.class)
+                && is_gr_class(other.class)
                 && self
                     .channel(client, other.channel)
                     .is_some_and(|member| member.group == channel.group)
@@ -4286,6 +4350,7 @@ impl<A: RmAlloc> Table<A> {
         self.channels.iter().flatten().any(|channel| {
             channel.gpu == gpu
                 && channel.userd_aperture == Aperture::Video
+                && !channel.internal_userd
                 && channel.userd_memory == 0
                 && channel.userd_base == base
         })
@@ -4624,6 +4689,8 @@ mod unit_tests {
                 userd: 0,
                 userd_aperture: Aperture::Video,
                 userd_pages: 0,
+                internal_userd: false,
+                pascal_bar1_userd: false,
                 gpfifo: 0,
                 entries: 16,
                 notifier: None,
@@ -4889,6 +4956,8 @@ mod unit_tests {
                 aperture: Aperture::Video,
             },
             userd_memory: 0,
+            internal_userd: false,
+            pascal_bar1_userd: false,
             userd_base: 0,
             userd: 0,
             userd_aperture: Aperture::Video,
@@ -5070,6 +5139,8 @@ mod unit_tests {
                 aperture: Aperture::Video,
             },
             userd_memory: 0,
+            internal_userd: false,
+            pascal_bar1_userd: false,
             userd_base: 0,
             userd: 0,
             userd_aperture: Aperture::Video,
@@ -5295,6 +5366,8 @@ mod unit_tests {
                     aperture: Aperture::Video,
                 },
                 userd_memory: 0,
+                internal_userd: false,
+                pascal_bar1_userd: false,
                 userd_base: 0,
                 userd: 0,
                 userd_aperture: Aperture::Video,
@@ -5535,6 +5608,8 @@ mod unit_tests {
                 aperture: Aperture::Video,
             },
             userd_memory: 0,
+            internal_userd: false,
+            pascal_bar1_userd: false,
             userd_base: 0,
             userd: 0,
             userd_aperture: Aperture::Video,
@@ -5608,6 +5683,8 @@ mod unit_tests {
                 aperture: Aperture::Video,
             },
             userd_memory: 0,
+            internal_userd: false,
+            pascal_bar1_userd: false,
             userd_base: 0,
             userd: 0,
             userd_aperture: Aperture::Video,
@@ -5935,6 +6012,8 @@ mod unit_tests {
                 aperture: Aperture::Video,
             },
             userd_memory: 0,
+            internal_userd: false,
+            pascal_bar1_userd: false,
             userd_base: 0,
             userd: 0x8100_0000,
             userd_aperture: Aperture::SystemCoherent,
@@ -5973,6 +6052,8 @@ mod unit_tests {
                 aperture: Aperture::Video,
             },
             userd_memory: 0,
+            internal_userd: false,
+            pascal_bar1_userd: false,
             userd_base: 0x88_0000,
             userd: 0x88_0000,
             userd_aperture: Aperture::Video,

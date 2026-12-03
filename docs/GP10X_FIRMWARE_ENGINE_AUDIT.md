@@ -1029,3 +1029,19 @@ terminal services and synthetic signatures of exact bundle shape. 260 image,
 The prior exact-byte bundle test is distinct. Local execution pending.
 No hardware authorization, authentication or physical transport claimed.
 Nouveau NVDEC+0xd00 debug selection is a separate linux-firmware protocol.
+
+##### NV-SYNC3 — Wave 9 upstream reconciliation (2026-12-03)
+
+Parents: Wave 8 `3f86b0bedb98ab9f864e997f3725e74a7279032d` and upstream `fe16cf34e25da9953cab71fa678440b42ff6b80a`; common base
+`c2d4788a80cca630fdc8fe80c31736d658eeacfe`. User-reported 6c.2b contract and original parity passed
+(260 image, 36 PMU, 68 placement, 10 dispatch). Latest fmt, clippy,
+workspace and kernel checks still required. No physical admission.
+Tree comparison: 134 upstream and 120 fork changed paths, six divergent
+shared paths. Reconcile adapter_start, rmapi_engine, rmapi_node with one
+validated LegacyVramLayout and upstream Result/USERD rollback lifecycle;
+retain upstream 256 MiB USERD threshold. Merge independent module declarations
+and legacy HAL changes. Preserve GP104 diagnostic termination, WPR/VPR raw
+observations and existing native admission exclusions. No new firmware,
+no open PR integration (#433/#453/#332/#358; #456 closed unmerged).
+This is a candidate merge, not a validated kernel or hardware release.
+Next: offline gates then native GP104 bootstrap under a qualified owner.

@@ -8,12 +8,12 @@ use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
-use nv_rs_core::uvm::mmu_v2;
+use nv_rs_core::uvm::{mmu_v2, mmu_v3};
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
-    Backend, ChannelInfo, ChannelResource, Environment, GpuProperties, KernelFile, Protection,
-    RmUserObject, Vma,
+    Backend, ChannelInfo, ChannelResource, ChannelStop, Environment, GpuProperties, KernelFile,
+    Protection, RmUserObject, TreeHold, Vma,
 };
 
 unsafe extern "C" {
@@ -63,59 +63,90 @@ const EOPNOTSUPP: i32 = -95;
 struct PtPage {
     phys: u64,
     cpu: *mut c_void,
-    /// Parent table index and slot (for quick child lookup without reading back).
-    parent: u32,
-    slot: u16,
-    _level: u8,
+    /// For a directory (levels 0-3): the index in `pages` of the table under each of its
+    /// [`SysmemPageTree::child_slots`] slots, 0 for none (index 0 is the root, never a child).
+    /// Stock's `uvm_page_directory_t::entries[]` (580.178.04 uvm_mmu.h:166-169), allocated
+    /// zeroed with the directory as `allocate_directory` does (uvm_mmu.c:513-535). Null for a
+    /// page table (level 4): stock keeps no `entries[]` at the PTE depth either (:528-529).
+    children: *mut u32,
+    level: u8,
 }
 
-/// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE).
+/// Frees a directory's child array ([`PtPage::children`]); null is a no-op.
+fn free_children(children: *mut u32) {
+    if !children.is_null() {
+        unsafe { nv_rs_uvm_kvfree(children.cast()) };
+    }
+}
+
+/// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
+/// version 3 (`v3`) a PDE4 page is the root.
 struct SysmemPageTree {
     active: bool,
+    v3: bool,
     globals_mapped: bool,
+    /// What unconfirmed channel stops made of it: from `hold_gpu_va_space` on, the file's semaphore pools stay
+    /// allocated; once kept (`keep_gpu_va_space`) it has token 0, is never destroyed before module unload, and gets or
+    /// loses no file-wide mapping (`TreeHold`).
+    hold: TreeHold,
     token: u64,
     owner: usize,
     gpu_id: u32,
     dev: *mut c_void,
     root_phys: u64,
+    /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
+    /// directory's child index ([`PtPage::children`]) never goes stale.
     pages: KernelVec<PtPage>,
-    /// Last child found under a parent of each level. A hint only: `find_child`
-    /// re-checks index, parent and slot, so a stale entry (after `clear_and_free`)
-    /// just misses. Without it every PTE write scanned the whole page list four
-    /// times, quadratic in the mapping size (a 72 GiB cudaHostRegister held the UVM
-    /// lock for tens of minutes).
-    last_child: core::cell::Cell<[u32; 5]>,
 }
 
 impl SysmemPageTree {
     const fn new() -> Self {
         Self {
             active: false,
+            v3: false,
             globals_mapped: false,
+            hold: TreeHold::Normal,
             token: 0,
             owner: 0,
             gpu_id: 0,
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
-            last_child: core::cell::Cell::new([0; 5]),
         }
     }
 
-    fn alloc_page(&mut self, parent: u32, slot: u16, level: u8) -> Option<usize> {
+    /// A zeroed table at `level`, and for a directory its zeroed child array, allocated
+    /// before the table enters `pages`; on any failure both go again.
+    fn alloc_page(&mut self, level: u8) -> Option<usize> {
+        // the index of every table fits its parent's u32 child slot
+        if self.pages.len() >= u32::MAX as usize {
+            return None;
+        }
+        let slots = self.child_slots(level);
+        let children = if slots == 0 {
+            ptr::null_mut()
+        } else {
+            let children =
+                unsafe { nv_rs_uvm_kvzalloc(slots * mem::size_of::<u32>()) }.cast::<u32>();
+            if children.is_null() {
+                return None;
+            }
+            children
+        };
         let mut phys = 0u64;
         let mut cpu: *mut c_void = ptr::null_mut();
         if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu) } != 0 {
+            free_children(children);
             return None;
         }
         let Some(idx) = self.pages.push(PtPage {
             phys,
             cpu,
-            parent,
-            slot,
-            _level: level,
+            children,
+            level,
         }) else {
             unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys) };
+            free_children(children);
             return None;
         };
         Some(idx)
@@ -126,7 +157,8 @@ impl SysmemPageTree {
             return true;
         }
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
-        if let Some(root) = self.alloc_page(u32::MAX, 0, 0) {
+        self.v3 = v3_tables(gpu_id);
+        if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
             self.gpu_id = gpu_id;
@@ -142,12 +174,54 @@ impl SysmemPageTree {
         }
     }
 
+    /// The PDE3 page for `va`: the root in version 2, and in version 3 the child of the PDE4 root that VA bit 56 picks.
+    fn pde3(&self, va: u64) -> Option<usize> {
+        if self.v3 {
+            self.find_child(0, mmu_v3::va_indices_4k(va).0)
+        } else {
+            Some(0)
+        }
+    }
+
+    /// [`Self::pde3`], made if it is not there yet.
+    fn pde3_or_alloc(&mut self, va: u64) -> Option<usize> {
+        if self.v3 {
+            self.find_or_alloc_child(0, mmu_v3::va_indices_4k(va).0, 0)
+        } else {
+            Some(0)
+        }
+    }
+
+    /// [`mmu_v2::dir_child_slots`], with the 512 entries a version 3 PDE3 has. The PDE4 root is made as level 0 too.
+    fn child_slots(&self, level: u8) -> usize {
+        if self.v3 && level == 0 {
+            512
+        } else {
+            mmu_v2::dir_child_slots(level)
+        }
+    }
+
+    /// `(pde3, pde2, pde1, pde0, pte4k)`: PDE3 has 4 entries in version 2 and 512 in version 3.
+    fn indices(&self, va: u64) -> (u16, u16, u16, u16, u16) {
+        let (_, i3, i2, i1, i0, ip) = mmu_v3::va_indices_4k(va);
+        (if self.v3 { i3 } else { i3 & 3 }, i2, i1, i0, ip)
+    }
+
+    fn pde(&self, phys: u64) -> u64 {
+        if self.v3 {
+            mmu_v3::make_single_pde(Some((phys, false)), false)
+        } else {
+            mmu_v2::make_single_pde(phys, false)
+        }
+    }
+
     fn destroy(&mut self) {
         let dev = self.dev;
         for page in self.pages.iter() {
             if !page.cpu.is_null() {
                 unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys) };
             }
+            free_children(page.children);
         }
         self.pages.clear_and_free();
         if !dev.is_null() {
@@ -159,42 +233,55 @@ impl SysmemPageTree {
         self.root_phys = 0;
         self.active = false;
         self.globals_mapped = false;
+        self.hold = TreeHold::Normal;
     }
 
-    fn find_child(&self, parent: usize, slot: u16) -> Option<usize> {
-        let slice = self.pages.as_slice();
-        let is_child = |i: usize| {
-            i > 0 && i < slice.len() && slice[i].parent == parent as u32 && slice[i].slot == slot
-        };
-        let level = slice
-            .get(parent)
-            .map_or(0, |p| usize::from(p._level))
-            .min(4);
-        let mut last = self.last_child.get();
-        let hint = last[level] as usize;
-        // Sequential VAs: the same child again, or the one allocated right after it.
-        let found = if is_child(hint) {
-            Some(hint)
-        } else if is_child(hint + 1) {
-            Some(hint + 1)
-        } else {
-            (1..slice.len()).find(|&i| is_child(i))
-        };
-        if let Some(i) = found {
-            last[level] = i as u32;
-            self.last_child.set(last);
+    /// The child-index array of directory `dir`; empty for a page table or an index past the
+    /// tree.
+    fn children(&self, dir: usize) -> &[u32] {
+        match self.pages.as_slice().get(dir) {
+            // `alloc_page` gave a directory `child_slots(level)` zeroed entries, kept until
+            // `destroy`
+            Some(page) if !page.children.is_null() => unsafe {
+                slice::from_raw_parts(page.children, self.child_slots(page.level))
+            },
+            _ => &[],
         }
-        found
+    }
+
+    /// [`Self::children`], writable.
+    fn children_mut(&mut self, dir: usize) -> &mut [u32] {
+        match self.pages.as_slice().get(dir) {
+            // as in `children`; `&mut self` keeps any other view of the array out
+            Some(page) if !page.children.is_null() => unsafe {
+                slice::from_raw_parts_mut(page.children, self.child_slots(page.level))
+            },
+            _ => &mut [],
+        }
+    }
+
+    /// The table under `slot` of directory `parent`: one read of its child array, as stock's
+    /// walk reads `dir->entries[index]` (580.178.04 try_get_ptes, uvm_mmu.c:1444).
+    fn find_child(&self, parent: usize, slot: u16) -> Option<usize> {
+        mmu_v2::dir_child(self.children(parent), slot, self.pages.len())
     }
 
     fn find_or_alloc_child(&mut self, parent: usize, slot: u16, level: u8) -> Option<usize> {
         if let Some(i) = self.find_child(parent, slot) {
             return Some(i);
         }
-        let child = self.alloc_page(parent as u32, slot, level)?;
-        let mut last = self.last_child.get();
-        last[usize::from(level.saturating_sub(1)).min(4)] = child as u32;
-        self.last_child.set(last);
+        // no table for a slot the directory does not have
+        if usize::from(slot) >= self.children(parent).len() {
+            return None;
+        }
+        let child = self.alloc_page(level)?;
+        // the array is the parent's own allocation, which the push of the child into `pages`
+        // did not move; `alloc_page` keeps every index below u32::MAX and the root is 0, so
+        // this records it (uvm_mmu.c:1465). Were it refused, the table would stay unlinked in
+        // `pages` until `destroy`.
+        if !mmu_v2::set_dir_child(self.children_mut(parent), slot, child) {
+            return None;
+        }
         let slice = self.pages.as_slice();
         let child_phys = slice[child].phys;
         let parent_cpu = slice[parent].cpu;
@@ -202,14 +289,14 @@ impl SysmemPageTree {
             // PDE0 entries are 16 bytes: low 8 B has IS_PDE (bit 0 = 0 for PDE),
             // upper 8 B points to the 4K PTE table. Clear low 8 B in case a 2M PTE
             // previously lived in this slot.
-            let pde = mmu_v2::make_dual_pde_small(child_phys, false);
+            let pde = self.pde(child_phys); // the small half is laid out as a single PDE
             let slot_off = u32::from(slot) * 16;
             unsafe {
                 nv_rs_uvm_write64(parent_cpu, slot_off, 0);
                 nv_rs_uvm_write64(parent_cpu, slot_off + 8, pde);
             }
         } else {
-            let pde = mmu_v2::make_single_pde(child_phys, false);
+            let pde = self.pde(child_phys);
             unsafe { nv_rs_uvm_write64(parent_cpu, u32::from(slot) * 8, pde) };
         }
         Some(child)
@@ -222,8 +309,11 @@ impl SysmemPageTree {
         if !self.active {
             return HugeMapResult::NoMemory;
         }
-        let (i3, i2, i1, i0, _) = mmu_v2::va_indices_4k(va);
-        let Some(p2) = self.find_or_alloc_child(0, i3, 1) else {
+        let (i3, i2, i1, i0, _) = self.indices(va);
+        let Some(p3) = self.pde3_or_alloc(va) else {
+            return HugeMapResult::NoMemory;
+        };
+        let Some(p2) = self.find_or_alloc_child(p3, i3, 1) else {
             return HugeMapResult::NoMemory;
         };
         let Some(p1) = self.find_or_alloc_child(p2, i2, 2) else {
@@ -250,8 +340,11 @@ impl SysmemPageTree {
         if !self.active {
             return false;
         }
-        let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
-        let Some(p2) = self.find_or_alloc_child(0, i3, 1) else {
+        let (i3, i2, i1, i0, ip) = self.indices(va);
+        let Some(p3) = self.pde3_or_alloc(va) else {
+            return false;
+        };
+        let Some(p2) = self.find_or_alloc_child(p3, i3, 1) else {
             return false;
         };
         let Some(p1) = self.find_or_alloc_child(p2, i2, 2) else {
@@ -304,8 +397,8 @@ impl SysmemPageTree {
         if !self.active {
             return;
         }
-        let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
-        if let Some(p2) = self.find_child(0, i3) {
+        let (i3, i2, i1, i0, ip) = self.indices(va);
+        if let Some(p2) = self.pde3(va).and_then(|p3| self.find_child(p3, i3)) {
             if let Some(p1) = self.find_child(p2, i2) {
                 if let Some(p0) = self.find_child(p1, i1) {
                     if let Some(pt) = self.find_child(p0, i0) {
@@ -326,8 +419,8 @@ impl SysmemPageTree {
         while cur < length {
             let va = base + cur;
             if (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
-                let (i3, i2, i1, i0, _) = mmu_v2::va_indices_4k(va);
-                if let Some(p2) = self.find_child(0, i3) {
+                let (i3, i2, i1, i0, _) = self.indices(va);
+                if let Some(p2) = self.pde3(va).and_then(|p3| self.find_child(p3, i3)) {
                     if let Some(p1) = self.find_child(p2, i2) {
                         if let Some(p0) = self.find_child(p1, i1) {
                             if let Some(pt) = self.find_child(p0, i0) {
@@ -355,7 +448,35 @@ impl SysmemPageTree {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn v3_tables(gpu_id: u32) -> bool {
+    crate::gsp_route::mmu_v3(gpu_id)
+}
+#[cfg(nv_rs_edu_guest)]
+fn v3_tables(_gpu_id: u32) -> bool {
+    false
+}
+
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
+
+/// Owner of a kept page tree or semaphore pool once its file is gone (`nv_rs_uvm_file_release`): no file has this
+/// address, so nothing a later file does finds or reuses them.
+const KEPT_OWNER: usize = usize::MAX;
+
+/// True when a page tree of `owner` is held or kept (`hold_gpu_va_space`, `keep_gpu_va_space`): its semaphore pools
+/// stay allocated with it.
+fn keeps_memory(owner: usize) -> bool {
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    trees
+        .iter()
+        .any(|t| t.active && t.hold.keeps_memory() && t.owner == owner)
+}
+
+/// A tree that a mapping made for every GPU VA space of `owner` at once goes into, and its rollback comes out of: not a
+/// kept one, which the GPU may still walk as it was kept (`TreeHold::takes_new_mappings`).
+fn takes_owner_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
+    tree.active && tree.owner == owner && tree.hold.takes_new_mappings()
+}
 
 fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
@@ -629,6 +750,21 @@ impl SemaphorePoolTable {
         }
     }
 
+    /// Instead of `free` while a held or kept page tree may map the pool: its pages stay, owned by no file.
+    fn disown(&mut self, owner: usize, base: u64) {
+        if let Some(pool_idx) = self.find_pool(owner, base) {
+            self.pools.as_mut_slice()[pool_idx].owner = KEPT_OWNER;
+        }
+    }
+
+    fn disown_all_for_owner(&mut self, owner: usize) {
+        for pool in self.pools.iter_mut() {
+            if pool.active && pool.owner == owner {
+                pool.owner = KEPT_OWNER;
+            }
+        }
+    }
+
     fn free_all_for_owner(&mut self, owner: usize) {
         for pool_idx in 0..self.pools.len() {
             if self.pools.as_slice()[pool_idx].active
@@ -729,6 +865,29 @@ impl Backend for KernelUvmBackend {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
             tree.destroy();
+        }
+        Ok(())
+    }
+
+    fn hold_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
+        // A channel in it was not confirmed stopped and may still reach what this tree maps: from now on the file's
+        // semaphore pools stay allocated (`semaphore_pool_free`, `nv_rs_uvm_file_release`).
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            if tree.hold == TreeHold::Normal {
+                tree.hold = TreeHold::Unstopped;
+            }
+        }
+        Ok(())
+    }
+
+    fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
+        // A channel in it was not confirmed stopped, so the GPU may still walk this tree and reach what it maps: no
+        // UNSET, unmap or free, as for a failed UNSET above. Token 0 (no RM client handle is 0) keeps any later
+        // lookup or `alloc_tree` from finding it again; `Kept` keeps the file's semaphore pools and every file-wide
+        // mapping out of it.
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            tree.token = 0;
+            tree.hold = TreeHold::Kept;
         }
         Ok(())
     }
@@ -1096,11 +1255,10 @@ impl Backend for KernelUvmBackend {
         Ok(st)
     }
 
-    fn stop_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
+    fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        unsafe { rmapi_node::stop_channel_context(client, handle) };
-        Ok(())
+        Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
     }
 
     fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
@@ -1190,7 +1348,13 @@ impl Backend for KernelUvmBackend {
     fn semaphore_pool_free(&mut self, base: u64) -> Result<(), Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
-        table.free(owner, base);
+        // a held or kept page tree (`hold_gpu_va_space`, `keep_gpu_va_space`) may still map the pool for a channel
+        // that was not confirmed stopped
+        if keeps_memory(owner) {
+            table.disown(owner, base);
+        } else {
+            table.free(owner, base);
+        }
         Ok(())
     }
 
@@ -1275,7 +1439,7 @@ impl Backend for KernelUvmBackend {
             }
             if !on_demand {
                 for tree in trees.iter_mut() {
-                    if tree.active && tree.owner == owner {
+                    if takes_owner_mappings(tree, owner) {
                         let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
                         if dma == 0
                             || !tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
@@ -1294,7 +1458,7 @@ impl Backend for KernelUvmBackend {
             for i in 0..allocated {
                 if !on_demand {
                     for tree in trees.iter() {
-                        if tree.active && tree.owner == owner {
+                        if takes_owner_mappings(tree, owner) {
                             tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
                         }
                     }
@@ -1307,7 +1471,7 @@ impl Backend for KernelUvmBackend {
             unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
             if !on_demand {
                 for tree in trees.iter() {
-                    if tree.active && tree.owner == owner {
+                    if takes_owner_mappings(tree, owner) {
                         if !unsafe {
                             rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
                         } {
@@ -1320,7 +1484,7 @@ impl Backend for KernelUvmBackend {
         }
         if !on_demand {
             for tree in trees.iter() {
-                if tree.active && tree.owner == owner {
+                if takes_owner_mappings(tree, owner) {
                     if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
                         TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
                     }
@@ -1918,8 +2082,24 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
         let mut backend = KernelUvmBackend;
         let _ = (&mut *file).release(&mut backend);
-        (&mut *ptr::addr_of_mut!(SEM_POOLS)).free_all_for_owner(owner);
+        let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
+        let kept = keeps_memory(owner);
+        if kept {
+            // a held or kept page tree may still map them (`hold_gpu_va_space`, `keep_gpu_va_space`)
+            pools.disown_all_for_owner(owner);
+        } else {
+            pools.free_all_for_owner(owner);
+        }
+        // managed pages go only once unmapped from every tree of the file, a kept one included
         free_managed_ranges_for_owner(owner, true);
+        if kept {
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            for tree in trees.iter_mut() {
+                if tree.active && tree.hold == TreeHold::Kept && tree.owner == owner {
+                    tree.owner = KEPT_OWNER;
+                }
+            }
+        }
         drain_deferred_tlb_and_frees(true);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
@@ -1957,6 +2137,9 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
             if tree.active {
                 tree.destroy();
             } else {
+                for page in tree.pages.iter() {
+                    free_children(page.children);
+                }
                 tree.pages.clear_and_free();
             }
         }

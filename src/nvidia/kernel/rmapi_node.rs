@@ -369,6 +369,29 @@ pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pascal_userd_bar1_active(gpu_id: u32) -> bool {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|engine| engine.has_pascal_userd_bar1())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pascal_userd_offset(
+    gpu_id: u32,
+    address: u64,
+    length: u64,
+    block: u32,
+) -> Option<u64> {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)?
+            .pascal_userd_offset(address, length, block)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_identity_base(gpu_id: u32) -> u64 {
     unsafe {
         (*ptr::addr_of!(LIVE_ENGINES))
@@ -1326,7 +1349,7 @@ pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
         }
         let (sched_outcome, preempt_outcome, channels_ok, timed_out) =
             if crate::ga10x::is_ga10x(action.gpu_id) {
-                crate::gsp_route::apply_gpu_nice_sync(&mut node.gpu_nice, &action)
+                crate::gsp_route::apply_gpu_nice_sync(&action)
             } else if crate::gsp_bringup::has_session_for(action.gpu_id) {
                 crate::gsp_bringup::apply_gpu_nice_sync(&mut node.gpu_nice, &action)
             } else {
@@ -1616,17 +1639,25 @@ pub(crate) unsafe fn bind_channel_context(
     }
 }
 
-/// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`.
+/// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`. `immediate` is UVM's
+/// `bImmediate` for STOP_CHANNEL (`nvUvmInterfaceStopChannel`), sent only for a channel in GSP-RM. `Unconfirmed`
+/// only for a GSP-RM channel whose STOP_CHANNEL and EVICT_CTX both went unanswered (`ga10x_objects::stop_channel`);
+/// the GV100 path below evicts synchronously and is `Stopped`, as before.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
+pub(crate) unsafe fn stop_channel_context(
+    client: u32,
+    handle: u32,
+    immediate: bool,
+) -> nv_rs_core::uvm::channel_stop::ChannelStop {
+    use nv_rs_core::uvm::channel_stop::ChannelStop;
     unsafe {
         // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there
-        if crate::gsp_route::ga10x_stop_channel(client, handle).is_some() {
-            return;
+        if let Some(stop) = crate::gsp_route::ga10x_stop_channel(client, handle, immediate) {
+            return stop;
         }
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
-            return;
+            return ChannelStop::Stopped;
         }
         let node = &mut *ptr;
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
@@ -1641,6 +1672,7 @@ pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
                 }
             }
         }
+        ChannelStop::Stopped
     }
 }
 
@@ -1942,14 +1974,14 @@ pub(crate) unsafe fn update_live_telemetry(
 }
 
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
-/// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
+/// using a validated layout derived from real hardware-probed VRAM.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_legacy_runtime(
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
     layout: nv_rs_core::mmu::vram::LegacyVramLayout,
-) {
+) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -1957,14 +1989,21 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
-            return;
+            return Err(-19);
         }
         let node = &mut *node_ptr;
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
-            return;
+            return Err(-19);
         }
         let total_vram = layout.bytes();
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            layout,
+        )?;
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -2004,13 +2043,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
-            gpu_id,
-            pci,
-            profile,
-            main_ctx_size,
-            layout,
-        );
         crate::uvm_interface_ffi::register_live_gv100(
             gpu_id,
             legacy_uuid,
@@ -2022,7 +2054,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
             0,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
+        if (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|engine| engine.has_pascal_userd_bar1())
+        {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool);
+            }
+            nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
+        }
     }
+    Ok(())
 }
 
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
@@ -2044,6 +2086,10 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
             nv_rs_rm_api_unlock();
+            unsafe extern "C" {
+                fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
+            }
+            nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             nv_rs_rmapi_node_lock();
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);

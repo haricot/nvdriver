@@ -2097,7 +2097,11 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
         let _ = RegisterIo::write32(io.registers, base + ls::ENGINE_RESET, rst & !1);
     }
     for _ in 0..10_000 {
-        if RegisterIo::read32(io.registers, base + flcn::DMACTL).unwrap_or(0) & 0x6 == 0 {
+        let v = RegisterIo::read32(io.registers, base + flcn::DMACTL).unwrap_or(u32::MAX);
+        if v == u32::MAX {
+            return;
+        }
+        if v & 0x6 == 0 {
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
@@ -2114,7 +2118,11 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
     // `_nv028401rm` (LS segment-table start): wait DMATRFCMD not-full (bit 0 == 0),
     // program DMATRFBASE/BASE1 with WPR image phys, DMATRFMOFFS=0, DMATRFFBOFFS=0, start CPU.
     for _ in 0..10_000 {
-        if RegisterIo::read32(io.registers, base + 0x118).unwrap_or(0) & 1 == 0 {
+        let v = RegisterIo::read32(io.registers, base + 0x118).unwrap_or(u32::MAX);
+        if v == u32::MAX {
+            return;
+        }
+        if v & 1 == 0 {
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
@@ -2158,7 +2166,11 @@ fn runtime_nvenc_boot_one(
         let _ = RegisterIo::write32(regs, base + ls::ENGINE_RESET, rst & !1);
     }
     for _ in 0..10_000 {
-        if RegisterIo::read32(regs, base + flcn::DMACTL).unwrap_or(0) & 0x6 == 0 {
+        let v = RegisterIo::read32(regs, base + flcn::DMACTL).unwrap_or(u32::MAX);
+        if v == u32::MAX {
+            return u32::MAX;
+        }
+        if v & 0x6 == 0 {
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
@@ -2175,7 +2187,11 @@ fn runtime_nvenc_boot_one(
     }
     // `_nv028400rm`: wait DMATRFCMD not-full, set DMATRFBASE/BASE1.
     for _ in 0..10_000 {
-        if RegisterIo::read32(regs, base + 0x118).unwrap_or(0) & 1 == 0 {
+        let v = RegisterIo::read32(regs, base + 0x118).unwrap_or(u32::MAX);
+        if v == u32::MAX {
+            return u32::MAX;
+        }
+        if v & 1 == 0 {
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
@@ -2187,7 +2203,11 @@ fn runtime_nvenc_boot_one(
     let _ = RegisterIo::write32(regs, base + 0x11c, os_data_off);
     let _ = RegisterIo::write32(regs, base + 0x118, 0x6600);
     for _ in 0..10_000 {
-        if RegisterIo::read32(regs, base + 0x118).unwrap_or(0) & 2 != 0 {
+        let v = RegisterIo::read32(regs, base + 0x118).unwrap_or(u32::MAX);
+        if v == u32::MAX {
+            return u32::MAX;
+        }
+        if v & 2 != 0 {
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
@@ -2200,7 +2220,11 @@ fn runtime_nvenc_boot_one(
         let _ = RegisterIo::write32(regs, base + 0x11c, os_code_off.wrapping_add(off));
         let _ = RegisterIo::write32(regs, base + 0x118, 0x6610);
         for _ in 0..10_000 {
-            if RegisterIo::read32(regs, base + 0x118).unwrap_or(0) & 2 != 0 {
+            let v = RegisterIo::read32(regs, base + 0x118).unwrap_or(u32::MAX);
+            if v == u32::MAX {
+                return u32::MAX;
+            }
+            if v & 2 != 0 {
                 break;
             }
             unsafe { nv_rs_os_busy_us(1) };

@@ -305,6 +305,16 @@ def check_no_active_gpu_clients(
         )
 
 
+def bound_driver(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
+    """Name of the driver currently bound to `bdf`, or None when the device is unbound.
+
+    `sys_root` is injectable so the lookup can be tested against a synthetic sysfs tree."""
+    link = sys_root / "bus/pci/devices" / bdf / "driver"
+    if not link.exists():
+        return None
+    return link.resolve().name
+
+
 def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
     iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
     if not iommu_dir.exists():
@@ -314,21 +324,85 @@ def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
     # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
     if not force_unbind:
         for dev in members:
-            drv_link = Path(f"/sys/bus/pci/devices/{dev}/driver")
-            if drv_link.exists() and drv_link.resolve().name == "nvidia":
+            if bound_driver(dev) == "nvidia":
                 check_no_active_gpu_clients(dev)
 
     # Bind every member of the same-slot IOMMU group to vfio-pci so VFIO group ownership succeeds.
     for dev in members:
-        drv_link = Path(f"/sys/bus/pci/devices/{dev}/driver")
-        if drv_link.exists():
-            drv = drv_link.resolve().name
-            if drv == "vfio-pci":
-                continue
+        drv = bound_driver(dev)
+        if drv == "vfio-pci":
+            continue
+        if drv is not None:
             sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
 
+        if not Path("/sys/bus/pci/drivers/vfio-pci").exists():
+            # The driver directory this bind writes to does not exist until the module is
+            # loaded, and a host that has never used passthrough will not have it loaded.
+            sh("sudo -n modprobe vfio-pci")
         sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{dev}/driver_override >/dev/null")
-        sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
+        try:
+            sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
+        except subprocess.CalledProcessError:
+            # Writing driver_override can make the driver core bind the device on its own, in
+            # which case the explicit bind returns EBUSY even though the device is where we
+            # want it. Only re-raise if it really did not end up on vfio-pci.
+            if bound_driver(dev) != "vfio-pci":
+                raise
+
+
+def stage_busybox(fs: Path, src: Path | None = None) -> None:
+    """Copy busybox into the initramfs and, when it is dynamically linked (Debian's is),
+    stage its ELF interpreter and shared libraries too. Without this the kernel cannot exec
+    /init and panics with "Failed to execute /init (error -2)".
+
+    `src` is overridable so the staging behaviour is unit-testable without touching the
+    host's own busybox."""
+    if src is None:
+        src = Path("/usr/bin/busybox")
+        if not src.exists():
+            src = Path("/bin/busybox")
+    src = Path(src)
+    (fs / "bin").mkdir(parents=True, exist_ok=True)
+    dst = fs / "bin/busybox"
+    shutil.copy2(src, dst)
+    try:
+        ldd = subprocess.run(["ldd", str(src)], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"failed to inspect busybox dependencies with ldd for {src}: {exc}") from exc
+    out = ldd.stdout or ""
+    err = ldd.stderr or ""
+    combined = f"{out}\n{err}"
+    if "not a dynamic executable" in combined or "statically linked" in combined:
+        return
+    if ldd.returncode != 0:
+        raise RuntimeError(
+            f"ldd failed while inspecting busybox {src} (exit {ldd.returncode}): {combined.strip()}"
+        )
+    libs = []
+    for line in out.splitlines():
+        if "=> not found" in line:
+            raise RuntimeError(f"unresolved library required by busybox: {line.strip()}")
+        for tok in line.split():
+            if tok.startswith("/"):
+                libs.append(tok)
+    for lib in libs:
+        real = Path(lib)
+        if not real.exists():
+            raise RuntimeError(f"missing library required by busybox: {lib}")
+        target = fs / lib.lstrip("/")
+        # fs/lib and fs/lib64 are symlinks into usr/, so create the resolved parent.
+        Path(os.path.realpath(target.parent)).mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            shutil.copy2(Path(os.path.realpath(real)), target)
+
+
+def stock_drm_preload_line(kver: str) -> str:
+    """The `insmod drm.ko` that must precede stock `nvidia.ko`.
+
+    Best-effort on purpose: CONFIG_DRM is built in on PVE and several distro kernels, so
+    `drm.ko` does not exist there, and a hard `insmod ... && \\` chain aborts the whole stock
+    arm before `nvidia.ko` is ever tried."""
+    return f"insmod /usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko 2>/dev/null || true"
 
 
 def resolve_host_kmod_kind(kbase: Path, rel_ko: str, builtin_lines: Optional[set[str]] = None) -> Tuple[str, Optional[Path]]:
@@ -408,7 +482,7 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
     for link_name, target in (("lib", "usr/lib"), ("lib64", "usr/lib64"), ("sbin", "usr/sbin")):
         (fs / link_name).symlink_to(target)
 
-    shutil.copy2("/usr/bin/busybox", fs / "bin/busybox")
+    stage_busybox(fs)
     shutil.copy2("/etc/ld.so.cache", fs / "etc/ld.so.cache")
 
     kver = os.uname().release
@@ -447,7 +521,7 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         load_block = f"""
 STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
 [ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods"
-insmod /usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko && \\
+{stock_drm_preload_line(kver)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
 insmod "$STOCK_DIR/nvidia-uvm.ko" && \\
 echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
@@ -582,6 +656,104 @@ poweroff -f
     init_path.write_text(init_script)
     init_path.chmod(0o755)
     sh(f"(cd {fs} && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > {initramfs_path})")
+
+
+DEFAULT_PHYS_BITS_LIMIT = 39
+DEFAULT_GUEST_CPU = f"host,host-phys-bits=on,host-phys-bits-limit={DEFAULT_PHYS_BITS_LIMIT}"
+
+
+def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64) -> int:
+    """Minimum guest physical address width needed for RAM + aligned 64-bit PCI hole.
+
+    Clamped to at least 39 bits (512 GiB) so single/small-GPU guests fit inside a 39-bit
+    host DMAR aperture, while expanding automatically for large multi-GPU guests (e.g.
+    8 GPUs -> 512 GiB PCI hole + 16 GiB RAM -> 40 bits / 1024 GiB)."""
+    ram_gb = (max(0, ram_mb) + 1023) // 1024
+    hole = max(0, hole64_gb)
+    if hole > 0:
+        # QEMU aligns the 64-bit PCI hole above guest RAM + 4 GiB low MMIO.
+        hole_base = ((ram_gb + 4 + hole - 1) // hole) * hole
+        top_gb = hole_base + hole
+    else:
+        top_gb = max(1, ram_gb + 4)
+    bits = 30 + (top_gb - 1).bit_length()
+    return max(DEFAULT_PHYS_BITS_LIMIT, bits)
+
+
+def guest_cpu(*, ram_mb: int = 4096, hole64_gb: int = 64) -> str:
+    """Guest CPU model for the FW/VM.
+
+    The physical address width is clamped to the host IOMMU aperture by default (39 bits
+    for single/small-GPU guests), expanding only when the requested RAM + 64-bit PCI
+    window requires more address space (such as 8-GPU guests). With host-phys-bits=on
+    alone, q35 places the GPU's 64-bit BARs far above the aperture a 39-bit DMAR
+    advertises, and every BAR map then fails with `VFIO_MAP_DMA ... EINVAL`.
+    `phys-bits=39` is not a substitute: QEMU only warns about the mismatch and leaves the
+    64-bit hole where it was. Override with NV_RS_VM_CPU."""
+    override = os.environ.get("NV_RS_VM_CPU")
+    if override is not None:
+        return override
+    limit_bits = required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb)
+    return f"host,host-phys-bits=on,host-phys-bits-limit={limit_bits}"
+
+
+def build_qemu_cmd(
+    bdfs: list[str],
+    *,
+    ram_mb: int,
+    hole64_gb: int,
+    root: Path,
+    extra_args: list[str],
+    vmlinuz: Path,
+    initramfs: Path,
+    cpu: str | None = None,
+    rombar_off: bool = False,
+    romfile: Optional[str] = None,
+) -> list[str]:
+    """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
+    qemu_cmd = [
+        "sudo", "-n", "qemu-system-x86_64",
+        "-machine", "q35,accel=kvm",
+        "-cpu", cpu or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb),
+        "-m", str(ram_mb),
+        "-smp", "4",
+        "-nodefaults",
+        "-display", "none",
+        "-serial", "stdio",
+        "-monitor", "none",
+        "-no-reboot",
+        "-nic", "none",
+        "-global", f"q35-pcihost.pci-hole64-size={hole64_gb}G",
+    ]
+    if len(bdfs) >= 2:
+        # Place all multi-GPU VFIO devices behind a common virtual PCIe switch so
+        # direct PCIe BAR1 P2P is supported across every GPU pair in stock & Rust drivers.
+        qemu_cmd += [
+            "-device", "pcie-root-port,id=rp0,slot=1,chassis=1",
+            "-device", "x3130-upstream,id=sw_up,bus=rp0",
+        ]
+        for idx, bdf in enumerate(bdfs):
+            slot = idx + 1
+            qemu_cmd += [
+                "-device", f"xio3130-downstream,id=sw_dn{idx},bus=sw_up,slot={slot},chassis={slot + 1}",
+                "-device", build_vfio_device_arg(bdf, f"sw_dn{idx}", rombar_off=rombar_off, romfile=romfile),
+            ]
+    else:
+        for idx, bdf in enumerate(bdfs):
+            slot = idx + 1
+            qemu_cmd += [
+                "-device", f"pcie-root-port,id=rp{idx},slot={slot},chassis={slot}",
+                "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile),
+            ]
+    qemu_cmd += [
+        "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
+        "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
+        *extra_args,
+        "-kernel", str(vmlinuz),
+        "-initrd", str(initramfs),
+        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc",
+    ]
+    return qemu_cmd
 
 
 def _check(cond: bool, msg: str) -> None:
@@ -809,48 +981,17 @@ def main() -> int:
 
     hole64_gb = max(64, 64 * len(bdfs))
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
-    qemu_cmd = [
-        "sudo", "-n", "qemu-system-x86_64",
-        "-machine", "q35,accel=kvm",
-        "-cpu", "host,host-phys-bits=on",
-        "-m", str(ram_mb),
-        "-smp", "4",
-        "-nodefaults",
-        "-display", "none",
-        "-serial", "stdio",
-        "-monitor", "none",
-        "-no-reboot",
-        "-nic", "none",
-        "-global", f"q35-pcihost.pci-hole64-size={hole64_gb}G",
-    ]
-    if len(bdfs) >= 2:
-        # Place all multi-GPU VFIO devices behind a common virtual PCIe switch so
-        # direct PCIe BAR1 P2P is supported across every GPU pair in stock & Rust drivers.
-        qemu_cmd += [
-            "-device", "pcie-root-port,id=rp0,slot=1,chassis=1",
-            "-device", "x3130-upstream,id=sw_up,bus=rp0",
-        ]
-        for idx, bdf in enumerate(bdfs):
-            slot = idx + 1
-            qemu_cmd += [
-                "-device", f"xio3130-downstream,id=sw_dn{idx},bus=sw_up,slot={slot},chassis={slot + 1}",
-                "-device", build_vfio_device_arg(bdf, f"sw_dn{idx}", rombar_off=args.rombar_off, romfile=args.romfile),
-            ]
-    else:
-        for idx, bdf in enumerate(bdfs):
-            slot = idx + 1
-            qemu_cmd += [
-                "-device", f"pcie-root-port,id=rp{idx},slot={slot},chassis={slot}",
-                "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=args.rombar_off, romfile=args.romfile),
-            ]
-    qemu_cmd += [
-        "-virtfs", f"local,path={ROOT},mount_tag=repo,security_model=none",
-        "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
-        *extra_args,
-        "-kernel", str(VMLINUZ),
-        "-initrd", str(initramfs_path),
-        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc",
-    ]
+    qemu_cmd = build_qemu_cmd(
+        bdfs,
+        ram_mb=ram_mb,
+        hole64_gb=hole64_gb,
+        root=ROOT,
+        extra_args=extra_args,
+        vmlinuz=VMLINUZ,
+        initramfs=initramfs_path,
+        rombar_off=args.rombar_off,
+        romfile=args.romfile,
+    )
 
     t0 = time.monotonic()
     timed_out = False

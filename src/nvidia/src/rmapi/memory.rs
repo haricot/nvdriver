@@ -1526,6 +1526,18 @@ pub trait OsMemory {
         descriptor: i32,
     ) -> Result<u64, NvStatus>;
     /// Hardware: the end of such a mapping.
+    fn map_pascal_userd(
+        &mut self,
+        _gpu: u32,
+        _address: u64,
+        _length: u64,
+        _descriptor: i32,
+        _owner: u64,
+        _block: u32,
+    ) -> Result<(u64, u64), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    fn unmap_pascal_userd(&mut self, _cookie: u64) {}
     fn unmap_video(&mut self, gpu: u32, address: u64);
     /// Hardware: a CPU mapping of a BAR0 register window (`0xc361` usermode doorbell or
     /// `0x90e6` PMC page); returns the physical address (`BAR0 + offset`) and attaches an
@@ -1536,6 +1548,18 @@ pub trait OsMemory {
         _offset: u64,
         _length: u64,
         _write_only: bool,
+        _descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Hardware: a CPU mapping of the doorbell page in BAR1 (Hopper and later), byte `offset` into it. There its write
+    /// stays behind the client's earlier writes to BAR1 (USERD, pushbuffer), which a write to BAR0 can overtake inside
+    /// the GPU. An error: there is none, use the BAR0 one.
+    fn map_doorbell(
+        &mut self,
+        _gpu: u32,
+        _offset: u64,
+        _length: u64,
         _descriptor: i32,
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
@@ -1637,6 +1661,8 @@ pub enum Backing {
         offset: u64,
         bytes: u64,
         write_only: bool,
+        /// The client asked for the doorbell in BAR1 (`NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`).
+        bar1: bool,
     },
     /// Pages of the operating system.
     System {
@@ -1691,6 +1717,8 @@ pub struct Mapping {
     /// The address the request returned; `NV_ESC_RM_UNMAP_MEMORY` names the mapping by it.
     pub address: u64,
     pub video: bool,
+    /// GPU file's unique USERD VMA key; zero for other mappings.
+    pub userd_cookie: u64,
 }
 
 pub const OBJECTS: usize = 2560;

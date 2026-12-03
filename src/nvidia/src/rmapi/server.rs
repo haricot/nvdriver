@@ -1365,15 +1365,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             || (request.cmd == 0x80_1b01
                 && object.class == crate::rmapi::gpu::CLASS_DEVICE
                 && request.params_size == 16)
+            || (request.cmd == 0x80_1c01
+                && object.class == crate::rmapi::gpu::CLASS_DEVICE
+                && request.params_size == 24)
+            || (request.cmd == 0x2080_2002
+                && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
+                && request.params_size == 24)
         {
             // Deprecated v1 converter commands (not in NVOC_EXPORTED_METHOD_DEF):
-            // 0x20801802 BUS_GET_INFO, 0x20800802 BIOS_GET_INFO, 0x00801b01 MSENC_GET_CAPS.
+            // 0x20801802 BUS_GET_INFO, 0x20800802 BIOS_GET_INFO, 0x00801b01 MSENC_GET_CAPS,
+            // 0x00801c01 NVDEC_GET_CAPS (`_nv012973rm`, 24 B),
+            // 0x20802002 PERF_GET_LEVEL_INFO (`_nv012984rm`, 24 B).
             synth = ControlMethod {
                 class: object.internal_class,
                 id: request.cmd,
                 flags: 0,
                 access_right: 0,
-                param_size: 16,
+                param_size: request.params_size,
                 handler: 0,
             };
             &synth

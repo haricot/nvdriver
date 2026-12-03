@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gzip
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -206,6 +208,209 @@ class TestVfioGuestHelpers(unittest.TestCase):
                     vfio.check_no_active_gpu_clients(
                         "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
                     )
+
+
+class BoundDriverTests(unittest.TestCase):
+    """`ensure_vfio_bind` must cope with a host that has never loaded vfio-pci.
+
+    The driver directory it writes to is created by the module load, so on a fresh host the
+    bind fails with a bare traceback unless the module is loaded first. The lookup is also
+    used to decide that an EBUSY from the explicit bind is success (driver_override can make
+    the driver core bind the device on its own).
+    """
+
+    def test_unbound_device_has_no_driver(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "bus/pci/devices/0000:01:00.0").mkdir(parents=True)
+            self.assertIsNone(vfio.bound_driver("0000:01:00.0", sys_root=root))
+
+    def test_bound_device_reports_the_driver_name(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dev = root / "bus/pci/devices/0000:01:00.0"
+            dev.mkdir(parents=True)
+            (root / "bus/pci/drivers/vfio-pci").mkdir(parents=True)
+            (dev / "driver").symlink_to(root / "bus/pci/drivers/vfio-pci")
+            self.assertEqual(vfio.bound_driver("0000:01:00.0", sys_root=root), "vfio-pci")
+
+
+class GuestCpuTests(unittest.TestCase):
+    """The guest must clamp its physical address width to the host IOMMU aperture.
+
+    With `host-phys-bits=on` alone, q35 places the GPU's 64-bit BARs far above the window a
+    39-bit DMAR advertises and every BAR map fails with `VFIO_MAP_DMA ... EINVAL`.
+    """
+
+    def test_default_clamps_phys_bits_to_iommu_width(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NV_RS_VM_CPU", None)
+            self.assertEqual(
+                vfio.guest_cpu(), "host,host-phys-bits=on,host-phys-bits-limit=39"
+            )
+
+    def test_phys_bits_alone_is_not_the_default(self) -> None:
+        # phys-bits=39 only warns about the mismatch; it does not move the 64-bit hole.
+        self.assertNotEqual(vfio.DEFAULT_GUEST_CPU, "host,phys-bits=39")
+
+    def test_env_override_is_honoured(self) -> None:
+        with mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host,phys-bits=39"}, clear=False):
+            self.assertEqual(vfio.guest_cpu(), "host,phys-bits=39")
+
+    def test_eight_gpu_window_expands_phys_bits_limit(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NV_RS_VM_CPU", None)
+            # 8 GPUs: 16 GiB RAM + 512 GiB 64-bit PCI hole cannot fit in 39 bits (512 GiB).
+            self.assertEqual(
+                vfio.guest_cpu(ram_mb=16384, hole64_gb=512),
+                "host,host-phys-bits=on,host-phys-bits-limit=40",
+            )
+
+
+class BuildQemuCmdTests(unittest.TestCase):
+    """QEMU argument assembly is pure, so its shape can be asserted without a GPU."""
+
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("NV_RS_VM_CPU", None)
+
+    def _cmd(self, bdfs: list[str], **overrides) -> list[str]:
+        kwargs = dict(
+            ram_mb=4096,
+            hole64_gb=64,
+            root=Path("/repo"),
+            extra_args=[],
+            vmlinuz=Path("/repo/target/vm/vmlinuz"),
+            initramfs=Path("/repo/target/vm-vfio/initramfs.cpio.gz"),
+        )
+        kwargs.update(overrides)
+        return vfio.build_qemu_cmd(bdfs, **kwargs)
+
+    def test_cpu_is_the_iommu_clamped_model(self) -> None:
+        cmd = self._cmd(["0000:01:00.0"])
+        cpu = cmd[cmd.index("-cpu") + 1]
+        self.assertEqual(cpu, vfio.DEFAULT_GUEST_CPU)
+        self.assertIn("host-phys-bits-limit=39", cpu)
+
+    def test_explicit_cpu_wins(self) -> None:
+        cmd = self._cmd(["0000:01:00.0"], cpu="host,host-phys-bits=on")
+        self.assertEqual(cmd[cmd.index("-cpu") + 1], "host,host-phys-bits=on")
+
+    def test_single_gpu_gets_root_port_without_pcie_switch(self) -> None:
+        cmd = self._cmd(["0000:01:00.0"])
+        self.assertIn("vfio-pci,host=0000:01:00.0,bus=rp0", cmd)
+        self.assertNotIn("x3130-upstream", " ".join(cmd))
+
+    def test_multi_gpu_gets_common_pcie_switch(self) -> None:
+        cmd = self._cmd(["0000:b2:00.0", "0000:b3:00.0"], hole64_gb=128)
+        joined = " ".join(cmd)
+        self.assertIn("x3130-upstream,id=sw_up,bus=rp0", joined)
+        self.assertIn("vfio-pci,host=0000:b2:00.0,bus=sw_dn0", joined)
+        self.assertIn("vfio-pci,host=0000:b3:00.0,bus=sw_dn1", joined)
+        self.assertIn("q35-pcihost.pci-hole64-size=128G", joined)
+
+    def test_boot_artifacts_and_mounts_are_wired(self) -> None:
+        joined = " ".join(self._cmd(["0000:01:00.0"]))
+        self.assertIn("-kernel /repo/target/vm/vmlinuz", joined)
+        self.assertIn("-initrd /repo/target/vm-vfio/initramfs.cpio.gz", joined)
+        self.assertIn("console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc", joined)
+        self.assertIn("local,path=/repo,mount_tag=repo", joined)
+        self.assertIn("local,path=/usr,mount_tag=hostusr", joined)
+
+    def test_extra_args_are_appended_before_kernel(self) -> None:
+        cmd = self._cmd(
+            ["0000:01:00.0"], extra_args=["-drive", "file=/dev/x,format=raw,if=virtio"]
+        )
+        self.assertLess(cmd.index("-drive"), cmd.index("-kernel"))
+
+
+class StockLoadBlockTests(unittest.TestCase):
+    def test_drm_insmod_is_best_effort(self) -> None:
+        line = vfio.stock_drm_preload_line("6.8.12-30-pve")
+        self.assertTrue(line.startswith("insmod "))
+        self.assertIn("/usr/lib/modules/6.8.12-30-pve/kernel/drivers/gpu/drm/drm.ko", line)
+        self.assertIn("2>/dev/null || true", line)
+        # A hard `insmod ... &&` chain aborts the arm where CONFIG_DRM is built in (PVE).
+        self.assertNotIn("&&", line)
+
+
+class StageBusyboxTests(unittest.TestCase):
+    """A dynamically linked busybox must bring its interpreter and libraries.
+
+    Debian's /usr/bin/busybox is dynamic; without its ELF interpreter the guest kernel
+    panics with "Failed to execute /init (error -2)" before any driver code runs. The shell
+    path is covered by test_initramfs_build.py; this covers the Python harness.
+    """
+
+    def setUp(self) -> None:
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.fs = Path(workspace.name) / "root"
+        (self.fs / "usr/lib").mkdir(parents=True)
+        (self.fs / "etc").mkdir()
+        # Mirror build_initramfs(): lib/lib64/sbin are symlinks into usr/.
+        (self.fs / "lib").symlink_to("usr/lib")
+        (self.fs / "lib64").symlink_to("usr/lib64")
+        (self.fs / "sbin").symlink_to("usr/sbin")
+
+    def _staged_libs(self) -> list[str]:
+        return [p.name for p in (self.fs / "usr").rglob("*") if p.is_file()]
+
+    def test_dynamic_binary_stages_elf_interpreter_and_libraries(self) -> None:
+        src = Path(self.fs.parent) / "fake-busybox"
+        shutil.copy2(sys.executable, src)
+
+        vfio.stage_busybox(self.fs, src=src)
+
+        self.assertTrue((self.fs / "bin" / "busybox").is_file())
+        staged = self._staged_libs()
+        self.assertTrue(
+            any(name.startswith("ld-linux") for name in staged),
+            f"ELF interpreter was not staged: {staged}",
+        )
+        self.assertIn("libc.so.6", staged)
+
+    def test_staging_works_through_the_lib_symlinks(self) -> None:
+        # fs/lib is a symlink into usr/lib; creating the parent through it used to raise
+        # FileExistsError and abort the build.
+        src = Path(self.fs.parent) / "fake-busybox"
+        shutil.copy2(sys.executable, src)
+
+        vfio.stage_busybox(self.fs, src=src)
+
+        self.assertTrue((self.fs / "lib").is_symlink())
+        self.assertTrue((self.fs / "usr" / "lib").is_dir())
+
+    def test_non_elf_source_copies_only_busybox(self) -> None:
+        src = Path(self.fs.parent) / "shellscript"
+        src.write_text("#!/bin/sh\necho hi\n")
+        src.chmod(0o755)
+
+        vfio.stage_busybox(self.fs, src=src)
+
+        self.assertTrue((self.fs / "bin" / "busybox").is_file())
+        self.assertEqual(self._staged_libs(), [])
+
+    def test_ldd_failure_raises_instead_of_silently_staging_only_busybox(self) -> None:
+        src = Path(self.fs.parent) / "fake-busybox"
+        shutil.copy2(sys.executable, src)
+
+        with mock.patch.object(
+            vfio.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["ldd", str(src)], 30),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                vfio.stage_busybox(self.fs, src=src)
+            self.assertIn("failed to inspect busybox dependencies", str(ctx.exception))
+
+        failed = subprocess.CompletedProcess(["ldd", str(src)], 2, "", "ldd: internal error")
+        with mock.patch.object(vfio.subprocess, "run", return_value=failed):
+            with self.assertRaises(RuntimeError) as ctx:
+                vfio.stage_busybox(self.fs, src=src)
+            self.assertIn("ldd failed while inspecting busybox", str(ctx.exception))
 
 
 if __name__ == "__main__":

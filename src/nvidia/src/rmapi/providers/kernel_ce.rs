@@ -39,6 +39,7 @@ use nv_rs_abi::NvStatus;
 
 /// Physical copy engines of a GV100 (OBJCE HAL +0x338 `_nv018952rm`).
 pub const PCE_COUNT: usize = 9;
+const GP100_PCE_COUNT: usize = 6;
 /// Graphics copy engines (OBJCE HAL +0x330).
 pub const GRCE_COUNT: usize = 2;
 /// Logical copy engines the GPU object constructs (GPU+0xdf4).
@@ -51,6 +52,10 @@ pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
 ];
 const GRCE_SHARED: u32 = 1 << 30;
 const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
+fn register_unreadable(word: u32) -> bool {
+    word == u32::MAX || word >> 20 == 0xbad
+}
+
 /// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
 pub const ENGINES_BYTES: usize = 340;
 
@@ -106,6 +111,17 @@ impl CeMapping {
         mapping
     }
 
+    /// The six GP100 PCE words did not answer and no shared GRCE was measured.
+    pub(crate) fn gp100_topology_unreadable(values: &[u32; REGISTERS.len()]) -> bool {
+        values[..GP100_PCE_COUNT]
+            .iter()
+            .copied()
+            .all(register_unreadable)
+            && !values[PCE_COUNT..]
+                .iter()
+                .any(|&word| !register_unreadable(word) && word & GRCE_SHARED != 0)
+    }
+
     /// Default CE topology for pre-Volta architectures (Maxwell GM10x/GM20x and Pascal
     /// GP100..GP108) when the GV100 9-PCE crossbar register set does not apply.
     pub fn default_for_arch(arch: [u32; 3]) -> Option<Self> {
@@ -146,7 +162,7 @@ impl CeMapping {
             0x110 | 0x120 => Self::default_for_arch(arch),
             0x130 => {
                 let (pce_count, max_lce) = if arch[1] == 0 {
-                    (6usize, 6u32)
+                    (GP100_PCE_COUNT, GP100_PCE_COUNT as u32)
                 } else if arch[1] <= 6 {
                     (4usize, 4u32)
                 } else {
@@ -162,7 +178,7 @@ impl CeMapping {
                     .iter_mut()
                     .zip(&values[..pce_count])
                 {
-                    if val != u32::MAX && val >> 20 != 0xbad {
+                    if !register_unreadable(val) {
                         *dst = if (val & 0xf) < max_lce {
                             val
                         } else {
@@ -172,7 +188,7 @@ impl CeMapping {
                     }
                 }
                 for (dst, &val) in mapping.grce.iter_mut().zip(&values[PCE_COUNT..]) {
-                    if val != u32::MAX && val >> 20 != 0xbad {
+                    if !register_unreadable(val) {
                         *dst = val;
                         any_valid = true;
                     }
