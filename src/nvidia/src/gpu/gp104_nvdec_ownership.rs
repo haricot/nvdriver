@@ -1,4 +1,5 @@
-//! Offline GP104 NVDEC evidence contract. No MMIO or runtime admission.
+//! GP104 NVDEC evidence and bounded read-only topology acquisition.
+//! No firmware or runtime admission.
 //! A CaptureId correlates observations; it is not an authenticated lease.
 //! Even fully consistent supplied evidence cannot authorize firmware here.
 use super::{lsfm_mask, nvdec_hs_run};
@@ -189,6 +190,92 @@ impl Topology {
     pub const fn enum_reset_mask(self) -> u32 {
         1 << self.reset
     }
+}
+
+/// Driver-supplied read errors remain distinguishable from invalid or unstable
+/// topology. No successful capture implies Falcon ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureError<E> {
+    Read(E),
+    Decode(Error),
+    Changed,
+}
+
+/// Borrowed raw receipt, published only after two matching bounded reads.
+/// The caller supplies the real register owner; this type grants no authority.
+pub struct TopologyCapture<'a> {
+    pub boot0: u32,
+    pub cfg: u32,
+    pub pmc_enable: u32,
+    pub masks: &'a [u32],
+    pub words: &'a [u32; 64],
+    pub topology: Topology,
+}
+
+/// Read only the original PTOP/PBDMA inventory and PMC enable word.
+/// No Falcon MMIO, MC writes, indexed selectors, reset or firmware execution.
+/// The caller must hold the real device's power reference and register lock.
+#[inline(never)]
+pub fn acquire_topology<E>(
+    mut read: impl FnMut(u32) -> Result<u32, E>,
+    publish: impl FnOnce(TopologyCapture<'_>),
+) -> Result<(), CaptureError<E>> {
+    const BOOT: u32 = 0;
+    const PMC: u32 = 0x200;
+    const CFG: u32 = 0x2004;
+    const MASKS: u32 = 0x2390;
+    const TOP: u32 = 0x22700;
+    let mut word = |reg| {
+        let raw = read(reg).map_err(CaptureError::Read)?;
+        valid(raw).map_err(CaptureError::Decode)
+    };
+    let boot0 = word(BOOT)?;
+    if (boot0 >> 20) & 0xfff != 0x134 {
+        return Err(CaptureError::Decode(Error::WrongChip));
+    }
+    let cfg = word(CFG)?;
+    let count = (cfg & 255) as usize;
+    if count == 0 || count > 16 {
+        return Err(CaptureError::Decode(Error::Bounds));
+    }
+    let pmc_enable = word(PMC)?;
+    let mut masks = [0; 16];
+    let mut words = [0; 64];
+    for (i, slot) in masks[..count].iter_mut().enumerate() {
+        *slot = word(MASKS + 4 * i as u32)?;
+    }
+    for (i, slot) in words.iter_mut().enumerate() {
+        *slot = word(TOP + 4 * i as u32)?;
+    }
+    // Bracket and replay the entire snapshot without allocating a second
+    // table on the kernel stack. PMC equality is not an ownership proof.
+    if word(BOOT)? != boot0 || word(CFG)? != cfg || word(PMC)? != pmc_enable {
+        return Err(CaptureError::Changed);
+    }
+    for (i, &expected) in masks[..count].iter().enumerate() {
+        if word(MASKS + 4 * i as u32)? != expected {
+            return Err(CaptureError::Changed);
+        }
+    }
+    for (i, &expected) in words.iter().enumerate() {
+        if word(TOP + 4 * i as u32)? != expected {
+            return Err(CaptureError::Changed);
+        }
+    }
+    if word(BOOT)? != boot0 || word(CFG)? != cfg || word(PMC)? != pmc_enable {
+        return Err(CaptureError::Changed);
+    }
+    let topology =
+        Topology::decode(boot0, cfg, &masks[..count], &words).map_err(CaptureError::Decode)?;
+    publish(TopologyCapture {
+        boot0,
+        cfg,
+        pmc_enable,
+        masks: &masks[..count],
+        words: &words,
+        topology,
+    });
+    Ok(())
 }
 
 /// Derived from matching PTOP and supplied exact-format engine records.

@@ -322,3 +322,90 @@ fn original_body_parity() {
     }
     assert_eq!(counts, [1536, 12, 36, 35]);
 }
+
+fn topology_read_fixture(reg: u32) -> Result<u32, i32> {
+    match reg {
+        0 => Ok(0x1340_00a1),
+        0x200 => Ok(128),
+        0x2004 => Ok(2),
+        0x2390 | 0x2394 => Ok(4),
+        0x22700 => Ok(0x8000_0000 | NVDEC_BASE | (31 << 3) | 5),
+        0x22704 => Ok(0x8000_0000 | (2 << 21) | (7 << 9) | 0x3e),
+        0x22708 => Ok(67),
+        0x2270c..=0x227fc if reg.is_multiple_of(4) => Ok(0),
+        _ => Err(-22),
+    }
+}
+
+#[test]
+fn native_topology_acquisition_publishes_only_stable_receipt() {
+    let mut published = false;
+    assert_eq!(
+        acquire_topology(topology_read_fixture, |capture| {
+            assert_eq!(capture.boot0, 0x1340_00a1);
+            assert_eq!(capture.cfg, 2);
+            assert_eq!(capture.pmc_enable, 128);
+            assert_eq!(capture.masks, &[4, 4]);
+            assert_eq!(capture.words[2], 67);
+            assert_eq!(capture.topology, top(7).unwrap());
+            published = true;
+        }),
+        Ok(())
+    );
+    assert!(published);
+}
+
+#[test]
+fn native_topology_acquisition_rejects_wrong_chip_and_bounds() {
+    for (reg, value, error) in [
+        (0, 0x1360_00a1, Error::WrongChip),
+        (0x2004, 0, Error::Bounds),
+        (0x2004, 17, Error::Bounds),
+        (0x2270c, u32::MAX, Error::InvalidWord),
+        (0x2270c, 0xbad0_0200, Error::InvalidWord),
+    ] {
+        let result = acquire_topology(
+            |offset| {
+                if offset == reg {
+                    Ok(value)
+                } else {
+                    topology_read_fixture(offset)
+                }
+            },
+            |_| panic!("invalid capture published"),
+        );
+        assert_eq!(result, Err(CaptureError::Decode(error)));
+    }
+}
+
+#[test]
+fn native_topology_acquisition_rejects_drift_and_read_failure() {
+    for target in [0, 0x200, 0x2004, 0x2390, 0x22700] {
+        let mut seen = false;
+        let result = acquire_topology(
+            |offset| {
+                let value = topology_read_fixture(offset)?;
+                if offset == target {
+                    if seen {
+                        return Ok(value ^ 1);
+                    }
+                    seen = true;
+                }
+                Ok::<u32, i32>(value)
+            },
+            |_| panic!("unstable capture published"),
+        );
+        assert_eq!(result, Err(CaptureError::Changed));
+    }
+    let result = acquire_topology(
+        |reg| {
+            if reg == 0x22704 {
+                Err(-5)
+            } else {
+                topology_read_fixture(reg)
+            }
+        },
+        |_| panic!("failed capture published"),
+    );
+    assert_eq!(result, Err(CaptureError::Read(-5)));
+}

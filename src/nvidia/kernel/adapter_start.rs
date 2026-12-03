@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_hardware_inventory() -> bool;
     fn nv_rs_gp104_protection_diagnostic() -> bool;
+    fn nv_rs_gp104_cold_topology() -> bool;
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
@@ -1904,6 +1905,56 @@ fn exec_legacy_mmio_ops(
     Ok(last_read)
 }
 
+/// First-open diagnostic under the actual powered device lease. No firmware
+/// request, bus-master enable, selector write, Falcon MMIO or runtime admission
+/// in this function. Earlier PCI probe and runtime-power callbacks are separate.
+fn run_gp104_cold_topology(lease: &GpuLease) -> Result<(), i32> {
+    use nv_rs_core::gpu::gp104_nvdec_ownership::{self, CaptureError};
+
+    const STATUS: u32 = 0x4c47_0200;
+    const ERRNO: u32 = 0x4c47_0201;
+    let pci = lease.pci_token();
+    unsafe { nv_rs_bringup_note(pci, STATUS, 1) };
+    let result = (|| {
+        if lease.pci_identity()?.is_virtfn {
+            return Err(-95);
+        }
+        let mut guard = unsafe { lease.lock_register_io()? };
+        if !guard.matches_gpu(lease) || guard.gp10x_recovery_required() {
+            return Err(-16);
+        }
+        gp104_nvdec_ownership::acquire_topology(
+            |reg| guard.read(reg),
+            |capture| unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0202, capture.boot0);
+                nv_rs_bringup_note(pci, 0x4c47_0203, capture.cfg);
+                nv_rs_bringup_note(pci, 0x4c47_0204, capture.pmc_enable);
+                nv_rs_bringup_note(pci, 0x4c47_0205, capture.topology.enum_reset_mask());
+                for (i, &word) in capture.masks.iter().enumerate() {
+                    nv_rs_bringup_note(pci, 0x4c47_0210 + i as u32, word);
+                }
+                for (i, &word) in capture.words.iter().enumerate() {
+                    nv_rs_bringup_note(pci, 0x4c47_0240 + i as u32, word);
+                }
+            },
+        )
+        .map_err(|error| match error {
+            CaptureError::Read(errno) => errno,
+            CaptureError::Decode(_) => -22,
+            CaptureError::Changed => -11,
+        })
+    })();
+    unsafe {
+        if let Err(errno) = result {
+            nv_rs_bringup_note(pci, ERRNO, errno as u32);
+        }
+        nv_rs_bringup_note(pci, STATUS, if result.is_ok() { 2 } else { 3 });
+    }
+    result?;
+    // Diagnostic success is deliberately not successful GPU activation.
+    Err(-95)
+}
+
 /// Experimental pre-ACR diagnostic using the persistent owner.
 fn run_gp104_protection_diagnostic(
     lease: &GpuLease,
@@ -2982,6 +3033,16 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 let boot = lease.boot()?;
                 let boot_id =
                     nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot.boot0, boot.boot42);
+                if nv_rs_gp104_cold_topology() {
+                    use nv_rs_core::gpu::legacy_hal::chip::{profile_for_pmc_boot, ChipId};
+                    if nv_rs_gp104_protection_diagnostic()
+                        || !profile_for_pmc_boot(boot.boot0, boot.boot42)
+                            .is_some_and(|profile| profile.id == ChipId::Gp104)
+                    {
+                        return Err(-95);
+                    }
+                    return run_gp104_cold_topology(&lease);
+                }
                 if crate::gsp_bringup::is_gsp_rm_arch(&boot_id) {
                     // A GSP-RM card has no pre-GSP stage path, and that path's entry
                     // is the only cold-open caller of the inventory, so record the

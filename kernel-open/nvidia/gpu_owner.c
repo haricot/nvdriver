@@ -58,6 +58,15 @@ module_param(hardware_inventory, bool, 0400);
 MODULE_PARM_DESC(hardware_inventory, "Log a read-only register inventory at first open");
 bool nv_rs_hardware_inventory(void) { return hardware_inventory; }
 
+static bool gp104_cold_topology;
+module_param(gp104_cold_topology, bool, 0400);
+MODULE_PARM_DESC(gp104_cold_topology,
+    "GP104 first-open topology inventory only; stops before legacy bootstrap");
+bool nv_rs_gp104_cold_topology(void)
+{
+    return gp104_cold_topology;
+}
+
 static bool gp104_protection_diagnostic;
 module_param(gp104_protection_diagnostic, bool, 0400);
 MODULE_PARM_DESC(gp104_protection_diagnostic,
