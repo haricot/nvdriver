@@ -449,9 +449,15 @@ pub fn review(inputs: Inputs) -> Result<Blocker, Error> {
     let Some((claim_source, claims)) = claims else {
         return Ok(Blocker::Claims);
     };
-    if [top_source, fifo_source, capacity_source, lsfm_source, claim_source]
-        .iter()
-        .any(|&source| source != Origin::OwnerAssertion)
+    if [
+        top_source,
+        fifo_source,
+        capacity_source,
+        lsfm_source,
+        claim_source,
+    ]
+    .iter()
+    .any(|&source| source != Origin::OwnerAssertion)
     {
         return Ok(Blocker::NonOwnerSource);
     }

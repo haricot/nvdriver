@@ -45,11 +45,8 @@ fn supplied<T>(value: T) -> Observation<T> {
 
 fn inputs() -> Inputs {
     let topology = top(7).unwrap();
-    let fifo = FifoProjection::correlate(
-        topology,
-        &[row(nvdec_hs_run::NVDEC_ENGINE, 31, 0x42, 7)],
-    )
-    .unwrap();
+    let fifo = FifoProjection::correlate(topology, &[row(nvdec_hs_run::NVDEC_ENGINE, 31, 0x42, 7)])
+        .unwrap();
     assert_eq!(fifo.mc_index(), 0x42);
     Inputs {
         id: capture_id(1),
@@ -117,12 +114,21 @@ fn topology_refuses_malformed_candidates() {
 
 #[test]
 fn raw_capacity_and_identity_fail_closed() {
-    assert_eq!(Capacity::decode(12 | (1 << 9), 0), Err(Error::InsufficientCapacity));
+    assert_eq!(
+        Capacity::decode(12 | (1 << 9), 0),
+        Err(Error::InsufficientCapacity)
+    );
     assert_eq!(Capacity::decode(13, 0), Err(Error::InsufficientCapacity));
     assert_eq!(Capacity::decode(u32::MAX, 0), Err(Error::InvalidWord));
-    assert_eq!(Capacity::decode(13 | (1 << 9), 0xbad0_0200), Err(Error::InvalidWord));
+    assert_eq!(
+        Capacity::decode(13 | (1 << 9), 0xbad0_0200),
+        Err(Error::InvalidWord)
+    );
     assert_eq!(Capacity::decode(13 | (1 << 9), 0).unwrap().pages(), (13, 1));
-    assert_eq!(LsfmObservation::new(32, 1, LsfmOwner::Unknown), Err(Error::InvalidFalconId));
+    assert_eq!(
+        LsfmObservation::new(32, 1, LsfmOwner::Unknown),
+        Err(Error::InvalidFalconId)
+    );
     assert!(original_lsfm_mask_query(1, 32));
 }
 
@@ -131,12 +137,24 @@ fn fifo_correlates_without_gv100_default() {
     let t = top(7).unwrap();
     let valid = row(nvdec_hs_run::NVDEC_ENGINE, 31, 0x42, 7);
     assert_eq!(t.enum_reset_mask(), 128);
-    assert_eq!(FifoProjection::correlate(t, &[valid]).unwrap().mc_index(), 0x42);
-    assert_eq!(FifoProjection::correlate(t, &[valid, valid]), Err(Error::Ambiguous));
+    assert_eq!(
+        FifoProjection::correlate(t, &[valid]).unwrap().mc_index(),
+        0x42
+    );
+    assert_eq!(
+        FifoProjection::correlate(t, &[valid, valid]),
+        Err(Error::Ambiguous)
+    );
     let wrong_reset = row(nvdec_hs_run::NVDEC_ENGINE, 31, 0x42, 3);
-    assert_eq!(FifoProjection::correlate(t, &[wrong_reset]), Err(Error::FifoMismatch));
+    assert_eq!(
+        FifoProjection::correlate(t, &[wrong_reset]),
+        Err(Error::FifoMismatch)
+    );
     let duplicate_index = row(0xd334_df00, 0, 0x42, 2);
-    assert_eq!(FifoProjection::correlate(t, &[valid, duplicate_index]), Err(Error::Ambiguous));
+    assert_eq!(
+        FifoProjection::correlate(t, &[valid, duplicate_index]),
+        Err(Error::Ambiguous)
+    );
     assert_eq!(
         modeled_mc_update(&[valid], 0x42, true, 0),
         Err(Error::UnknownMcPolicy)
@@ -185,15 +203,63 @@ fn every_owner_claim_is_required() {
     };
     for evidence in [Evidence::Unknown, Evidence::Refused] {
         for (claim, expected) in [
-            (OwnerClaims { exclusive_driver: evidence, ..claims }, Blocker::ExclusiveDriver),
-            (OwnerClaims { serialized_access: evidence, ..claims }, Blocker::SerializedAccess),
-            (OwnerClaims { engine_quiesced: evidence, ..claims }, Blocker::EngineQuiesced),
-            (OwnerClaims { lsfm_identity: evidence, ..claims }, Blocker::LsfmIdentity),
-            (OwnerClaims { mc_policy: evidence, ..claims }, Blocker::McPolicy),
-            (OwnerClaims { capacity_semantics: evidence, ..claims }, Blocker::CapacitySemantics),
-            (OwnerClaims { recovery_clear: evidence, ..claims }, Blocker::RecoveryClear),
+            (
+                OwnerClaims {
+                    exclusive_driver: evidence,
+                    ..claims
+                },
+                Blocker::ExclusiveDriver,
+            ),
+            (
+                OwnerClaims {
+                    serialized_access: evidence,
+                    ..claims
+                },
+                Blocker::SerializedAccess,
+            ),
+            (
+                OwnerClaims {
+                    engine_quiesced: evidence,
+                    ..claims
+                },
+                Blocker::EngineQuiesced,
+            ),
+            (
+                OwnerClaims {
+                    lsfm_identity: evidence,
+                    ..claims
+                },
+                Blocker::LsfmIdentity,
+            ),
+            (
+                OwnerClaims {
+                    mc_policy: evidence,
+                    ..claims
+                },
+                Blocker::McPolicy,
+            ),
+            (
+                OwnerClaims {
+                    capacity_semantics: evidence,
+                    ..claims
+                },
+                Blocker::CapacitySemantics,
+            ),
+            (
+                OwnerClaims {
+                    recovery_clear: evidence,
+                    ..claims
+                },
+                Blocker::RecoveryClear,
+            ),
         ] {
-            assert_eq!(review(Inputs { claims: supplied(claim), ..base }), Ok(expected));
+            assert_eq!(
+                review(Inputs {
+                    claims: supplied(claim),
+                    ..base
+                }),
+                Ok(expected)
+            );
         }
     }
 }
