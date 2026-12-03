@@ -903,3 +903,24 @@ image-selection inputs and both signature-placement branches, and
 rejects wrong source, foreign bundle and changed signature bytes.
 This establishes no real fuse selection, signature authentication,
 VPR ownership or Falcon execution. Local real-object run pending.
+
+##### NV-I3.0B.3c.4b.6c.1a — Falcon & Engine Ownership binding inventory
+
+6b.2 local report at f926de4: diff/fmt, exact native parity (six
+records, four preparations, three negative cases), core tests and
+module gate passed. Module max stack 984 bytes, zero unresolved code
+targets, zero unsupported GOT relocations, IBT gate passed. Clippy
+not separately reported. No physical admission.
+
+The current engine_discovery metadata and nvdec_hs_inputs are GV100
+references. GP106 SEC2 has a narrower PTOP projection; neither proves
+GP104 NVDEC topology or ownership. Reuse the pinned constructor tracer
+for GP104 (0x1f), GP106 (0x20), GV100 (0x23), with six selected objects
+and explicit slots/properties. Extract selected original bodies with
+relocations, preserving unobserved values. Prior parity receipt is
+checked for scope; this is not a cryptographic attestation of its run.
+No register reads, reset, firmware execution, production change or
+new hardware admission. Next classify actual selected bodies and
+separately obtain physical PTOP/HWCFG and owner-lifetime evidence.
+The V100 MC index, reset bit and LSFM identifier must not be used as
+GP104 defaults. Local constructor inventory execution pending.
