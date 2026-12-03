@@ -27,6 +27,7 @@ fn row(desc: u32, fault: u32, mc: u32, reset: u32) -> EngineRecord {
         (9, 16),
         (12, 1),
         (17, 1),
+        (19, 1),
         (20, 2),
     ] {
         bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
@@ -69,6 +70,52 @@ fn inputs() -> Inputs {
 }
 
 #[test]
+fn topology_refuses_malformed_candidates() {
+    let data = 0x8000_0000 | NVDEC_BASE | (31 << 3) | 5;
+    let header = 0x8000_0000 | (2 << 21) | (7 << 9) | 0x3e;
+    let mut words = [0; 64];
+    words[0] = data;
+    words[1] = header;
+    words[2] = 67;
+    let boot = 0x1340_00a1;
+    assert_eq!(
+        Topology::decode(0x1360_00a1, 2, &[4, 4], &words),
+        Err(Error::WrongChip)
+    );
+    assert_eq!(
+        Topology::decode(boot, 17, &[4, 4], &words),
+        Err(Error::Bounds)
+    );
+    assert_eq!(
+        Topology::decode(boot, 2, &[0, 0], &words),
+        Err(Error::Malformed)
+    );
+    for raw in [u32::MAX, data ^ 0x1000, data | 0x4000_0000, data & !4] {
+        let mut bad = words;
+        bad[0] = raw;
+        assert!(Topology::decode(boot, 2, &[4, 4], &bad).is_err());
+    }
+    let mut bad = words;
+    bad[1] &= !4;
+    assert_eq!(
+        Topology::decode(boot, 2, &[4, 4], &bad),
+        Err(Error::Malformed)
+    );
+    bad = words;
+    bad[2] = 0;
+    assert_eq!(
+        Topology::decode(boot, 2, &[4, 4], &bad),
+        Err(Error::Malformed)
+    );
+    bad = words;
+    bad[3..6].copy_from_slice(&words[..3]);
+    assert_eq!(
+        Topology::decode(boot, 2, &[4, 4], &bad),
+        Err(Error::Ambiguous)
+    );
+}
+
+#[test]
 fn raw_capacity_and_identity_fail_closed() {
     assert_eq!(Capacity::decode(12 | (1 << 9), 0), Err(Error::InsufficientCapacity));
     assert_eq!(Capacity::decode(13, 0), Err(Error::InsufficientCapacity));
@@ -90,7 +137,17 @@ fn fifo_correlates_without_gv100_default() {
     assert_eq!(FifoProjection::correlate(t, &[wrong_reset]), Err(Error::FifoMismatch));
     let duplicate_index = row(0xd334_df00, 0, 0x42, 2);
     assert_eq!(FifoProjection::correlate(t, &[valid, duplicate_index]), Err(Error::Ambiguous));
-    assert_eq!(modeled_mc_update(&[valid], 0x42, true, 0), Err(Error::UnknownMcPolicy));
+    assert_eq!(
+        modeled_mc_update(&[valid], 0x42, true, 0),
+        Err(Error::UnknownMcPolicy)
+    );
+    let mut bytes = valid.to_bytes();
+    bytes[76..80].copy_from_slice(&2u32.to_le_bytes());
+    let wrong_fault = EngineRecord::from_bytes(&bytes).unwrap();
+    assert_eq!(
+        FifoProjection::correlate(t, &[wrong_fault]),
+        Err(Error::FifoMismatch)
+    );
 }
 
 #[test]
@@ -154,6 +211,7 @@ fn original_body_parity() {
         let values: std::vec::Vec<u32> = parts.map(|p| p.parse().unwrap()).collect();
         match (kind, values.as_slice()) {
             ("D", [raw, instance, status, result]) => {
+                assert_eq!(decode_instance(*raw), *instance as u8);
                 let actual = decode_data(*raw);
                 if *status == 0 {
                     assert_eq!(actual, Ok((*instance as u8, *result as u8)));

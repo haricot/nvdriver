@@ -25,8 +25,12 @@ pub enum Error {
     InsufficientCapacity,
     UnknownMcPolicy,
     InvalidFalconId,
-    OwnerMismatch,
     Lookup(NvStatus),
+}
+
+/// Shared original instance helper _nv027812rm, even for invalid DATA.
+pub const fn decode_instance(raw: u32) -> u8 {
+    ((raw >> 26) & 15) as u8
 }
 
 /// Exact Pascal DATA helper; caller selects the DATA word from PTOP.
@@ -34,7 +38,7 @@ pub fn decode_data(raw: u32) -> Result<(u8, u8), NvStatus> {
     if raw & 0x4000_0000 != 0 || raw & 4 == 0 {
         return Err(NvStatus(0x40));
     }
-    Ok((((raw >> 26) & 15) as u8, ((raw >> 3) & 31) as u8))
+    Ok((decode_instance(raw), ((raw >> 3) & 31) as u8))
 }
 
 /// Pascal KernelFifo+1b8: no GV100 GR fault-range normalization.
@@ -108,15 +112,11 @@ pub struct Topology {
     tag: u8,
     lanes: [u8; 2],
     lane_count: u8,
+    fault_base: u8,
 }
 
 impl Topology {
-    pub fn decode(
-        boot0: u32,
-        cfg: u32,
-        masks: &[u32],
-        words: &[u32; 64],
-    ) -> Result<Self, Error> {
+    pub fn decode(boot0: u32, cfg: u32, masks: &[u32], words: &[u32; 64]) -> Result<Self, Error> {
         if (valid(boot0)? >> 20) & 0xfff != 0x134 {
             return Err(Error::WrongChip);
         }
@@ -172,6 +172,7 @@ impl Topology {
                     tag: ((header >> 26) & 15) as u8,
                     lanes,
                     lane_count: lane_count as u8,
+                    fault_base: ((cfg >> 16) & 255) as u8,
                 };
                 if selected.replace(candidate).is_some() {
                     return Err(Error::Ambiguous);
@@ -215,7 +216,12 @@ impl FifoProjection {
         }
         let bytes = row.to_bytes();
         let word = |i: usize| {
-            u32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]])
+            u32::from_le_bytes([
+                bytes[i * 4],
+                bytes[i * 4 + 1],
+                bytes[i * 4 + 2],
+                bytes[i * 4 + 3],
+            ])
         };
         if word(12) != 1
             || word(9) != 16
@@ -226,7 +232,16 @@ impl FifoProjection {
             || word(6) != u32::from(topology.reset)
             || word(7) != u32::from(topology.irq)
             || row.pbdmas().len() != usize::from(topology.lane_count)
-            || !row.pbdmas().iter().zip(topology.lanes).all(|(&a, b)| a == u32::from(b))
+            || !row
+                .pbdmas()
+                .iter()
+                .zip(topology.lanes)
+                .all(|(&a, b)| a == u32::from(b))
+            || !row
+                .fault_ids()
+                .iter()
+                .zip(topology.lanes)
+                .all(|(&a, b)| a == u32::from(topology.fault_base) + u32::from(b))
         {
             return Err(Error::FifoMismatch);
         }
@@ -283,6 +298,10 @@ impl Capacity {
         })
     }
 
+    pub const fn raw(self) -> (u32, u32) {
+        (self.hwcfg, self.hwcfg1)
+    }
+
     pub const fn pages(self) -> (u16, u16) {
         (self.imem_pages, self.dmem_pages)
     }
@@ -300,6 +319,7 @@ pub enum LsfmOwner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LsfmObservation {
     identifier: u8,
+    mask: u32,
     disabled: bool,
     owner: LsfmOwner,
 }
@@ -311,9 +331,14 @@ impl LsfmObservation {
         }
         Ok(Self {
             identifier: identifier as u8,
+            mask,
             disabled: original_lsfm_mask_query(mask, identifier),
             owner,
         })
+    }
+
+    pub const fn raw(self) -> (u8, u32) {
+        (self.identifier, self.mask)
     }
 
     pub const fn disabled(self) -> bool {
@@ -379,13 +404,14 @@ pub enum Blocker {
     NativeProviderAbsent,
 }
 
-fn observed<T: Copy>(
-    id: CaptureId,
-    item: Observation<T>,
-) -> Result<Option<(Origin, T)>, Error> {
+fn observed<T: Copy>(id: CaptureId, item: Observation<T>) -> Result<Option<(Origin, T)>, Error> {
     match item {
         Observation::Unknown | Observation::Refused => Ok(None),
-        Observation::Supplied { id: actual, origin, value } => {
+        Observation::Supplied {
+            id: actual,
+            origin,
+            value,
+        } => {
             if actual != id {
                 return Err(Error::ForeignCapture);
             }
