@@ -126,9 +126,13 @@ def ready(info):
             "GPU must already be active in D0 under NVIDIA; no forced wake")
 
 
-def capture(pci):
-    require(re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]", pci),
+def validate_pci(pci):
+    require(re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", pci),
             "explicit PCI BDF required")
+
+
+def capture(pci):
+    validate_pci(pci)
     dev = (Path("/sys/bus/pci/devices") / pci).resolve(strict=True)
     before = state(dev)
     ready(before)
@@ -189,6 +193,15 @@ def capture(pci):
 
 def self_test():
     from copy import deepcopy
+    for pci in ("0000:01:00.0", "abcd:ff:1f.7"):
+        validate_pci(pci)
+    for pci in ("01:00.0", "0000:01:00x0", "0000:01:00.8",
+                "0000:01:00\\x0", "../01:00.0", "0000:01:00.0\n"):
+        try:
+            validate_pci(pci)
+        except ValueError:
+            continue
+        raise AssertionError("invalid PCI BDF accepted")
     data = 0x80000000 | NVDEC_BASE | (31 << 3) | 5
     enum = 0x80000000 | (2 << 21) | (7 << 9) | 0x3e
     fixture = dict(boot0=0x134000a1, cfg=2, masks=[4, 4],
@@ -229,7 +242,7 @@ def self_test():
             continue
         raise AssertionError("invalid capacity")
     print("NVDRIVER_NVI3_0B3C4B6C1C1_SELF_TEST=PASS "
-          "topology_negative_cases=10 capacity_negative_cases=3 physical_gpu_access=false")
+          "topology_negative_cases=10 capacity_negative_cases=3 bdf_positive_cases=2 bdf_negative_cases=6 physical_gpu_access=false")
 
 
 def main():
