@@ -57,7 +57,8 @@ pub const fn make_single_pde(phys: u64, is_video: bool) -> u64 {
     let addr_bits = if is_video {
         ((phys >> 12) & 0x01ff_ffff) << 8
     } else {
-        ((phys >> 12) & 0x003f_ffff_ffff_ffff) << 8
+        // NV_MMU_VER2_PDE_ADDRESS_SYS 53:8 (46 bits, dev_mmu.h:558)
+        ((phys >> 12) & 0x0000_3fff_ffff_ffff) << 8
     };
     // IS_PDE_TRUE = 0 (bit 0 = 0), VOL_TRUE = 1 << 3.
     addr_bits | aperture | PDE_VOL_TRUE
@@ -95,7 +96,8 @@ pub const fn make_pte_4k_kind(
     let addr_bits = if is_video {
         ((phys >> 12) & 0x01ff_ffff) << 8
     } else {
-        ((phys >> 12) & 0x003f_ffff_ffff_ffff) << 8
+        // NV_MMU_VER2_PTE_ADDRESS_SYS 53:8 (46 bits, dev_mmu.h:628)
+        ((phys >> 12) & 0x0000_3fff_ffff_ffff) << 8
     };
     PTE_VALID_TRUE | aperture | vol | ro | atomic_disable | addr_bits | ((kind & 0xff) << 56)
 }
@@ -276,5 +278,24 @@ mod tests {
         assert_eq!(i1, 0x6f);
         assert_eq!(i0, 0xd6);
         assert_eq!(ip, 0);
+    }
+
+    #[test]
+    fn sysmem_address_mask_never_clobbers_pte_kind_bits() {
+        // High bits above bit 57 of phys (PTE bits 53:8) must be masked off so they
+        // never bleed into NV_MMU_VER2_PTE_KIND (bits 63:56).
+        let high_phys = 0xffff_ffff_ffff_f000u64;
+        let pte = make_pte_4k_kind(
+            high_phys,
+            false,
+            Protection::ReadWriteAtomic,
+            true,
+            PTE_KIND_PITCH,
+        );
+        assert_eq!(pte >> 56, PTE_KIND_PITCH);
+        assert_eq!((pte >> 8) & 0x0000_ffff_ffff_ffff, 0x0000_3fff_ffff_ffff);
+
+        let pde = make_single_pde(high_phys, false);
+        assert_eq!(pde >> 54, 0);
     }
 }

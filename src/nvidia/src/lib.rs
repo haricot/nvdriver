@@ -6,6 +6,7 @@ pub mod compute;
 pub mod controls;
 pub mod events;
 pub mod fifo;
+pub mod gpu_nice;
 pub mod hardware;
 pub mod hypervisor;
 pub mod memory;

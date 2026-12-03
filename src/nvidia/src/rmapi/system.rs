@@ -3,7 +3,9 @@
 //! (`kernel-open/nvidia/nv.c` of the matching public source, which is the code the original
 //! module is built from).
 use crate::inventory::{CardInventory, InventoryCard};
-use crate::rmapi::client::{AttachedGpu, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS};
+use crate::rmapi::client::{
+    AttachedGpu, HostCpuInfo, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS,
+};
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
 use crate::rmapi::server::Caller;
 use nv_rs_abi::CardInfo;
@@ -63,14 +65,11 @@ impl GpuTable {
             props: SystemProps::new(),
         }
     }
-    /// Appends a GPU; a GPU id may be present only once.
+    /// Appends a GPU; a GPU id and minor number may each be present only once.
     pub fn add(&mut self, gpu: Gpu) -> Result<usize, i32> {
-        if self
-            .gpus
-            .iter()
-            .flatten()
-            .any(|entry| entry.card.gpu_id == gpu.card.gpu_id)
-        {
+        if self.gpus.iter().flatten().any(|entry| {
+            entry.card.gpu_id == gpu.card.gpu_id || entry.card.minor_number == gpu.card.minor_number
+        }) {
             return Err(EBUSY);
         }
         let slot = self.gpus.iter().position(Option::is_none).ok_or(ENOSPC)?;
@@ -151,6 +150,7 @@ impl GpuTable {
         let free_instance = self.lowest_free(|attached| attached.gpu_instance);
         let free_device = self.lowest_free(|attached| attached.device_instance);
         let gpu = self.by_minor(minor).ok_or(ENOENT)?;
+        let next_opens = gpu.opens.checked_add(1).ok_or(EBUSY)?;
         if gpu.attached.is_none() {
             gpu.attached = Some(AttachedGpu {
                 gpu_id: gpu.card.gpu_id,
@@ -163,14 +163,17 @@ impl GpuTable {
                 flags: IdFlags::default(),
             });
         }
-        gpu.opens += 1;
+        gpu.opens = next_opens;
         Ok(())
     }
     /// A file of the device node was released. Returns the GPU id when it was the last
     /// one: the GPU is detached and the caller frees the devices bound to it.
     pub fn release(&mut self, minor: u32) -> Option<u32> {
         let gpu = self.by_minor(minor)?;
-        gpu.opens = gpu.opens.saturating_sub(1);
+        if gpu.opens == 0 {
+            return None;
+        }
+        gpu.opens -= 1;
         if gpu.opens != 0 {
             return None;
         }
@@ -204,6 +207,13 @@ impl GpuTable {
             .is_some_and(|gpu| {
                 gpu.card.minor_number < 32 && caller.gpu_access >> gpu.card.minor_number & 1 != 0
             })
+    }
+    pub fn facts(&self, gpu_id: u32) -> Option<&GpuFacts> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| gpu.facts.as_ref())
     }
     pub fn facts_mut(&mut self, gpu_id: u32) -> Option<&mut GpuFacts> {
         self.gpus
@@ -322,6 +332,9 @@ impl SystemView for GpuTable {
     }
     fn imex_channel_count(&self) -> u32 {
         self.imex_channels
+    }
+    fn cpu_info(&self) -> Option<HostCpuInfo> {
+        self.props.cpu_info_valid.then_some(self.props.cpu_info)
     }
     fn memop(&self) -> bool {
         self.props.memop
@@ -491,5 +504,24 @@ mod tests {
             EBUSY
         );
         assert_eq!(sys_params(&mut latched, &[0; 4]), EINVAL);
+    }
+
+    #[test]
+    fn duplicate_minor_and_extra_release_are_rejected() {
+        let mut table = GpuTable::new();
+        let make = |bus, minor| Gpu {
+            card: card(bus, minor),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        assert_eq!(table.add(make(0xb3, 0)), Ok(0));
+        assert_eq!(table.add(make(0x1a, 0)), Err(EBUSY));
+        assert_eq!(table.release(0), None);
+        assert_eq!(table.open(0), Ok(()));
+        assert_eq!(table.release(0), Some(0xb300));
+        assert_eq!(table.release(0), None);
     }
 }

@@ -99,13 +99,25 @@ impl AllocLedger {
         if ptr == 0 || count == 0 {
             return None;
         }
-        let slot = slots.iter_mut().find(|s| s.is_none())?;
-        self.next_token = self.next_token.wrapping_add(1);
-        if self.next_token == 0 {
-            self.next_token = 1;
+        let free_idx = slots.iter().position(|s| s.is_none())?;
+        // Advance next_token past 0 and past any still-live token in case of u64 wrap.
+        let mut token = self.next_token;
+        let mut unique = false;
+        for _ in 0..=slots.len() {
+            token = token.wrapping_add(1);
+            if token == 0 {
+                token = 1;
+            }
+            if !slots.iter().flatten().any(|r| r.token == token) {
+                unique = true;
+                break;
+            }
         }
-        let token = self.next_token;
-        *slot = Some(AllocRecord {
+        if !unique {
+            return None;
+        }
+        self.next_token = token;
+        slots[free_idx] = Some(AllocRecord {
             token,
             ptr,
             count,
@@ -277,6 +289,9 @@ impl DmaMapLedger {
         dm_ptr: usize,
     ) -> bool {
         if alloc_ptr == 0 || dev_ptr == 0 || dm_ptr == 0 {
+            return false;
+        }
+        if Self::find(slots, alloc_ptr, gpu_id, dev_ptr) != 0 {
             return false;
         }
         let Some(slot) = slots.iter_mut().find(|s| s.is_none()) else {
@@ -479,6 +494,305 @@ mod tests {
         assert!(!ledger.is_live_gen(0, gen0));
         assert!(ledger.is_live_gen(0, gen_reused));
     }
+
+    #[test]
+    fn sysmem_page_pool_preserves_lifo_hot_pop_fifo_cold_trim_and_repack() {
+        let mut pool = SysmemPagePool::new();
+        let mut slots = [0usize; 4];
+
+        // Reject null page pointer.
+        assert_eq!(pool.push(&mut slots, 0), Err(false));
+        assert_eq!(pool.len(), 0);
+
+        // Push 4 pages: [10, 20, 30, 40].
+        for p in [10, 20, 30, 40] {
+            assert_eq!(pool.push(&mut slots, p), Ok(()));
+        }
+        assert_eq!(pool.len(), 4);
+        // Full -> Err(true) signals caller to grow & repack.
+        assert_eq!(pool.push(&mut slots, 50), Err(true));
+
+        // Hot pop is LIFO (returns 40).
+        assert_eq!(pool.pop_hot(&mut slots), Some(40));
+        assert_eq!(pool.len(), 3);
+
+        // Cold trim evicts oldest (10), advancing head -> wraparound on next pushes.
+        assert_eq!(pool.pop_cold_for_trim(&mut slots, 2), Some(10));
+        assert_eq!(pool.pop_cold_for_trim(&mut slots, 2), None);
+        assert_eq!(pool.len(), 2); // logical order: [20, 30]
+
+        // Push across wraparound boundary: logical order [20, 30, 50, 60].
+        assert_eq!(pool.push(&mut slots, 50), Ok(()));
+        assert_eq!(pool.push(&mut slots, 60), Ok(()));
+        assert_eq!(pool.push(&mut slots, 70), Err(true));
+
+        // Repack wrapped ring into larger slice preserving exact logical order.
+        let mut grown = [0usize; 8];
+        assert!(pool.repack(&slots, &mut grown));
+        assert_eq!(pool.push(&mut grown, 70), Ok(()));
+        assert_eq!(pool.len(), 5); // [20, 30, 50, 60, 70]
+
+        // Hot pop returns 70; cold trim to 1 evicts 20, 30, 50, leaving [60].
+        assert_eq!(pool.pop_hot(&mut grown), Some(70));
+        assert_eq!(pool.pop_cold_for_trim(&mut grown, 1), Some(20));
+        assert_eq!(pool.pop_cold_for_trim(&mut grown, 1), Some(30));
+        assert_eq!(pool.pop_cold_for_trim(&mut grown, 1), Some(50));
+        assert_eq!(pool.pop_cold_for_trim(&mut grown, 1), None);
+        assert_eq!(pool.pop_cold_for_trim(&mut grown, 0), Some(60));
+        assert_eq!(pool.pop_hot(&mut grown), None);
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn uvm_cpu_dma_ledger_handles_races_page_free_hot_unplug_and_drain() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+        let mut ledger = UvmCpuDmaLedger::new();
+        let mut slots = Vec::new();
+        let insert_rec = |ledger: &mut UvmCpuDmaLedger,
+                          slots: &mut Vec<UvmCpuDmaSlot>,
+                          rec: UvmCpuDmaRecord|
+         -> Result<(), Option<u64>> {
+            match ledger.insert_reusing(slots.as_mut_slice(), rec) {
+                Ok(()) => Ok(()),
+                Err(Some(existing)) => Err(Some(existing)),
+                Err(None) => {
+                    if rec.cpu_ptr == 0 || rec.page == 0 || rec.dev == 0 {
+                        return Err(None);
+                    }
+                    let idx = slots.len();
+                    slots.push(UvmCpuDmaSlot::new_pending(rec));
+                    assert!(ledger.link_appended(slots.as_mut_slice(), idx));
+                    Ok(())
+                }
+            }
+        };
+
+        let r1 = UvmCpuDmaRecord {
+            cpu_ptr: 0x1000,
+            page: 0xaa01,
+            gpu_id: 1,
+            dev: 0xd1,
+            dma: 0x5000_0000,
+        };
+        let r2 = UvmCpuDmaRecord {
+            cpu_ptr: 0x1000,
+            page: 0xaa01,
+            gpu_id: 2,
+            dev: 0xd2,
+            dma: 0x6000_0000,
+        };
+        let r3 = UvmCpuDmaRecord {
+            cpu_ptr: 0x2000,
+            page: 0xaa02,
+            gpu_id: 1,
+            dev: 0xd1,
+            dma: 0x5000_1000,
+        };
+
+        // Invalid zero pointers rejected.
+        assert_eq!(
+            insert_rec(
+                &mut ledger,
+                &mut slots,
+                UvmCpuDmaRecord { cpu_ptr: 0, ..r1 }
+            ),
+            Err(None)
+        );
+        assert_eq!(insert_rec(&mut ledger, &mut slots, r1), Ok(()));
+        assert_eq!(insert_rec(&mut ledger, &mut slots, r2), Ok(()));
+        assert_eq!(insert_rec(&mut ledger, &mut slots, r3), Ok(()));
+        assert_eq!(ledger.live_count(), 3);
+        assert_eq!(slots.len(), 3);
+
+        // Duplicate (cpu_ptr, gpu_id) insert race returns existing DMA address.
+        let r1_dup = UvmCpuDmaRecord {
+            dma: 0x9999_0000,
+            ..r1
+        };
+        assert_eq!(
+            insert_rec(&mut ledger, &mut slots, r1_dup),
+            Err(Some(0x5000_0000))
+        );
+        assert_eq!(ledger.find(&slots, 0x1000, 1), Some(0x5000_0000));
+        assert_eq!(ledger.find(&slots, 0x1000, 2), Some(0x6000_0000));
+
+        // Hot-unplug of device 0xd1 detaches both r1 and r3 in one single pass without touching 0xd2.
+        let mut dead = ledger.detach_for_dev(&mut slots, 0xd1);
+        let mut drained = Vec::new();
+        while let Some(rec) = ledger.pop_detached(&mut slots, &mut dead) {
+            drained.push(rec);
+        }
+        assert_eq!(dead, 0);
+        assert_eq!(drained.len(), 2);
+        assert!(drained.contains(&r1));
+        assert!(drained.contains(&r3));
+        assert_eq!(ledger.find(&slots, 0x1000, 1), None);
+        assert_eq!(ledger.find(&slots, 0x1000, 2), Some(0x6000_0000));
+
+        // Page-free drains remaining r2 on 0x1000.
+        assert_eq!(ledger.pop_for_cpu(&mut slots, 0x1000), Some(r2));
+        assert_eq!(ledger.pop_for_cpu(&mut slots, 0x1000), None);
+        assert_eq!(ledger.live_count(), 0);
+
+        // O(1) free-slot reuse: re-inserting 3 records grows `slots` by 0.
+        let cap_before = slots.len();
+        assert_eq!(insert_rec(&mut ledger, &mut slots, r1), Ok(()));
+        assert_eq!(insert_rec(&mut ledger, &mut slots, r2), Ok(()));
+        assert_eq!(insert_rec(&mut ledger, &mut slots, r3), Ok(()));
+        assert_eq!(slots.len(), cap_before);
+
+        // Scale test: 16,384 distinct pages insert/lookup/free without quadratic blowup.
+        ledger.reset();
+        slots.clear();
+        for i in 1usize..=16_384 {
+            let rec = UvmCpuDmaRecord {
+                cpu_ptr: i * 0x1000,
+                page: 0x1000_0000 + i,
+                gpu_id: 1,
+                dev: 0xd1,
+                dma: (i as u64) << 12,
+            };
+            assert_eq!(insert_rec(&mut ledger, &mut slots, rec), Ok(()));
+        }
+        assert_eq!(ledger.live_count(), 16_384);
+        assert_eq!(
+            ledger.find(&slots, 16_384 * 0x1000, 1),
+            Some(16_384u64 << 12)
+        );
+        assert_eq!(ledger.find(&slots, 0x1000, 1), Some(1u64 << 12));
+        for i in 1usize..=16_384 {
+            let popped = ledger.pop_for_cpu(&mut slots, i * 0x1000);
+            assert!(popped.is_some());
+            assert_eq!(popped.unwrap().dma, (i as u64) << 12);
+        }
+        assert_eq!(ledger.live_count(), 0);
+        assert_eq!(ledger.pop_any(&mut slots), None);
+
+        // Module-exit drain (`pop_any`) across multiple buckets including both same-page
+        // multi-GPU and distinct-address hash-bucket collisions.
+        ledger.reset();
+        slots.clear();
+        let target_bkt = UvmCpuDmaLedger::bucket_index(0x1000);
+        let colliding_ptr = (2usize..100_000)
+            .map(|i| i * 0x1000)
+            .find(|&p| UvmCpuDmaLedger::bucket_index(p) == target_bkt)
+            .expect("must find hash collision in 1024-bucket table");
+        let other_ptr_a = (2usize..100_000)
+            .map(|i| i * 0x1000)
+            .find(|&p| UvmCpuDmaLedger::bucket_index(p) != target_bkt)
+            .unwrap();
+        let other_bkt_a = UvmCpuDmaLedger::bucket_index(other_ptr_a);
+        let other_ptr_b = (2usize..100_000)
+            .map(|i| i * 0x1000)
+            .find(|&p| {
+                let b = UvmCpuDmaLedger::bucket_index(p);
+                b != target_bkt && b != other_bkt_a
+            })
+            .unwrap();
+        let exit_recs = [
+            UvmCpuDmaRecord {
+                cpu_ptr: 0x1000,
+                page: 0xbb01,
+                gpu_id: 1,
+                dev: 0xd1,
+                dma: 0x7000_0000,
+            },
+            UvmCpuDmaRecord {
+                cpu_ptr: 0x1000,
+                page: 0xbb01,
+                gpu_id: 2,
+                dev: 0xd2,
+                dma: 0x7000_1000,
+            },
+            UvmCpuDmaRecord {
+                cpu_ptr: colliding_ptr,
+                page: 0xbb02,
+                gpu_id: 1,
+                dev: 0xd1,
+                dma: 0x7000_2000,
+            },
+            UvmCpuDmaRecord {
+                cpu_ptr: other_ptr_a,
+                page: 0xbb03,
+                gpu_id: 1,
+                dev: 0xd1,
+                dma: 0x7000_3000,
+            },
+            UvmCpuDmaRecord {
+                cpu_ptr: other_ptr_b,
+                page: 0xbb04,
+                gpu_id: 3,
+                dev: 0xd3,
+                dma: 0x7000_4000,
+            },
+        ];
+        for rec in exit_recs {
+            assert_eq!(insert_rec(&mut ledger, &mut slots, rec), Ok(()));
+        }
+        assert_eq!(ledger.live_count(), exit_recs.len());
+        let mut exit_drained = Vec::new();
+        while let Some(rec) = ledger.pop_any(&mut slots) {
+            exit_drained.push(rec);
+        }
+        assert_eq!(ledger.live_count(), 0);
+        assert_eq!(ledger.pop_any(&mut slots), None);
+        assert_eq!(exit_drained.len(), exit_recs.len());
+        for rec in exit_recs {
+            assert_eq!(exit_drained.iter().filter(|&&r| r == rec).count(), 1);
+            assert_eq!(ledger.find(&slots, rec.cpu_ptr, rec.gpu_id), None);
+        }
+    }
+
+    #[test]
+    fn bar_validation_and_ledgers_reject_oob_overflow_and_duplicates() {
+        let mut ledger = GpuSlotLedger::new();
+        let gen0 = ledger
+            .activate(
+                0,
+                0x0000_b300,
+                u64::MAX - 0xfff,
+                0x2000,
+                0x20_0000_0000,
+                0x1_0000,
+            )
+            .unwrap();
+        // BAR0 physical address overflow and zero-length are rejected.
+        assert_eq!(ledger.validate_bar0_map(0, gen0, 0, 0), None);
+        assert_eq!(ledger.validate_bar0_map(0, gen0, 0x1000, 0x1000), None);
+
+        // BAR1 raw_off must lie within [aligned_off, aligned_off + aligned_len).
+        assert_eq!(
+            ledger.validate_bar1_map(0, gen0, 0x2000, 0x1000, 0x1fff),
+            None
+        );
+        assert_eq!(
+            ledger.validate_bar1_map(0, gen0, 0x2000, 0x1000, 0x3000),
+            None
+        );
+        assert_eq!(ledger.validate_bar1_map(0, gen0, 0x2000, 0, 0x2000), None);
+
+        // FileMappingLedger rejects physical address overflow.
+        let mut fm = [None; 2];
+        assert_eq!(
+            FileMappingLedger::insert_io(&mut fm, 0x10, u64::MAX - 0x10, 0x100, 1, 6),
+            Err(false)
+        );
+
+        // DmaMapLedger rejects duplicate (alloc_ptr, gpu_id, dev_ptr).
+        let mut dm = [None; 4];
+        assert!(DmaMapLedger::insert(&mut dm, 0x1000, 1, 0xd1, 0xa1));
+        assert!(!DmaMapLedger::insert(&mut dm, 0x1000, 1, 0xd1, 0xa2));
+
+        // AllocLedger skips live tokens on u64 wrap and never returns 0.
+        let mut alloc = AllocLedger::new();
+        let mut slots = [None; 4];
+        let t1 = alloc.insert(&mut slots, 0x1000, 1, false).unwrap();
+        assert_eq!(t1, 1);
+        alloc.next_token = u64::MAX;
+        let t2 = alloc.insert(&mut slots, 0x2000, 1, false).unwrap();
+        assert_eq!(t2, 2);
+    }
 }
 
 /// One-shot per-file mmap context record owned by [`FileMappingLedger`].
@@ -542,7 +856,7 @@ impl FileMappingLedger {
         protection: u32,
         caching: u32,
     ) -> Result<(), bool> {
-        if owner == 0 || io_bytes == 0 {
+        if owner == 0 || io_bytes == 0 || io_phys.checked_add(io_bytes).is_none() {
             return Err(false);
         }
         if slots.iter().flatten().any(|r| r.owner == owner) {
@@ -697,12 +1011,15 @@ impl GpuSlotLedger {
         if !s.live
             || s.generation != generation
             || s.bar0 == 0
+            || length == 0
             || offset > s.bar0_size
             || length > s.bar0_size - offset
         {
             return None;
         }
-        Some(s.bar0 + offset)
+        let start = s.bar0.checked_add(offset)?;
+        start.checked_add(length)?;
+        Some(start)
     }
 
     pub fn validate_bar1_map(
@@ -717,11 +1034,397 @@ impl GpuSlotLedger {
         if !s.live
             || s.generation != generation
             || s.bar1 == 0
+            || aligned_len == 0
             || aligned_off > s.bar1_size
             || aligned_len > s.bar1_size - aligned_off
+            || raw_off < aligned_off
+            || raw_off - aligned_off >= aligned_len
         {
             return None;
         }
-        Some((s.bar1 + aligned_off, s.bar1 + raw_off))
+        let aligned_phys = s.bar1.checked_add(aligned_off)?;
+        aligned_phys.checked_add(aligned_len)?;
+        let raw_phys = s.bar1.checked_add(raw_off)?;
+        Some((aligned_phys, raw_phys))
+    }
+}
+
+/// Pure `#![no_std]` ring-deque page-pool ledger replacing `LIST_HEAD(nv_rs_sysmem_pool)`,
+/// `nv_rs_sysmem_pool_pages`, and `LIST_HEAD(reclaim)` in `kernel-open/nvidia/rmapi_node.c` (#142).
+///
+/// Preserves O(1) LIFO hot-cache pops (`pop_hot`) and O(1) FIFO oldest-page trims
+/// (`pop_cold_for_trim`) without any Linux `struct list_head` manipulation in C.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SysmemPagePool {
+    head: usize,
+    count: usize,
+}
+
+impl SysmemPagePool {
+    pub const fn new() -> Self {
+        Self { head: 0, count: 0 }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn reset(&mut self) {
+        self.head = 0;
+        self.count = 0;
+    }
+
+    /// Pushes `page` to the hot (tail) end of the pool.
+    /// Returns `Err(false)` if `page == 0`, or `Err(true)` if `slots` is full and must grow.
+    pub fn push(&mut self, slots: &mut [usize], page: usize) -> Result<(), bool> {
+        if page == 0 {
+            return Err(false);
+        }
+        let cap = slots.len();
+        if cap == 0 || self.count >= cap {
+            return Err(true);
+        }
+        let idx = (self.head + self.count) % cap;
+        slots[idx] = page;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Linearizes active ring entries from `old` into `new[0..count]` and resets `head = 0`.
+    pub fn repack(&mut self, old: &[usize], new: &mut [usize]) -> bool {
+        if new.len() < self.count {
+            return false;
+        }
+        let old_cap = old.len();
+        if self.count > 0 && old_cap == 0 {
+            return false;
+        }
+        for (dst_idx, dst) in new.iter_mut().take(self.count).enumerate() {
+            let src_idx = (self.head + dst_idx) % old_cap;
+            *dst = core::hint::black_box(old[src_idx]);
+        }
+        self.head = 0;
+        true
+    }
+
+    /// Pops the most recently pushed (hot-cache) page from the tail.
+    pub fn pop_hot(&mut self, slots: &mut [usize]) -> Option<usize> {
+        let cap = slots.len();
+        if self.count == 0 || cap == 0 {
+            return None;
+        }
+        self.count -= 1;
+        let idx = (self.head + self.count) % cap;
+        let page = slots[idx];
+        slots[idx] = 0;
+        if self.count == 0 {
+            self.head = 0;
+        }
+        Some(page)
+    }
+
+    /// Evicts one oldest (cold) page from the head while `self.count > retain`.
+    pub fn pop_cold_for_trim(&mut self, slots: &mut [usize], retain: usize) -> Option<usize> {
+        let cap = slots.len();
+        if self.count <= retain || cap == 0 {
+            return None;
+        }
+        let page = slots[self.head];
+        slots[self.head] = 0;
+        self.head = (self.head + 1) % cap;
+        self.count -= 1;
+        if self.count == 0 {
+            self.head = 0;
+        }
+        Some(page)
+    }
+}
+
+/// Number of hash buckets in [`UvmCpuDmaLedger`], matching the 10-bit hash table
+/// (`DEFINE_HASHTABLE(nv_rs_uvm_cpu_dma_ht, 10)`) previously maintained in C.
+pub const UVM_DMA_BUCKETS: usize = 1024;
+
+/// One UVM CPU-page-to-GPU-DMA mapping record owned by [`UvmCpuDmaLedger`] (#142).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UvmCpuDmaRecord {
+    pub cpu_ptr: usize,
+    pub page: usize,
+    pub gpu_id: u32,
+    pub dev: usize,
+    pub dma: u64,
+}
+
+/// Slot backing [`UvmCpuDmaLedger`], storing an intrusive 1-based next link for either
+/// the active hash-bucket chain (when `occupied`) or the free-slot stack (when `!occupied`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UvmCpuDmaSlot {
+    rec: UvmCpuDmaRecord,
+    next: u32,
+    occupied: bool,
+}
+
+impl UvmCpuDmaSlot {
+    /// Builds a slot ready to be appended and linked via [`UvmCpuDmaLedger::link_appended`].
+    pub const fn new_pending(rec: UvmCpuDmaRecord) -> Self {
+        Self {
+            rec,
+            next: 0,
+            occupied: false,
+        }
+    }
+}
+
+/// Pure `#![no_std]` O(1) hashed UVM CPU-to-DMA mapping registry replacing
+/// `DEFINE_HASHTABLE(nv_rs_uvm_cpu_dma_ht, 10)` and `HLIST_HEAD(dead)` lists in
+/// `kernel-open/nvidia/uvm_node.c` (#142).
+///
+/// Bucket heads and free-slot links use 1-based indices (`0` = empty) so an all-zero
+/// instance in `.bss` is immediately valid with zero `.data` or stack footprint.
+pub struct UvmCpuDmaLedger {
+    buckets: [u32; UVM_DMA_BUCKETS],
+    free_head: u32,
+    live_count: usize,
+}
+
+impl Default for UvmCpuDmaLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UvmCpuDmaLedger {
+    pub const fn new() -> Self {
+        Self {
+            buckets: [0; UVM_DMA_BUCKETS],
+            free_head: 0,
+            live_count: 0,
+        }
+    }
+
+    pub const fn live_count(&self) -> usize {
+        self.live_count
+    }
+
+    #[inline]
+    fn bucket_index(cpu_ptr: usize) -> usize {
+        let raw = cpu_ptr as u64;
+        let mixed = (raw >> 12) ^ raw;
+        (mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize
+    }
+
+    /// Looks up an existing DMA address for `(cpu_ptr, gpu_id)` in O(1) average time.
+    pub fn find(&self, slots: &[UvmCpuDmaSlot], cpu_ptr: usize, gpu_id: u32) -> Option<u64> {
+        if cpu_ptr == 0 {
+            return None;
+        }
+        let mut cur = self.buckets[Self::bucket_index(cpu_ptr)];
+        while cur != 0 {
+            let idx = (cur - 1) as usize;
+            let Some(slot) = slots.get(idx) else {
+                break;
+            };
+            if slot.occupied && slot.rec.cpu_ptr == cpu_ptr && slot.rec.gpu_id == gpu_id {
+                return Some(slot.rec.dma);
+            }
+            cur = slot.next;
+        }
+        None
+    }
+
+    /// Inserts `rec` into a recycled free slot in O(1) average time unless `(cpu_ptr, gpu_id)`
+    /// is already mapped.
+    ///
+    /// Returns:
+    /// - `Ok(())` when inserted into an existing free slot
+    /// - `Err(Some(existing_dma))` if `(cpu_ptr, gpu_id)` is already mapped
+    /// - `Err(None)` if `rec` has null pointers or no free slot is available (caller should
+    ///   append `UvmCpuDmaSlot::new_pending(rec)` to its slab and call [`Self::link_appended`]).
+    pub fn insert_reusing(
+        &mut self,
+        slots: &mut [UvmCpuDmaSlot],
+        rec: UvmCpuDmaRecord,
+    ) -> Result<(), Option<u64>> {
+        if rec.cpu_ptr == 0 || rec.page == 0 || rec.dev == 0 {
+            return Err(None);
+        }
+        if let Some(existing) = self.find(slots, rec.cpu_ptr, rec.gpu_id) {
+            return Err(Some(existing));
+        }
+        if self.free_head == 0 {
+            return Err(None);
+        }
+        let idx = (self.free_head - 1) as usize;
+        if idx >= slots.len() {
+            self.free_head = 0;
+            return Err(None);
+        }
+        self.free_head = slots[idx].next;
+        let bucket = Self::bucket_index(rec.cpu_ptr);
+        slots[idx] = UvmCpuDmaSlot {
+            rec,
+            next: self.buckets[bucket],
+            occupied: true,
+        };
+        self.buckets[bucket] = (idx as u32) + 1;
+        self.live_count += 1;
+        Ok(())
+    }
+
+    /// Links a freshly appended slot at `idx` into its hash bucket in O(1) time.
+    /// Caller must have already verified via [`Self::insert_reusing`] that no duplicate exists
+    /// and that `idx < u32::MAX as usize`.
+    pub fn link_appended(&mut self, slots: &mut [UvmCpuDmaSlot], idx: usize) -> bool {
+        if idx >= slots.len() || idx >= (u32::MAX as usize) {
+            return false;
+        }
+        let cpu_ptr = slots[idx].rec.cpu_ptr;
+        if cpu_ptr == 0 {
+            return false;
+        }
+        let bucket = Self::bucket_index(cpu_ptr);
+        slots[idx].next = self.buckets[bucket];
+        slots[idx].occupied = true;
+        self.buckets[bucket] = (idx as u32) + 1;
+        self.live_count += 1;
+        true
+    }
+
+    fn push_free(&mut self, slots: &mut [UvmCpuDmaSlot], idx: usize) {
+        slots[idx].occupied = false;
+        slots[idx].next = self.free_head;
+        self.free_head = (idx as u32) + 1;
+        self.live_count = self.live_count.saturating_sub(1);
+    }
+
+    /// Pops one mapping belonging to `cpu_ptr` in O(1) average time (called on page free).
+    pub fn pop_for_cpu(
+        &mut self,
+        slots: &mut [UvmCpuDmaSlot],
+        cpu_ptr: usize,
+    ) -> Option<UvmCpuDmaRecord> {
+        if cpu_ptr == 0 || self.live_count == 0 {
+            return None;
+        }
+        let bucket = Self::bucket_index(cpu_ptr);
+        let mut prev: u32 = 0;
+        let mut cur = self.buckets[bucket];
+        while cur != 0 {
+            let idx = (cur - 1) as usize;
+            let Some(slot) = slots.get(idx).copied() else {
+                break;
+            };
+            if slot.occupied && slot.rec.cpu_ptr == cpu_ptr {
+                if prev == 0 {
+                    self.buckets[bucket] = slot.next;
+                } else {
+                    slots[(prev - 1) as usize].next = slot.next;
+                }
+                self.push_free(slots, idx);
+                return Some(slot.rec);
+            }
+            prev = cur;
+            cur = slot.next;
+        }
+        None
+    }
+
+    /// Detaches all mappings belonging to `dev` in a single O(UVM_DMA_BUCKETS + N) pass,
+    /// returning the 1-based head of a caller-owned intrusive chain to drain via
+    /// [`Self::pop_detached`] in O(1) per record without rescanning retained entries for
+    /// other devices.
+    pub fn detach_for_dev(&mut self, slots: &mut [UvmCpuDmaSlot], dev: usize) -> u32 {
+        if dev == 0 || self.live_count == 0 {
+            return 0;
+        }
+        let mut dead_head: u32 = 0;
+        for bucket in 0..UVM_DMA_BUCKETS {
+            let mut prev: u32 = 0;
+            let mut cur = self.buckets[bucket];
+            while cur != 0 {
+                let idx = (cur - 1) as usize;
+                let Some(slot) = slots.get(idx).copied() else {
+                    break;
+                };
+                let next = slot.next;
+                if slot.occupied && slot.rec.dev == dev {
+                    if prev == 0 {
+                        self.buckets[bucket] = next;
+                    } else {
+                        slots[(prev - 1) as usize].next = next;
+                    }
+                    slots[idx].occupied = false;
+                    slots[idx].next = dead_head;
+                    dead_head = cur;
+                    self.live_count = self.live_count.saturating_sub(1);
+                } else {
+                    prev = cur;
+                }
+                cur = next;
+            }
+        }
+        dead_head
+    }
+
+    /// Pops one record from a detached chain returned by [`Self::detach_for_dev`] in O(1)
+    /// time and recycles its slot onto the free list.
+    pub fn pop_detached(
+        &mut self,
+        slots: &mut [UvmCpuDmaSlot],
+        dead_head: &mut u32,
+    ) -> Option<UvmCpuDmaRecord> {
+        let cur = *dead_head;
+        if cur == 0 {
+            return None;
+        }
+        let idx = (cur - 1) as usize;
+        let Some(slot) = slots.get(idx).copied() else {
+            *dead_head = 0;
+            return None;
+        };
+        *dead_head = slot.next;
+        slots[idx].occupied = false;
+        slots[idx].next = self.free_head;
+        self.free_head = cur;
+        Some(slot.rec)
+    }
+
+    /// Pops any remaining mapping (called in a loop on UVM node exit).
+    pub fn pop_any(&mut self, slots: &mut [UvmCpuDmaSlot]) -> Option<UvmCpuDmaRecord> {
+        if self.live_count == 0 {
+            return None;
+        }
+        for bucket in 0..UVM_DMA_BUCKETS {
+            let head = self.buckets[bucket];
+            if head != 0 {
+                let idx = (head - 1) as usize;
+                let Some(slot) = slots.get(idx).copied() else {
+                    self.buckets[bucket] = 0;
+                    continue;
+                };
+                self.buckets[bucket] = slot.next;
+                self.push_free(slots, idx);
+                if slot.occupied {
+                    return Some(slot.rec);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resets the hash index and free list when the backing slot slab is freed.
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        for b in self.buckets.iter_mut() {
+            *b = core::hint::black_box(0);
+        }
+        self.free_head = 0;
+        self.live_count = 0;
     }
 }

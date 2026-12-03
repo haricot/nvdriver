@@ -135,7 +135,7 @@ fn legacy_layout_exact_gp104_8gib() {
 fn legacy_layout_preserves_valid_upstream_geometry() {
     let mut cases = 0usize;
 
-    for mib in 385..=32768u64 {
+    for mib in 512..=32768u64 {
         let bytes = mib << 20;
         let reserved = (bytes / 8).min(512 << 20);
 
@@ -163,15 +163,15 @@ fn legacy_layout_preserves_opt_in_limit() {
         let bytes = vram::clamp_vram_bytes(detected, limit);
         let layout = vram::LegacyVramLayout::from_detected(detected, limit);
 
-        if bytes <= 384 << 20 {
-            assert!(layout.is_none());
-        } else {
-            let layout = layout.unwrap();
-            assert_eq!(layout.bytes(), bytes);
-            assert!(layout.bytes() <= detected);
-            assert!(layout.user_last() < layout.internal_floor());
-            assert!(layout.internal_cursor() < bytes);
-        }
+        let layout = layout.unwrap();
+        let (cursor, floor, last) = vram::legacy_vram_window(bytes);
+        assert_eq!(layout.bytes(), bytes);
+        assert!(layout.bytes() <= detected);
+        assert_eq!(layout.user_last(), last);
+        assert_eq!(layout.internal_floor(), floor);
+        assert_eq!(layout.internal_cursor(), cursor);
+        assert!(layout.user_last() < layout.internal_floor());
+        assert!(layout.internal_cursor() < bytes);
     }
 
     println!("NVDRIVER_NVSYNC1C1C_LIMIT_PARITY=PASS cases=16385");
@@ -179,11 +179,21 @@ fn legacy_layout_preserves_opt_in_limit() {
 
 #[test]
 fn legacy_layout_never_fabricates_capacity() {
-    for mib in 0..=384u64 {
-        assert!(vram::LegacyVramLayout::from_detected(mib << 20, 0).is_none());
-    }
-
+    assert!(vram::LegacyVramLayout::from_detected(0, 0).is_none());
     assert!(vram::LegacyVramLayout::from_detected(0, 16384).is_none());
 
-    assert!(vram::LegacyVramLayout::from_detected(8 << 30, 128).is_none());
+    // Upstream now supports small positive caps; they must remain bounded
+    // and must never select the legacy zero-capacity fallback.
+    for mib in 1..512u64 {
+        let bytes = mib << 20;
+        let layout = vram::LegacyVramLayout::from_detected(bytes, 0).unwrap();
+        let (cursor, floor, last) = vram::legacy_vram_window(bytes);
+        assert_eq!(layout.bytes(), bytes);
+        assert_eq!(layout.internal_cursor(), cursor);
+        assert_eq!(layout.internal_floor(), floor);
+        assert_eq!(layout.user_last(), last);
+        assert!(last < floor && floor < cursor && cursor < bytes);
+    }
+    let limited = vram::LegacyVramLayout::from_detected(8 << 30, 128).unwrap();
+    assert_eq!(limited.bytes(), 128 << 20);
 }

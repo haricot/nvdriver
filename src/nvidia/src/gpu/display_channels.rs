@@ -1066,6 +1066,15 @@ impl DpMstTopologyState {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
         let idx = ((p.head as usize) << 1) | (p.single_head_multistream_id as usize & 1);
+        let mut old_bits = 0u64;
+        if self.streams[idx].active && self.streams[idx].is_mst {
+            let mut old = self.streams[idx].slot_start;
+            while old <= self.streams[idx].slot_end {
+                old_bits |= 1u64 << old;
+                old += 1;
+            }
+        }
+        let base_mask = self.allocated_slot_mask & !old_bits;
         if p.b_mst != 0 {
             if p.slot_start == 0 || p.slot_end < p.slot_start || p.slot_end > 63 {
                 return Err(NV_ERR_INVALID_ARGUMENT);
@@ -1076,18 +1085,12 @@ impl DpMstTopologyState {
                 slot_bits |= 1u64 << s;
                 s += 1;
             }
-            // Clear old slots for this stream entry before checking overlap.
-            if self.streams[idx].active && self.streams[idx].is_mst {
-                let mut old = self.streams[idx].slot_start;
-                while old <= self.streams[idx].slot_end {
-                    self.allocated_slot_mask &= !(1u64 << old);
-                    old += 1;
-                }
-            }
-            if (self.allocated_slot_mask & slot_bits) != 0 {
+            if (base_mask & slot_bits) != 0 {
                 return Err(NV_ERR_INVALID_STATE);
             }
-            self.allocated_slot_mask |= slot_bits;
+            self.allocated_slot_mask = base_mask | slot_bits;
+        } else {
+            self.allocated_slot_mask = base_mask;
         }
         self.streams[idx] = DpMstStreamEntry {
             active: true,
@@ -1606,7 +1609,7 @@ impl DisplayEngineState {
         let n = edid.len().min(self.edid_data.len());
         let mut i = 0;
         while i < n {
-            self.edid_data[i] = edid[i];
+            self.edid_data[i] = core::hint::black_box(edid[i]);
             i += 1;
         }
         self.edid_len = n as u16;
@@ -1761,16 +1764,23 @@ impl DisplayEngineState {
         if meta.gem_handle == 0 || meta.size_bytes == 0 {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
+        let mut free_idx = MAX_DISP_DMABUF_SLOTS;
         let mut i = 0;
         while i < MAX_DISP_DMABUF_SLOTS {
-            if !self.dmabuf_active[i] {
-                self.dmabufs[i] = meta;
-                self.dmabuf_active[i] = true;
-                return Ok(i);
+            if self.dmabuf_active[i] && self.dmabufs[i].gem_handle == meta.gem_handle {
+                return Err(NV_ERR_INVALID_STATE);
+            }
+            if !self.dmabuf_active[i] && free_idx == MAX_DISP_DMABUF_SLOTS {
+                free_idx = i;
             }
             i += 1;
         }
-        Err(NV_ERR_GENERIC)
+        if free_idx == MAX_DISP_DMABUF_SLOTS {
+            return Err(NV_ERR_GENERIC);
+        }
+        self.dmabufs[free_idx] = meta;
+        self.dmabuf_active[free_idx] = true;
+        Ok(free_idx)
     }
 
     pub fn release_dmabuf(&mut self, gem_handle: u32) -> bool {
@@ -2673,5 +2683,71 @@ mod tests {
         for h in [0x2004, 0x2003, 0x2002, 0x2001, 0x1002, 0x1001] {
             assert!(disp.free_object(h));
         }
+    }
+
+    #[test]
+    fn dp_mst_slot_reconfig_is_transactional_and_sst_releases_old_slots() {
+        let mut mst = DpMstTopologyState::new();
+        let s0 = Nv0073DpConfigStreamParams {
+            head: 0,
+            b_mst: 1,
+            slot_start: 1,
+            slot_end: 10,
+            ..Default::default()
+        };
+        let s1 = Nv0073DpConfigStreamParams {
+            head: 1,
+            b_mst: 1,
+            slot_start: 11,
+            slot_end: 20,
+            ..Default::default()
+        };
+        assert_eq!(mst.configure_stream(&s0), Ok(()));
+        assert_eq!(mst.configure_stream(&s1), Ok(()));
+        let mask_before = mst.allocated_slot_mask;
+
+        // Reconfiguring head 0 to overlap head 1 must fail WITHOUT clearing head 0's slots.
+        let bad = Nv0073DpConfigStreamParams {
+            head: 0,
+            b_mst: 1,
+            slot_start: 15,
+            slot_end: 25,
+            ..Default::default()
+        };
+        assert_eq!(mst.configure_stream(&bad), Err(NV_ERR_INVALID_STATE));
+        assert_eq!(mst.allocated_slot_mask, mask_before);
+
+        // Switching head 0 from MST to SST must release slots 1..=10.
+        let sst = Nv0073DpConfigStreamParams {
+            head: 0,
+            b_mst: 0,
+            ..Default::default()
+        };
+        assert_eq!(mst.configure_stream(&sst), Ok(()));
+        assert_eq!(mst.allocated_slot_mask & ((1u64 << 11) - 2), 0);
+        // Slots 1..=10 are now free for another stream.
+        let reuse = Nv0073DpConfigStreamParams {
+            head: 2,
+            b_mst: 1,
+            slot_start: 1,
+            slot_end: 10,
+            ..Default::default()
+        };
+        assert_eq!(mst.configure_stream(&reuse), Ok(()));
+    }
+
+    #[test]
+    fn export_dmabuf_rejects_duplicate_active_gem_handle() {
+        let mut disp = DisplayEngineState::new_headless();
+        let meta = drm_gem::NvDmaBufExportMetadata {
+            gpu_id: 0xb300,
+            gem_handle: 42,
+            size_bytes: 4096,
+            ..Default::default()
+        };
+        assert_eq!(disp.export_dmabuf(meta), Ok(0));
+        assert_eq!(disp.export_dmabuf(meta), Err(NV_ERR_INVALID_STATE));
+        assert!(disp.release_dmabuf(42));
+        assert_eq!(disp.export_dmabuf(meta), Ok(0));
     }
 }

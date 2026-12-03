@@ -220,6 +220,7 @@ static GA10X_OPS: IrqCallbacks = IrqCallbacks {
 pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     let e = &mut g.ev;
     e.pci = g.pci;
+    e.pending.store(0, Ordering::Release);
     for v in e.vec.iter_mut() {
         *v = u32::MAX;
     }
@@ -315,6 +316,7 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
 pub(crate) fn stop(g: &mut Ga10xGpu) {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
+    e.pending.store(0, Ordering::Release);
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !irq.is_null() {
         unsafe { nv_rs_irq_close(irq) };
@@ -350,7 +352,7 @@ pub(crate) fn retry(mut post_now: impl FnMut(u32, u32)) {
         }
         let p = e.pending.swap(0, Ordering::AcqRel);
         if p != 0 {
-            post_now(e.gpu, p);
+            post_now(e.gpu.load(Ordering::Acquire), p);
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -377,7 +379,7 @@ struct Gv100 {
     inner: Option<IrqCallbacks>,
     inner_ctx: *mut c_void,
     inner_woke: AtomicBool,
-    gpu: u32,
+    gpu: AtomicU32,
     mask: AtomicU32,
     gr_bit: u32,
     ce_bit: [u32; 9],
@@ -399,7 +401,7 @@ const GV100_EMPTY: core::cell::UnsafeCell<Gv100> = core::cell::UnsafeCell::new(G
     inner: None,
     inner_ctx: core::ptr::null_mut(),
     inner_woke: AtomicBool::new(false),
-    gpu: 0,
+    gpu: AtomicU32::new(0),
     mask: AtomicU32::new(0),
     gr_bit: u32::MAX,
     ce_bit: [u32::MAX; 9],
@@ -532,11 +534,12 @@ impl Gv100 {
     /// Enabled stall interrupts still pending (`NV_PMC_INTR(0)` & `NV_PMC_INTR_EN(0)`); 0 when the GPU is gone.
     fn stall_left(&self) -> u32 {
         let pci = self.pci.load(Ordering::Relaxed);
-        let left = rd(pci, 0x100) & rd(pci, 0x140);
-        if left == u32::MAX {
+        let raw = rd(pci, 0x100);
+        let en = rd(pci, 0x140);
+        if raw == u32::MAX || en == u32::MAX {
             0
         } else {
-            left
+            raw & en
         }
     }
 }
@@ -560,7 +563,13 @@ unsafe extern "C" fn gv100_thread(ctx: *mut c_void, _vector: u32) {
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         if e.on.load(Ordering::Acquire) {
-            post(e.gpu, &e.pending, &e.on, &e.posts, &e.busy);
+            post(
+                e.gpu.load(Ordering::Acquire),
+                &e.pending,
+                &e.on,
+                &e.posts,
+                &e.busy,
+            );
         }
     }
 }
@@ -659,7 +668,13 @@ unsafe extern "C" fn chain_thread(ctx: *mut c_void, vector: u32) {
             wr(e.pci.load(Ordering::Relaxed), MSI_REARM, 0);
         }
         if e.on.load(Ordering::Acquire) {
-            post(e.gpu, &e.pending, &e.on, &e.posts, &e.busy);
+            post(
+                e.gpu.load(Ordering::Acquire),
+                &e.pending,
+                &e.on,
+                &e.posts,
+                &e.busy,
+            );
         }
     }
 }
@@ -677,7 +692,7 @@ fn gv100_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut Gv100> {
     for cell in GV100.0.iter() {
         let e = unsafe { &mut *cell.get() };
         if e.pci.load(Ordering::Acquire) == pci {
-            e.gpu = gpu;
+            e.gpu.store(gpu, Ordering::Release);
             e.ptop();
             return Some(e);
         }
@@ -693,7 +708,7 @@ fn gv100_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut Gv100> {
             )
             .is_ok()
         {
-            e.gpu = gpu;
+            e.gpu.store(gpu, Ordering::Release);
             e.ptop();
             return Some(e);
         }
@@ -714,11 +729,13 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
         if e.owner != owner || pci.is_null() {
             continue;
         }
+        e.on.store(false, Ordering::Release);
+        e.pending.store(0, Ordering::Release);
         // no device name: the PCI token may be gone with the owner's reference
         ga10x_gsp::note(
             core::ptr::null_mut(),
             b"gv100 events: entry freed, its IRQ owner closed (GPU, interrupts, posts, busy retries)\0",
-            u64::from(e.gpu),
+            u64::from(e.gpu.load(Ordering::Relaxed)),
             e.irqs.load(Ordering::Relaxed),
             e.posts.load(Ordering::Relaxed),
             e.busy.load(Ordering::Relaxed),
@@ -727,8 +744,7 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
         e.inner = None;
         e.inner_ctx = core::ptr::null_mut();
         e.inner_woke.store(false, Ordering::Relaxed);
-        e.on.store(false, Ordering::Relaxed);
-        e.pending.store(0, Ordering::Relaxed);
+        e.gpu.store(0, Ordering::Relaxed);
         e.mask.store(0, Ordering::Relaxed);
         e.stuck.store(0, Ordering::Relaxed);
         e.irqs.store(0, Ordering::Relaxed);

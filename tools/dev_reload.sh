@@ -20,9 +20,10 @@ cd "$(dirname "$0")/.." || exit 2
 # On a multi-GPU or data-center host this script never runs unless that is set deliberately.
 NV_RS_DEV_RELOAD_BDF=${NV_RS_DEV_RELOAD_BDF:-}
 case "$NV_RS_DEV_RELOAD_BDF" in
-*:*:*.*) ;;
-*) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<domain:bus:dev.fn> (the one GPU this reload may unbind)"; exit 2 ;;
+[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
+*) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2; exit 2 ;;
 esac
+[ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
 for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
     [ -e "$d" ] || continue
     [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
@@ -38,7 +39,7 @@ sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted";
 
 holders() {
     for p in /proc/[0-9]*; do
-        if sudo ls -l "$p/fd" 2>/dev/null | grep -q 'nvidia-rs'; then
+        if sudo ls -l "$p/fd" 2>/dev/null | grep -Eq 'nvidia-rs|/dev/nvidia(ctl|[0-9]|-uvm|-modeset)'; then
             echo "  ${p#/proc/} $(cat "$p/comm" 2>/dev/null)"
         fi
     done
@@ -59,7 +60,10 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
     mountpoint -q /dev/nvidiactl 2>/dev/null && REBIND=1
-    sudo bash tools/bind_dev_nodes.sh --unbind
+    if ! sudo bash tools/bind_dev_nodes.sh --unbind; then
+        echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
+        exit 1
+    fi
     # Every PCI domain, not only 0000.
     for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
         [ -e "$d" ] || continue
@@ -69,6 +73,11 @@ if [ -e /sys/module/nvidia_rs ]; then
         while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
         if kill -0 "$UNBIND" 2>/dev/null; then
             echo "unbind of ${d##*/} has not returned after 60 s; not attempting rmmod or insmod."
+            sudo journalctl -k --no-pager --since "$STAMP" | tail -20
+            exit 1
+        fi
+        if ! wait "$UNBIND" || [ -e "$d" ]; then
+            echo "unbind of ${d##*/} failed; not attempting rmmod or insmod." >&2
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
@@ -82,12 +91,15 @@ if [ -e /sys/module/nvidia_rs ]; then
         sudo journalctl -k --no-pager --since "$STAMP" | tail -20
         exit 1
     fi
+    wait "$RMMOD" || true
     [ -e /sys/module/nvidia_rs ] && { echo "nvidia_rs is still loaded"; exit 1; }
 fi
 
 sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 sudo udevadm settle
-[ "$REBIND" -eq 0 ] || sudo bash tools/bind_dev_nodes.sh --bind
+if [ "$REBIND" -ne 0 ]; then
+    sudo bash tools/bind_dev_nodes.sh --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
+fi
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
 sh tools/dev_health.sh post

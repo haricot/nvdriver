@@ -17,11 +17,16 @@ struct Store {
     value: Value,
 }
 include!("pf_constructor_metadata.rs");
+include!("gp106_pf_metadata.rs");
 include!("pf_gp104_metadata.rs");
 
-fn metadata(gp104: bool) -> impl Iterator<Item = Store> {
-    let (bindings, gv100_fields) = GV100_PF_METADATA.split_at(291);
-    let fields = if gp104 { GP104_PF_FIELDS } else { gv100_fields };
+fn metadata(gp104: bool, gp106: bool) -> impl Iterator<Item = Store> {
+    let (bindings, fields) = if gp106 {
+        (GP106_PF_METADATA, &[][..])
+    } else {
+        let (bindings, gv100_fields) = GV100_PF_METADATA.split_at(291);
+        (bindings, if gp104 { GP104_PF_FIELDS } else { gv100_fields })
+    };
     bindings
         .iter()
         .copied()
@@ -60,8 +65,10 @@ impl Profile {
     /// selects legacy3 for a physical device. Display IP is literal0 at ctor.
     pub fn from_normal_pci(input: &PciSelection) -> Result<Self, NvStatus> {
         if input.linux_is_virtfn
-            || (input.boot42 >> 24) & 63 != 0x14
-            || (input.boot42 >> 20) & 15 != 0
+            || !matches!(
+                ((input.boot42 >> 24) & 63, (input.boot42 >> 20) & 15),
+                (0x14, 0) | (0x13, 6)
+            )
         {
             return Err(NvStatus::NOT_SUPPORTED);
         }
@@ -77,8 +84,8 @@ impl Profile {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         Ok(Self {
-            architecture: 0x14,
-            implementation: 0,
+            architecture: (input.boot42 >> 24) & 63,
+            implementation: (input.boot42 >> 20) & 15,
             hidrev: 0,
             tegra_type: 0,
             runtime: RuntimeVariant::PfMonolithic,
@@ -141,9 +148,8 @@ fn container<B: Io>(io: &mut B, base: u16, size: u32) -> Result<(), NvStatus> {
     io.store_gpu(base + 0x24, 32, 0)
 }
 /// Caller supplies a retained logical CPU image base, never a dereferenceable
-/// native RM object. Exact GV100 and GP104 PF3 CPU images are supported.
-/// GP104 is an explicit CPU-construction input only: from_normal_pci
-/// remains GV100-only. Not a runtime selection proof.
+/// native RM object. Exact GV100, GP104 and GP106 PF3 CPU images are supported.
+/// GP104 remains an explicit CPU-construction input, not a runtime selection proof.
 pub fn construct<B: Io>(
     io: &mut B,
     base: NonZeroU64,
@@ -157,9 +163,10 @@ pub fn construct<B: Io>(
     {
         return Err(NvStatus::NOT_SUPPORTED);
     }
-    let gp104 = match (profile.architecture, profile.implementation) {
-        (0x14, 0) => false,
-        (0x13, 4) => true,
+    let (gp104, gp106) = match (profile.architecture, profile.implementation) {
+        (0x14, 0) => (false, false),
+        (0x13, 4) => (true, false),
+        (0x13, 6) => (false, true),
         _ => return Err(NvStatus::NOT_SUPPORTED),
     };
     base.get()
@@ -168,7 +175,7 @@ pub fn construct<B: Io>(
     io.zero_gpu()?;
     // Original006647 zeroedroot/flags0 form. Rust retains the parent owner;
     // no native intrusive parent link or original C++ object is required.
-    for entry in metadata(gp104) {
+    for entry in metadata(gp104, gp106) {
         let value = match entry.value {
             Value::Constant(value) => value,
             Value::Gpu(offset) => base.get().checked_add(offset).ok_or(NvStatus(0x40))?,
@@ -262,6 +269,7 @@ mod tests {
             Ok(())
         }
     }
+    include!("gp106_pf_tests.rs");
     #[test]
     fn actual_full_original_constructor_metadata_identity_lists_allocations_match() {
         let profile = Profile::from_normal_pci(&PciSelection {
@@ -326,7 +334,7 @@ mod tests {
             (false, 381, 0x2cda802e6f54a54d),
             (true, 376, 0x6f2ae49215863da8),
         ] {
-            let entries: Vec<_> = metadata(gp104).collect();
+            let entries: Vec<_> = metadata(gp104, false).collect();
             assert_eq!(entries.len(), count);
             // Independent FNV-1a vectors derived from the SHA-256 checked
             // Unicorn JSON traces. Encode offset LE16, width, kind, value LE64.
@@ -440,7 +448,7 @@ mod tests {
         };
         for wrong in [
             Profile {
-                implementation: 6,
+                implementation: 8,
                 ..profile
             },
             Profile {

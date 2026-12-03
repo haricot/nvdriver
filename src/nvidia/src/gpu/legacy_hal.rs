@@ -37,6 +37,7 @@ const SECONDARY_INTERFACES: [u64; 67] = {
 enum SelectedHal {
     Gv100,
     Gp104,
+    Gp106,
 }
 
 impl SelectedHal {
@@ -44,19 +45,20 @@ impl SelectedHal {
         match self {
             Self::Gv100 => 0x23,
             Self::Gp104 => 0x1f,
+            Self::Gp106 => 0x20,
         }
     }
 
     fn setup_identity(self) -> u64 {
         match self {
-            Self::Gv100 => SETUP_IDENTITY,
+            Self::Gv100 | Self::Gp106 => SETUP_IDENTITY,
             Self::Gp104 => GP104_SETUP_IDENTITY,
         }
     }
 
     fn setup_labels(self) -> &'static [u64; 2] {
         match self {
-            Self::Gv100 => &SETUP,
+            Self::Gv100 | Self::Gp106 => &SETUP,
             Self::Gp104 => &GP104_SETUP,
         }
     }
@@ -80,6 +82,16 @@ impl LegacyHal {
     /// root-form and registration instructions; no physical admission.
     pub fn gp104(base: NonZeroU64) -> Result<Self, NvStatus> {
         Self::construct(base, SelectedHal::Gp104)
+    }
+
+    /// Shared selected CPU root metadata for admitted constructor profiles.
+    pub fn selected(base: NonZeroU64, index: u32) -> Result<Self, NvStatus> {
+        match index {
+            0x1f => Self::gp104(base),
+            0x20 => Self::construct(base, SelectedHal::Gp106),
+            0x23 => Self::gv100(base),
+            _ => Err(NvStatus::NOT_SUPPORTED),
+        }
     }
 
     fn construct(base: NonZeroU64, selected: SelectedHal) -> Result<Self, NvStatus> {
@@ -1352,7 +1364,8 @@ pub mod pre_gsp_boot {
     }
 
     /// Encode WPR1 region query via self-indexed `NV_PFB_PRI_MMU_WPR_INFO` (`0x100cd4`,
-    /// REA `_nv016745rm`/`_nv016948rm`).
+    /// REA `_nv016745rm`/`_nv016948rm`). Full bounds/access decoding is
+    /// `acr_wpr_region::read_region`; register `0x100cd0` is VPR.
     pub fn encode_wpr_query_mmio() -> [MmioOp; 4] {
         [
             MmioOp::Write32 {

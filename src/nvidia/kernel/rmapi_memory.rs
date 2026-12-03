@@ -10,10 +10,11 @@
 //! pages) and names by a token; every call runs with the node mutex held.
 use core::ffi::c_void;
 use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::alloc_registry::{
     AllocLedger, AllocRecord, DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord,
-    GpuSlotLedger,
+    GpuSlotLedger, SysmemPagePool, UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
 };
 use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
@@ -53,6 +54,7 @@ unsafe extern "C" {
         caching: u32,
     ) -> u32;
     fn nv_rs_rmapi_os_map_register(
+        gpu_id: u32,
         offset: u64,
         length: u64,
         write_only: bool,
@@ -60,6 +62,7 @@ unsafe extern "C" {
         address: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_map_video(
+        gpu_id: u32,
         offset: u64,
         length: u64,
         descriptor: i32,
@@ -67,6 +70,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
 }
@@ -210,11 +214,12 @@ impl OsMemory for KernelOs {
         #[cfg(not(nv_rs_edu_guest))]
         let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
         #[cfg(nv_rs_edu_guest)]
-        let bar1_offset = {
-            let _ = gpu;
-            offset
-        };
-        match unsafe { nv_rs_rmapi_os_map_video(bar1_offset, length, descriptor, &mut address) } {
+        let bar1_offset = offset;
+        // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
+        // descriptor whose device node is not `gpu`.
+        match unsafe {
+            nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address)
+        } {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }
@@ -223,16 +228,17 @@ impl OsMemory for KernelOs {
     /// BAR0 register-window mapping (`0xc361` usermode doorbell, `0x90e6` PMC page).
     fn map_register(
         &mut self,
-        _gpu: u32,
+        gpu: u32,
         offset: u64,
         length: u64,
         write_only: bool,
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
-        // SAFETY: out pointer is a live local; node mutex is held.
+        // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
+        // descriptor whose device node is not `gpu`.
         match unsafe {
-            nv_rs_rmapi_os_map_register(offset, length, write_only, descriptor, &mut address)
+            nv_rs_rmapi_os_map_register(gpu, offset, length, write_only, descriptor, &mut address)
         } {
             0 => Ok(address),
             error => Err(NvStatus(error)),
@@ -241,6 +247,14 @@ impl OsMemory for KernelOs {
     fn unmap_register(&mut self, _: u32, _: u64) {}
     fn kernel_write(&mut self, _gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         NvStatus(unsafe { nv_rs_rmapi_os_kernel_write(pages, offset, bytes.as_ptr(), bytes.len()) })
+    }
+    fn page_dma(&mut self, gpu: u32, pages: OsToken, page_index: u64) -> Result<u64, NvStatus> {
+        let mut dma = 0u64;
+        // SAFETY: the out pointer is a live local; the caller holds the node mutex.
+        match unsafe { nv_rs_rmapi_os_page_dma(gpu, pages, page_index, &mut dma) } {
+            0 => Ok(dma),
+            error => Err(NvStatus(error)),
+        }
     }
 }
 
@@ -387,7 +401,19 @@ pub unsafe extern "C" fn nv_rs_dma_reg_insert(
     dev_ptr: *mut c_void,
     dm_ptr: *mut c_void,
 ) -> bool {
+    if alloc_ptr.is_null() || dev_ptr.is_null() || dm_ptr.is_null() {
+        return false;
+    }
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    if DmaMapLedger::find(
+        slots.as_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+    ) != 0
+    {
+        return false;
+    }
     if DmaMapLedger::insert(
         slots.as_mut_slice(),
         alloc_ptr as usize,
@@ -583,4 +609,245 @@ pub unsafe extern "C" fn nv_rs_gpu_slot_validate_bar1(
         }
         None => false,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #142 Phase 2/3: Rust-owned system-memory page pool (`SysmemPagePool`)
+// and UVM CPU-to-DMA mapping registry (`UvmCpuDmaLedger`).
+//
+// `SYSMEM_POOL*` is serialized by `nv_rs_sysmem_pool_lock` in `rmapi_node.c`;
+// `SYSMEM_POOL_LEN` provides a lock-free atomic snapshot for budget checks.
+// `UVM_CPU_DMA_SLOTS` is serialized by `nv_rs_uvm_cpu_dma_lock` in `uvm_node.c`.
+// ---------------------------------------------------------------------------
+
+static mut SYSMEM_POOL: SysmemPagePool = SysmemPagePool::new();
+static mut SYSMEM_POOL_SLOTS: KernelVec<usize> = KernelVec::new();
+static SYSMEM_POOL_LEN: AtomicU64 = AtomicU64::new(0);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_pool_len() -> u64 {
+    SYSMEM_POOL_LEN.load(Ordering::Acquire)
+}
+
+/// Pushes a `struct page *` into the Rust-owned page pool.
+/// Returns `true` if pooled, or `false` on OOM / null pointer (caller should `__free_page`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_pool_push(page: *mut c_void) -> bool {
+    let page_addr = page as usize;
+    if page_addr == 0 {
+        return false;
+    }
+    let pool = unsafe { &mut *ptr::addr_of_mut!(SYSMEM_POOL) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(SYSMEM_POOL_SLOTS) };
+    match pool.push(slots.as_mut_slice(), page_addr) {
+        Ok(()) => {
+            SYSMEM_POOL_LEN.store(pool.len() as u64, Ordering::Release);
+            true
+        }
+        Err(false) => false,
+        Err(true) => {
+            let cur_cap = slots.len();
+            let new_cap = if cur_cap == 0 {
+                64
+            } else {
+                match cur_cap.checked_mul(2) {
+                    Some(c) => c,
+                    None => return false,
+                }
+            };
+            let Some(mut grown) = KernelVec::<usize>::new_zeroed(new_cap) else {
+                return false;
+            };
+            if !pool.repack(slots.as_slice(), grown.as_mut_slice()) {
+                grown.clear_and_free();
+                return false;
+            }
+            slots.clear_and_free();
+            *slots = grown;
+            if pool.push(slots.as_mut_slice(), page_addr).is_ok() {
+                SYSMEM_POOL_LEN.store(pool.len() as u64, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Pops the hottest (most recently pooled) `struct page *`, or NULL if empty.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_pool_pop() -> *mut c_void {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(SYSMEM_POOL) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(SYSMEM_POOL_SLOTS) };
+    let page = pool.pop_hot(slots.as_mut_slice()).unwrap_or(0);
+    SYSMEM_POOL_LEN.store(pool.len() as u64, Ordering::Release);
+    page as *mut c_void
+}
+
+/// Evicts one coldest `struct page *` while pooled count exceeds `retain_pages`, or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_pool_pop_for_trim(retain_pages: u64) -> *mut c_void {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(SYSMEM_POOL) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(SYSMEM_POOL_SLOTS) };
+    let retain = usize::try_from(retain_pages).unwrap_or(usize::MAX);
+    let page = pool
+        .pop_cold_for_trim(slots.as_mut_slice(), retain)
+        .unwrap_or(0);
+    SYSMEM_POOL_LEN.store(pool.len() as u64, Ordering::Release);
+    page as *mut c_void
+}
+
+/// Frees the backing storage of the Rust-owned sysmem page pool on node exit.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_pool_release_storage() {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(SYSMEM_POOL) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(SYSMEM_POOL_SLOTS) };
+    pool.reset();
+    slots.clear_and_free();
+    SYSMEM_POOL_LEN.store(0, Ordering::Release);
+}
+
+static mut UVM_CPU_DMA_LEDGER: UvmCpuDmaLedger = UvmCpuDmaLedger::new();
+static mut UVM_CPU_DMA_SLOTS: KernelVec<UvmCpuDmaSlot> = KernelVec::new();
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_dma_find(
+    cpu_ptr: *mut c_void,
+    gpu_id: u32,
+    dma_out: *mut u64,
+) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_LEDGER) };
+    let slots = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_SLOTS) };
+    match ledger.find(slots.as_slice(), cpu_ptr as usize, gpu_id) {
+        Some(dma) => {
+            if !dma_out.is_null() {
+                unsafe { *dma_out = dma };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Inserts a UVM CPU-to-DMA mapping record in O(1) average time.
+/// Returns:
+/// - `0`: inserted
+/// - `1`: `(cpu_ptr, gpu_id)` already mapped (`*existing_dma_out` populated)
+/// - `-12` (`-ENOMEM`): backing slab allocation failed
+/// - `-22` (`-EINVAL`): null pointer input
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_dma_insert(
+    cpu_ptr: *mut c_void,
+    page: *mut c_void,
+    gpu_id: u32,
+    dev: *mut c_void,
+    dma: u64,
+    existing_dma_out: *mut u64,
+) -> i32 {
+    if cpu_ptr.is_null() || page.is_null() || dev.is_null() {
+        return -22;
+    }
+    let rec = UvmCpuDmaRecord {
+        cpu_ptr: cpu_ptr as usize,
+        page: page as usize,
+        gpu_id,
+        dev: dev as usize,
+        dma,
+    };
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
+    match ledger.insert_reusing(slots.as_mut_slice(), rec) {
+        Ok(()) => 0,
+        Err(Some(existing)) => {
+            if !existing_dma_out.is_null() {
+                unsafe { *existing_dma_out = existing };
+            }
+            1
+        }
+        Err(None) => {
+            if slots.len() >= (u32::MAX as usize) {
+                return -12;
+            }
+            let Some(idx) = slots.push(UvmCpuDmaSlot::new_pending(rec)) else {
+                return -12;
+            };
+            if ledger.link_appended(slots.as_mut_slice(), idx) {
+                0
+            } else {
+                -12
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_dma_pop_cpu(
+    cpu_ptr: *mut c_void,
+    out: *mut UvmCpuDmaRecord,
+) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
+    match ledger.pop_for_cpu(slots.as_mut_slice(), cpu_ptr as usize) {
+        Some(rec) => {
+            if !out.is_null() {
+                unsafe { *out = rec };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_dma_detach_dev(dev: *mut c_void) -> u32 {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
+    ledger.detach_for_dev(slots.as_mut_slice(), dev as usize)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_dma_pop_detached(
+    head: *mut u32,
+    out: *mut UvmCpuDmaRecord,
+) -> bool {
+    if head.is_null() {
+        return false;
+    }
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
+    let mut cur = unsafe { *head };
+    let res = ledger.pop_detached(slots.as_mut_slice(), &mut cur);
+    unsafe { *head = cur };
+    match res {
+        Some(rec) => {
+            if !out.is_null() {
+                unsafe { *out = rec };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_dma_pop_any(out: *mut UvmCpuDmaRecord) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
+    match ledger.pop_any(slots.as_mut_slice()) {
+        Some(rec) => {
+            if !out.is_null() {
+                unsafe { *out = rec };
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_dma_release_storage() {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
+    ledger.reset();
+    slots.clear_and_free();
 }

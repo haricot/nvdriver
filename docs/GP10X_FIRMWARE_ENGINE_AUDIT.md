@@ -803,3 +803,84 @@ signature bytes, local paths, private laboratory script or machine
 logs are added. No module installation/loading, GRUB modification,
 runtime admission change or hardware access. Original extraction and
 physical test evidence should remain local.
+
+### NV-SYNC.2 — Wave 8 reconciliation candidate (2026-12-03)
+
+Pinned merge inputs:
+- Prior GP104 checkpoint: 5bc97987e920aae36b952dd962439a2d441eb6fd.
+- Common base: db720ba4a63275b30f604d574908a641638ff354.
+- Upstream master: c2d4788a80cca630fdc8fe80c31736d658eeacfe (includes merged PR #209).
+- Full tree comparison: 106 locally changed paths, 703 upstream changed paths, 17 divergent shared paths.
+
+All upstream-only and local-only tree changes are preserved. The shared
+files were reconciled using exact three-way line edits verified against
+both parent texts and explicitly reviewed overlap resolutions. This is a
+candidate merge, not a local cargo/kernel validation result.
+
+Resolution decisions:
+- Keep the retained GP10x probe owner and direct in-place preparation
+  (previous GOT relocation fix); initialize the new upstream GP100 HBM
+  recovery field and preserve all upstream teardown/restore logic.
+- Retain opt-in GP104 diagnostic and the four-operation WPR1 observation.
+  WPR1 diagnostic note IDs move from 0x4c470007/8 to 0x4c470130/131
+  to avoid the new upstream HBM diagnostic IDs. The dedicated GP104
+  protection-note group 0x4c470100..0x4c470122 is unchanged.
+- Reuse upstream per-BDF VRAM limit selection and legacy_vram_window
+  through a single checked LegacyVramLayout across adapter, RM node,
+  and engine. Reject zero/invalid geometry before the upstream
+  unprobed fallback; accept valid small positive capped layouts.
+  Preserve upstream GSP physical-top WPR2/FRTS logic unchanged.
+- Keep shared original WPR bounds decoder and GP106 additions, without
+  conflating Nouveau and original RM conventions.
+- Combine GP104, GP106 and GV100 CPU metadata profiles; GP104 remains
+  an explicit PF3 construction profile, not a new from_normal_pci
+  admission. GP106's upstream constructor path is preserved.
+- Keep upstream hardened normal/check generators. Historical
+  --registration-probe and --cpu-owner-probe dispatch to separately
+  named offline probes; the probes refuse ordinary generator mode.
+- Update stale negative-test architecture selectors from GP106/GP104
+  to GP108 where those tests are intended to reject an unqualified
+  constructor; check the explicit framebuffer-byte path added in #209.
+  Preserve the independent GP104 original vectors and add positive
+  small-cap geometry coverage instead of removing bounds checks.
+
+GP106 convergence audit:
+- mmu/gp106.rs: framebuffer placement, comptag and BAR2-specific facts.
+- mmu/gp106_bootstrap.rs: typed retained heap, VGA reservation and
+  caller-supplied memory POST/ownership preconditions. Review shared
+  placement and inventory contracts before a GP104 port.
+- gpu/gp106_acr.rs: common nvdec_hs_run::Layout and signature helper,
+  ACR root 0x1143150, SEC2 loader root 0x11401d8.
+- gpu/gp106_wpr.rs: PMU+SEC2 composition, no physical authentication proof.
+- gpu/gp106_sec2_boot.rs and gp106_sec2_run.rs: existing checked loader
+  and retained mapped-run lifecycle; exact chip-specific inputs remain
+  separate. Do not copy GP106 register or topology constants to GP104.
+
+Unmerged PR audit (read-only; not imported):
+- QuixiAI/nvdriver#332, mstsirkin GP107 runtime, head
+  562c8863a31965669475c3513e90a6509cd4819a. Reported GP107 CUDA and
+  signed PMU/board VBIOS boost; do not reuse board voltage values.
+- #358 festeraeb, head 38e29d9fef9b89203b972c561431a4137b97424e.
+  Draft stacked on #332. The top commit changes only adapter_start,
+  gp107_firmware, gp107_gr, rmapi_engine, and rmapi/gpu. It uses
+  Linux-firmware GP104/GP106 directories, chip-specific GR tables,
+  dynamic topology, GP104 context sizing and a GP107-only boost gate.
+  Reported GTX 1070 CUDA at boot clocks; P106 GO_IDLE failure.
+  Not a cold GP104BM/Max-Q or original RM NVDEC validation.
+- #382 Selten23, head 8292c2d3ab34161cde037881885e5682ce442a1d.
+  USERD/CE/runlist and GO_IDLE diagnostics; no completed P104 context.
+  Review concrete diffs and failure reports as evidence, not as a
+  second parallel implementation.
+
+Next investigation: compare GP106 bootstrap/SEC2 and #332/#358
+firmware/GR ownership with our exact GP104 RM NVDEC inventory, then
+finish B.3c.4b.6b.2 only where it fills a real gap. Do not merge the
+open stacked runtime PRs blindly or activate any new hardware path.
+
+Validation status: source reconciliation and tree coverage only.
+No Rust toolchain, kernel build, original ELF or physical GPU is
+available to this remote editing environment. Run fmt, clippy, all
+workspace tests, kernel archive/module and offline QEMU gates on the
+target host before loading anything. Recheck historical GP104 original
+WPR/VPR and NVDEC parity. No new firmware, local logs, or laboratory
+script included. The previous Wave 7 branch remains unchanged.

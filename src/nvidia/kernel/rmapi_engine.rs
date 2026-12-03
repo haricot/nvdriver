@@ -422,14 +422,7 @@ impl EngineArchMode {
 /// On 32 GiB V100 (`0x8_0000_0000`) this yields `(0x7_fd00_0000, 0x7_e000_0000, 0x7_dfff_ffff)`.
 /// On 16 GiB V100 (`0x4_0000_0000`) this yields `(0x3_fd00_0000, 0x3_e000_0000, 0x3_dfff_ffff)`.
 pub(crate) const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
-    let top = if vram_usable >= 0x4000_0000 {
-        vram_usable
-    } else {
-        0x8_0000_0000
-    };
-    let cursor = top - 0x0300_0000;
-    let floor = top - 0x2000_0000;
-    (cursor, floor, floor - 1)
+    nv_rs_core::mmu::vram::gv100_vram_window(vram_usable)
 }
 
 /// Live hardware state of one initialized GPU behind the RM API node.
@@ -450,6 +443,7 @@ pub struct LiveEngine {
     /// Two alternating runlist VRAM buffers per runlist `[runlist][buf_idx]`.
     pub runlist_bufs: [[u64; 2]; MAX_RUNLISTS],
     pub runlist_flip: [u8; MAX_RUNLISTS],
+    pub runlist_pending: [[bool; 2]; MAX_RUNLISTS],
     pub runlist_active: u32,
     pub runlist_write_pos: u32,
     pub runlist_entries: u32,
@@ -529,6 +523,7 @@ impl LiveEngine {
             rm_default_pdb: 0,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
             runlist_flip: [0; MAX_RUNLISTS],
+            runlist_pending: [[false; 2]; MAX_RUNLISTS],
             runlist_active: 0,
             runlist_write_pos: 0,
             runlist_entries: 0,
@@ -1195,6 +1190,10 @@ impl LiveEngine {
         if page_count == 0 {
             return Some(());
         }
+        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
+        // address space before any PTE is written, instead of an overflow trap.
+        let span = page_count.checked_mul(0x1000)?;
+        va_base.checked_add(span - 1)?;
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
@@ -1218,8 +1217,57 @@ impl LiveEngine {
         Some(())
     }
 
+    /// Read-only walk of the 5-level GV100 MMU v2 page table from `pde3` to the 4 KiB PTE table
+    /// covering `va`, returning `None` if any intermediate table is absent.
+    #[inline(never)]
+    fn walk_v2_pte4k(&mut self, pde3: u64, va: u64) -> Option<u64> {
+        let mut read_next = |entry_addr: u64| -> Option<u64> {
+            let existing = u64::from(self.pramin_read32(entry_addr))
+                | (u64::from(self.pramin_read32(entry_addr + 4)) << 32);
+            if (existing & 0x3) == 2 {
+                Some((existing >> 8) << 12)
+            } else {
+                None
+            }
+        };
+        let i3 = (va >> 47) & 0x3;
+        let pde2 = read_next(pde3 + i3 * 8)?;
+        let i2 = (va >> 38) & 0x1ff;
+        let pde1 = read_next(pde2 + i2 * 8)?;
+        let i1 = (va >> 29) & 0x1ff;
+        let pde0 = read_next(pde1 + i1 * 8)?;
+        let i0 = (va >> 21) & 0xff;
+        read_next(pde0 + i0 * 16 + 8)
+    }
+
+    /// Clears 4 KiB PTEs covering `[va_base, va_base + size)` in the RM-managed default VA space
+    /// and invalidates the MMU TLB (used to roll back partial scatter DMA mappings on error).
+    #[inline(never)]
+    pub fn unmap_rm_default_vram(&mut self, va_base: u64, size: u64) {
+        if !self.active || self.pci.is_null() || self.rm_default_pdb == 0 || size == 0 {
+            return;
+        }
+        let pde3 = self.rm_default_pdb;
+        let page_count = size.div_ceil(0x1000);
+        let mut idx = 0u64;
+        while idx < page_count {
+            let va = va_base + idx * 0x1000;
+            let pte_start = (va >> 12) & 0x1ff;
+            let chunk = (512 - pte_start).min(page_count - idx);
+            if let Some(pte4k) = self.walk_v2_pte4k(pde3, va) {
+                for i in 0..chunk {
+                    self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
+                }
+            }
+            idx += chunk;
+        }
+        self.flush_bus();
+        self.flush_tlb(pde3);
+    }
+
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in the
-    /// RM-managed default VA space and invalidates the MMU TLB.
+    /// RM-managed default VA space and invalidates the MMU TLB. Rolls back any partially written
+    /// PTEs if intermediate page-table allocation fails midway.
     #[inline(never)]
     pub fn map_rm_default_vram(
         &mut self,
@@ -1233,11 +1281,21 @@ impl LiveEngine {
         if page_count == 0 {
             return Some(());
         }
+        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
+        // address space before any PTE is written, instead of an overflow trap.
+        let span = page_count.checked_mul(0x1000)?;
+        va_base.checked_add(span - 1)?;
+        vram_phys.checked_add(span - 1)?;
         let kind_bits = (u64::from(pte_kind) & 0xff) << 56;
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
-            let pte4k = self.walk_or_alloc_v2_pte4k(pde3, va)?;
+            let Some(pte4k) = self.walk_or_alloc_v2_pte4k(pde3, va) else {
+                if idx > 0 {
+                    self.unmap_rm_default_vram(va_base, idx * 0x1000);
+                }
+                return None;
+            };
             let pte_start = (va >> 12) & 0x1ff;
             let chunk = (512 - pte_start).min(page_count - idx);
             for i in 0..chunk {
@@ -1327,46 +1385,75 @@ impl LiveEngine {
     /// Submits a GV100 CE runlist containing all active UVM channels on `runlist`,
     /// and caches them so subsequent RM user runlist rebuilds preserve them.
     #[inline(never)]
-    pub fn uvm_submit_ce_runlist(&mut self, runlist: u32, entries: &[(u16, u16, u64, u64)]) {
-        if !self.active || self.pci.is_null() || (runlist as usize) >= MAX_RUNLISTS {
-            return;
+    pub fn uvm_submit_ce_runlist(
+        &mut self,
+        runlist: u32,
+        entries: &[(u16, u16, u64, u64)],
+    ) -> NvStatus {
+        if !self.active || self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        if (runlist as usize) >= MAX_RUNLISTS {
+            return status::INVALID_ARGUMENT;
         }
         let rl = runlist as usize;
-        self.uvm_rl_entries[rl].clear_and_free();
+        let mut next = KernelVec::new();
         for &src in entries.iter() {
-            let _ = self.uvm_rl_entries[rl].push(src);
+            if next.push(src).is_none() {
+                next.clear_and_free();
+                return status::NO_MEMORY;
+            }
         }
+        let mut prev = core::mem::replace(&mut self.uvm_rl_entries[rl], next);
         let gpu_id = self.gpu_id;
-        if self.runlist_begin(gpu_id, runlist) != status::OK {
-            return;
+        let st = self.runlist_begin(gpu_id, runlist);
+        if st != status::OK {
+            let mut failed = core::mem::replace(&mut self.uvm_rl_entries[rl], prev);
+            failed.clear_and_free();
+            return st;
         }
-        let _ = self.runlist_submit(gpu_id, runlist);
+        let st = self.runlist_submit(gpu_id, runlist);
+        if st != status::OK {
+            let mut failed = core::mem::replace(&mut self.uvm_rl_entries[rl], prev);
+            failed.clear_and_free();
+            return st;
+        }
+        prev.clear_and_free();
+        status::OK
     }
 
     /// Phase 1 of `_nv028267rm` UVM CE channel teardown: disable channel, preempt TSG, bus flush.
     #[inline(never)]
-    pub fn uvm_disable_preempt_ce_channel(&mut self, hw_tsg_id: u32, hw_chid: u32) {
+    pub fn uvm_disable_preempt_ce_channel(&mut self, hw_tsg_id: u32, hw_chid: u32) -> NvStatus {
         if !self.active || self.pci.is_null() {
-            return;
+            return status::INVALID_STATE;
         }
         let gpu_id = self.gpu_id;
-        let _ = self.disable(gpu_id, hw_chid);
-        let _ = self.preempt_group(gpu_id, hw_tsg_id, true, None);
+        let st = self.disable(gpu_id, hw_chid);
+        if st != status::OK {
+            return st;
+        }
+        let st = self.preempt_group(gpu_id, hw_tsg_id, true, None);
         self.flush_bus();
+        st
     }
 
     /// Phase 2 of `_nv028267rm` UVM CE channel teardown (after runlist removal): flush runlist,
     /// snapshot channel status, unbind CCSR, and flush bus.
     #[inline(never)]
-    pub fn uvm_finish_unbind_ce_channel(&mut self, hw_chid: u32) {
+    pub fn uvm_finish_unbind_ce_channel(&mut self, hw_chid: u32) -> NvStatus {
         if !self.active || self.pci.is_null() {
-            return;
+            return status::INVALID_STATE;
         }
         let gpu_id = self.gpu_id;
         self.runlist_flush(gpu_id);
-        let _ = self.channel_status(gpu_id, hw_chid);
-        let _ = self.unbind(gpu_id, hw_chid);
+        let ch_st = self.channel_status(gpu_id, hw_chid);
+        if ch_st == u32::MAX {
+            return status::RESOURCE_LOST;
+        }
+        let st = self.unbind(gpu_id, hw_chid);
         self.flush_bus();
+        st
     }
 
     /// Migrates a UVM VA space's top-level PDE3 to UVM's externally allocated page directory
@@ -1582,7 +1669,8 @@ impl LiveEngine {
         self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
         self.wr32(MMU_INVALIDATE_REG, 0x8000_00c5);
         for _ in 0..10_000 {
-            if self.rd32(MMU_INVALIDATE_REG) & 0x8000_0000 == 0 {
+            let v = self.rd32(MMU_INVALIDATE_REG);
+            if v == u32::MAX || v & 0x8000_0000 == 0 {
                 break;
             }
         }
@@ -1599,7 +1687,8 @@ impl LiveEngine {
     fn flush_bus(&self) {
         self.wr32(BUS_FLUSH_REG, 1);
         for _ in 0..10_000 {
-            if self.rd32(BUS_FLUSH_REG) & 1 == 0 {
+            let v = self.rd32(BUS_FLUSH_REG);
+            if v == u32::MAX || v & 1 == 0 {
                 break;
             }
         }
@@ -1615,24 +1704,33 @@ impl LiveEngine {
         }
         for p in 0..14u64 {
             let i0 = self.rd32(0x4_0108 + p * 0x2000);
+            if i0 == u32::MAX {
+                return;
+            }
             if i0 != 0 {
                 self.wr32(0x4_0108 + p * 0x2000, i0);
             }
             let i1 = self.rd32(0x4_0148 + p * 0x2000);
+            if i1 == u32::MAX {
+                return;
+            }
             if i1 != 0 {
                 self.wr32(0x4_0148 + p * 0x2000, i1);
             }
         }
         let intr = self.rd32(0x2100);
+        if intr == u32::MAX {
+            return;
+        }
         if intr != 0 {
             self.wr32(0x2100, intr);
         }
         let fstat = self.rd32(0x10_0e60);
-        if fstat != 0 {
+        if fstat != 0 && fstat != u32::MAX {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
         let fid = self.rd32(0x259c);
-        if fid != 0 {
+        if fid != 0 && fid != u32::MAX {
             self.wr32(0x259c, fid);
         }
         self.flush_bus();
@@ -1690,6 +1788,7 @@ impl LiveEngine {
                 }
             }
             self.runlist_flip[rl] = 0;
+            self.runlist_pending[rl] = [false; 2];
         }
         let main_sz = if main_ctx_size != 0 {
             main_ctx_size
@@ -2066,7 +2165,11 @@ impl LiveEngine {
         if (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0 {
             let mut cleared = false;
             for _ in 0..50_000 {
-                if (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) == 0 {
+                let v = self.rd32(TSG_PREEMPT_REG);
+                if v == u32::MAX {
+                    break;
+                }
+                if (v & (1 << 20)) == 0 {
                     cleared = true;
                     break;
                 }
@@ -2089,7 +2192,11 @@ impl LiveEngine {
         if (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
             let mut cleared = false;
             for _ in 0..50_000 {
-                if (self.rd32(eng_rl_reg) & (1 << 20)) == 0 {
+                let v = self.rd32(eng_rl_reg);
+                if v == u32::MAX {
+                    break;
+                }
+                if (v & (1 << 20)) == 0 {
                     cleared = true;
                     break;
                 }
@@ -2113,7 +2220,11 @@ impl LiveEngine {
         if (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
             let mut cleared = false;
             for _ in 0..50_000 {
-                if (self.rd32(eng_rl_reg) & (1 << 20)) == 0 {
+                let v = self.rd32(eng_rl_reg);
+                if v == u32::MAX {
+                    break;
+                }
+                if (v & (1 << 20)) == 0 {
                     cleared = true;
                     break;
                 }
@@ -2212,7 +2323,10 @@ impl LiveEngine {
             }
         }
         // Fail-closed: stop/preempt/unbind CE scrubber so timed-out work cannot zero live VRAM later.
-        crate::rmapi_node::signal_hbm_instability(self.gpu_id);
+        crate::rmapi_node::signal_hbm_instability(
+            self.gpu_id,
+            nv_rs_core::gpu::hbm_clock::HbmBackoffReason::CeTimeout,
+        );
         if self.stop_scrub_ce(runlists) {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0001) };
             ScrubCeOutcome::Unavailable
@@ -2347,13 +2461,18 @@ impl LiveEngine {
         if self.scrub_ce.retire_pending && !self.stop_scrub_ce(runlists) {
             return Err(NvStatus(0x65));
         }
-        if let Some(pos) = self.tsg_gr_ctxs.iter().position(|s| !s.active) {
+        if let Some(pos) = self
+            .tsg_gr_ctxs
+            .iter()
+            .position(|s| !s.active && s.vram != 0)
+            .or_else(|| self.tsg_gr_ctxs.iter().position(|s| !s.active))
+        {
             let vram = if self.tsg_gr_ctxs.as_slice()[pos].vram != 0 {
                 self.tsg_gr_ctxs.as_slice()[pos].vram
             } else {
                 match self.alloc_vram(main_sz, 0x1000) {
                     Some(v) => v,
-                    None => return Ok((self.gr_ctx_vram, main_sz)),
+                    None => return Err(status::NO_MEMORY),
                 }
             };
             match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
@@ -2378,7 +2497,7 @@ impl LiveEngine {
         }
         let vram = match self.alloc_vram(main_sz, 0x1000) {
             Some(v) => v,
-            None => return Ok((self.gr_ctx_vram, main_sz)),
+            None => return Err(status::NO_MEMORY),
         };
         match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
             ScrubCeOutcome::Done => {}
@@ -2434,7 +2553,8 @@ impl LiveEngine {
                 }
                 self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
                 for _ in 0..50_000 {
-                    if self.rd32(TSG_PREEMPT_REG) & (1 << 20) == 0 {
+                    let v = self.rd32(TSG_PREEMPT_REG);
+                    if v == u32::MAX || v & (1 << 20) == 0 {
                         break;
                     }
                     unsafe { nv_rs_os_busy_us(1) };
@@ -2445,26 +2565,31 @@ impl LiveEngine {
             //    runlist preempt (`0x2638 = mask`, poll `0x2638 & mask == 0`), re-enable `0x2630`.
             if self.used_runlists != 0 {
                 let sched = self.rd32(SCHED_DISABLE_REG);
-                self.wr32(SCHED_DISABLE_REG, sched | self.used_runlists);
-                for rl in 0..MAX_RUNLISTS {
-                    if (self.used_runlists >> rl) & 1 != 0 {
-                        let idx = usize::from(self.runlist_flip[rl]);
-                        let buf = self.runlist_bufs[rl][idx];
-                        self.flush_bus();
-                        self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
-                        self.wr32(RUNLIST_SUBMIT_REG, (rl as u32) << 20);
-                        self.runlist_flip[rl] ^= 1;
+                if sched != u32::MAX {
+                    self.wr32(SCHED_DISABLE_REG, sched | self.used_runlists);
+                    for rl in 0..MAX_RUNLISTS {
+                        if (self.used_runlists >> rl) & 1 != 0 {
+                            let idx = usize::from(self.runlist_flip[rl]);
+                            let buf = self.runlist_bufs[rl][idx];
+                            self.flush_bus();
+                            self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
+                            self.wr32(RUNLIST_SUBMIT_REG, (rl as u32) << 20);
+                            self.runlist_flip[rl] ^= 1;
+                        }
+                    }
+                    self.wr32(RUNLIST_PREEMPT_REG, self.used_runlists);
+                    for _ in 0..50_000 {
+                        let v = self.rd32(RUNLIST_PREEMPT_REG);
+                        if v == u32::MAX || v & self.used_runlists == 0 {
+                            break;
+                        }
+                        unsafe { nv_rs_os_busy_us(1) };
+                    }
+                    let sched = self.rd32(SCHED_DISABLE_REG);
+                    if sched != u32::MAX {
+                        self.wr32(SCHED_DISABLE_REG, sched & !self.used_runlists);
                     }
                 }
-                self.wr32(RUNLIST_PREEMPT_REG, self.used_runlists);
-                for _ in 0..50_000 {
-                    if self.rd32(RUNLIST_PREEMPT_REG) & self.used_runlists == 0 {
-                        break;
-                    }
-                    unsafe { nv_rs_os_busy_us(1) };
-                }
-                let sched = self.rd32(SCHED_DISABLE_REG);
-                self.wr32(SCHED_DISABLE_REG, sched & !self.used_runlists);
             }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
             for &ch in self.tracked_channels.as_slice() {
@@ -2473,9 +2598,11 @@ impl LiveEngine {
             // If a replayable MMU fault (NV_PMC_INTR_0 bit 9 = 0x200) is pending, cancel
             // all stalled replayable faults globally (`REPLAY_CANCEL_GLOBAL` = 4 << 3) so
             // PGRAPH can drain and `gr_unload` never times out.
-            if (self.rd32(0x100) & 0x200) != 0 {
+            let pmc0 = self.rd32(0x100);
+            if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
                 for _ in 0..10_000 {
-                    if (self.rd32(0x10_0c80) & 0x00ff_0000) != 0 {
+                    let v = self.rd32(0x10_0c80);
+                    if v == u32::MAX || (v & 0x00ff_0000) != 0 {
                         break;
                     }
                 }
@@ -2484,7 +2611,8 @@ impl LiveEngine {
                 // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
                 self.wr32(0x10_0cbc, 0x8000_00e3);
                 for _ in 0..10_000 {
-                    if (self.rd32(0x10_0c80) & 0x8000) != 0 {
+                    let v = self.rd32(0x10_0c80);
+                    if v == u32::MAX || (v & 0x8000) != 0 {
                         break;
                     }
                 }
@@ -2493,8 +2621,10 @@ impl LiveEngine {
             // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
             // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
             // WPR unlock never time out and leave BAR0 leaked across module reloads.
-            if (self.rd32(0x10_0e60) & 0x8000_0000) != 0
-                || (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0
+            let fstat = self.rd32(0x10_0e60);
+            let tsg_preempt = self.rd32(TSG_PREEMPT_REG);
+            if (fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
+                || (tsg_preempt != u32::MAX && (tsg_preempt & (1 << 20)) != 0)
             {
                 const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
                     | (1 << 7)
@@ -2752,6 +2882,7 @@ impl LiveEngine {
                 }
             }
             self.runlist_flip[rl] = 0;
+            self.runlist_pending[rl] = [false; 2];
         }
         let main_sz = if main_ctx_size != 0 {
             main_ctx_size
@@ -2924,17 +3055,19 @@ impl LiveEngine {
         // Broadcast GPC HWW ESRs (`_nv032269rm` / `_nv032296rm` / `_nv032287rm`).
         for reg in [0x41_8900u64, 0x41_8824, 0x41_9028] {
             let v = self.rd32(reg);
-            self.wr32(reg, v | 0x4000_0000);
+            if v != u32::MAX {
+                self.wr32(reg, v | 0x4000_0000);
+            }
         }
         // Acknowledge PGRAPH_INTR and ensure PGRAPH_FIFO is enabled.
         for _ in 0..16 {
             let gr_intr = self.rd32(0x40_0100);
-            if gr_intr == 0 {
+            if gr_intr == 0 || gr_intr == u32::MAX {
                 break;
             }
             self.wr32(0x40_0100, gr_intr);
             let ctl = self.rd32(0x40_0500);
-            if (ctl & 1) == 0 {
+            if ctl != u32::MAX && (ctl & 1) == 0 {
                 self.wr32(0x40_0500, ctl | 1);
             }
         }
@@ -2952,13 +3085,18 @@ impl LiveEngine {
         let rl_bit = 1u32 << (runlist & 31);
         // 1. Disable scheduling on the faulting runlist (`0x2630`).
         let sched = self.rd32(SCHED_DISABLE_REG);
+        if sched == u32::MAX {
+            return (u32::MAX, u32::MAX, u32::MAX);
+        }
         self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
 
         // 2. Cancel any remaining stalled replayable faults if HUB fault bit (bit 9) is asserted,
         //    and clear `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60` bit 31 = VALID_CLEAR).
-        if (self.rd32(0x100) & 0x200) != 0 {
+        let pmc0 = self.rd32(0x100);
+        if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
             for _ in 0..10_000 {
-                if (self.rd32(0x10_0c80) & 0x00ff_0000) != 0 {
+                let v = self.rd32(0x10_0c80);
+                if v == u32::MAX || (v & 0x00ff_0000) != 0 {
                     break;
                 }
             }
@@ -2967,13 +3105,14 @@ impl LiveEngine {
             // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
             self.wr32(0x10_0cbc, 0x8000_00e3);
             for _ in 0..10_000 {
-                if (self.rd32(0x10_0c80) & 0x8000) != 0 {
+                let v = self.rd32(0x10_0c80);
+                if v == u32::MAX || (v & 0x8000) != 0 {
                     break;
                 }
             }
         }
         let fstat = self.rd32(0x10_0e60);
-        if fstat != 0 {
+        if fstat != 0 && fstat != u32::MAX {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
         self.rc_clear_pgraph_exceptions();
@@ -2983,10 +3122,20 @@ impl LiveEngine {
         //    poll & W1C `0x259c`, then restore `0x2140`.
         let eng_reg = 0x2a30u64 + u64::from(runlist & 31) * 4;
         let saved_intr_en = self.rd32(0x2140);
+        if saved_intr_en == u32::MAX {
+            let cur_sched = self.rd32(SCHED_DISABLE_REG);
+            if cur_sched != u32::MAX {
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+            }
+            return (u32::MAX, u32::MAX, u32::MAX);
+        }
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
         self.wr32(eng_reg, 0x100);
         for _ in 0..10_000 {
             let fault_id = self.rd32(0x259c);
+            if fault_id == u32::MAX {
+                break;
+            }
             if fault_id != 0 {
                 self.wr32(0x259c, fault_id);
                 break;
@@ -3042,13 +3191,15 @@ impl LiveEngine {
         // are un-cancelled and all TLB entries are flushed.
         self.wr32(MMU_INVALIDATE_REG, 0x8000_00d3);
         for _ in 0..10_000 {
-            if self.rd32(MMU_INVALIDATE_REG) & 0x8000_0000 == 0 {
+            let v = self.rd32(MMU_INVALIDATE_REG);
+            if v == u32::MAX || v & 0x8000_0000 == 0 {
                 break;
             }
         }
         self.wr32(MMU_INVALIDATE_REG, 0x8000_00c3);
         for _ in 0..10_000 {
-            if self.rd32(MMU_INVALIDATE_REG) & 0x8000_0000 == 0 {
+            let v = self.rd32(MMU_INVALIDATE_REG);
+            if v == u32::MAX || v & 0x8000_0000 == 0 {
                 break;
             }
         }
@@ -3058,26 +3209,31 @@ impl LiveEngine {
         // 6. Preempt the runlist (`0x2638`) and re-enable scheduling (`0x2630`).
         self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
         for _ in 0..50_000 {
-            if (self.rd32(RUNLIST_PREEMPT_REG) & rl_bit) == 0 {
+            let v = self.rd32(RUNLIST_PREEMPT_REG);
+            if v == u32::MAX || (v & rl_bit) == 0 {
                 break;
             }
             unsafe { nv_rs_os_busy_us(1) };
         }
         let sched = self.rd32(SCHED_DISABLE_REG);
-        self.wr32(SCHED_DISABLE_REG, sched & !rl_bit);
+        if sched != u32::MAX {
+            self.wr32(SCHED_DISABLE_REG, sched & !rl_bit);
+        }
 
         // 5. Acknowledge PFIFO runlist and top-level PFIFO interrupts.
         let rl_evt = self.rd32(0x2a00);
-        if rl_evt != 0 {
+        if rl_evt != 0 && rl_evt != u32::MAX {
             self.wr32(0x2a00, rl_evt);
         }
         let fifo = self.rd32(0x2100);
-        if (fifo & 1) != 0 {
-            let _ = self.rd32(0x252c);
-        }
-        let fifo_w1c = fifo & !0x4000_0000;
-        if fifo_w1c != 0 {
-            self.wr32(0x2100, fifo_w1c);
+        if fifo != u32::MAX {
+            if (fifo & 1) != 0 {
+                let _ = self.rd32(0x252c);
+            }
+            let fifo_w1c = fifo & !0x4000_0000;
+            if fifo_w1c != 0 {
+                self.wr32(0x2100, fifo_w1c);
+            }
         }
         self.flush_bus();
         let _ = nv_rs_core::gpu::gr_golden::wait_gr_idle(self);
@@ -3097,9 +3253,12 @@ impl LiveEngine {
             return;
         }
         let fifo = self.rd32(0x2100);
+        if fifo == u32::MAX {
+            return;
+        }
         if (fifo & 0x4000_0000) != 0 {
             let rl_evt = self.rd32(0x2a00);
-            if rl_evt != 0 {
+            if rl_evt != 0 && rl_evt != u32::MAX {
                 self.wr32(0x2a00, rl_evt);
             }
         }
@@ -3108,7 +3267,7 @@ impl LiveEngine {
         }
         for _ in 0..64 {
             let gr_intr = self.rd32(0x40_0100);
-            if gr_intr == 0 {
+            if gr_intr == 0 || gr_intr == u32::MAX {
                 break;
             }
             if (gr_intr & 0x10) != 0 {
@@ -3190,6 +3349,45 @@ impl RegisterIo for LiveEngine {
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.wr32(u64::from(offset), value);
         Ok(())
+    }
+}
+
+#[inline]
+fn runlist_wait_loop(mut read_eng_rl: impl FnMut() -> u32, mut delay_1us: impl FnMut()) -> bool {
+    for _ in 0..50_000 {
+        let v = read_eng_rl();
+        if v == u32::MAX {
+            return false;
+        }
+        if (v & (1 << 20)) == 0 {
+            return true;
+        }
+        delay_1us();
+    }
+    false
+}
+
+#[inline]
+fn preempt_wait_loop(
+    timeout_us: Option<u32>,
+    mut read_preempt: impl FnMut() -> u32,
+    mut delay_1us: impl FnMut(),
+) -> NvStatus {
+    let budget = timeout_us.unwrap_or(50_000);
+    let mut elapsed = 0u32;
+    loop {
+        let v = read_preempt();
+        if v == u32::MAX {
+            return NvStatus(0x65);
+        }
+        if (v & (1 << 20)) == 0 {
+            return status::OK;
+        }
+        if elapsed >= budget {
+            return NvStatus(0x65);
+        }
+        delay_1us();
+        elapsed += 1;
     }
 }
 
@@ -3289,6 +3487,10 @@ impl Engine for LiveEngine {
         } else {
             status::NO_MEMORY
         }
+    }
+
+    fn unmap_default_vram(&mut self, _gpu: u32, va: u64, size: u64) {
+        self.unmap_rm_default_vram(va, size);
     }
 
     fn method_buffers_alloc(
@@ -3450,14 +3652,43 @@ impl Engine for LiveEngine {
         let _ = self.rd32(0x2100);
     }
 
+    fn runlist_wait(&mut self, _gpu: u32, runlist: u32) -> NvStatus {
+        if (runlist as usize) >= MAX_RUNLISTS {
+            return status::INVALID_ARGUMENT;
+        }
+        let rl = runlist as usize;
+        if !self.runlist_pending[rl][0] && !self.runlist_pending[rl][1] {
+            return status::OK;
+        }
+        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+        let cleared = runlist_wait_loop(
+            || self.rd32(eng_rl_reg),
+            || unsafe { nv_rs_os_busy_us(1) },
+        );
+        if cleared {
+            self.runlist_pending[rl] = [false; 2];
+            status::OK
+        } else {
+            NvStatus(0x65)
+        }
+    }
+
     fn runlist_begin(&mut self, gpu: u32, runlist: u32) -> NvStatus {
         if (runlist as usize) >= MAX_RUNLISTS {
             return status::INVALID_ARGUMENT;
         }
+        let rl = runlist as usize;
+        if self.runlist_pending[rl][0] || self.runlist_pending[rl][1] {
+            let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
+            let v = self.rd32(eng_rl_reg);
+            if v == u32::MAX || (v & (1 << 20)) != 0 {
+                return NvStatus(0x65);
+            }
+            self.runlist_pending[rl] = [false; 2];
+        }
         self.runlist_active = runlist;
         self.runlist_write_pos = 0;
         self.runlist_entries = 0;
-        let rl = runlist as usize;
         if self.scrub_ce.active && runlist == SCRUB_RUNLIST {
             if let Ok(words) =
                 nv_rs_core::fifo::single_channel_runlist(nv_rs_core::fifo::RunlistChannel {
@@ -3499,7 +3730,27 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    fn runlist_prefix_entries(&self, _gpu: u32, _runlist: u32) -> usize {
+        self.runlist_entries as usize
+    }
+
+    fn runlist_max_entries(&self, _gpu: u32) -> usize {
+        if self.arch_mode.is_legacy_8b_runlist() {
+            0x2_0000 / 8
+        } else {
+            0x2_0000 / 16
+        }
+    }
+
     fn runlist_group(&mut self, _gpu: u32, header: [u32; 4]) -> NvStatus {
+        let entry_bytes = if self.arch_mode.is_legacy_8b_runlist() {
+            8u32
+        } else {
+            16u32
+        };
+        if self.runlist_write_pos.saturating_add(entry_bytes) > 0x2_0000 {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         let tsg_id = header[2] & 0xfff;
         let active_rl = self.runlist_active as u8;
         self.record_tsg(tsg_id, active_rl);
@@ -3528,6 +3779,14 @@ impl Engine for LiveEngine {
     }
 
     fn runlist_channel(&mut self, _gpu: u32, entry: [u32; 4]) -> NvStatus {
+        let entry_bytes = if self.arch_mode.is_legacy_8b_runlist() {
+            8u32
+        } else {
+            16u32
+        };
+        if self.runlist_write_pos.saturating_add(entry_bytes) > 0x2_0000 {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         let rl = self.runlist_active as usize;
         let buf = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])];
         let base = buf + u64::from(self.runlist_write_pos);
@@ -3566,11 +3825,20 @@ impl Engine for LiveEngine {
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         let mut cleared = false;
         for _ in 0..50_000 {
-            if self.rd32(eng_rl_reg) & (1 << 20) == 0 {
+            let v = self.rd32(eng_rl_reg);
+            if v == u32::MAX {
+                break;
+            }
+            if v & (1 << 20) == 0 {
                 cleared = true;
                 break;
             }
             unsafe { nv_rs_os_busy_us(1) };
+        }
+        if cleared {
+            self.runlist_pending[rl] = [false; 2];
+        } else {
+            self.runlist_pending[rl][idx] = true;
         }
         self.runlist_flip[rl] ^= 1;
         if cleared {
@@ -3580,8 +3848,14 @@ impl Engine for LiveEngine {
         }
     }
 
-    fn timeslice_fields(&mut self, _gpu: u32, _microseconds: u64) -> Result<(u8, u8), NvStatus> {
-        Ok((0x80, 3))
+    fn timeslice_fields(&mut self, _gpu: u32, microseconds: u64) -> Result<(u8, u8), NvStatus> {
+        let mut timeout = microseconds.max(1);
+        let mut scale = 0u8;
+        while timeout > 0xff && scale < 15 {
+            timeout >>= 1;
+            scale += 1;
+        }
+        Ok((timeout.min(0xff) as u8, scale))
     }
 
     fn set_timeslice(
@@ -3599,7 +3873,7 @@ impl Engine for LiveEngine {
         _gpu: u32,
         group: u32,
         wait: bool,
-        _timeout_us: Option<u32>,
+        timeout_us: Option<u32>,
     ) -> NvStatus {
         // Video-engine runlists (NVDEC/NVENC/SEC2, runlists 1..=5) do not support hardware
         // TSG_PREEMPT (0x2634) without running decode/encode falcon firmware; writing
@@ -3621,18 +3895,13 @@ impl Engine for LiveEngine {
         }
         self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
         if wait {
-            let mut cleared = false;
-            for _ in 0..50_000 {
-                if self.rd32(TSG_PREEMPT_REG) & (1 << 20) == 0 {
-                    cleared = true;
-                    break;
-                }
-                unsafe { nv_rs_os_busy_us(1) };
-            }
+            let st = preempt_wait_loop(
+                timeout_us,
+                || self.rd32(TSG_PREEMPT_REG),
+                || unsafe { nv_rs_os_busy_us(1) },
+            );
             self.flush_bus();
-            if !cleared {
-                return NvStatus(0x65); // NV_ERR_TIMEOUT
-            }
+            return st;
         }
         status::OK
     }
@@ -3672,9 +3941,45 @@ impl Engine for LiveEngine {
             return status::OK;
         }
         // `_nv028382rm` -> `_nv019334rm` -> `_nv028292rm`:
-        // 1. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
+        // 1. Disable & preempt the channel's runlist BEFORE allocating VRAM or modifying
+        //    page tables / `NV_RAMIN_ENGINE_WFI_PTR_LO/HI` (0x210/0x214) / `NV_RAMFC_TARGET`
+        //    (0xac |= 0x1_0000), so a bus-loss or preemption timeout never leaks `ctx_phys`
+        //    or leaves orphaned page-table entries.
+        let rl_bit = 1u32 << (runlist & 31);
+        let sched = self.rd32(SCHED_DISABLE_REG);
+        if sched == u32::MAX {
+            return NvStatus(0x65); // NV_ERR_TIMEOUT
+        }
+        self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
+        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+        let mut preempted = false;
+        for _ in 0..50_000 {
+            let v = self.rd32(RUNLIST_PREEMPT_REG);
+            if v == u32::MAX {
+                break;
+            }
+            if (v & rl_bit) == 0 {
+                preempted = true;
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        if !preempted {
+            let cur_sched = self.rd32(SCHED_DISABLE_REG);
+            if cur_sched != u32::MAX {
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+                self.flush_bus();
+            }
+            return NvStatus(0x65); // NV_ERR_TIMEOUT
+        }
+        // 2. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
         //    channel's VA space (`PDE3` at instance + 0x200).
         let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
+            let cur_sched = self.rd32(SCHED_DISABLE_REG);
+            if cur_sched != u32::MAX {
+                self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
+                self.flush_bus();
+            }
             return status::NO_MEMORY;
         };
         self.pramin_zero(ctx_phys, 0x1000);
@@ -3695,19 +4000,6 @@ impl Engine for LiveEngine {
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
-        // 2. `_nv028292rm`: disable & preempt the channel's runlist before updating
-        //    `NV_RAMIN_ENGINE_WFI_PTR_LO/HI` (0x210/0x214) and `NV_RAMFC_TARGET` (0xac |= 0x1_0000)
-        //    so PBDMA reloads the updated RAMFC with `ENG_CTX_VALID = 1`.
-        let rl_bit = 1u32 << (runlist & 31);
-        let sched = self.rd32(SCHED_DISABLE_REG);
-        self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
-        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
-        for _ in 0..50_000 {
-            if (self.rd32(RUNLIST_PREEMPT_REG) & rl_bit) == 0 {
-                break;
-            }
-            unsafe { nv_rs_os_busy_us(1) };
-        }
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
         let ramfc_ac = self.pramin_read32(instance.address + 0xac);
@@ -4386,12 +4678,8 @@ impl LiveEnginePool {
                     }
                 }
                 let fused_off = nvl::nvlink_is_fused_off(eng);
-                let topo = nvl::select_gv100_pce2lce_topology(
-                    fused_off,
-                    0,
-                    max_links,
-                    num_peers as u32,
-                );
+                let topo =
+                    nvl::select_gv100_pce2lce_topology(fused_off, 0, max_links, num_peers as u32);
                 let mut topo_key = 0u64;
                 for i in 0..9usize {
                     topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
@@ -4952,6 +5240,23 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn runlist_wait(&mut self, gpu: u32, runlist: u32) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.runlist_wait(gpu, runlist),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn runlist_prefix_entries(&self, gpu: u32, runlist: u32) -> usize {
+        self.by_gpu(gpu)
+            .map_or(0, |e| e.runlist_prefix_entries(gpu, runlist))
+    }
+
+    fn runlist_max_entries(&self, gpu: u32) -> usize {
+        self.by_gpu(gpu)
+            .map_or(0x2_0000 / 16, |e| e.runlist_max_entries(gpu))
+    }
+
     fn runlist_group(&mut self, gpu: u32, header: [u32; 4]) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_group(gpu, header),
@@ -5150,5 +5455,58 @@ impl Engine for LiveEnginePool {
             Some(e) => e.map_default_vram(gpu, va, vram_phys, size, pte_kind),
             None => status::OK,
         }
+    }
+
+    fn unmap_default_vram(&mut self, gpu: u32, va: u64, size: u64) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.unmap_default_vram(gpu, va, size);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    #[test]
+    fn preempt_wait_honors_manual_timeout_budget_and_default() {
+        let mut sleeps = 0u32;
+        let st_5ms = preempt_wait_loop(Some(5_000), || 1 << 20, || sleeps += 1);
+        assert_eq!(st_5ms, NvStatus(0x65));
+        assert_eq!(sleeps, 5_000);
+
+        let mut zero_sleeps = 0u32;
+        let st_0 = preempt_wait_loop(Some(0), || 1 << 20, || zero_sleeps += 1);
+        assert_eq!(st_0, NvStatus(0x65));
+        assert_eq!(zero_sleeps, 0);
+
+        let ok_sleeps = Cell::new(0u32);
+        let st_ok = preempt_wait_loop(
+            Some(5_000),
+            || if ok_sleeps.get() >= 3 { 0 } else { 1 << 20 },
+            || ok_sleeps.set(ok_sleeps.get() + 1),
+        );
+        assert_eq!(st_ok, status::OK);
+        assert_eq!(ok_sleeps.get(), 3);
+
+        let mut def_sleeps = 0u32;
+        let st_def = preempt_wait_loop(None, || 1 << 20, || def_sleeps += 1);
+        assert_eq!(st_def, NvStatus(0x65));
+        assert_eq!(def_sleeps, 50_000);
+    }
+
+    #[test]
+    fn runlist_wait_loop_clears_or_times_out() {
+        let sleeps = Cell::new(0u32);
+        assert!(runlist_wait_loop(
+            || if sleeps.get() >= 2 { 0 } else { 1 << 20 },
+            || sleeps.set(sleeps.get() + 1),
+        ));
+        assert_eq!(sleeps.get(), 2);
+
+        let mut timeout_sleeps = 0u32;
+        assert!(!runlist_wait_loop(|| 1 << 20, || timeout_sleeps += 1));
+        assert_eq!(timeout_sleeps, 50_000);
     }
 }

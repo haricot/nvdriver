@@ -34,7 +34,32 @@ unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
+    fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_force_pcie_gen() -> u32;
+    fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_p100_hbm_ndiv() -> u32;
+    fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_hbm_clock_arch_log(
+        arch_id: u32,
+        from_khz: u32,
+        to_khz: u32,
+        from_ndiv: u32,
+        to_ndiv: u32,
+        lock_us: u32,
+    );
+    fn nv_rs_gddr5x_timing_profile() -> u32;
+    fn nv_rs_gddr5x_timing_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_gddr5x_timing_log(profile: u32, from_t0: u32, to_t0: u32, from_t1: u32, to_t1: u32);
+    fn nv_rs_pci_bdf(
+        pci: *mut core::ffi::c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        dev: *mut u8,
+        func: *mut u8,
+    ) -> bool;
+    fn nv_rs_pci_upstream_max_gen(pci: *mut core::ffi::c_void) -> u32;
+    fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> u32;
+    fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_pci_bar2_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
@@ -199,7 +224,7 @@ fn log_inventory(lease: &GpuLease) -> Result<(), i32> {
     log_register_inventory(lease)?;
     // Report whether the packed firmware container is installed and well
     // formed. Nothing is decoded or sent to the GPU here.
-    let mut guard = unsafe { lease.lock_register_io() }?;
+    let guard = unsafe { lease.lock_register_io() }?;
     let pci = guard.pci_token();
     drop(guard);
     let (error, records, bytes) = match unsafe { LoadedPack::request_gv100(pci) } {
@@ -1569,6 +1594,51 @@ impl stage::Services for StageOwner<'_> {
 }
 
 #[inline(never)]
+pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
+    let global = unsafe { nv_rs_force_pcie_gen() };
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    if unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
+        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+        let n = unsafe { nv_rs_force_pcie_gen_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }
+            .min(256);
+        if n > 0 {
+            let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+            return nv_rs_core::gpu::pcie_bif::effective_pcie_gen_for_bdf(
+                global, slice, domain, bus, dev, func,
+            );
+        }
+    }
+    global
+}
+
+/// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
+/// the GPU's `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
+/// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
+#[inline(never)]
+pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+    device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    delay_us: impl FnMut(u32),
+) -> Option<(
+    nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    nv_rs_core::gpu::pcie_bif::PcieSpeed,
+)> {
+    let req_gen = effective_force_pcie_gen(pci);
+    let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
+    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
+        req_gen,
+        device_max,
+        upstream_raw,
+        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
+        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        io,
+        delay_us,
+    )
+}
+
+#[inline(never)]
 fn run_first_open_stages(
     lease: &GpuLease,
     inventory: bool,
@@ -1577,6 +1647,20 @@ fn run_first_open_stages(
 ) -> Result<(), i32> {
     if inventory {
         log_inventory(lease)?;
+    }
+    // Opt-in PCIe link-speed override for Volta / CMP 100-210 & legacy hosts (#168).
+    #[cfg(not(nv_rs_edu_guest))]
+    if level >= 1 {
+        let pci = lease.pci_token();
+        if effective_force_pcie_gen(pci) >= 2 {
+            let mut guard = unsafe { lease.lock_register_io() }?;
+            let _ = apply_opt_in_pcie_gen_override(
+                pci,
+                &mut guard,
+                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                |us| unsafe { nv_rs_os_busy_us(us) },
+            );
+        }
     }
     // Level 5+ needs the firmware container. Request it while the register lock
     // is not held (`request_firmware` may sleep).
@@ -1608,8 +1692,10 @@ const NOTE_LEGACY_ACR: u32 = 0x4c47_0003;
 const NOTE_LEGACY_FECS_SZ: u32 = 0x4c47_0004;
 const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
-const NOTE_LEGACY_WPR1_LO: u32 = 0x4c47_0007;
-const NOTE_LEGACY_WPR1_HI: u32 = 0x4c47_0008;
+const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
+const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+const NOTE_LEGACY_WPR1_LO: u32 = 0x4c47_0130;
+const NOTE_LEGACY_WPR1_HI: u32 = 0x4c47_0131;
 
 const NOTE_GP104_PROTECTION_STATUS: u32 = 0x4c47_0100;
 const NOTE_GP104_PROTECTION_PENDING: u32 = 0x4c47_0101;
@@ -1739,26 +1825,27 @@ fn run_legacy_acr_hs_falcon(
     }
 
     // Helper: upload a 4-byte aligned IMEM slice (with optional SEC bit for HS app code).
-    let mut load_imem = |dst_off: usize, src_off: usize, len: usize, sec: bool| -> Result<(), i32> {
-        if src_off + len > img_len {
-            return Err(-22);
-        }
-        let sec_bit = if sec { 1u32 << 28 } else { 0 };
-        guard.write(
-            falcon_base + 0x180,
-            (dst_off as u32 & 0xffff) | (1 << 24) | sec_bit,
-        )?;
-        let mut off = 0usize;
-        while off < len {
-            if (dst_off + off) % 256 == 0 {
-                guard.write(falcon_base + 0x188, ((dst_off + off) >> 8) as u32)?;
+    let mut load_imem =
+        |dst_off: usize, src_off: usize, len: usize, sec: bool| -> Result<(), i32> {
+            if src_off + len > img_len {
+                return Err(-22);
             }
-            let w = rd32(&scratch.image, src_off + off);
-            guard.write(falcon_base + 0x184, w)?;
-            off += 4;
-        }
-        Ok(())
-    };
+            let sec_bit = if sec { 1u32 << 28 } else { 0 };
+            guard.write(
+                falcon_base + 0x180,
+                (dst_off as u32 & 0xffff) | (1 << 24) | sec_bit,
+            )?;
+            let mut off = 0usize;
+            while off < len {
+                if (dst_off + off) % 256 == 0 {
+                    guard.write(falcon_base + 0x188, ((dst_off + off) >> 8) as u32)?;
+                }
+                let w = rd32(&scratch.image, src_off + off);
+                guard.write(falcon_base + 0x184, w)?;
+                off += 4;
+            }
+            Ok(())
+        };
 
     load_imem(os_code_off, os_code_off, os_code_sz, false)?;
     load_imem(app_code_off, app_code_off, app_code_sz, true)?;
@@ -1981,102 +2068,167 @@ fn boot_maxwell_pascal_pre_gsp(
     let vram_layout =
         nv_rs_core::mmu::vram::LegacyVramLayout::from_detected(
             raw_vram_bytes,
-            unsafe { nv_rs_vram_limit_mb() },
+            effective_vram_limit_mb(pci),
         )
         .ok_or(-22)?;
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    let req_gen = unsafe { nv_rs_force_pcie_gen() };
-    if let Some(target) = nv_rs_core::gpu::pcie_bif::PcieSpeed::from_raw(req_gen as u8) {
-        if target >= nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen2 {
-            let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
-                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-            );
-            let _ = bif.force_link_speed_with_retrain(&mut guard, target, target, |us| unsafe {
-                nv_rs_os_busy_us(us);
-            });
+    let _ = apply_opt_in_pcie_gen_override(
+        pci,
+        &mut guard,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
+    // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
+    // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
+    // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+        if let Some(pending) = lease.gp100_hbm_baseline() {
+            if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
+                lease.clear_gp100_hbm_baseline();
+            } else {
+                return Err(-5);
+            }
         }
-    }
-    let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
-    let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
-
-    // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
-    //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
-    //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
-    match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
-        Ok(plan) => {
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
-            let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
-
-            // Preserve the existing four-operation WPR query.
-            // These are pre-ACR observations, not reservation admission.
-            let wpr_lo =
-                exec_legacy_mmio_ops(&mut guard, &wpr_ops[..2])?;
-            let wpr_hi =
-                exec_legacy_mmio_ops(&mut guard, &wpr_ops[2..])?;
-
-            if unsafe { nv_rs_hardware_inventory() } {
-                unsafe {
-                    nv_rs_bringup_note(
-                        pci, NOTE_LEGACY_WPR1_LO, wpr_lo,
-                    );
-                    nv_rs_bringup_note(
-                        pci, NOTE_LEGACY_WPR1_HI, wpr_hi,
-                    );
+        if !lease.reserve_gp100_hbm_slot() {
+            // Retained baseline table full: leave GP100 at stock rather than tuning without recovery storage.
+        } else {
+            match apply_opt_in_gp100_hbm(pci, &mut guard) {
+                Gp100HbmTuneOutcome::Unchanged => {
+                    lease.release_unused_gp100_hbm_slot();
+                }
+                Gp100HbmTuneOutcome::Tuned { baseline } => {
+                    lease.record_gp100_hbm_baseline(baseline);
+                }
+                Gp100HbmTuneOutcome::FailedUnverified { baseline } => {
+                    lease.record_gp100_hbm_baseline(baseline);
+                    if restore_gp100_hbm_baseline(pci, &mut guard, baseline) {
+                        lease.clear_gp100_hbm_baseline();
+                    }
+                    return Err(-5);
                 }
             }
-            if let Ok(loaded) = &legacy_fw {
-                if let Ok(pack) = loaded.pack() {
-                    if let Ok(mb0) =
-                        run_legacy_acr_hs_falcon(&mut guard, &pack, profile.id, plan.falcon_base)
-                    {
-                        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+        }
+    }
+    // Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing tightening (#171).
+    // Any pending baseline from an earlier failed restore or failed rollback lives in
+    // `RETAINED_GDDR5X_BASELINES` (outliving this call) and MUST be restored before any
+    // new tuning or ACR/FECS bring-up.
+    if profile.id.is_pascal() {
+        if let Some(pending) = load_retained_gddr5x_baseline(pci) {
+            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &pending).is_ok() {
+                clear_retained_gddr5x_baseline(pci);
+            } else {
+                return Err(-5);
+            }
+        }
+        match apply_opt_in_gddr5x_timings(pci, &mut guard) {
+            Gddr5xApplyOutcome::Unchanged => {}
+            Gddr5xApplyOutcome::Applied(snap) => {
+                retain_gddr5x_baseline(pci, snap);
+            }
+            Gddr5xApplyOutcome::RollbackFailed(snap) => {
+                retain_gddr5x_baseline(pci, snap);
+                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
+                    clear_retained_gddr5x_baseline(pci);
+                }
+                return Err(-5);
+            }
+        }
+    }
+
+    let init_res: Result<u64, i32> = (|| {
+        let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
+        let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
+        // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
+        //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
+        //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
+        match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
+            Ok(plan) => {
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
+                let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
+                // Preserve both pre-ACR raw reads, without adding MMIO operations.
+                let wpr_lo = exec_legacy_mmio_ops(&mut guard, &wpr_ops[..2])?;
+                let wpr_hi = exec_legacy_mmio_ops(&mut guard, &wpr_ops[2..])?;
+                if unsafe { nv_rs_hardware_inventory() } {
+                    unsafe {
+                        nv_rs_bringup_note(pci, NOTE_LEGACY_WPR1_LO, wpr_lo);
+                        nv_rs_bringup_note(pci, NOTE_LEGACY_WPR1_HI, wpr_hi);
+                    }
+                }
+                if let Ok(loaded) = &legacy_fw {
+                    if let Ok(pack) = loaded.pack() {
+                        if let Ok(mb0) = run_legacy_acr_hs_falcon(
+                            &mut guard,
+                            &pack,
+                            profile.id,
+                            plan.falcon_base,
+                        ) {
+                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                        }
                     }
                 }
             }
+            Err(_) => {
+                // GM107/GM108: ACR not supported (`0x56`), proceed cleanly without ACR.
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0) };
+            }
         }
-        Err(_) => {
-            // GM107/GM108: ACR not supported (`0x56`), proceed cleanly without ACR.
-            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0) };
-        }
-    }
 
-    // 2. PMU PRI engine reset (`_nv052252rm` on GP102..GP108: `0x10a3c0` + 10 readbacks).
-    if profile.pmu_pri_reset {
-        let mut pmu_ops = [MmioOp::Read32 { reg: 0 }; 11];
-        if let Ok(n) = pre_gsp_boot::pmu_pri_reset_mmio(profile.id, false, &mut pmu_ops) {
-            let _ = exec_legacy_mmio_ops(&mut guard, &pmu_ops[..n])?;
+        // 2. PMU PRI engine reset (`_nv052252rm` on GP102..GP108: `0x10a3c0` + 10 readbacks).
+        if profile.pmu_pri_reset {
+            let mut pmu_ops = [MmioOp::Read32 { reg: 0 }; 11];
+            if let Ok(n) = pre_gsp_boot::pmu_pri_reset_mmio(profile.id, false, &mut pmu_ops) {
+                let _ = exec_legacy_mmio_ops(&mut guard, &pmu_ops[..n])?;
+            }
         }
-    }
 
-    // 3. Pascal `0xb069` single-queue replayable fault interrupt (`_nv040696rm`: `0x160 = 0x200`).
-    if profile.id.is_pascal() {
-        if let Ok(op) =
-            mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, true)
+        // 3. Pascal `0xb069` single-queue replayable fault interrupt (`_nv040696rm`: `0x160 = 0x200`).
+        if profile.id.is_pascal() {
+            if let Ok(op) =
+                mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, true)
+            {
+                let _ = exec_legacy_mmio_ops(&mut guard, &[op])?;
+            }
+        }
+
+        // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
+        let fecs_ops =
+            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
+        let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
+        let main_ctx_size = if fecs_size >= 0x1000
+            && fecs_size != u32::MAX
+            && (fecs_size & 0xffff_0000) != 0xbadf_0000
         {
-            let _ = exec_legacy_mmio_ops(&mut guard, &[op])?;
+            // Trigger golden GR context save via FECS when FECS responded with a valid image size.
+            let save_ops =
+                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE, 0);
+            let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
+            u64::from(fecs_size)
+        } else {
+            0x18_0000
+        };
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
+            nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
         }
-    }
-
-    // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-    let fecs_ops =
-        pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
-    let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-    let main_ctx_size = if fecs_size >= 0x1000
-        && fecs_size != u32::MAX
-        && (fecs_size & 0xffff_0000) != 0xbadf_0000
-    {
-        // Trigger golden GR context save via FECS when FECS responded with a valid image size.
-        let save_ops =
-            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE, 0);
-        let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
-        u64::from(fecs_size)
-    } else {
-        0x18_0000
+        Ok(main_ctx_size)
+    })();
+    let main_ctx_size = match init_res {
+        Ok(sz) => sz,
+        Err(err) => {
+            if let Some(base) = lease.gp100_hbm_baseline() {
+                if restore_gp100_hbm_baseline(pci, &mut guard, base) {
+                    lease.clear_gp100_hbm_baseline();
+                }
+            }
+            if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
+                    clear_retained_gddr5x_baseline(pci);
+                }
+            }
+            return Err(err);
+        }
     };
-    unsafe {
-        nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
-        nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
-    }
 
     drop(guard);
 
@@ -2105,25 +2257,350 @@ fn boot_maxwell_pascal_pre_gsp(
                     _ => break,
                 }
             }
+            let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
-                if let Ok(mut g) = lease.lock_register_io() {
-                    if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
-                        mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
-                        false,
-                    ) {
-                        let _ = exec_legacy_mmio_ops(&mut g, &[op]);
+                match lease.lock_register_io() {
+                    Ok(mut g) => {
+                        if let Some(base) = lease.gp100_hbm_baseline() {
+                            if restore_gp100_hbm_baseline(pci, &mut g, base) {
+                                lease.clear_gp100_hbm_baseline();
+                            } else {
+                                restore_err = Some(-5);
+                            }
+                        }
+                        if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+                            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap)
+                                .is_ok()
+                            {
+                                clear_retained_gddr5x_baseline(pci);
+                            } else if restore_err.is_none() {
+                                restore_err = Some(-5);
+                            }
+                        }
+                        if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
+                            mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
+                            false,
+                        ) {
+                            let _ = exec_legacy_mmio_ops(&mut g, &[op]);
+                        }
+                    }
+                    Err(err) => {
+                        if lease.gp100_hbm_baseline().is_some() {
+                            nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32);
+                            restore_err = Some(err);
+                        }
+                        if load_retained_gddr5x_baseline(pci).is_some() && restore_err.is_none() {
+                            restore_err = Some(err);
+                        }
                     }
                 }
             }
             crate::rmapi_node::deactivate_runtime(pci);
+            return match restore_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
         }
-        return Ok(());
     }
 
-    if runtime {
+    let mut restore_err: Option<i32> = None;
+    let has_gp100_hbm = lease.gp100_hbm_baseline().is_some();
+    let has_gddr5x = load_retained_gddr5x_baseline(pci).is_some();
+    if has_gp100_hbm || has_gddr5x {
+        match unsafe { lease.lock_register_io() } {
+            Ok(mut g) => {
+                if let Some(base) = lease.gp100_hbm_baseline() {
+                    if restore_gp100_hbm_baseline(pci, &mut g, base) {
+                        lease.clear_gp100_hbm_baseline();
+                    } else {
+                        restore_err = Some(-5);
+                    }
+                }
+                if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+                    if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap).is_ok() {
+                        clear_retained_gddr5x_baseline(pci);
+                    } else if restore_err.is_none() {
+                        restore_err = Some(-5);
+                    }
+                }
+            }
+            Err(err) => {
+                if has_gp100_hbm {
+                    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32) };
+                }
+                restore_err = Some(err);
+            }
+        }
+    }
+
+    if let Some(err) = restore_err {
+        Err(err)
+    } else if runtime {
         Ok(())
     } else {
         Err(-95)
+    }
+}
+
+/// Resolves the effective opt-in downward VRAM ceiling (MiB) for `pci`, honoring
+/// per-BDF `vram_limit_mb_map` overrides over the global `vram_limit_mb` (#174).
+/// Kept `#[inline(never)]` so the 256-byte map buffer stays out of caller frames.
+#[inline(never)]
+pub(crate) fn effective_vram_limit_mb(pci: *mut core::ffi::c_void) -> u32 {
+    let global = unsafe { nv_rs_vram_limit_mb() };
+    let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    let map_len =
+        unsafe { nv_rs_vram_limit_mb_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
+    if map_len == 0 {
+        return global;
+    }
+    let mut dom = 0u16;
+    let mut bus = 0u8;
+    let mut dev = 0u8;
+    let mut func = 0u8;
+    if unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+        let slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+        nv_rs_core::mmu::vram::effective_vram_limit_mb_for_bdf(global, slice, dom, bus, dev, func)
+    } else {
+        global
+    }
+}
+
+enum Gp100HbmTuneOutcome {
+    Unchanged,
+    Tuned {
+        baseline: nv_rs_core::gpu::hbm_clock::HbmCoeff,
+    },
+    FailedUnverified {
+        baseline: nv_rs_core::gpu::hbm_clock::HbmCoeff,
+    },
+}
+
+#[inline(never)]
+fn restore_gp100_hbm_baseline(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    base: nv_rs_core::gpu::hbm_clock::HbmCoeff,
+) -> bool {
+    let ok = nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
+        guard,
+        &nv_rs_core::gpu::hbm_clock::PROFILE_GP100,
+        base,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
+    if !ok {
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_RESTORE_FAIL, base.0) };
+    }
+    ok
+}
+
+/// Applies opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (#1, #170).
+/// Kept `#[inline(never)]` so the 256-byte BDF map buffer stays out of the caller's frame.
+#[inline(never)]
+fn apply_opt_in_gp100_hbm(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Gp100HbmTuneOutcome {
+    use nv_rs_core::gpu::hbm_clock::{
+        effective_hbm_ndiv_for_bdf, set_hbm_ndiv_for_profile, HbmArch, HbmUnlockStatus,
+        PROFILE_GP100,
+    };
+    let global_ndiv = unsafe { nv_rs_p100_hbm_ndiv() };
+    let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    let map_len =
+        unsafe { nv_rs_p100_hbm_ndiv_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
+    let mut dom = 0u16;
+    let mut bus = 0u8;
+    let mut dev = 0u8;
+    let mut func = 0u8;
+    let target = if map_len > 0
+        && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
+    {
+        let slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+        effective_hbm_ndiv_for_bdf(global_ndiv, slice, dom, bus, dev, func)
+    } else if global_ndiv > u32::from(u8::MAX) {
+        u8::MAX
+    } else {
+        global_ndiv as u8
+    };
+    if target == 0 {
+        return Gp100HbmTuneOutcome::Unchanged;
+    }
+    match set_hbm_ndiv_for_profile(guard, &PROFILE_GP100, target, |us| unsafe {
+        nv_rs_os_busy_us(us);
+    }) {
+        HbmUnlockStatus::Unlocked { from, to, lock_us } => {
+            unsafe {
+                nv_rs_hbm_clock_arch_log(
+                    HbmArch::Gp100.log_id(),
+                    PROFILE_GP100.coeff_khz(from),
+                    PROFILE_GP100.coeff_khz(to),
+                    u32::from(from.ndiv()),
+                    u32::from(to.ndiv()),
+                    lock_us,
+                );
+            }
+            Gp100HbmTuneOutcome::Tuned { baseline: from }
+        }
+        HbmUnlockStatus::FailedUnverified { from } => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_RESTORE_FAIL, from.0) };
+            Gp100HbmTuneOutcome::FailedUnverified { baseline: from }
+        }
+        _ => Gp100HbmTuneOutcome::Unchanged,
+    }
+}
+
+struct RetainedGddr5xBaseline {
+    bdf_key: core::sync::atomic::AtomicU64,
+    boot0: core::sync::atomic::AtomicU32,
+    config3: core::sync::atomic::AtomicU32,
+    config4: core::sync::atomic::AtomicU32,
+}
+
+#[allow(clippy::declare_interior_mutable_const)]
+const EMPTY_RETAINED_GDDR5X: RetainedGddr5xBaseline = RetainedGddr5xBaseline {
+    bdf_key: core::sync::atomic::AtomicU64::new(0),
+    boot0: core::sync::atomic::AtomicU32::new(0),
+    config3: core::sync::atomic::AtomicU32::new(0),
+    config4: core::sync::atomic::AtomicU32::new(0),
+};
+
+static RETAINED_GDDR5X_BASELINES: [RetainedGddr5xBaseline; 16] = [EMPTY_RETAINED_GDDR5X; 16];
+
+fn gddr5x_pci_key(pci: *mut core::ffi::c_void) -> u64 {
+    let mut dom = 0u16;
+    let mut bus = 0u8;
+    let mut dev = 0u8;
+    let mut func = 0u8;
+    if unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+        (1u64 << 63)
+            | (u64::from(dom) << 16)
+            | (u64::from(bus) << 8)
+            | (u64::from(dev) << 3)
+            | u64::from(func)
+    } else {
+        (1u64 << 62) | (pci as usize as u64)
+    }
+}
+
+fn retain_gddr5x_baseline(
+    pci: *mut core::ffi::c_void,
+    snap: nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot,
+) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GDDR5X_BASELINES.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            // Preserve the original factory snapshot if already retained.
+            return;
+        }
+    }
+    for slot in RETAINED_GDDR5X_BASELINES.iter() {
+        if slot
+            .bdf_key
+            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            slot.boot0.store(snap.boot0, Ordering::Release);
+            slot.config3.store(snap.config3, Ordering::Release);
+            slot.config4.store(snap.config4, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn load_retained_gddr5x_baseline(
+    pci: *mut core::ffi::c_void,
+) -> Option<nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot> {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GDDR5X_BASELINES.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            let boot0 = slot.boot0.load(Ordering::Acquire);
+            if boot0 == 0 {
+                return None;
+            }
+            return Some(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot {
+                boot0,
+                fbio_broadcast: 0,
+                timing1_refresh: 0,
+                config0: 0,
+                config1: 0,
+                config2: 0,
+                config3: slot.config3.load(Ordering::Acquire),
+                config4: slot.config4.load(Ordering::Acquire),
+            });
+        }
+    }
+    None
+}
+
+fn clear_retained_gddr5x_baseline(pci: *mut core::ffi::c_void) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GDDR5X_BASELINES.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            slot.boot0.store(0, Ordering::Release);
+            slot.config3.store(0, Ordering::Release);
+            slot.config4.store(0, Ordering::Release);
+            slot.bdf_key.store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
+enum Gddr5xApplyOutcome {
+    Unchanged,
+    Applied(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot),
+    RollbackFailed(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot),
+}
+
+/// Applies opt-in Pascal GP102/GP104 GDDR5X runtime memory timings (#171).
+/// Kept `#[inline(never)]` so the 256-byte BDF map buffer stays out of the caller's frame.
+#[inline(never)]
+fn apply_opt_in_gddr5x_timings(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Gddr5xApplyOutcome {
+    use nv_rs_core::gpu::gddr5x_timings::{
+        Gddr5xTimingError, Gddr5xTimingProfile, apply_profile, effective_profile_for_bdf,
+    };
+    let global_raw = unsafe { nv_rs_gddr5x_timing_profile() };
+    let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    let map_len = unsafe { nv_rs_gddr5x_timing_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }
+        .min(256);
+    let mut dom = 0u16;
+    let mut bus = 0u8;
+    let mut dev = 0u8;
+    let mut func = 0u8;
+    let target = if map_len > 0
+        && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
+    {
+        let map_slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+        effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
+    } else {
+        Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
+    };
+    if target == Gddr5xTimingProfile::Stock {
+        return Gddr5xApplyOutcome::Unchanged;
+    }
+    match apply_profile(guard, target) {
+        Ok(outcome) => {
+            unsafe {
+                nv_rs_gddr5x_timing_log(
+                    outcome.profile.as_u32(),
+                    u32::from(outcome.from_t0),
+                    u32::from(outcome.to_t0),
+                    u32::from(outcome.from_t1),
+                    u32::from(outcome.to_t1),
+                );
+            }
+            Gddr5xApplyOutcome::Applied(outcome.snapshot)
+        }
+        Err(Gddr5xTimingError::RollbackFailed { baseline }) => {
+            Gddr5xApplyOutcome::RollbackFailed(baseline)
+        }
+        Err(_) => Gddr5xApplyOutcome::Unchanged,
     }
 }
 

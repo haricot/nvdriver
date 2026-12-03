@@ -17,6 +17,8 @@ void nv_rs_clock_system_time(u32 *seconds, u32 *microseconds)
 {
     struct timespec64 now;
     ktime_get_real_ts64(&now);
-    *seconds = (u32)now.tv_sec;
-    *microseconds = now.tv_nsec / NSEC_PER_USEC;
+    if (seconds)
+        *seconds = (u32)now.tv_sec;
+    if (microseconds)
+        *microseconds = now.tv_nsec / NSEC_PER_USEC;
 }

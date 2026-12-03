@@ -58,6 +58,7 @@ pub(super) struct RecordingEngine {
     /// The call with this name fails with the status.
     pub fail: Option<(&'static str, NvStatus)>,
     pub scrub_rebuild_runlist: Option<u32>,
+    pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
     instances: u64,
@@ -83,6 +84,7 @@ impl Default for RecordingEngine {
             buffers: Vec::new(),
             fail: None,
             scrub_rebuild_runlist: None,
+            runlist_prefix: 0,
             timeslice: None,
             dummy: None,
             instances: 0,
@@ -255,6 +257,9 @@ impl Engine for RecordingEngine {
         self.log.push(format!("runlist-begin rl={runlist:x}"));
         self.result("runlist-begin")
     }
+    fn runlist_prefix_entries(&self, _: u32, _: u32) -> usize {
+        self.runlist_prefix
+    }
     fn runlist_group(&mut self, _: u32, header: [u32; 4]) -> NvStatus {
         self.log.push(format!(
             "runlist-group {:x} {:x} {:x} {:x}",
@@ -353,6 +358,7 @@ impl Engine for RecordingEngine {
 pub(super) struct TestOs {
     tokens: u64,
     pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
+    pub freed: Vec<OsToken>,
 }
 
 impl OsMemory for TestOs {
@@ -368,7 +374,9 @@ impl OsMemory for TestOs {
         self.tokens += 1;
         Ok(self.tokens)
     }
-    fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+    fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+        self.freed.push(pages);
+    }
     fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
         Ok(())
     }
@@ -421,6 +429,16 @@ impl OsMemory for TestOs {
     fn kernel_write(&mut self, _: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         self.stored.insert((pages, offset), bytes.to_vec());
         status::OK
+    }
+    fn page_dma(&mut self, _: u32, pages: OsToken, page_index: u64) -> Result<u64, NvStatus> {
+        0x8000_0000u64
+            .checked_add(
+                pages
+                    .checked_mul(0x0100_0000)
+                    .ok_or(status::INVALID_ADDRESS)?,
+            )
+            .and_then(|base| base.checked_add(page_index.checked_mul(0x1000)?))
+            .ok_or(status::INVALID_ADDRESS)
     }
 }
 
@@ -1187,12 +1205,14 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
             directory: Some(DIRECTORY),
         },
         memory: MemoryInfo {
+            handle: 9,
             size: 0x20_0000,
             backing: Backing::Video {
                 offset: 0x7_eee0_0000,
                 bytes: 0x20_0000,
                 page: 0x20_0000,
                 pte_kind: 0,
+                scatter_id: 0,
             },
         },
     };
@@ -1226,8 +1246,10 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
         }
         .bytes();
         put(&mut params, 0x10, 0x1000);
+        let mut os = TestOs::default();
         table.channel_alloc(
             engine,
+            &mut os,
             &resolver,
             &owner_of,
             &mut channel::ChannelRequest {
@@ -1239,6 +1261,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
                 va_mode: 0,
                 gpu: GPU,
                 admin: false,
+                allow_sysmem_userd: false,
                 owner: 1,
                 params: &mut params,
                 internal: &generated,
@@ -1933,6 +1956,7 @@ fn work_submit_token_writes_the_notifier() {
             directory: Some(DIRECTORY),
         },
         memory: MemoryInfo {
+            handle: 9,
             size: 0x18,
             backing: Backing::System {
                 pages: 9,
@@ -1964,6 +1988,7 @@ fn work_submit_token_writes_the_notifier() {
     assert_eq!(
         table.channel_alloc(
             &mut engine,
+            &mut TestOs::default(),
             &resolver,
             &|_| Some(1),
             &mut channel::ChannelRequest {
@@ -1975,6 +2000,7 @@ fn work_submit_token_writes_the_notifier() {
                 va_mode: 0,
                 gpu: GPU,
                 admin: false,
+                allow_sysmem_userd: false,
                 owner: 1,
                 params: &mut params,
                 internal: &generated,
@@ -2173,6 +2199,27 @@ fn timeslice_and_preempt() {
         .engine
         .log
         .contains(&String::from("runlist-group 80050001 1 0 0")));
+    // Updating scheduling (timeslice + interleave) resubmits runlist ordered by interleave (HIGH -> MED -> LOW).
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG, 0x1000, 2)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG)
+            .unwrap()
+            .interleave_level,
+        2
+    );
     // The commands of the group without a body.
     for cmd in [0xa06c_0102u32, 0xa06c_0104, 0xa06c_0106, 0xa06c_0107] {
         let size = super::server::control_info(cmd).unwrap().param_size as usize;
@@ -2181,6 +2228,549 @@ fn timeslice_and_preempt() {
             status::NOT_SUPPORTED.0
         );
     }
+}
+
+#[test]
+fn runlist_interleave_preserves_default_order_and_applies_weighted_frequency() {
+    let mut world = World::new();
+    const TSG_LOW: u32 = 0x5c00_0021;
+    const TSG_MED: u32 = 0x5c00_0022;
+    const TSG_HIGH: u32 = 0x5c00_0023;
+    const CH_LOW: u32 = 0x5c00_0031;
+    const CH_MED: u32 = 0x5c00_0032;
+    const CH_HIGH: u32 = 0x5c00_0033;
+
+    for (tsg, ch, off) in [
+        (TSG_LOW, CH_LOW, 0u64),
+        (TSG_MED, CH_MED, 1),
+        (TSG_HIGH, CH_HIGH, 2),
+    ] {
+        world.compute_group(tsg, SHARE + off as u32);
+        assert_eq!(
+            world
+                .channel(
+                    tsg,
+                    ch,
+                    &ChannelParams::workload(off, 0, SHARE + off as u32)
+                )
+                .0,
+            0
+        );
+        assert_eq!(
+            world
+                .alloc(
+                    ch,
+                    0x5c00_0050 + off as u32,
+                    channel::CLASS_COMPUTE,
+                    &[0; 16]
+                )
+                .0,
+            0
+        );
+        let client = world.client;
+        world
+            .node
+            .classes
+            .channels
+            .set_context_bound(client, ch, true);
+        assert_eq!(world.control(tsg, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    }
+
+    let client = world.client;
+    let grp_low = world.node.classes.channels.group(client, TSG_LOW).unwrap();
+    let gpu = grp_low.gpu;
+    let id_low = grp_low.id;
+    let rl = grp_low.runlist;
+    let id_med = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_MED)
+        .unwrap()
+        .id;
+    let id_high = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_HIGH)
+        .unwrap()
+        .id;
+
+    // 1. Default uniform MED level -> each TSG emitted once in ascending group.id order
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 64),
+        status::OK
+    );
+    let default_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(default_groups, vec![id_low, id_med, id_high]);
+
+    // 2. Mixed levels with 0 LOW, 1 MED, 1 HIGH -> stock emits each once (HIGH then MED).
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_LOW, 1024, 1),
+        status::OK
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_HIGH, 4000, 2),
+        status::OK
+    );
+    let med_high_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    // 2 MED (TSG_LOW temporarily MED + TSG_MED) + 1 HIGH -> HIGH=2, each MED=1
+    assert_eq!(med_high_groups, vec![id_high, id_low, id_med, id_high]);
+
+    // 2b. Single MED + single HIGH (0 LOW, 1 MED, 1 HIGH) -> emits each once
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_LOW, 4000, 2),
+        status::OK
+    );
+    // Now 2 HIGH, 1 MED, 0 LOW -> each emitted once
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 64),
+        status::OK
+    );
+    let single_med_two_high: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(single_med_two_high, vec![id_low, id_high, id_med]);
+
+    // 2c. Mixed levels (1 LOW, 1 MED, 1 HIGH) -> stock 580.178.04 emits HIGH 2x, MED 1x, LOW 1x
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_LOW, 256, 0),
+        status::OK
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 64),
+        status::OK
+    );
+    let weighted_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(weighted_groups, vec![id_high, id_med, id_low, id_high]);
+    assert_eq!(
+        weighted_groups.iter().filter(|&&id| id == id_high).count(),
+        2
+    );
+    assert_eq!(
+        weighted_groups.iter().filter(|&&id| id == id_med).count(),
+        1
+    );
+    assert_eq!(
+        weighted_groups.iter().filter(|&&id| id == id_low).count(),
+        1
+    );
+
+    // 3. Capacity-bounded fallback -> falls back cleanly to 1x ascending group.id order
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 6),
+        status::OK
+    );
+    let capped_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(capped_groups, vec![id_low, id_med, id_high]);
+
+    // 4. `runlist_begin` prefix entries count toward mixed-weight and uniform capacity checks
+    world.engine.runlist_prefix = 2;
+    world.engine.take();
+    // Weighted table (1 LOW, 1 MED, 1 HIGH) = 8 entries; +2 prefix = 10 > 9 -> falls back to uniform (2 + 6 = 8 <= 9)
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 9),
+        status::OK
+    );
+    let prefix_fallback: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    assert_eq!(prefix_fallback, vec![id_low, id_med, id_high]);
+
+    // When prefix + uniform (2 + 6 = 8) exceeds capacity (7), reject before emitting any groups
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist_with_capacity(&mut world.engine, gpu, rl, 7),
+        status::INSUFFICIENT_RESOURCES
+    );
+    assert!(!world
+        .engine
+        .log
+        .iter()
+        .any(|line| line.starts_with("runlist-group ") || line.starts_with("runlist-submit")));
+    world.engine.runlist_prefix = 0;
+
+    // 5. Failed `set_scheduling` on an in-use group rolls back staged timeslice/interleave,
+    // while an idle group keeps its staged policy for its first submit.
+    let before_low = world.node.classes.channels.group(client, TSG_LOW).unwrap();
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_LOW, 4000, 2),
+        NvStatus(0x65)
+    );
+    let after_fail = world.node.classes.channels.group(client, TSG_LOW).unwrap();
+    assert_eq!(after_fail.timeslice_us, before_low.timeslice_us);
+    assert_eq!(after_fail.interleave_level, before_low.interleave_level);
+    // Failed `set_timeslice` on an in-use group also rolls back staged `timeslice_us`.
+    assert_eq!(
+        world.node.classes.channels.set_timeslice(
+            &mut world.engine,
+            client,
+            TSG_LOW,
+            &4000u64.to_le_bytes()
+        ),
+        NvStatus(0x65)
+    );
+    let after_ts_fail = world.node.classes.channels.group(client, TSG_LOW).unwrap();
+    assert_eq!(after_ts_fail.timeslice_us, before_low.timeslice_us);
+    world.engine.fail = None;
+
+    const TSG_IDLE: u32 = 0x5c00_0024;
+    world.compute_group(TSG_IDLE, SHARE + 10);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_IDLE, 256, 0),
+        status::OK
+    );
+    let idle_grp = world.node.classes.channels.group(client, TSG_IDLE).unwrap();
+    assert_eq!(idle_grp.timeslice_us, 256);
+    assert_eq!(idle_grp.interleave_level, 0);
+    assert_eq!(
+        world.node.classes.channels.set_timeslice(
+            &mut world.engine,
+            client,
+            TSG_IDLE,
+            &512u64.to_le_bytes()
+        ),
+        status::OK
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_IDLE)
+            .unwrap()
+            .timeslice_us,
+        512
+    );
+
+    // 6. Capacity rejection during `schedule` rolls back bound/enabled/on_runlist/in_use so a
+    //    retry resubmits instead of falsely reporting OK.
+    assert_eq!(
+        world
+            .channel(
+                TSG_IDLE,
+                0x5c00_0034,
+                &ChannelParams::workload(3, 0, SHARE + 10)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(0x5c00_0034, 0x5c00_0054, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, 0x5c00_0034, true);
+    world.engine.runlist_prefix = channel::Table::<super::slab::DefaultAlloc>::MAX_RUNLIST_ENTRIES;
+    assert_eq!(
+        world.control(TSG_IDLE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INSUFFICIENT_RESOURCES.0
+    );
+    let failed_grp = world.node.classes.channels.group(client, TSG_IDLE).unwrap();
+    assert!(!failed_grp.in_use);
+    let failed_ch = world
+        .node
+        .classes
+        .channels
+        .channel(client, 0x5c00_0034)
+        .unwrap();
+    assert!(!failed_ch.bound);
+    assert!(!failed_ch.enabled);
+    assert!(!failed_ch.on_runlist);
+
+    // Retry while prefix still overflows must return INSUFFICIENT_RESOURCES again (not OK).
+    assert_eq!(
+        world.control(TSG_IDLE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INSUFFICIENT_RESOURCES.0
+    );
+    // Clearing prefix overflow allows the retry to submit and succeed.
+    world.engine.runlist_prefix = 0;
+    assert_eq!(
+        world.control(TSG_IDLE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_IDLE)
+            .unwrap()
+            .in_use
+    );
+
+    // 7. Capacity-forced uniform fallback is reported separately and cleared once weighted fits.
+    world.engine.take();
+    let (st_fb, mode_fb) = world
+        .node
+        .classes
+        .channels
+        .submit_runlist_with_capacity_report(&mut world.engine, gpu, rl, 8);
+    assert_eq!(st_fb, status::OK);
+    assert_eq!(mode_fb, channel::RunlistInterleaveMode::UniformFallback);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .runlist_interleave_fallback(gpu, rl));
+
+    let (st_ok, mode_ok) = world
+        .node
+        .classes
+        .channels
+        .submit_runlist_with_capacity_report(&mut world.engine, gpu, rl, 64);
+    assert_eq!(st_ok, status::OK);
+    assert_eq!(mode_ok, channel::RunlistInterleaveMode::Weighted);
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .runlist_interleave_fallback(gpu, rl));
+
+    // 8. Mixed LOW + MED with 0 HIGH skips empty slots while preserving emission order/counts.
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_HIGH, 1024, 1),
+        status::OK
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .set_scheduling(&mut world.engine, client, TSG_IDLE, 256, 0),
+        status::OK
+    );
+    world.engine.take();
+    let (st_no_high, mode_no_high) = world
+        .node
+        .classes
+        .channels
+        .submit_runlist_with_capacity_report(&mut world.engine, gpu, rl, 64);
+    assert_eq!(st_no_high, status::OK);
+    assert_eq!(mode_no_high, channel::RunlistInterleaveMode::Weighted);
+    let no_high_groups: Vec<u32> = world
+        .engine
+        .log
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("runlist-group ")
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+        })
+        .collect();
+    let id_idle = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_IDLE)
+        .unwrap()
+        .id;
+    // L=2 (TSG_LOW, TSG_IDLE), M=2 (TSG_MED, TSG_HIGH) -> MED=2x, LOW=1x in slot order
+    assert_eq!(
+        no_high_groups,
+        vec![id_med, id_high, id_low, id_idle, id_med, id_high]
+    );
+}
+
+#[test]
+fn schedule_pending_submission_timeout_keeps_bindings_until_recovery() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true);
+
+    // Timeout during runlist_submit (hardware command already written): must NOT unbind!
+    world.engine.take();
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    assert_eq!(
+        world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0x65
+    );
+    let log_fail = world.engine.take();
+    assert!(
+        !log_fail.iter().any(|l| l.starts_with("unbind")),
+        "must not unbind on pending runlist_submit timeout: {log_fail:?}"
+    );
+    let ch = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert!(ch.bound);
+    assert!(ch.enabled);
+    assert!(ch.on_runlist);
+    let grp = world.node.classes.channels.group(client, TSG).unwrap();
+    assert!(grp.in_use);
+    assert!(grp.schedule_pending);
+
+    // Retry while hardware is still pending (runlist-begin returns 0x65) must NOT return OK or unbind.
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(
+        world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0x65
+    );
+    let log_pending = world.engine.take();
+    assert!(!log_pending.iter().any(|l| l.starts_with("unbind")));
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH0)
+            .unwrap()
+            .bound
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG)
+            .unwrap()
+            .schedule_pending
+    );
+
+    // Once hardware retires/replaces the image, retry succeeds and clears schedule_pending.
+    world.engine.fail = None;
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .group(client, TSG)
+            .unwrap()
+            .schedule_pending
+    );
+    let log_recover = world.engine.take();
+    assert!(log_recover.iter().any(|l| l.starts_with("runlist-submit")));
+    // Retry did not re-bind or re-enable already bound channel.
+    assert!(!log_recover.iter().any(|l| l.starts_with("bind")));
 }
 
 #[test]
@@ -3653,6 +4243,829 @@ fn scrub_teardown_preserves_scheduled_rm_ce3_channel_and_fails_closed() {
             .unwrap()
             .in_use
     );
+}
+
+fn gv11b() -> Gpu {
+    let mut facts = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);
+    facts.video = Some(VideoRegion {
+        base: 0,
+        last: 0x7_ffff_ffff,
+    });
+    Gpu {
+        card: CardInfo {
+            valid: 0,
+            pci_info: PciInfo {
+                domain: 0,
+                bus: 0xb3,
+                slot: 0,
+                function: 0,
+                vendor_id: 0x10de,
+                device_id: 0x15b0,
+            },
+            gpu_id: GPU,
+            interrupt_line: 0xd3,
+            reg_address: 0xa900_0000,
+            reg_size: 0x100_0000,
+            fb_address: 0,
+            fb_size: 0x8_0000_0000,
+            minor_number: 0,
+            dev_name: [0; 10],
+        },
+        extra: 0,
+        excluded: false,
+        attached: None,
+        facts: Some(facts),
+        opens: 0,
+    }
+}
+
+#[test]
+fn gv11b_channel_and_engine_lifecycle_succeeds() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gv11b()).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.populate(client);
+    world.engine.kernel.channel_blocks = 0b11;
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH1, &ChannelParams::workload(1, 0, SHARE))
+            .0,
+        0
+    );
+
+    let compute_obj = 0x5c00_0050;
+    let copy_obj = 0x5c00_0051;
+    let usermode_obj = 0x5c00_0080;
+    assert_eq!(
+        world
+            .alloc(CH0, compute_obj, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH1, copy_obj, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(SUBDEVICE, usermode_obj, memory::CLASS_USERMODE, &[])
+            .0,
+        0
+    );
+
+    let mut q_comp = vec![0u8; 16];
+    put(&mut q_comp, 0, compute_obj);
+    let (rc, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &q_comp);
+    assert_eq!(
+        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+        (0, 0xc3c0, 0xc3c0, 1)
+    );
+
+    let mut q_copy = vec![0u8; 16];
+    put(&mut q_copy, 0, copy_obj);
+    let (rc, reply) = world.control(CH1, channel::CMD_CLASS_ENGINE_ID, &q_copy);
+    assert_eq!(
+        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+        (0, 0xc3b5, 0xc3b5, 0xa)
+    );
+
+    let (rc, tok0) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!((rc, word(&tok0, 0)), (0, 0x10));
+    let (rc, tok1) = world.control(CH1, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!((rc, word(&tok1, 0)), (0, 0x11));
+
+    assert_eq!(world.free(usermode_obj), 0);
+    assert_eq!(world.free(copy_obj), 0);
+    assert_eq!(world.free(compute_obj), 0);
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
+fn gv11b_sysmem_userd_channel_lifecycle_succeeds() {
+    let mut gpu = gv11b();
+    gpu.card.fb_size = 0;
+    gpu.facts.as_mut().unwrap().video = None;
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    let mut device = [0u8; 56];
+    put(&mut device, 4, client);
+    device[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(
+        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(DIRECTORY)),
+        status::OK
+    );
+    // GV11B has no dedicated VRAM: USERD and notifier both come from CLASS_SYSTEM.
+    assert_eq!(world.notifier(client, USERD, 0x20_0000), 0);
+    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0);
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let compute_obj = 0x5c00_0050;
+    let usermode_obj = 0x5c00_0080;
+    assert_eq!(
+        world
+            .alloc(CH0, compute_obj, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(SUBDEVICE, usermode_obj, memory::CLASS_USERMODE, &[])
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    let ch = world.node.classes.channels.channel(client, CH0).unwrap();
+    let expected_userd = 0x8100_2000u64;
+    assert_eq!(ch.userd, expected_userd);
+    assert_eq!(ch.userd_aperture, Aperture::SystemCoherent);
+    assert_eq!(ch.userd_pages, 1);
+
+    let expected_words = fifo::userd_words(expected_userd, Aperture::SystemCoherent).unwrap();
+    assert_eq!(
+        world.engine.word(ch.instance.address, 0x08),
+        Some(expected_words[0])
+    );
+    assert_eq!(
+        world.engine.word(ch.instance.address, 0x0c),
+        Some(expected_words[1])
+    );
+    assert_eq!(
+        world.os.stored.get(&(1, 0x2000)).map(Vec::as_slice),
+        Some([0u8; fifo::USERD_BYTES].as_slice()),
+        "GV11B sysmem USERD slot must be zeroed via OsMemory kernel mapping"
+    );
+
+    let (rc, tok0) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!((rc, word(&tok0, 0)), (0, 0x10));
+
+    let log = world.engine.take();
+    assert!(
+        log.iter().all(|line| !line.starts_with("userd-clear")),
+        "GV11B sysmem USERD must not invoke BAR2 userd_clear: {log:?}"
+    );
+    let rl_line = log
+        .iter()
+        .find(|line| line.starts_with("runlist-channel "))
+        .expect("runlist-channel entry recorded");
+    let word0 = u32::from_str_radix(rl_line.split_whitespace().nth(1).unwrap(), 16).unwrap();
+    assert_eq!(
+        word0 & 0xc0,
+        0x80,
+        "expected SystemCoherent USERD aperture bits"
+    );
+
+    // Direct NV_ESC_RM_MAP_MEMORY on a sysmem USERD channel handle must fail cleanly
+    // instead of synthesizing a bogus Backing::Video BAR1 mapping.
+    let mut map = [0u8; 0x38];
+    put(&mut map, 0, client);
+    put(&mut map, 4, SUBDEVICE);
+    put(&mut map, 8, CH0);
+    map[24..32].copy_from_slice(&(fifo::USERD_BYTES as u64).to_le_bytes());
+    let (rc, out, _) = world.call(
+        &world.who.clone(),
+        escape::RM_MAP_MEMORY,
+        true,
+        &map,
+        &[],
+        &mut [],
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(word(&out, 40), status::NOT_SUPPORTED.0);
+
+    assert_eq!(world.free(usermode_obj), 0);
+    assert_eq!(world.free(compute_obj), 0);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
+fn gv11b_sysmem_userd_resolves_distinct_dma_and_retains_pages_until_channel_free() {
+    let mut gpu = gv11b();
+    gpu.card.fb_size = 0;
+    gpu.facts.as_mut().unwrap().video = None;
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    let mut device = [0u8; 56];
+    put(&mut device, 4, client);
+    device[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(
+        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(DIRECTORY)),
+        status::OK
+    );
+
+    const USERD_B: u32 = 0x5c00_0099;
+    assert_eq!(world.notifier(client, USERD, 0x4000), 0); // token 1
+    assert_eq!(world.notifier(client, USERD_B, 0x4000), 0); // token 2
+    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0); // token 3
+
+    world.compute_group(TSG, SHARE);
+
+    let p0 = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    let p1 = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0002_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: USERD_B,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    let p2 = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0004_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x2200,
+    }
+    .bytes();
+
+    assert_eq!(world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &p0).0, 0);
+    assert_eq!(world.alloc(TSG, CH1, channel::CLASS_CHANNEL, &p1).0, 0);
+    const CH2: u32 = CH1 + 1;
+    assert_eq!(world.alloc(TSG, CH2, channel::CLASS_CHANNEL, &p2).0, 0);
+
+    let c0 = world.node.classes.channels.channel(client, CH0).unwrap();
+    let c1 = world.node.classes.channels.channel(client, CH1).unwrap();
+    let c2 = world.node.classes.channels.channel(client, CH2).unwrap();
+    assert_eq!(c0.userd, 0x8100_2000);
+    assert_eq!(c1.userd, 0x8200_2000);
+    assert_eq!(c2.userd, 0x8100_2200);
+    assert_ne!(c0.userd, c1.userd);
+    assert_eq!(
+        world.os.stored.get(&(1, 0x2000)).map(Vec::as_slice),
+        Some([0u8; fifo::USERD_BYTES].as_slice())
+    );
+    assert_eq!(
+        world.os.stored.get(&(2, 0x2000)).map(Vec::as_slice),
+        Some([0u8; fifo::USERD_BYTES].as_slice())
+    );
+
+    // Freeing USERD while CH0 and CH2 are still alive must retain token 1 as an orphan.
+    assert_eq!(world.free(USERD), 0);
+    assert!(!world.os.freed.contains(&1));
+
+    // Freeing CH0 still leaves CH2 holding token 1.
+    assert_eq!(world.free(CH0), 0);
+    assert!(!world.os.freed.contains(&1));
+
+    // Freeing CH2 releases the retained orphan pages for token 1 once.
+    assert_eq!(world.free(CH2), 0);
+    assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
+
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
+fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
+    let mut table = Table::new();
+    let mut engine = RecordingEngine::default();
+    let resolver = Fixed {
+        space: SpaceInfo {
+            handle: SPACE,
+            space: VaSpace {
+                externally_owned: true,
+                ..VaSpace::DEVICE_DEFAULT
+            },
+            directory: Some(DIRECTORY),
+        },
+        memory: MemoryInfo {
+            handle: USERD,
+            size: 0x4000,
+            backing: Backing::System {
+                pages: 7,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+            },
+        },
+    };
+    let group_params = group_params(0, SPACE, channel::ENGINE_GR0);
+    let generated = |_: u32, class: u32| Some(0x9900_0000 + class);
+    assert_eq!(
+        table.group_alloc(
+            &mut engine,
+            &resolver,
+            &channel::GroupRequest {
+                client: 1,
+                handle: 0x10,
+                gpu: GPU,
+                va_mode: 2,
+                params: &group_params,
+                internal: &generated,
+            },
+        ),
+        status::OK
+    );
+
+    let mut params = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: 0,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0,
+    }
+    .bytes();
+    let mut no_os = memory::NoOs;
+    assert_eq!(
+        table.channel_alloc(
+            &mut engine,
+            &mut no_os,
+            &resolver,
+            &|_| Some(1),
+            &mut channel::ChannelRequest {
+                class: channel::CLASS_CHANNEL,
+                client: 1,
+                handle: 0x20,
+                parent: 0x10,
+                parent_is_group: true,
+                va_mode: 0,
+                gpu: GPU,
+                admin: false,
+                allow_sysmem_userd: true,
+                owner: 1,
+                params: &mut params,
+                internal: &generated,
+            },
+        ),
+        status::NOT_SUPPORTED
+    );
+}
+
+#[test]
+fn gv11b_sysmem_userd_context_dma_alias_retains_pages_until_channel_free() {
+    let mut gpu = gv11b();
+    gpu.card.fb_size = 0;
+    gpu.facts.as_mut().unwrap().video = None;
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    let mut device = [0u8; 56];
+    put(&mut device, 4, client);
+    device[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(
+        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(DIRECTORY)),
+        status::OK
+    );
+
+    assert_eq!(world.notifier(client, USERD, 0x4000), 0); // token 1
+    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0); // token 2
+
+    // Bind a ContextDma (class 0x2) alias pointing to USERD and pass the alias to the channel.
+    const CTX_DMA: u32 = 0x5c00_0077;
+    let mut ctx_params = [0u8; 16];
+    put(&mut ctx_params, 8, USERD);
+    assert_eq!(world.alloc(DEVICE, CTX_DMA, 0x2, &ctx_params).0, 0);
+
+    world.compute_group(TSG, SHARE);
+    let ch_params = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: CTX_DMA,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    assert_eq!(
+        world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &ch_params).0,
+        0
+    );
+    let ch = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert_eq!(ch.userd_memory, USERD);
+    assert_eq!(ch.userd, 0x8100_2000);
+
+    // Freeing the underlying USERD object directly (while CTX_DMA and CH0 exist) must retain token 1.
+    assert_eq!(world.free(USERD), 0);
+    assert!(!world.os.freed.contains(&1));
+
+    // Freeing CTX_DMA must still keep token 1 alive for CH0.
+    assert_eq!(world.free(CTX_DMA), 0);
+    assert!(!world.os.freed.contains(&1));
+
+    // Freeing CH0 releases token 1 once.
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
+fn gv11b_sysmem_userd_cross_gpu_orphan_releases_on_channel_free() {
+    let mut gpu0 = v100();
+    gpu0.card.minor_number = 0;
+
+    let mut gpu1 = gv11b();
+    gpu1.card.gpu_id = GPU + 1;
+    gpu1.card.pci_info.bus = 0xb4;
+    gpu1.card.minor_number = 1;
+    gpu1.card.fb_size = 0;
+    gpu1.facts.as_mut().unwrap().video = None;
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu0).unwrap();
+    node.gpus.add(gpu1).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 0b11,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    // GPU 0 (V100): device + sysmem USERD allocation.
+    let mut device0 = [0u8; 56];
+    put(&mut device0, 4, client);
+    device0[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device0).0, 0);
+    assert_eq!(world.notifier(client, USERD, 0x4000), 0); // token 1 (gpu0)
+
+    // GPU 1 (GV11B): device, subdevice, space, TSG, share, and channel using GPU 0's sysmem USERD.
+    const DEVICE_B: u32 = 0x5c00_0101;
+    const SUBDEVICE_B: u32 = 0x5c00_0102;
+    const SPACE_B: u32 = 0x5c00_0103;
+    const TSG_B: u32 = 0x5c00_0110;
+    const SHARE_B: u32 = 0x5c00_0111;
+    const CH_B: u32 = 0x5c00_0120;
+
+    let mut device1 = [0u8; 56];
+    put(&mut device1, 0, 1);
+    put(&mut device1, 4, client);
+    device1[48] = 2;
+    assert_eq!(
+        world.alloc_in(client, client, DEVICE_B, 0x80, &device1).0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE_B, SUBDEVICE_B, 0x2080, &[0; 4])
+            .0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE_B, SPACE_B, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE_B, Some(DIRECTORY)),
+        status::OK
+    );
+
+    let gp = group_params(0, SPACE_B, channel::ENGINE_GR0);
+    assert_eq!(world.alloc(DEVICE_B, TSG_B, channel::CLASS_GROUP, &gp).0, 0);
+    let sp = share_params(SPACE_B, 0, 0);
+    assert_eq!(world.alloc(TSG_B, SHARE_B, channel::CLASS_SHARE, &sp).0, 0);
+
+    let ch_params = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE_B,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    assert_eq!(
+        world
+            .alloc(TSG_B, CH_B, channel::CLASS_CHANNEL, &ch_params)
+            .0,
+        0
+    );
+
+    // Freeing GPU 0's USERD retains the orphan across GPUs while GPU 1's channel is live.
+    assert_eq!(world.free(USERD), 0);
+    assert!(!world.os.freed.contains(&1));
+
+    // Freeing GPU 1's channel releases token 1 once cleanly.
+    assert_eq!(world.free(CH_B), 0);
+    assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
+    assert_eq!(world.free(TSG_B), 0);
+}
+
+#[test]
+fn gv100_rejects_sysmem_userd() {
+    let mut world = World::bare();
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    let mut device = [0u8; 56];
+    put(&mut device, 4, client);
+    device[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(
+        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(DIRECTORY)),
+        status::OK
+    );
+    assert_eq!(world.notifier(client, USERD, 0x20_0000), 0);
+    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0);
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+}
+
+#[test]
+fn gv11b_sysmem_userd_orphan_retained_while_retire_pending_and_released_on_recovery() {
+    let mut gpu = gv11b();
+    gpu.card.fb_size = 0;
+    gpu.facts.as_mut().unwrap().video = None;
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.engine.kernel.channel_blocks = 0b11;
+
+    let mut device = [0u8; 56];
+    put(&mut device, 4, client);
+    device[48] = 2;
+    assert_eq!(world.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(
+        world.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, SPACE, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE, Some(DIRECTORY)),
+        status::OK
+    );
+
+    assert_eq!(world.notifier(client, USERD, 0x4000), 0); // token 1
+    assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0); // token 2
+
+    world.compute_group(TSG, SHARE);
+    let p0 = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    assert_eq!(world.alloc(TSG, CH0, channel::CLASS_CHANNEL, &p0).0, 0);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    // Free USERD before channel teardown; orphan pages for token 1 stay retained.
+    assert_eq!(world.free(USERD), 0);
+    assert!(world.node.classes.memory.has_system_orphan(1));
+    assert!(!world.os.freed.contains(&1));
+
+    // Pending runlist blocks confirmation during channel teardown -> channel becomes retire_pending.
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channels
+        .iter()
+        .flatten()
+        .any(|c| c.retire_pending && c.userd_pages == 1));
+    assert!(world.node.classes.memory.has_system_orphan(1));
+    assert!(!world.os.freed.contains(&1));
+
+    // Once pending runlist clears, reaping via subsequent control drains the orphaned USERD.
+    world.engine.fail = None;
+    let mut timeslice = [0u8; 8];
+    timeslice[..8].copy_from_slice(&1024u64.to_le_bytes());
+    assert_eq!(
+        world.control(TSG, channel::CMD_SET_TIMESLICE, &timeslice).0,
+        0
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channels
+            .iter()
+            .flatten()
+            .count()
+            == 0
+    );
+    assert!(!world.node.classes.memory.has_system_orphan(1));
+    assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
 }
 
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record

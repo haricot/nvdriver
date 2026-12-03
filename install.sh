@@ -22,6 +22,15 @@ BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
+# Keep stock NVIDIA modules loaded by default when the user opted into side-by-side mode
+# (BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0) so another GPU retains its stock driver.
+if [ -z "${UNLOAD_STOCK+x}" ]; then
+  if [ "$BIND_DEV_NODES" = "0" ] && [ "$CONFIGURE_MODPROBE" = "0" ]; then
+    UNLOAD_STOCK=0
+  else
+    UNLOAD_STOCK=1
+  fi
+fi
 EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
 MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
@@ -155,6 +164,10 @@ if sb_enabled; then
 fi
 
 echo "== unload =="
+PERSISTENCED_WAS_ACTIVE=0
+if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+  PERSISTENCED_WAS_ACTIVE=1
+fi
 sudo systemctl stop nvidia-persistenced 2>/dev/null || true
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
@@ -165,14 +178,22 @@ if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
     echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
   done
 fi
-for m in nvidia_drm nvidia_modeset nvidia_uvm; do
-  # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
-  # tolerate rmmod failure here so unbinding the PCI device and installing nvidia_rs can proceed cleanly.
-  module_list=$(lsmod)
-  if grep -q "^$m " <<<"$module_list"; then
-    sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; modprobe blacklist will keep it out after reboot." >&2
-  fi
-done
+if [ "$UNLOAD_STOCK" = "1" ]; then
+  for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
+    # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
+    # unload base nvidia last (#133, #177) and tolerate rmmod failure so install can proceed cleanly.
+    module_list=$(lsmod)
+    if grep -q "^$m " <<<"$module_list"; then
+      if [ "$CONFIGURE_MODPROBE" = "1" ]; then
+        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; modprobe blacklist will keep it out after reboot." >&2
+      else
+        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; CONFIGURE_MODPROBE=0, so configure a modprobe blacklist separately to keep it out after reboot." >&2
+      fi
+    fi
+  done
+else
+  echo "Keeping stock NVIDIA modules loaded (UNLOAD_STOCK=0 / side-by-side mode)."
+fi
 for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
   # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
   module_list=$(lsmod)
@@ -246,8 +267,9 @@ install nvidia_drm /bin/false
 install nvidia_modeset /bin/false
 install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
-options nvidia_rs runtime_engines=1 pci_target=*
 EOF
+  # The same options as the reload below, so the module comes up the same way after a reboot.
+  printf 'options nvidia_rs %s\n' "$MODPROBE_ARGS" | sudo tee -a /etc/modprobe.d/nvdriver.conf >/dev/null
   if [ "$BUILD_BRIDGES" = "1" ]; then
     sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null <<'EOF'
 nvidia_rs
@@ -342,7 +364,14 @@ if [ "$BUILD_BRIDGES" = "1" ]; then
   sudo modprobe nvidia_rs_modeset_bridge || true
 fi
 if [ "$BIND_DEV_NODES" = "1" ]; then
-  sudo bash tools/bind_dev_nodes.sh --bind
+  if [ -d /sys/module/nvidia ]; then
+    # bind_dev_nodes.sh refuses to cover the stock driver's nodes; failing here under set -e would skip
+    # the verify step after the host configuration above has already been written.
+    echo "WARN: stock nvidia is still loaded; /dev/nvidia* not bound now; nvdriver-devnodes.service binds them on the next boot, once the blacklist keeps stock nvidia out." >&2
+    echo "      On a host that keeps stock nvidia for another GPU, run ./uninstall.sh (or remove /etc/modprobe.d/nvdriver.conf and disable nvdriver-devnodes.service) before rerunning with BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0." >&2
+  else
+    sudo bash tools/bind_dev_nodes.sh --bind
+  fi
 fi
 
 echo "== verify =="
@@ -356,5 +385,8 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
   exit 1
 }
 echo "nvdriver installed and verified."
+if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
+  sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
+fi
 
 install_volta_forever

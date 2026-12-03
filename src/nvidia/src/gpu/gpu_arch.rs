@@ -20,9 +20,12 @@ pub struct Architecture {
 pub struct ImageInitializer {
     base: NonZeroU64,
     key: Key,
-    hal_index: u64,
+    hal_index: u32,
 }
 impl ImageInitializer {
+    pub const fn hal_index(&self) -> u32 {
+        self.hal_index
+    }
     pub fn write(self, mut store: impl FnMut(usize, [u8; 8])) {
         let base = self.base.get();
         for (index, word) in [
@@ -35,7 +38,7 @@ impl ImageInitializer {
             0,
             0x05ec6f10,
             base + 0x38,
-            self.hal_index,
+            u64::from(self.hal_index()),
             base + 8,
             base + 0x38,
             base,
@@ -55,23 +58,15 @@ impl ImageInitializer {
 }
 impl Architecture {
     pub fn prepare_image(base: NonZeroU64, key: Key) -> Result<ImageInitializer, NvStatus> {
-        // Exact root-form images observed in the original 580.178.04
-        // constructor. GP104 shares all four selected method labels with
-        // GV100 but has distinct HAL and architecture/implementation words.
-        // This is CPU metadata only, not a fully constructed LegacyHal/PF owner.
-        let hal_index = match key {
-            Key {
-                architecture: 0x14,
-                implementation: 0,
-                hidrev: 0,
-                tegra_type: 0,
-            } => 0x23,
-            Key {
-                architecture: 0x13,
-                implementation: 4,
-                hidrev: 0,
-                tegra_type: 0,
-            } => 0x1f,
+        let hal_index = match (
+            key.architecture,
+            key.implementation,
+            key.hidrev,
+            key.tegra_type,
+        ) {
+            (0x14, 0, 0, 0) => 0x23, // GV100
+            (0x13, 4, 0, 0) => 0x1f, // GP104 CPU metadata
+            (0x13, 6, 0, 0) => 0x20, // GP106
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
         base.get().checked_add(0x98).ok_or(NvStatus(0x40))?;
@@ -213,7 +208,7 @@ mod tests {
                 ..key
             },
             Key {
-                implementation: 6,
+                implementation: 8,
                 ..key
             },
             Key { hidrev: 1, ..key },
@@ -254,6 +249,17 @@ mod tests {
                 NonZeroU64::new(1).unwrap(),
                 Key {
                     architecture: 0x16,
+                    ..key
+                }
+            ),
+            Err(NvStatus::NOT_SUPPORTED)
+        ));
+        assert!(matches!(
+            Architecture::prepare_image(
+                NonZeroU64::new(1).unwrap(),
+                Key {
+                    architecture: 0x13,
+                    implementation: 8,
                     ..key
                 }
             ),

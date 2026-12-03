@@ -34,7 +34,21 @@ pub struct ChipTuple {
 /// 1107 MHz HBM2 overclocking without mining-only driver locks.
 pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
     Product {
+        device: 0x15c2,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 100-100 (GP100 Unlocked)",
+        route: Route::Proprietary,
+    },
+    Product {
         device: 0x1db8,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 100-210 (GV100 Unlocked)",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x1d84,
         subvendor: None,
         subdevice: None,
         name: "NVIDIA CMP 100-210 (GV100 Unlocked)",
@@ -45,6 +59,20 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         subvendor: None,
         subdevice: None,
         name: "NVIDIA CMP 170HX (GA100 Unlocked)",
+        route: Route::BothGsp,
+    },
+    Product {
+        device: 0x20c2,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 170HX 8GB (GA100 Unlocked)",
+        route: Route::BothGsp,
+    },
+    Product {
+        device: 0x2082,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 170HX 10GB (GA100 Unlocked)",
         route: Route::BothGsp,
     },
     Product {
@@ -69,6 +97,13 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         route: Route::BothGsp,
     },
     Product {
+        device: 0x220c,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 70HX (GA104 Unlocked)",
+        route: Route::BothGsp,
+    },
+    Product {
         device: 0x1f0b,
         subvendor: None,
         subdevice: None,
@@ -81,6 +116,15 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         subdevice: None,
         name: "NVIDIA CMP 30HX (TU116 Unlocked)",
         route: Route::BothGsp,
+    },
+    // GP102 mining SKU (arch 0x13/impl 0x02), same silicon as GTX 1080 Ti. Headless: no
+    // display features are attached here.
+    Product {
+        device: 0x1b07,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA P102-100 (GP102 Unlocked)",
+        route: Route::Proprietary,
     },
 ];
 
@@ -294,7 +338,19 @@ mod tests {
             product(0x1db5, 0x10de, 0x1249).unwrap().name,
             "Tesla V100-SXM2-32GB"
         );
+        let rtx3050m = product(0x25a2, 0x1028, 0x0b19).unwrap();
+        assert_eq!(rtx3050m.name, "NVIDIA GeForce RTX 3050 Laptop GPU");
+        assert_eq!(rtx3050m.route, Route::BothGsp);
+        assert!(pci_admitted(3, 2, 0x10de, 0x25a2, 0x1028, 0x0b19));
         assert!(product(0xffff, 0, 0).is_none());
+    }
+    #[test]
+    fn tesla_m10_is_listed() {
+        let card = product(0x13bd, 0x10de, 0x1160).expect("Tesla M10 product entry");
+        assert_eq!(card.name, "NVIDIA Tesla M10");
+        assert_eq!(card.route, Route::Proprietary);
+        assert!(product(0x13bd, 0x10de, 0xffff).is_none());
+        assert!(pci_admitted(3, 2, 0x10de, 0x13bd, 0x10de, 0x1160));
     }
     #[test]
     fn blacklist_and_class() {
@@ -313,6 +369,7 @@ mod tests {
             (0, 0x1e04),       // TU102
             (2, 0x20b0),       // GA100
             (0, 0x2204),       // GA102
+            (2, 0x25a2),       // GA107M (RTX 3050 Mobile, 3D controller)
             (0, 0x2684),       // AD102
             (2, 0x2330),       // GH100
             (2, 0x2900),       // GB100
@@ -459,21 +516,46 @@ mod tests {
     }
     #[test]
     fn cmp_mining_cards_admitted_and_named() {
+        // Headless Pascal P10x mining SKUs + Volta/Turing/Ampere CMP SKUs (#172).
         for device in [
-            0x1db8u16, 0x20b9u16, 0x1e09u16, 0x220du16, 0x220au16, 0x1f0bu16, 0x1f0cu16,
+            0x15c2u16, 0x1c07u16, 0x1c09u16, 0x1b87u16, 0x1b07u16, 0x1db8u16, 0x1d84u16, 0x20b9u16,
+            0x20c2u16, 0x2082u16, 0x2189u16, 0x1f0cu16, 0x1f0bu16, 0x1e09u16, 0x220au16, 0x220cu16,
+            0x220du16,
         ] {
             assert!(
                 pci_admitted(3, 2, 0x10de, device, 0x10de, 0),
-                "expected CMP card {device:#x} (3D controller) to be admitted"
+                "expected mining/CMP card {device:#x} (3D controller) to be admitted"
             );
             assert!(
                 product(device, 0, 0).is_some(),
-                "expected CMP card {device:#x} to resolve a product name"
+                "expected mining/CMP card {device:#x} to resolve a product name"
             );
         }
+        assert_eq!(
+            product(0x15c2, 0, 0).map(|p| p.name),
+            Some("NVIDIA CMP 100-100 (GP100 Unlocked)")
+        );
         assert_eq!(
             product(0x20b9, 0, 0).map(|p| p.name),
             Some("NVIDIA CMP 170HX (GA100 Unlocked)")
         );
+        assert_eq!(
+            product(0x20c2, 0, 0).map(|p| p.name),
+            Some("NVIDIA CMP 170HX 8GB (GA100 Unlocked)")
+        );
+        assert_eq!(
+            product(0x2082, 0, 0).map(|p| p.name),
+            Some("NVIDIA CMP 170HX 10GB (GA100 Unlocked)")
+        );
+    }
+    #[test]
+    fn p102_100_unlocked_without_touching_580_fixtures() {
+        let card = product(0x1b07, 0, 0).expect("P102-100 product entry");
+        assert_eq!(card.name, "NVIDIA P102-100 (GP102 Unlocked)");
+        assert_eq!(card.route, Route::Proprietary);
+        assert!(pci_admitted(3, 0, 0x10de, 0x1b07, 0, 0));
+        assert!(pci_admitted(3, 2, 0x10de, 0x1b07, 0x10de, 0));
+        // The entry is unlocked from CMP_UNLOCK_PRODUCTS, not from the pinned product matrix.
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x1b07));
     }
 }

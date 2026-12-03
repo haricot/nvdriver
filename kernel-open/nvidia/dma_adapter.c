@@ -66,7 +66,7 @@ int nv_rs_dma_context_create(struct nv_rs_pci *pci, unsigned int bits,
     error = nv_rs_pci_dma_acquire(pci, bits);
     if (error) { nv_rs_pci_put(pci); return error; }
     dev = nv_rs_pci_device(pci);
-    if (!dev || !result || bits == 0 || bits > 64 || !dev->dma_mask)
+    if (!dev || bits == 0 || bits > 64 || !dev->dma_mask)
         { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -EINVAL; }
     if (nv_rs_pci_is_removed(pci)) { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -ENODEV; }
     mask = DMA_BIT_MASK(bits);
@@ -90,6 +90,9 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i)
         if (ctx->slots[i].cpu) { mutex_unlock(&ctx->lock); return -EBUSY; }
     mutex_unlock(&ctx->lock);
+#ifndef NV_RS_DMA_HOST_FIXTURE
+    mutex_destroy(&ctx->lock);
+#endif
     nv_rs_pci_dma_release(ctx->pci);
     nv_rs_pci_put(ctx->pci);
     kfree(ctx);
@@ -108,6 +111,9 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
         ++count;
     }
     mutex_unlock(&ctx->lock);
+#ifndef NV_RS_DMA_HOST_FIXTURE
+    mutex_destroy(&ctx->lock);
+#endif
     if (freed) *freed = count;
     nv_rs_pci_dma_release(ctx->pci);
     nv_rs_pci_put(ctx->pci);
