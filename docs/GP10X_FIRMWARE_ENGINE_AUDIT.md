@@ -1009,3 +1009,23 @@ _nv016965rm and transport bodies for the next classification. No presumption
 that GP104 PMU matches GV100. 6c.2b will qualify exact signature call chain
 and bounded transport; 6c.3 compare native scrub/recovery with #433 before
 any physical activation. Physical PTOP/HWCFG gate stays blocked.
+
+##### NV-I3.0B.3c.4b.6c.2b — Typed signature and transport evidence
+
+6c.2a local PASS: 260 image-selector vectors; all three PMU bindings select
+_nv052308rm via _nv006035rm. The null class label is an inventory label,
+not a missing constructor (_nv006725rm). Selector receipt SHA-256
+b241f069f7668a0186aea2d1897117d98357ef8a4d3978fa5527fe35565c01e9.
+GP104 OBJACR+370 selects _nv016945rm (constant zero). Exact GP104 bundle
+uses one 16-byte signature, patch at 3328, index zero. New typed samples
+separate offset, Result, origin and CaptureId. Reject stale or mixed evidence,
+wrong registers and invalid transport words. An actual raw 0x3d is not
+intrinsically invalid: terminal transport must distinguish errors from data.
+Reuse firmware_signature::apply; no separate decoder or acquisition API.
+Ownership review remains blocked. The new original oracle executes both
+selectors, the ACR version body, placement and dispatcher with synthetic
+terminal services and synthetic signatures of exact bundle shape. 260 image,
+36 PMU, 68 placement vectors for Rust and 10 dispatch-only original vectors.
+The prior exact-byte bundle test is distinct. Local execution pending.
+No hardware authorization, authentication or physical transport claimed.
+Nouveau NVDEC+0xd00 debug selection is a separate linux-firmware protocol.
