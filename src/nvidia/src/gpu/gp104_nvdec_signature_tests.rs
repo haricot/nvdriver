@@ -25,7 +25,11 @@ fn select(image: u32, pmu: u32) -> Result<Selection, Error> {
     )
 }
 
-fn prepared<'a>(image: &'a mut [u8], prod: &'a [u8], debug: &'a [u8]) -> nvdec_hs_run::Prepared<'a> {
+fn prepared<'a>(
+    image: &'a mut [u8],
+    prod: &'a [u8],
+    debug: &'a [u8],
+) -> nvdec_hs_run::Prepared<'a> {
     nvdec_hs_run::Prepared {
         image,
         layout: nvdec_hs_run::Layout([0, 256, 3328, 256, 1, 256, 3072, 256, 0]),
@@ -90,11 +94,16 @@ fn patch_is_bounded_and_no_partial_write_on_bad_metadata() {
     p.patch_index = 1;
     assert_eq!(s.patch_offline(p), Err(Error::Layout));
     assert!(image.iter().all(|&b| b == 0xa5));
-    let result = s.patch_offline(prepared(&mut image, &prod, &debug)).unwrap();
+    let result = s
+        .patch_offline(prepared(&mut image, &prod, &debug))
+        .unwrap();
     assert_eq!(result.words, 4);
     assert!(!result.version_above_maximum);
     assert_eq!(&image[3328..3344], &debug);
-    assert!(image[..3328].iter().chain(&image[3344..]).all(|&b| b == 0xa5));
+    assert!(image[..3328]
+        .iter()
+        .chain(&image[3344..])
+        .all(|&b| b == 0xa5));
 }
 
 #[test]
@@ -155,12 +164,17 @@ fn original_signature_parity() {
                 let prod = core::array::from_fn::<_, 16, _>(|i| 0x10 + i as u8);
                 let debug = core::array::from_fn::<_, 16, _>(|i| 0x90 + i as u8);
                 let s = select(expected, raw).unwrap();
-                let result = s.patch_offline(prepared(&mut image, &prod, &debug)).unwrap();
+                let result = s
+                    .patch_offline(prepared(&mut image, &prod, &debug))
+                    .unwrap();
                 assert_eq!(result.words, 4);
                 let bytes: std::vec::Vec<u8> = fields.map(|v| v.parse().unwrap()).collect();
                 assert_eq!(bytes.len(), 16);
                 assert_eq!(&image[3328..3344], bytes.as_slice());
-                assert!(image[..3328].iter().chain(&image[3344..]).all(|&b| b == 0xa5));
+                assert!(image[..3328]
+                    .iter()
+                    .chain(&image[3344..])
+                    .all(|&b| b == 0xa5));
                 counts[2] += 1;
                 continue;
             }
