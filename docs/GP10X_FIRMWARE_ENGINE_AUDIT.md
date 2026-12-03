@@ -942,3 +942,22 @@ synthetic lookup key, not an admitted GP104 MC index; 0x15 distinguishes
 selected Pascal and Volta dynamic lookup ranges. MC policy outside these
 vectors remains unqualified. No MMIO or physical topology, no firmware
 execution, no Rust runtime changes. Local original-object run pending.
+
+##### NV-I3.0B.3c.4b.6c.1c.1 — Bounded GP104 PTOP evidence
+
+6c.1b local PASS, 3217 vectors; exact receipt SHA-256
+40f301dae13746b40b4ec87dbac139ae4cfd6c68eb7bf78064b9564d0ae57160.
+Use existing read_gpu_registers.py sysfs conventions in a narrower
+opt-in collector. Two matching GP104 PTOP/PBDMA snapshots with NVIDIA
+bound and D0/active checks, explicit BDF, bounded read-only BAR0.
+Record NVDEC instance 0, matching 0x84000 base, Pascal five-bit fault ID,
+ENUM and PBDMA projection, raw PMC samples. No claim that the ENUM bit
+establishes complete original MC policy. No runtime-power changes,
+Falcon reads or driver replacement. Userspace observation is not a
+serialized register lease and cannot prove ownership. If inaccessible,
+refuse rather than wake or reset. Direct MMIO reads still carry risk.
+Pure capacity interpretation follows Nouveau falcon/base.c (HWCFG
++108 bits 8:0/17:9, 256-byte blocks; HWCFG1 +12c); the IMEM field is also
+used by native falcon_imem::bootloader_transfer. External references
+are corroboration, not RM or hardware admission. HWCFG acquisition
+is deferred to c.1c.2 after transport and engine state review.
