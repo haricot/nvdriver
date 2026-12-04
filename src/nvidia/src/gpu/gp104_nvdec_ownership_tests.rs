@@ -409,3 +409,56 @@ fn native_topology_acquisition_rejects_drift_and_read_failure() {
     );
     assert_eq!(result, Err(CaptureError::Read(-5)));
 }
+
+#[test]
+fn native_topology_acquisition_initializes_only_the_bounded_prefix() {
+    for count in [1u32, 16] {
+        let mut reads = 0;
+        let result = acquire_topology(
+            |reg| {
+                reads += 1;
+                match reg {
+                    0x2004 => Ok(count),
+                    0x2390..=0x23cc if reg.is_multiple_of(4) => {
+                        let lane = (reg - 0x2390) / 4;
+                        assert!(lane < count);
+                        Ok(if lane == 0 { 4 } else { 0 })
+                    }
+                    _ => topology_read_fixture(reg),
+                }
+            },
+            |capture| {
+                assert_eq!(capture.masks.len(), count as usize);
+                assert_eq!(capture.masks[0], 4);
+                assert!(capture.masks[1..].iter().all(|&word| word == 0));
+                assert_eq!(capture.words[63], 0);
+                assert_eq!(capture.topology.enum_reset_mask(), 128);
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(reads, 9 + 2 * (count + 64));
+    }
+}
+
+#[test]
+fn native_topology_acquisition_never_publishes_partial_scratch() {
+    // Includes failure before the first mask, midway through PTOP and on
+    // the very last read of either pass; no partially initialized array
+    // may escape to the callback.
+    for target in 1..=141 {
+        let mut reads = 0;
+        let result = acquire_topology(
+            |reg| {
+                reads += 1;
+                if reads == target {
+                    Err(-5)
+                } else {
+                    topology_read_fixture(reg)
+                }
+            },
+            |_| panic!("partial capture published"),
+        );
+        assert_eq!(result, Err(CaptureError::Read(-5)));
+        assert_eq!(reads, target);
+    }
+}

@@ -221,5 +221,5 @@ If you bought the silicon, you should own what it can do.
 
 ---
 
-*Full REA report with hex dumps and offsets: [`reports/nvidia-580-artificial-restrictions-rea.md`](https://github.com/nvdriver/nvdriver/blob/master/reports/nvidia-580-artificial-restrictions-rea.md).*  
+*Full REA report with hex dumps and offsets: [`reports/nvidia-580-artificial-restrictions-rea.md`](https://github.com/nvdriver/nvdriver/blob/master/reports/nvidia-580-artificial-restrictions-rea.md).*\
 *Source code: [github.com/nvdriver/nvdriver](https://github.com/nvdriver/nvdriver).*

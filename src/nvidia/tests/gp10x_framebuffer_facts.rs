@@ -434,8 +434,16 @@ fn independent_gpu_capacity_reports_and_existing_dispatch_unchanged() {
     // old video-heap-plus-512-MiB compatibility fallback.
     let normalized = source.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(normalized.contains("if gpu.vram_total_bytes != 0"));
-    assert!(
-        normalized.contains("fb_info_v2_with_heap(bars, usable_vram, explicit_heap, used, params)")
-    );
+    // Wave 10: upstream now supplies largest-free statistics for both ABI
+    // versions. The detected capacity and explicit heap must still flow
+    // into the actual dispatch, not just the compatibility wrapper.
+    assert!(normalized.contains("CMD_FB_INFO_V1 | CMD_FB_INFO_V2 =>"));
+    assert!(normalized.contains("Ok((used, largest_free)) =>"));
+    assert!(normalized.contains(
+        "fb_info_v2_with_stats( bars, usable_vram, explicit_heap, used, largest_free, params, )"
+    ));
+    assert!(normalized.contains(
+        "fb_info_v1_with_stats( bars, usable_vram, explicit_heap, used, largest_free, params, self.nested, )"
+    ));
     assert!(normalized.contains("v.last.saturating_add(1).saturating_add(0x2000_0000)"));
 }

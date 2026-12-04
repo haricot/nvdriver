@@ -239,20 +239,30 @@ pub fn acquire_topology<E>(
         return Err(CaptureError::Decode(Error::Bounds));
     }
     let pmc_enable = word(PMC)?;
-    let mut masks = [0; 16];
-    let mut words = [0; 64];
+    // Every published word comes from MMIO. Do not zero-fill the scratch
+    // arrays first: kernel codegen may lower that redundant fill to a GOT
+    // reference to memset, which the module gate rejects on x86-64.
+    let mut masks = [core::mem::MaybeUninit::<u32>::uninit(); 16];
+    let mut words = [core::mem::MaybeUninit::<u32>::uninit(); 64];
     for (i, slot) in masks[..count].iter_mut().enumerate() {
-        *slot = word(MASKS + 4 * i as u32)?;
+        slot.write(word(MASKS + 4 * i as u32)?);
     }
     for (i, slot) in words.iter_mut().enumerate() {
-        *slot = word(TOP + 4 * i as u32)?;
+        slot.write(word(TOP + 4 * i as u32)?);
     }
+    // SAFETY: count is in 1..=16; every element of that prefix was
+    // initialized by the successful reads above. The unused tail is never
+    // exposed. MaybeUninit<u32> has the size and alignment of u32.
+    let masks = unsafe { core::slice::from_raw_parts(masks.as_ptr().cast::<u32>(), count) };
+    // SAFETY: every one of the 64 elements was initialized above. The
+    // backing array remains alive and immutably borrowed through publication.
+    let words = unsafe { &*words.as_ptr().cast::<[u32; 64]>() };
     // Bracket and replay the entire snapshot without allocating a second
     // table on the kernel stack. PMC equality is not an ownership proof.
     if word(BOOT)? != boot0 || word(CFG)? != cfg || word(PMC)? != pmc_enable {
         return Err(CaptureError::Changed);
     }
-    for (i, &expected) in masks[..count].iter().enumerate() {
+    for (i, &expected) in masks.iter().enumerate() {
         if word(MASKS + 4 * i as u32)? != expected {
             return Err(CaptureError::Changed);
         }
@@ -265,14 +275,13 @@ pub fn acquire_topology<E>(
     if word(BOOT)? != boot0 || word(CFG)? != cfg || word(PMC)? != pmc_enable {
         return Err(CaptureError::Changed);
     }
-    let topology =
-        Topology::decode(boot0, cfg, &masks[..count], &words).map_err(CaptureError::Decode)?;
+    let topology = Topology::decode(boot0, cfg, masks, words).map_err(CaptureError::Decode)?;
     publish(TopologyCapture {
         boot0,
         cfg,
         pmc_enable,
-        masks: &masks[..count],
-        words: &words,
+        masks,
+        words,
         topology,
     });
     Ok(())
