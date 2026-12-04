@@ -323,6 +323,19 @@ fn original_body_parity() {
     assert_eq!(counts, [1536, 12, 36, 35]);
 }
 
+// The host tests own ordinary initialized storage. The production kernel
+// adapter obtains its scratch from the existing zeroed CPU allocator.
+fn acquire_topology_fixture<E>(
+    read: impl FnMut(u32) -> Result<u32, E>,
+    publish: impl FnOnce(TopologyCapture<'_>),
+) -> Result<(), CaptureError<E>> {
+    let mut scratch = TopologyScratch {
+        masks: [0; 16],
+        words: [0; 64],
+    };
+    acquire_topology(&mut scratch, read, publish)
+}
+
 fn topology_read_fixture(reg: u32) -> Result<u32, i32> {
     match reg {
         0 => Ok(0x1340_00a1),
@@ -341,7 +354,7 @@ fn topology_read_fixture(reg: u32) -> Result<u32, i32> {
 fn native_topology_acquisition_publishes_only_stable_receipt() {
     let mut published = false;
     assert_eq!(
-        acquire_topology(topology_read_fixture, |capture| {
+        acquire_topology_fixture(topology_read_fixture, |capture| {
             assert_eq!(capture.boot0, 0x1340_00a1);
             assert_eq!(capture.cfg, 2);
             assert_eq!(capture.pmc_enable, 128);
@@ -364,7 +377,7 @@ fn native_topology_acquisition_rejects_wrong_chip_and_bounds() {
         (0x2270c, u32::MAX, Error::InvalidWord),
         (0x2270c, 0xbad0_0200, Error::InvalidWord),
     ] {
-        let result = acquire_topology(
+        let result = acquire_topology_fixture(
             |offset| {
                 if offset == reg {
                     Ok(value)
@@ -382,7 +395,7 @@ fn native_topology_acquisition_rejects_wrong_chip_and_bounds() {
 fn native_topology_acquisition_rejects_drift_and_read_failure() {
     for target in [0, 0x200, 0x2004, 0x2390, 0x22700] {
         let mut seen = false;
-        let result = acquire_topology(
+        let result = acquire_topology_fixture(
             |offset| {
                 let value = topology_read_fixture(offset)?;
                 if offset == target {
@@ -397,7 +410,7 @@ fn native_topology_acquisition_rejects_drift_and_read_failure() {
         );
         assert_eq!(result, Err(CaptureError::Changed));
     }
-    let result = acquire_topology(
+    let result = acquire_topology_fixture(
         |reg| {
             if reg == 0x22704 {
                 Err(-5)
@@ -414,7 +427,7 @@ fn native_topology_acquisition_rejects_drift_and_read_failure() {
 fn native_topology_acquisition_initializes_only_the_bounded_prefix() {
     for count in [1u32, 16] {
         let mut reads = 0;
-        let result = acquire_topology(
+        let result = acquire_topology_fixture(
             |reg| {
                 reads += 1;
                 match reg {
@@ -447,7 +460,7 @@ fn native_topology_acquisition_never_publishes_partial_scratch() {
     // to the callback, and no MMIO read may follow the first failure.
     for target in 1..=141 {
         let mut reads = 0;
-        let result = acquire_topology(
+        let result = acquire_topology_fixture(
             |reg| {
                 reads += 1;
                 if reads == target {
@@ -468,7 +481,7 @@ fn native_topology_acquisition_preserves_first_invalid_word() {
     for sentinel in [u32::MAX, 0xbad0_0200] {
         for target in 1..=141 {
             let mut reads = 0;
-            let result = acquire_topology(
+            let result = acquire_topology_fixture(
                 |reg| {
                     reads += 1;
                     if reads == target {
@@ -483,4 +496,36 @@ fn native_topology_acquisition_preserves_first_invalid_word() {
             assert_eq!(reads, target);
         }
     }
+}
+
+#[test]
+fn native_topology_acquisition_overwrites_borrowed_storage_only() {
+    let mut scratch = TopologyScratch {
+        masks: [0xdead_beef; 16],
+        words: [0xdead_beef; 64],
+    };
+    for _ in 0..2 {
+        let result = acquire_topology(&mut scratch, topology_read_fixture, |capture| {
+            assert_eq!(capture.masks, &[4, 4]);
+            assert_eq!(capture.words[2], 67);
+            assert_eq!(capture.words[63], 0);
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(&scratch.masks[2..], &[0xdead_beef; 14]);
+        assert_eq!(scratch.words[63], 0);
+        scratch.words[63] = 0xdead_beef;
+    }
+    let result = acquire_topology(
+        &mut scratch,
+        |reg| {
+            if reg == 0x22704 {
+                Err(-5)
+            } else {
+                topology_read_fixture(reg)
+            }
+        },
+        |_| panic!("incomplete reused scratch published"),
+    );
+    assert_eq!(result, Err(CaptureError::Read(-5)));
+    assert_eq!(&scratch.masks[2..], &[0xdead_beef; 14]);
 }

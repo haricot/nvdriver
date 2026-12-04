@@ -1909,7 +1909,19 @@ fn exec_legacy_mmio_ops(
 /// request, bus-master enable, selector write, Falcon MMIO or runtime admission
 /// in this function. Earlier PCI probe and runtime-power callbacks are separate.
 fn run_gp104_cold_topology(lease: &GpuLease) -> Result<(), i32> {
-    use nv_rs_core::gpu::gp104_nvdec_ownership::{self, CaptureError};
+    use nv_rs_core::gpu::gp104_nvdec_ownership::{self, CaptureError, TopologyScratch};
+
+    unsafe extern "C" {
+        fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+        fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+    }
+
+    struct ScratchGuard(*mut core::ffi::c_void);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { nv_rs_clock_store_free(self.0) };
+        }
+    }
 
     const STATUS: u32 = 0x4c47_0200;
     const ERRNO: u32 = 0x4c47_0201;
@@ -1919,11 +1931,23 @@ fn run_gp104_cold_topology(lease: &GpuLease) -> Result<(), i32> {
         if lease.pci_identity()?.is_virtfn {
             return Err(-95);
         }
+        // Allocate in sleepable first-open context before the register lock.
+        // kvzalloc provides aligned, zeroed CPU memory; TopologyScratch only
+        // contains u32 arrays. Drop order releases the register guard first.
+        let ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<TopologyScratch>()) };
+        if ptr.is_null() {
+            return Err(-12);
+        }
+        let _free = ScratchGuard(ptr);
+        // SAFETY: allocation is exclusive, aligned, initialized and retained
+        // by _free for the complete acquisition; no reference escapes it.
+        let scratch = unsafe { &mut *ptr.cast::<TopologyScratch>() };
         let mut guard = unsafe { lease.lock_register_io()? };
         if !guard.matches_gpu(lease) || guard.gp10x_recovery_required() {
             return Err(-16);
         }
         gp104_nvdec_ownership::acquire_topology(
+            scratch,
             |reg| guard.read(reg),
             |capture| unsafe {
                 nv_rs_bringup_note(pci, 0x4c47_0202, capture.boot0);

@@ -212,43 +212,23 @@ pub struct TopologyCapture<'a> {
     pub topology: Topology,
 }
 
-// Construct words directly from the reader without a bulk zero fill or
-// unsafe code in nv-rs-core. from_fn visits indices in ascending order.
-// After the first error, do not access MMIO again. Index-valued padding
-// is never published: only the requested prefix may escape on success.
-#[inline(always)]
-fn read_topology_words<E, const N: usize>(
-    base: u32,
-    count: usize,
-    read: &mut impl FnMut(u32) -> Result<u32, CaptureError<E>>,
-) -> Result<[u32; N], CaptureError<E>> {
-    if count > N {
-        return Err(CaptureError::Decode(Error::Bounds));
-    }
-    let mut first_error = None;
-    let words = core::array::from_fn(|i| {
-        if i >= count || first_error.is_some() {
-            return i as u32;
-        }
-        match read(base + 4 * i as u32) {
-            Ok(raw) => raw,
-            Err(error) => {
-                first_error = Some(error);
-                i as u32
-            }
-        }
-    });
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(words),
-    }
+/// Caller-owned CPU scratch. All fields are plain u32, so an aligned,
+/// zeroed kernel allocation is a valid instance. Never copy or return
+/// these arrays by value on the live kernel acquisition path.
+#[repr(C)]
+pub struct TopologyScratch {
+    pub masks: [u32; 16],
+    pub words: [u32; 64],
 }
 
 /// Read only the original PTOP/PBDMA inventory and PMC enable word.
 /// No Falcon MMIO, MC writes, indexed selectors, reset or firmware execution.
-/// The caller must hold the real device's power reference and register lock.
+/// The caller supplies initialized CPU scratch and must hold the real
+/// device's power reference and register lock. Scratch is overwritten in
+/// place; only a successful stable capture is published.
 #[inline(never)]
 pub fn acquire_topology<E>(
+    scratch: &mut TopologyScratch,
     mut read: impl FnMut(u32) -> Result<u32, E>,
     publish: impl FnOnce(TopologyCapture<'_>),
 ) -> Result<(), CaptureError<E>> {
@@ -271,12 +251,16 @@ pub fn acquire_topology<E>(
         return Err(CaptureError::Decode(Error::Bounds));
     }
     let pmc_enable = word(PMC)?;
-    let masks = read_topology_words::<E, 16>(MASKS, count, &mut word)?;
-    let words = read_topology_words::<E, 64>(TOP, 64, &mut word)?;
-    let masks = &masks[..count];
-    let words = &words;
-    // Bracket and replay the entire snapshot without allocating a second
-    // table on the kernel stack. PMC equality is not an ownership proof.
+    for (i, slot) in scratch.masks[..count].iter_mut().enumerate() {
+        *slot = word(MASKS + 4 * i as u32)?;
+    }
+    for (i, slot) in scratch.words.iter_mut().enumerate() {
+        *slot = word(TOP + 4 * i as u32)?;
+    }
+    let masks = &scratch.masks[..count];
+    let words = &scratch.words;
+    // Bracket and replay the entire snapshot in the same borrowed storage.
+    // PMC equality is not an ownership proof.
     if word(BOOT)? != boot0 || word(CFG)? != cfg || word(PMC)? != pmc_enable {
         return Err(CaptureError::Changed);
     }
