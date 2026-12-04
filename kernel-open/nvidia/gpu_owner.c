@@ -284,6 +284,20 @@ u32 nv_rs_v100_p0_volt_uv(void) {
         return 1050000u;
     return v100_p0_volt_uv;
 }
+/* #136: live board power + `nvidia-smi -pl` on GV100 boards whose PMU PMGR groups are
+ * otherwise never populated (seen on SXM2-to-PCIe adapter boards). Builds the nine
+ * PERF/PMGR board-object groups from the card's own VBIOS, sends them to the PMU, then
+ * reads power through the PWR_DEVICE status copy-out. Opt-in: the field mappings are
+ * observed on one card, not yet REA-confirmed. */
+static bool v100_pmu_power = false;
+module_param(v100_pmu_power, bool, 0444);
+MODULE_PARM_DESC(v100_pmu_power, "GV100: build the PMU PERF/PMGR groups from the VBIOS for live board power and power capping (#136; default: 0)");
+bool nv_rs_v100_pmu_power(void) { return v100_pmu_power; }
+void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
+{
+    pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",
+            gpu_id, stage, a, b, c);
+}
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
 MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");

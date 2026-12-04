@@ -201,3 +201,6 @@ static u32 readl(const void *address)
 #endif
 }
 static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);*(u32*)address=value;}
+static inline void writel_relaxed(u32 value, void *address) { writel(value, address); }
+static inline void iounmap(void *addr) { (void)addr; }
+static inline void wmb(void) {}
