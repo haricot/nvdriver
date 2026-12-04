@@ -68,7 +68,7 @@ endif
 # DRM renamed the global atomic state type; probe the actual accessor signature
 # rather than the kernel version (including distribution backports).
 NV_RS_DRM_ATOMIC_H := $(srctree)/include/drm/drm_atomic.h
-ifeq ($(shell grep -A2 'drm_atomic_get_new_plane_state[[:space:]]*(' $(NV_RS_DRM_ATOMIC_H) 2>/dev/null | grep -Eq 'struct[[:space:]]+drm_atomic_commit[[:space:]]*\*' && echo y),y)
+ifeq ($(shell grep -A2 'drm_atomic_get_new_plane_state' $(NV_RS_DRM_ATOMIC_H) 2>/dev/null | grep -Eq 'struct[[:space:]]+drm_atomic_commit[[:space:]]*\*' && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_COMMIT
 endif
 
