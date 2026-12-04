@@ -443,8 +443,8 @@ fn native_topology_acquisition_initializes_only_the_bounded_prefix() {
 #[test]
 fn native_topology_acquisition_never_publishes_partial_scratch() {
     // Includes failure before the first mask, midway through PTOP and on
-    // the very last read of either pass; no partially initialized array
-    // may escape to the callback.
+    // the very last read of either pass. No incomplete receipt may escape
+    // to the callback, and no MMIO read may follow the first failure.
     for target in 1..=141 {
         let mut reads = 0;
         let result = acquire_topology(
@@ -460,5 +460,27 @@ fn native_topology_acquisition_never_publishes_partial_scratch() {
         );
         assert_eq!(result, Err(CaptureError::Read(-5)));
         assert_eq!(reads, target);
+    }
+}
+
+#[test]
+fn native_topology_acquisition_preserves_first_invalid_word() {
+    for sentinel in [u32::MAX, 0xbad0_0200] {
+        for target in 1..=141 {
+            let mut reads = 0;
+            let result = acquire_topology(
+                |reg| {
+                    reads += 1;
+                    if reads == target {
+                        Ok(sentinel)
+                    } else {
+                        topology_read_fixture(reg)
+                    }
+                },
+                |_| panic!("invalid capture published"),
+            );
+            assert_eq!(result, Err(CaptureError::Decode(Error::InvalidWord)));
+            assert_eq!(reads, target);
+        }
     }
 }

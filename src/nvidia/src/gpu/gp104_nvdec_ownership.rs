@@ -212,6 +212,38 @@ pub struct TopologyCapture<'a> {
     pub topology: Topology,
 }
 
+// Construct words directly from the reader without a bulk zero fill or
+// unsafe code in nv-rs-core. from_fn visits indices in ascending order.
+// After the first error, do not access MMIO again. Index-valued padding
+// is never published: only the requested prefix may escape on success.
+#[inline(always)]
+fn read_topology_words<E, const N: usize>(
+    base: u32,
+    count: usize,
+    read: &mut impl FnMut(u32) -> Result<u32, CaptureError<E>>,
+) -> Result<[u32; N], CaptureError<E>> {
+    if count > N {
+        return Err(CaptureError::Decode(Error::Bounds));
+    }
+    let mut first_error = None;
+    let words = core::array::from_fn(|i| {
+        if i >= count || first_error.is_some() {
+            return i as u32;
+        }
+        match read(base + 4 * i as u32) {
+            Ok(raw) => raw,
+            Err(error) => {
+                first_error = Some(error);
+                i as u32
+            }
+        }
+    });
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(words),
+    }
+}
+
 /// Read only the original PTOP/PBDMA inventory and PMC enable word.
 /// No Falcon MMIO, MC writes, indexed selectors, reset or firmware execution.
 /// The caller must hold the real device's power reference and register lock.
@@ -239,24 +271,10 @@ pub fn acquire_topology<E>(
         return Err(CaptureError::Decode(Error::Bounds));
     }
     let pmc_enable = word(PMC)?;
-    // Every published word comes from MMIO. Do not zero-fill the scratch
-    // arrays first: kernel codegen may lower that redundant fill to a GOT
-    // reference to memset, which the module gate rejects on x86-64.
-    let mut masks = [core::mem::MaybeUninit::<u32>::uninit(); 16];
-    let mut words = [core::mem::MaybeUninit::<u32>::uninit(); 64];
-    for (i, slot) in masks[..count].iter_mut().enumerate() {
-        slot.write(word(MASKS + 4 * i as u32)?);
-    }
-    for (i, slot) in words.iter_mut().enumerate() {
-        slot.write(word(TOP + 4 * i as u32)?);
-    }
-    // SAFETY: count is in 1..=16; every element of that prefix was
-    // initialized by the successful reads above. The unused tail is never
-    // exposed. MaybeUninit<u32> has the size and alignment of u32.
-    let masks = unsafe { core::slice::from_raw_parts(masks.as_ptr().cast::<u32>(), count) };
-    // SAFETY: every one of the 64 elements was initialized above. The
-    // backing array remains alive and immutably borrowed through publication.
-    let words = unsafe { &*words.as_ptr().cast::<[u32; 64]>() };
+    let masks = read_topology_words::<E, 16>(MASKS, count, &mut word)?;
+    let words = read_topology_words::<E, 64>(TOP, 64, &mut word)?;
+    let masks = &masks[..count];
+    let words = &words;
     // Bracket and replay the entire snapshot without allocating a second
     // table on the kernel stack. PMC equality is not an ownership proof.
     if word(BOOT)? != boot0 || word(CFG)? != cfg || word(PMC)? != pmc_enable {
