@@ -65,6 +65,13 @@ endif
 ifeq ($(shell test -f $(srctree)/include/drm/drm_fbdev_generic.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_FBDEV_GENERIC_H
 endif
+# DRM renamed the global atomic state type; probe the actual accessor signature
+# rather than the kernel version (including distribution backports).
+NV_RS_DRM_ATOMIC_H := $(srctree)/include/drm/drm_atomic.h
+ifeq ($(shell grep -A2 'drm_atomic_get_new_plane_state[[:space:]]*(' $(NV_RS_DRM_ATOMIC_H) 2>/dev/null | grep -Eq 'struct[[:space:]]+drm_atomic_commit[[:space:]]*\*' && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_COMMIT
+endif
+
 NV_RS_DRM_MODE_CFG_H := $(srctree)/include/drm/drm_mode_config.h
 ifeq ($(shell grep -A4 '\*fb_create' $(NV_RS_DRM_MODE_CFG_H) 2>/dev/null | grep -q 'drm_format_info' && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
