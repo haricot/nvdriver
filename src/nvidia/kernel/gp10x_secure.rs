@@ -42,6 +42,8 @@ pub(crate) struct PreparedSecure {
     shadow: Buffer,
     load: Buffer,
     unload: Buffer,
+    load_source: PascalFirmwareBytes,
+    unload_source: PascalFirmwareBytes,
     load_boot: PascalFirmwareBytes,
     unload_boot: PascalFirmwareBytes,
     shadow_address: u64,
@@ -50,6 +52,10 @@ pub(crate) struct PreparedSecure {
 impl PreparedSecure {
     pub(crate) fn images(&self) -> (&[u8], &[u8], &[u8]) { (self.shadow.bytes(), self.load.bytes(), self.unload.bytes()) }
     pub(crate) fn bootloaders(&self) -> (&[u8], &[u8]) { (self.load_boot.bytes(), self.unload_boot.bytes()) }
+    pub(crate) fn acr(&self, unload: bool) -> Result<AcrFirmware<'_>, i32> {
+        let (source, boot) = if unload { (&self.unload_source, &self.unload_boot) } else { (&self.load_source, &self.load_boot) };
+        AcrFirmware::parse(source.bytes(), boot.bytes()).map_err(|_| -22)
+    }
     pub(crate) fn addresses(&self) -> (u64, u64) { (self.shadow_address, self.protected_address) }
 }
 /// Safety: live GP104 PCI token, sleepable context, no register lock.
@@ -80,5 +86,5 @@ pub(crate) unsafe fn prepare_gp104(pci: *mut c_void, layout: LegacyVramLayout, s
     let acr = AcrFirmware::parse(unload_source.bytes(), unload_boot.bytes()).map_err(|_| -22)?;
     let mut unload = Buffer::new(acr.image_size())?;
     acr.prepare_unload(debug_device, unload.bytes_mut()).map_err(|_| -22)?;
-    Ok(PreparedSecure { shadow, load, unload, load_boot, unload_boot, shadow_address, protected_address })
+    Ok(PreparedSecure { shadow, load, unload, load_source, unload_source, load_boot, unload_boot, shadow_address, protected_address })
 }
