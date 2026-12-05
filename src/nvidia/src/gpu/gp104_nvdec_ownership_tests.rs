@@ -1,6 +1,58 @@
 use super::*;
 use core::num::NonZeroU64;
 
+#[test]
+#[ignore = "requires independent Python PTOP oracle vectors"]
+fn independent_ptop_decoder_parity() {
+    extern crate std;
+    let path = std::env::var_os("NV_RS_GP104_PTOP_VECTORS").expect("run C3B adapter");
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut counts = [0; 2];
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let name = parts.next().unwrap();
+        let v: std::vec::Vec<u32> = parts.map(|p| p.parse().unwrap()).collect();
+        let n = v[3] as usize;
+        let end = 4 + n + 64;
+        let masks = &v[4..4 + n];
+        let words: &[u32; 64] = v[4 + n..end].try_into().unwrap();
+        let actual = Topology::decode(v[1], v[2], masks, words);
+        match v[0] {
+            0 => {
+                assert_eq!(v.len(), end, "{name}");
+                assert!(actual.is_err(), "{name}: unexpectedly accepted");
+                counts[1] += 1;
+            }
+            1 => {
+                assert_eq!(v.len(), end + 11, "{name}");
+                let t = actual.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                let fields = [
+                    u32::from(t.instance),
+                    u32::from(t.fault),
+                    u32::from(t.reset),
+                    u32::from(t.irq),
+                    u32::from(t.runlist),
+                    u32::from(t.tag),
+                    u32::from(t.lanes[0]),
+                    u32::from(t.lanes[1]),
+                    u32::from(t.lane_count),
+                    u32::from(t.fault_base),
+                    t.enum_reset_mask(),
+                ];
+                assert_eq!(fields.as_slice(), &v[end..], "{name}");
+                counts[0] += 1;
+            }
+            _ => panic!("{name}: invalid expected result"),
+        }
+    }
+    assert_eq!(counts, [505, 28]);
+    std::println!(
+        "GP104_PTOP_RUST_PARITY positive={} negative={}",
+        counts[0],
+        counts[1]
+    );
+}
+
 fn capture_id(generation: u64) -> CaptureId {
     CaptureId {
         gpu_id: 1,
