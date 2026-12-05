@@ -85,6 +85,7 @@ pub mod gp106_upload;
 pub mod gp106_wpr;
 pub mod gp10x_activation;
 pub mod gp10x_fecs;
+pub mod gp10x_firmware;
 pub mod gr_fecs_start;
 pub mod gr_golden;
 pub mod gr_images;

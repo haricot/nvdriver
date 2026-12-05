@@ -108,3 +108,58 @@ impl Drop for LoadedPack {
         unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
     }
 }
+
+/// Owner of one exact-chip Linux firmware file. Not a hardware admission receipt.
+#[allow(dead_code)]
+pub(crate) struct PascalFirmwareBytes {
+    handle: NonNull<c_void>,
+    data: NonNull<u8>,
+    size: usize,
+}
+
+#[allow(dead_code)]
+impl PascalFirmwareBytes {
+    /// # Safety
+    /// The PCI token must belong to the selected chip and remain live during
+    /// the request. Call only in sleepable context without spinlocks.
+    pub(crate) unsafe fn request(
+        pci: *mut c_void,
+        chip: nv_rs_core::gpu::gp10x_firmware::PascalChip,
+        role: nv_rs_core::gpu::gp10x_firmware::Role,
+    ) -> Result<Self, i32> {
+        use nv_rs_core::gpu::gp10x_firmware::{Role, validate_gr_table};
+        let mut data = core::ptr::null();
+        let mut size = 0;
+        let mut handle = core::ptr::null_mut();
+        let error = unsafe {
+            nv_rs_firmware_request(pci, chip.path(role).as_ptr(), &mut data, &mut size, &mut handle)
+        };
+        if error != 0 {
+            return Err(error);
+        }
+        let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut())) else {
+            if !handle.is_null() {
+                unsafe { nv_rs_firmware_release(handle) };
+            }
+            return Err(-5);
+        };
+        let owner = Self { handle, data, size };
+        if size == 0 || size > isize::MAX as usize {
+            return Err(-22);
+        }
+        if matches!(role, Role::NonContext | Role::Context | Role::Bundle | Role::Method) {
+            validate_gr_table(role, owner.bytes()).map_err(|_| -22)?;
+        }
+        Ok(owner)
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
+    }
+}
+
+impl Drop for PascalFirmwareBytes {
+    fn drop(&mut self) {
+        unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
+    }
+}
