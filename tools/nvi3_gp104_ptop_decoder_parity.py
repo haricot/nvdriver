@@ -31,6 +31,20 @@ def sha(data):
 def pinned(path):
     raw = (ROOT / path).read_bytes()
     expected = subprocess.check_output(['git', 'show', f'{PIN}:{path}'], cwd=ROOT)
+    if path == NATIVE:
+        # C3C.1D: exact reviewed FIFO policy change only.
+        require(
+            sha(expected) == '24d39b176391e9d405a95a353da26d5f90ad7732676963a42873df883bf6a5f6',
+            'historical native digest mismatch',
+        )
+        old = b'            || !row\n                .fault_ids()\n                .iter()\n                .zip(topology.lanes)\n                .all(|(&a, b)| a == u32::from(topology.fault_base) + u32::from(b))\n'
+        new = b'            || !row.fault_ids().iter().zip(topology.lanes).all(|(&a, b)| {\n                let base = engine_discovery::EngineArchitecture::Gp104\n                    .effective_pbdma_base(topology.fault_base);\n                a == u32::from(base) + u32::from(b)\n            })\n'
+        require(expected.count(old) == 1, 'historical FIFO anchor drift')
+        expected = expected.replace(old, new, 1)
+        require(
+            sha(expected) == '9e98fdb596f475075c544f08ee2a30af3d3405a1ffdc97f8879946aa86621428',
+            'reviewed native digest mismatch',
+        )
     require(raw == expected, f'checkpoint source drift: {path}')
     return sha(raw)
 
