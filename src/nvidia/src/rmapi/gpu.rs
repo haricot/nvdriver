@@ -153,6 +153,9 @@ pub const CMD_PERF_GET_UTILIZATION: u32 = 0x2080_2069;
 pub const CMD_PERF_GET_PERF_DECREASE_INFO: u32 = 0x2080_206e;
 pub const CMD_MC_GET_MANUFACTURER: u32 = 0x2080_1703;
 pub const CMD_PCI_INFO: u32 = 0x2080_1801;
+/// `NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2` (28 bytes), added after 580.178.04 (580.196.07 NVML
+/// asks for it when it reports `pci.bus_id`).
+pub const CMD_PCI_INFO_V2: u32 = 0x2080_183c;
 pub const CMD_C2C_INFO: u32 = 0x2080_182b;
 pub const CMD_GSP_FEATURES: u32 = 0x2080_3601;
 pub const CMD_BYTE_TABLE: u32 = 0x2080_8159;
@@ -2467,6 +2470,9 @@ pub struct GpuFacts {
     pub pci_subsystem_id: u32,
     /// GPU+0xcf8: PCI revision, low byte of BAR0 0x88008.
     pub pci_revision: u32,
+    /// PCI class code (base class, sub class, programming interface; config dword 8 >> 8) as the
+    /// PCI probe saw it. 0 until the probe supplies it.
+    pub pci_class: u32,
     /// BAR0 0x1373a0 and 0x21c04 as the attach-time fuse query of the display engines read
     /// them; `None` while the driver has not read them from the GPU.
     pub display_fuse: Option<DisplayFuse>,
@@ -2723,6 +2729,7 @@ impl GpuFacts {
             pci_device_id: device_id,
             pci_subsystem_id: subsystem_id,
             pci_revision: revision as u32,
+            pci_class: 0,
             display_fuse: None,
             swept: false,
             ce: CeState::NotLoaded,
@@ -3017,6 +3024,19 @@ pub fn pci_info(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     put(params, 4, gpu.pci_subsystem_id);
     put(params, 8, gpu.pci_revision);
     put(params, 12, gpu.pci_device_id >> 16);
+    status::OK
+}
+
+/// 0x2080183c `NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2` (28 bytes): the four words of
+/// `pci_info`, then `pciProgrammingInterface`, `pciSubClass` and `pciBaseClass` (u32 each).
+pub fn pci_info_v2(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    if params.len() != 28 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    pci_info(gpu, params);
+    put(params, 16, gpu.pci_class & 0xff);
+    put(params, 20, (gpu.pci_class >> 8) & 0xff);
+    put(params, 24, (gpu.pci_class >> 16) & 0xff);
     status::OK
 }
 
@@ -7402,6 +7422,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_PCI_INFO => pci_info(gpu, params),
+            CMD_PCI_INFO_V2 => pci_info_v2(gpu, params),
             CMD_PCI_BAR_INFO => match &gpu.bars {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,

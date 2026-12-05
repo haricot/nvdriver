@@ -1678,6 +1678,112 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
 }
 
+/// Stock 580.196.07 replies to `0x2080183c` (`BUS_GET_PCI_INFO_V2`, 28 bytes), captured with
+/// `tools/ioctl_capture`: (device id word, subsystem word, revision, class code, reply).
+/// ASUS GTX 1080 Ti 10de:1b06 / 1043:85f1 (gdevenyi on #564, PCI bus 02) and EVGA GTX 1080 Ti
+/// 10de:1b06 / 3842:6696 (bench, PCI bus 01).
+const PCI_INFO_V2_CAPTURES: [(u32, u32, u8, u32, [u8; 28]); 2] = [
+    (
+        0x1b06_10de,
+        0x85f1_1043,
+        0xa1,
+        0x03_0000,
+        [
+            0xde, 0x10, 0x06, 0x1b, 0x43, 0x10, 0xf1, 0x85, 0xa1, 0x00, 0x00, 0x00, 0x06, 0x1b,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+        ],
+    ),
+    (
+        0x1b06_10de,
+        0x9365_3842,
+        0xa1,
+        0x03_0000,
+        [
+            0xde, 0x10, 0x06, 0x1b, 0x42, 0x38, 0x65, 0x93, 0xa1, 0x00, 0x00, 0x00, 0x06, 0x1b,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+        ],
+    ),
+];
+
+/// Sends `0x2080183c` with `size` zero bytes to a fresh subdevice of a GPU built from the
+/// given PCI facts and returns `(status, reply)`.
+fn pci_info_v2_reply(
+    device: u32,
+    subsystem: u32,
+    revision: u8,
+    class: u32,
+    size: usize,
+) -> (u32, Vec<u8>) {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = (device >> 16) as u16;
+    let mut facts = GpuFacts::new(0x1320_00a1, device, subsystem, revision);
+    facts.pci_class = class;
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, dev) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+    let mut params = std::vec![0u8; size];
+    let mut req = [0u8; 32];
+    req[0..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&subdev.to_le_bytes());
+    req[8..12].copy_from_slice(&CMD_PCI_INFO_V2.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    assert_eq!(rc, 0);
+    (word(&top, 28), params)
+}
+
+/// `0x2080183c` is not in the 580.178.04 export table, so a pre-GSP GPU used to answer
+/// `NV_ERR_NOT_SUPPORTED` and 580.196.07 `nvidia-smi --query-gpu=pci.bus_id` printed `[N/A]`
+/// (#564). The reply must equal stock's byte for byte on both captured boards.
+#[test]
+fn pci_info_v2_matches_stock_captures() {
+    for (device, subsystem, revision, class, expected) in PCI_INFO_V2_CAPTURES {
+        let (st, reply) = pci_info_v2_reply(device, subsystem, revision, class, 28);
+        assert_eq!(st, 0, "subsystem {subsystem:#x}");
+        assert_eq!(reply, expected, "subsystem {subsystem:#x}");
+    }
+}
+
+/// Only the 28-byte layout exists; any other size fails the generic size check.
+#[test]
+fn pci_info_v2_rejects_other_sizes() {
+    for size in [16usize, 24, 32] {
+        let (st, _) = pci_info_v2_reply(0x1b06_10de, 0x85f1_1043, 0xa1, 0x03_0000, size);
+        assert_eq!(st, status::INVALID_ARGUMENT.0, "size {size}");
+    }
+}
+
+/// The class words follow the probe's class code, so a 3D controller (GV100, `0x030200`)
+/// reports base 3, sub class 2 rather than the VGA values of the GeForce boards above.
+#[test]
+fn pci_info_v2_class_words_follow_probe_class() {
+    let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+    facts.pci_class = 0x03_0200;
+    let mut params = [0xa5u8; 28];
+    assert_eq!(pci_info_v2(&facts, &mut params), status::OK);
+    assert_eq!(&params[16..20], &0u32.to_le_bytes());
+    assert_eq!(&params[20..24], &2u32.to_le_bytes());
+    assert_eq!(&params[24..28], &3u32.to_le_bytes());
+    assert_eq!(
+        pci_info_v2(&facts, &mut [0u8; 16]),
+        status::INVALID_PARAM_STRUCT
+    );
+}
+
 /// Sends `0x2080012f` (`GPU_QUERY_ECC_STATUS`, 1464 bytes, zero-filled as libcuda does) to
 /// a fresh subdevice of the GPU described by `facts` and returns `(status, reply)`.
 fn ecc_status_reply(boot0: u32, device_id: u16, set: impl FnOnce(&mut GpuFacts)) -> (u32, Vec<u8>) {
