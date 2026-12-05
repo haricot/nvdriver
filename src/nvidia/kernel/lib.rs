@@ -43,6 +43,7 @@ mod fifo_reset;
 #[allow(dead_code)]
 mod firmware;
 mod firmware_pack;
+mod gp10x_secure;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x;
 #[cfg(not(nv_rs_edu_guest))]
