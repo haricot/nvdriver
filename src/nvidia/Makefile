@@ -40,7 +40,7 @@ audit-codegen: $(OUT)/libnv_rs_core.rlib $(OUT)/libnv_rs_abi.rlib
 .PHONY: audit-os-event
 audit-os-event: $(OUT)/libnv_rs_core.rlib $(OUT)/libnv_rs_abi.rlib
 	@mkdir -p $(ROOT)/target/codegen
-	$(RUSTC) $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_os_event_audit $(ROOT)/tests/vm/rust_backing.rs --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib --extern nv_rs_core=$(OUT)/libnv_rs_core.rlib -L dependency=$(OUT) -o $(ROOT)/target/codegen/os-event-production-rustc.a
+	$(RUSTC) $(RUST_COMMON) --cfg=nv_rs_edu_guest --crate-type=staticlib -C lto=fat --crate-name nv_rs_os_event_audit $(ROOT)/tests/vm/rust_backing.rs --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib --extern nv_rs_core=$(OUT)/libnv_rs_core.rlib -L dependency=$(OUT) -o $(ROOT)/target/codegen/os-event-production-rustc.a
 	python3 $(ROOT)/tools/prepare_kernel_archive.py $(ROOT)/target/codegen/os-event-production-rustc.a $(ROOT)/target/codegen/os-event-production.a --ar "$(AR)" --nm "$(NM)"
 	$(LD) -r --gc-sections --whole-archive $(ROOT)/target/codegen/os-event-production.a --no-whole-archive -u vm_os_event -o $(ROOT)/target/codegen/os-event-production.o
 	$(OBJCOPY) --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table $(ROOT)/target/codegen/os-event-production.o
