@@ -42,12 +42,45 @@ pub(super) fn metadata_rank(descriptor: u32) -> Result<usize, Error> {
         .position(|m| m.descriptor == descriptor)
         .ok_or(Error::UnknownEngine)
 }
+/// Explicit architecture policy for CPU-side record production.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineArchitecture {
+    Gv100,
+    Gp104,
+}
+
+impl EngineArchitecture {
+    pub const fn fault_mask(self) -> u32 {
+        match self {
+            Self::Gv100 => 127,
+            Self::Gp104 => 31,
+        }
+    }
+
+    pub const fn effective_pbdma_base(self, raw: u8) -> u8 {
+        match self {
+            Self::Gv100 => raw,
+            Self::Gp104 => 0,
+        }
+    }
+}
+
 /// Exact GV100 DATA-entry helpers _nv027812rm and _nv028098rm.
 pub fn decode_device_data(raw: u32) -> Result<(u8, u8), Error> {
+    decode_device_data_for(raw, EngineArchitecture::Gv100)
+}
+
+pub fn decode_device_data_for(
+    raw: u32,
+    architecture: EngineArchitecture,
+) -> Result<(u8, u8), Error> {
     if raw & 0x40000000 != 0 || raw & 4 == 0 {
         Err(Error::MalformedChain)
     } else {
-        Ok((((raw >> 26) & 15) as u8, ((raw >> 3) & 127) as u8))
+        Ok((
+            ((raw >> 26) & 15) as u8,
+            ((raw >> 3) & architecture.fault_mask()) as u8,
+        ))
     }
 }
 /// Snapshot performs the constructor's actual bounded read order: CFG count,
@@ -105,6 +138,14 @@ impl Topology {
         Ok(())
     }
     pub fn pbdmas_for_runlist(&self, runlist: u8) -> Result<Pbdmas, Error> {
+        self.pbdmas_for_architecture(runlist, EngineArchitecture::Gv100)
+    }
+
+    pub fn pbdmas_for_architecture(
+        &self,
+        runlist: u8,
+        architecture: EngineArchitecture,
+    ) -> Result<Pbdmas, Error> {
         if runlist >= 16 || self.pbdma_count > 16 {
             return Err(Error::PbdmaCount);
         }
@@ -122,7 +163,8 @@ impl Topology {
                     return Err(Error::PbdmaCount);
                 }
                 out.ids[out.count as usize] = id as u32;
-                out.fault_ids[out.count as usize] = u32::from(self.fault_id_base) + id as u32;
+                out.fault_ids[out.count as usize] =
+                    u32::from(architecture.effective_pbdma_base(self.fault_id_base)) + id as u32;
                 out.count += 1;
             }
         }
@@ -132,8 +174,13 @@ impl Topology {
         Ok(out)
     }
     pub fn engines(&self) -> Engines<'_> {
+        self.engines_for(EngineArchitecture::Gv100)
+    }
+
+    pub fn engines_for(&self, architecture: EngineArchitecture) -> Engines<'_> {
         Engines {
             topology: self,
+            architecture,
             index: 0,
             chain: Chain::EMPTY,
             ended: false,
@@ -181,6 +228,7 @@ impl Chain {
 }
 pub struct Engines<'a> {
     topology: &'a Topology,
+    architecture: EngineArchitecture,
     index: usize,
     chain: Chain,
     ended: bool,
@@ -205,7 +253,11 @@ impl Engines<'_> {
     }
 }
 impl Chain {
-    fn skipped(self, topology: &Topology) -> Option<SkippedDevice> {
+    fn skipped(
+        self,
+        topology: &Topology,
+        architecture: EngineArchitecture,
+    ) -> Option<SkippedDevice> {
         let enumeration = self.enumeration?;
         let runlist = (enumeration >> 21) & 15;
         // The constructor copies the first two matching PBDMA fault IDs.
@@ -217,7 +269,8 @@ impl Chain {
                 .enumerate()
                 .filter(|(_, mask)| *mask & (1 << runlist) != 0),
         ) {
-            *lane = u32::from(topology.fault_id_base) + id as u32;
+            *lane =
+                u32::from(architecture.effective_pbdma_base(topology.fault_id_base)) + id as u32;
         }
         Some(SkippedDevice {
             reset_bit: (enumeration >> 9) & 31,
@@ -229,7 +282,11 @@ impl Chain {
     }
     /// `Ok(None)` is a device the original skips: no engine metadata while
     /// KernelFifo+7c1 is set.
-    fn decode(self, topology: &Topology) -> Result<Option<HardwareEngine>, Error> {
+    fn decode(
+        self,
+        topology: &Topology,
+        architecture: EngineArchitecture,
+    ) -> Result<Option<HardwareEngine>, Error> {
         let enumeration = self.enumeration.ok_or(Error::IncompleteChain)?;
         let device_type = self.device_type.ok_or(Error::IncompleteChain)?;
         let raw = self.data.ok_or(Error::IncompleteChain)?;
@@ -240,7 +297,7 @@ impl Chain {
         let descriptor = class & 0xffffff00 | u32::from(instance);
         let Some(metadata) = data::METADATA.iter().find(|m| m.descriptor == descriptor) else {
             if enumeration & 0x20 != 0 {
-                decode_device_data(raw)?;
+                decode_device_data_for(raw, architecture)?;
             }
             return if topology.skip_unknown_devices {
                 Ok(None)
@@ -253,7 +310,7 @@ impl Chain {
         if enumeration & 0x38 != 0x38 || (enumeration & 4 == 0 && (enumeration >> 9) & 31 != 0) {
             return Err(Error::MalformedChain);
         }
-        let (_, mmu_fault_id) = decode_device_data(raw)?;
+        let (_, mmu_fault_id) = decode_device_data_for(raw, architecture)?;
         let rm_type = rm_engine_type(descriptor).map_err(|_| Error::RmType)?;
         let runlist = ((enumeration >> 21) & 15) as u8;
         Ok(Some(HardwareEngine {
@@ -269,7 +326,7 @@ impl Chain {
             device_type,
             instance,
             mmu_fault_id,
-            pbdmas: topology.pbdmas_for_runlist(runlist)?,
+            pbdmas: topology.pbdmas_for_architecture(runlist, architecture)?,
         }))
     }
 }
@@ -292,13 +349,13 @@ impl Iterator for Engines<'_> {
             if raw & 0x80000000 == 0 {
                 let chain = self.chain;
                 self.chain = Chain::EMPTY;
-                match chain.decode(self.topology) {
+                match chain.decode(self.topology, self.architecture) {
                     Ok(Some(engine)) => {
                         self.trailing = None;
                         return Some(Ok(engine));
                     }
                     Ok(None) => {
-                        self.trailing = chain.skipped(self.topology);
+                        self.trailing = chain.skipped(self.topology, self.architecture);
                         continue;
                     }
                     Err(error) => return Some(Err(error)),
@@ -709,6 +766,66 @@ mod tests {
             skip_unknown_devices: false,
         }
     }
+
+    #[test]
+    fn pascal_architecture_policy_parity() {
+        use EngineArchitecture::{Gp104, Gv100};
+
+        for instance in 0..16u32 {
+            for fault in 0..128u32 {
+                let raw = (instance << 26) | (fault << 3) | 5;
+
+                assert_eq!(
+                    decode_device_data_for(raw, Gp104),
+                    Ok((instance as u8, (fault & 31) as u8))
+                );
+
+                assert_eq!(
+                    decode_device_data_for(raw, Gv100),
+                    Ok((instance as u8, fault as u8))
+                );
+
+                assert_eq!(decode_device_data(raw), decode_device_data_for(raw, Gv100));
+
+                for invalid in [raw & !4, raw | 0x40000000] {
+                    assert_eq!(
+                        decode_device_data_for(invalid, Gp104),
+                        Err(Error::MalformedChain)
+                    );
+                }
+            }
+        }
+
+        for base in 0..=255u8 {
+            let mut t = topology();
+            t.fault_id_base = base;
+
+            let pascal = t.engines_for(Gp104).collect::<Result<Vec<_>, _>>().unwrap();
+
+            let volta = t.engines_for(Gv100).collect::<Result<Vec<_>, _>>().unwrap();
+
+            assert_eq!(pascal.len(), 2);
+            assert_eq!(volta.len(), 2);
+
+            assert_eq!(pascal[0].pbdmas.fault_ids, [0, 0]);
+            assert_eq!(pascal[1].pbdmas.fault_ids, [0, 1]);
+
+            assert_eq!(volta[0].pbdmas.fault_ids, [u32::from(base), 0]);
+
+            assert_eq!(
+                volta[1].pbdmas.fault_ids,
+                [u32::from(base), u32::from(base) + 1]
+            );
+
+            assert_eq!(pascal[1].mmu_fault_id, 0);
+            assert_eq!(volta[1].mmu_fault_id, 32);
+
+            assert_eq!(t.engines().collect::<Result<Vec<_>, _>>().unwrap(), volta);
+
+            assert_eq!(t.fault_id_base, base);
+        }
+    }
+
     #[test]
     fn original_instruction_data_entry_decoder_cases() {
         for &(raw, instance, status, fault) in oracle::DEVICE_DATA {

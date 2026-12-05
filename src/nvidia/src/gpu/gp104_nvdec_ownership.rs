@@ -335,11 +335,11 @@ impl FifoProjection {
                 .iter()
                 .zip(topology.lanes)
                 .all(|(&a, b)| a == u32::from(b))
-            || !row
-                .fault_ids()
-                .iter()
-                .zip(topology.lanes)
-                .all(|(&a, b)| a == u32::from(topology.fault_base) + u32::from(b))
+            || !row.fault_ids().iter().zip(topology.lanes).all(|(&a, b)| {
+                let base = engine_discovery::EngineArchitecture::Gp104
+                    .effective_pbdma_base(topology.fault_base);
+                a == u32::from(base) + u32::from(b)
+            })
         {
             return Err(Error::FifoMismatch);
         }

@@ -1,6 +1,6 @@
 //! Owned CPU engine cache built from a validated GV100 topology snapshot.
 //! Publication means immutable software records, never GPU/channel readiness.
-use super::engine_discovery::{self, EngineRecord, Topology};
+use super::engine_discovery::{self, EngineArchitecture, EngineRecord, Topology};
 use crate::gpu::{registers::RegisterIo, timeout::GpuId, RuntimeVariant};
 use core::{
     num::NonZeroU32,
@@ -73,6 +73,7 @@ impl<'a> Published<'a> {
 pub struct EngineCache<const N: usize> {
     owner: Owner,
     state: State,
+    pascal_records: bool,
     records: [EngineRecord; N],
     count: usize,
     software_source: Option<NonZeroU32>,
@@ -89,6 +90,7 @@ impl<const N: usize> EngineCache<N> {
         Ok(Self {
             owner: Owner { identity, gpu },
             state: State::Empty,
+            pascal_records: false,
             records: [EngineRecord::EMPTY; N],
             count: 0,
             software_source: None,
@@ -142,7 +144,8 @@ impl<const N: usize> EngineCache<N> {
             return Err(error(Error::Discovery(engine_discovery::Error::Runtime)));
         }
         match self.state {
-            State::Published => return Ok(()),
+            State::Published if !self.pascal_records => return Ok(()),
+            State::Published => return Err(error(Error::State)),
             State::Empty => (),
             _ => return Err(error(Error::State)),
         }
@@ -155,21 +158,46 @@ impl<const N: usize> EngineCache<N> {
     /// Idempotent when published, like the original non-NULL cache fast path.
     /// Failed staging stays owned and hidden from consumers until discarded.
     pub fn construct(&mut self, owner: Owner, topology: &Topology) -> Result<(), BuildFailure> {
+        self.construct_for(owner, topology, EngineArchitecture::Gv100)
+    }
+
+    /// CPU-side Pascal record construction only.
+    /// This does not establish hardware or firmware readiness.
+    pub fn construct_gp104(
+        &mut self,
+        owner: Owner,
+        topology: &Topology,
+    ) -> Result<(), BuildFailure> {
+        self.construct_for(owner, topology, EngineArchitecture::Gp104)
+    }
+
+    fn construct_for(
+        &mut self,
+        owner: Owner,
+        topology: &Topology,
+        architecture: EngineArchitecture,
+    ) -> Result<(), BuildFailure> {
         let error = |error, count| BuildFailure {
             error,
             retained_records: count,
         };
         self.verify(owner).map_err(|e| error(e, self.count))?;
+        let pascal = architecture == EngineArchitecture::Gp104;
         if self.state == State::Published {
-            return Ok(());
+            return if self.pascal_records == pascal {
+                Ok(())
+            } else {
+                Err(error(Error::State, self.count))
+            };
         }
         if self.state != State::Empty {
             return Err(error(Error::State, self.count));
         }
+        self.pascal_records = pascal;
         self.state = State::Building;
         let built = (|| -> Result<(), Error> {
             let mut highest = None;
-            let mut engines = topology.engines();
+            let mut engines = topology.engines_for(architecture);
             for engine in engines.by_ref() {
                 let engine = engine.map_err(Error::Discovery)?;
                 if self.count + 1 >= N {
@@ -247,6 +275,7 @@ impl<const N: usize> EngineCache<N> {
         self.records.fill(EngineRecord::EMPTY);
         self.count = 0;
         self.software_source = None;
+        self.pascal_records = false;
         self.state = State::Empty;
     }
 }
@@ -555,6 +584,444 @@ mod tests {
         assert_eq!(
             strict.construct(owner, &topology).unwrap_err().error,
             Error::Discovery(engine_discovery::Error::UnknownEngine)
+        );
+    }
+}
+
+#[cfg(test)]
+mod gp104_producer_tests {
+    use super::*;
+
+    fn chain(ty: u32, tag: u32, runlist: u32, fault: u32) -> [u32; 3] {
+        [
+            0x8000003e | (tag << 26) | (runlist << 21) | (1 << 9) | (2 << 15),
+            0x80000003 | (ty << 2),
+            5 | (fault << 3),
+        ]
+    }
+
+    #[test]
+    fn gp104_native_record_producer() {
+        for base in [0u8, 1, 0x20, 0xff] {
+            for order in 0..3 {
+                let mut topology = Topology::EMPTY;
+                topology.pbdma_count = 2;
+                topology.fault_id_base = base;
+                topology.runlist_masks[0] = (1 << 2) | (1 << 3);
+                topology.runlist_masks[1] = 1 << 3;
+
+                let gr = chain(0, 0, 2, 0x10);
+                let ce = chain(19, 2, 3, 0x1f);
+                let nvdec = chain(16, 3, 3, 0x1e);
+
+                let (first, second) = match order {
+                    0 => (gr, ce),
+                    1 => (ce, gr),
+                    _ => (gr, nvdec),
+                };
+
+                topology.device_words[..3].copy_from_slice(&first);
+                topology.device_words[3..6].copy_from_slice(&second);
+
+                let engines = topology.engines_for(EngineArchitecture::Gp104);
+
+                let mut rows = [EngineRecord::EMPTY; 2];
+
+                for (i, engine) in engines.enumerate() {
+                    rows[i] = EngineRecord::from_hardware(engine.unwrap());
+                }
+
+                engine_discovery::normalize_copy_pbdmas(&mut rows).unwrap();
+
+                let gr_row = rows.iter().find(|r| r.descriptor() == 0xd334df00).unwrap();
+
+                assert_eq!(gr_row.pbdmas(), &[0]);
+                assert_eq!(gr_row.fault_ids(), &[0]);
+
+                let other = rows.iter().find(|r| r.descriptor() != 0xd334df00).unwrap();
+
+                if order == 2 {
+                    assert_eq!(other.descriptor(), 0x8f99e100);
+                    assert_eq!(other.pbdmas(), &[0, 1]);
+                    assert_eq!(other.fault_ids(), &[0, 1]);
+
+                    let bytes = other.to_bytes();
+                    assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 0x41);
+                } else {
+                    assert_eq!(other.descriptor(), 0x793ceb00);
+                    assert_eq!(other.pbdmas(), &[0]);
+                    assert_eq!(other.fault_ids(), &[0]);
+
+                    let bytes = other.to_bytes();
+                    assert_eq!(u32::from_le_bytes(bytes[68..72].try_into().unwrap()), 1);
+                    assert_eq!(u32::from_le_bytes(bytes[76..80].try_into().unwrap()), 1);
+                }
+
+                let software = EngineRecord::software_from(other, None);
+
+                assert_eq!(software.descriptor(), 0x95a6f500);
+                assert_eq!(software.pbdmas(), other.pbdmas());
+
+                assert_eq!(topology.fault_id_base, base);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod gp104_original_cache_tests {
+    extern crate std;
+    use super::*;
+    use std::println;
+
+    const VECTORS: &[(u8, &str, [u8; 300])] = &[
+        (
+            0u8,
+            "gr_ce",
+            [
+                0, 223, 52, 211, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 51, 0, 0, 0, 1,
+                0, 0, 0, 2, 0, 0, 0, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                1, 0, 0, 0, 71, 82, 65, 80, 72, 73, 67, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 235, 60,
+                121, 2, 0, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 31, 0, 0, 0, 23, 0, 0, 0, 1, 0, 0, 0, 2,
+                0, 0, 0, 15, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+                67, 69, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 245, 166, 149, 255, 255, 255,
+                255, 45, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 83, 79,
+                70, 84, 87, 65, 82, 69, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            0u8,
+            "ce_gr",
+            [
+                0, 235, 60, 121, 2, 0, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 31, 0, 0, 0, 23, 0, 0, 0, 1,
+                0, 0, 0, 2, 0, 0, 0, 15, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                1, 0, 0, 0, 67, 69, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 223, 52, 211, 0,
+                0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 51, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+                84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 71, 82,
+                65, 80, 72, 73, 67, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 245, 166, 149, 255, 255, 255,
+                255, 45, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 83, 79,
+                70, 84, 87, 65, 82, 69, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            0u8,
+            "gr_nvdec",
+            [
+                0, 223, 52, 211, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 51, 0, 0, 0, 1,
+                0, 0, 0, 2, 0, 0, 0, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                1, 0, 0, 0, 71, 82, 65, 80, 72, 73, 67, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 225, 153,
+                143, 3, 0, 0, 0, 29, 0, 0, 0, 3, 0, 0, 0, 30, 0, 0, 0, 15, 0, 0, 0, 1, 0, 0, 0, 2,
+                0, 0, 0, 65, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+                78, 86, 68, 69, 67, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 245, 166, 149, 255, 255,
+                255, 255, 45, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+                83, 79, 70, 84, 87, 65, 82, 69, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            1u8,
+            "gr_ce",
+            [
+                0, 223, 52, 211, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 51, 0, 0, 0, 1,
+                0, 0, 0, 2, 0, 0, 0, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                1, 0, 0, 0, 71, 82, 65, 80, 72, 73, 67, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 235, 60,
+                121, 2, 0, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 31, 0, 0, 0, 23, 0, 0, 0, 1, 0, 0, 0, 2,
+                0, 0, 0, 15, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+                67, 69, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 245, 166, 149, 255, 255, 255,
+                255, 45, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 83, 79,
+                70, 84, 87, 65, 82, 69, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            1u8,
+            "ce_gr",
+            [
+                0, 235, 60, 121, 2, 0, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 31, 0, 0, 0, 23, 0, 0, 0, 1,
+                0, 0, 0, 2, 0, 0, 0, 15, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                1, 0, 0, 0, 67, 69, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 223, 52, 211, 0,
+                0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 51, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+                84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 71, 82,
+                65, 80, 72, 73, 67, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 245, 166, 149, 255, 255, 255,
+                255, 45, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 83, 79,
+                70, 84, 87, 65, 82, 69, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            1u8,
+            "gr_nvdec",
+            [
+                0, 223, 52, 211, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 51, 0, 0, 0, 1,
+                0, 0, 0, 2, 0, 0, 0, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                1, 0, 0, 0, 71, 82, 65, 80, 72, 73, 67, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 225, 153,
+                143, 3, 0, 0, 0, 29, 0, 0, 0, 3, 0, 0, 0, 30, 0, 0, 0, 15, 0, 0, 0, 1, 0, 0, 0, 2,
+                0, 0, 0, 65, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+                78, 86, 68, 69, 67, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 245, 166, 149, 255, 255,
+                255, 255, 45, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+                83, 79, 70, 84, 87, 65, 82, 69, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            32u8,
+            "gr_ce",
+            [
+                0, 223, 52, 211, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 51, 0, 0, 0, 1,
+                0, 0, 0, 2, 0, 0, 0, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                1, 0, 0, 0, 71, 82, 65, 80, 72, 73, 67, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 235, 60,
+                121, 2, 0, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 31, 0, 0, 0, 23, 0, 0, 0, 1, 0, 0, 0, 2,
+                0, 0, 0, 15, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+                67, 69, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 245, 166, 149, 255, 255, 255,
+                255, 45, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 83, 79,
+                70, 84, 87, 65, 82, 69, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            32u8,
+            "ce_gr",
+            [
+                0, 235, 60, 121, 2, 0, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 31, 0, 0, 0, 23, 0, 0, 0, 1,
+                0, 0, 0, 2, 0, 0, 0, 15, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                1, 0, 0, 0, 67, 69, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 223, 52, 211, 0,
+                0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 51, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+                84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 71, 82,
+                65, 80, 72, 73, 67, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 245, 166, 149, 255, 255, 255,
+                255, 45, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 83, 79,
+                70, 84, 87, 65, 82, 69, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            32u8,
+            "gr_nvdec",
+            [
+                0, 223, 52, 211, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 51, 0, 0, 0, 1,
+                0, 0, 0, 2, 0, 0, 0, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                1, 0, 0, 0, 71, 82, 65, 80, 72, 73, 67, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 225, 153,
+                143, 3, 0, 0, 0, 29, 0, 0, 0, 3, 0, 0, 0, 30, 0, 0, 0, 15, 0, 0, 0, 1, 0, 0, 0, 2,
+                0, 0, 0, 65, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+                78, 86, 68, 69, 67, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 245, 166, 149, 255, 255,
+                255, 255, 45, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+                83, 79, 70, 84, 87, 65, 82, 69, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            255u8,
+            "gr_ce",
+            [
+                0, 223, 52, 211, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 51, 0, 0, 0, 1,
+                0, 0, 0, 2, 0, 0, 0, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                1, 0, 0, 0, 71, 82, 65, 80, 72, 73, 67, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 235, 60,
+                121, 2, 0, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 31, 0, 0, 0, 23, 0, 0, 0, 1, 0, 0, 0, 2,
+                0, 0, 0, 15, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+                67, 69, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 245, 166, 149, 255, 255, 255,
+                255, 45, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 83, 79,
+                70, 84, 87, 65, 82, 69, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            255u8,
+            "ce_gr",
+            [
+                0, 235, 60, 121, 2, 0, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 31, 0, 0, 0, 23, 0, 0, 0, 1,
+                0, 0, 0, 2, 0, 0, 0, 15, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                1, 0, 0, 0, 67, 69, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 223, 52, 211, 0,
+                0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 51, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+                84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 71, 82,
+                65, 80, 72, 73, 67, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 245, 166, 149, 255, 255, 255,
+                255, 45, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 83, 79,
+                70, 84, 87, 65, 82, 69, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            255u8,
+            "gr_nvdec",
+            [
+                0, 223, 52, 211, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 51, 0, 0, 0, 1,
+                0, 0, 0, 2, 0, 0, 0, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+                1, 0, 0, 0, 71, 82, 65, 80, 72, 73, 67, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 225, 153,
+                143, 3, 0, 0, 0, 29, 0, 0, 0, 3, 0, 0, 0, 30, 0, 0, 0, 15, 0, 0, 0, 1, 0, 0, 0, 2,
+                0, 0, 0, 65, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+                78, 86, 68, 69, 67, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 245, 166, 149, 255, 255,
+                255, 255, 45, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+                83, 79, 70, 84, 87, 65, 82, 69, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+    ];
+
+    fn chain(ty: u32, tag: u32, runlist: u32, fault: u32) -> [u32; 3] {
+        [
+            0x8000003e | (tag << 26) | (runlist << 21) | (1 << 9) | (2 << 15),
+            0x80000003 | (ty << 2),
+            5 | (fault << 3),
+        ]
+    }
+
+    #[test]
+    fn gp104_original_cache_parity() {
+        let mut compared = 0;
+        let mut inactive_differences = 0;
+
+        for &(base, order, expected) in VECTORS {
+            let mut topology = Topology::EMPTY;
+            topology.pbdma_count = 2;
+            topology.fault_id_base = base;
+            topology.runlist_masks[0] = (1 << 2) | (1 << 3);
+            topology.runlist_masks[1] = 1 << 3;
+
+            let gr = chain(0, 0, 2, 0x10);
+            let ce = chain(19, 2, 3, 0x1f);
+            let nvdec = chain(16, 3, 3, 0x1e);
+
+            let (first, second) = match order {
+                "gr_ce" => (gr, ce),
+                "ce_gr" => (ce, gr),
+                "gr_nvdec" => (gr, nvdec),
+                _ => panic!("unknown vector"),
+            };
+
+            topology.device_words[..3].copy_from_slice(&first);
+            topology.device_words[3..6].copy_from_slice(&second);
+
+            let mut cache = EngineCache::<4>::new(GpuId(7)).unwrap();
+            let owner = cache.owner();
+
+            assert!(matches!(cache.published(owner), Err(Error::NotPublished)));
+
+            cache.construct_gp104(owner, &topology).unwrap();
+            cache.construct_gp104(owner, &topology).unwrap();
+
+            assert_eq!(cache.state(), State::Published);
+
+            assert!(matches!(
+                cache.construct(owner, &topology),
+                Err(BuildFailure {
+                    error: Error::State,
+                    ..
+                })
+            ));
+
+            {
+                let view = cache.published(owner).unwrap();
+
+                assert_eq!(view.hardware_count(), 2);
+                assert_eq!(view.records().len(), 3);
+                assert_eq!(view.owner(), owner);
+
+                for (i, row) in view.records().iter().enumerate() {
+                    let actual = row.to_bytes();
+                    let expected = &expected[i * 100..(i + 1) * 100];
+
+                    let count = u32::from_le_bytes(expected[80..84].try_into().unwrap()) as usize;
+
+                    assert!(count <= 2);
+
+                    assert_eq!(
+                        &actual[..64],
+                        &expected[..64],
+                        "header: base={base:#x} order={order} row={i}"
+                    );
+
+                    assert_eq!(
+                        &actual[64..64 + count * 4],
+                        &expected[64..64 + count * 4],
+                        "PBDMA: base={base:#x} order={order} row={i}"
+                    );
+
+                    assert_eq!(
+                        &actual[72..72 + count * 4],
+                        &expected[72..72 + count * 4],
+                        "fault IDs: base={base:#x} order={order} row={i}"
+                    );
+
+                    assert_eq!(
+                        &actual[80..],
+                        &expected[80..],
+                        "tail: base={base:#x} order={order} row={i}"
+                    );
+
+                    for lane in count..2 {
+                        for start in [64 + lane * 4, 72 + lane * 4] {
+                            if actual[start..start + 4] != expected[start..start + 4] {
+                                inactive_differences += 1;
+                                println!(
+                                    "INACTIVE_DIFFERENCE base={base:#x} \
+                                     order={order} row={i} offset={start}"
+                                );
+                            }
+                        }
+                    }
+
+                    compared += 1;
+                }
+            }
+
+            cache.clear(owner).unwrap();
+            assert_eq!(cache.state(), State::Empty);
+
+            cache.construct(owner, &topology).unwrap();
+
+            assert!(matches!(
+                cache.construct_gp104(owner, &topology),
+                Err(BuildFailure {
+                    error: Error::State,
+                    ..
+                })
+            ));
+
+            cache.clear(owner).unwrap();
+            cache.construct_gp104(owner, &topology).unwrap();
+        }
+
+        assert_eq!(compared, 36);
+
+        println!(
+            "GP104_ORIGINAL_CACHE_PARITY=PASS cases=12 \
+             records={compared} inactive_differences={inactive_differences}"
         );
     }
 }

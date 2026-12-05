@@ -581,3 +581,97 @@ fn native_topology_acquisition_overwrites_borrowed_storage_only() {
     assert_eq!(result, Err(CaptureError::Read(-5)));
     assert_eq!(&scratch.masks[2..], &[0xdead_beef; 14]);
 }
+
+#[test]
+fn native_gp104_fifo_record_correlation() {
+    use crate::mmu::engine_discovery::{EngineArchitecture, Topology as EngineTopology};
+
+    for base in 0..=255u8 {
+        let cfg = (u32::from(base) << 16) | 2;
+        let masks = [4u32, 4];
+
+        let mut words = [0u32; 64];
+
+        words[..3].copy_from_slice(&[
+            0x80000000 | 0x84000 | (31 << 3) | 5,
+            0x80000000 | (2 << 21) | (7 << 9) | 0x3e,
+            (16 << 2) | 3,
+        ]);
+
+        let topology = Topology::decode(0x1340_00a1, cfg, &masks, &words).unwrap();
+
+        let mut producer = EngineTopology::EMPTY;
+        producer.pbdma_count = 2;
+        producer.fault_id_base = base;
+        producer.runlist_masks[..2].copy_from_slice(&masks);
+        producer.device_words = words;
+
+        let mut engines = producer.engines_for(EngineArchitecture::Gp104);
+
+        let engine = engines.next().unwrap().unwrap();
+
+        assert!(engines.next().is_none());
+        assert_eq!(engine.descriptor, 0x8f99e100);
+        assert_eq!(engine.mc_index, 0x41);
+        assert_eq!(engine.mmu_fault_id, 31);
+        assert_eq!(engine.pbdmas.ids, [0, 1]);
+        assert_eq!(engine.pbdmas.fault_ids, [0, 1]);
+
+        // Serialize the producer's public HardwareEngine
+        // representation into the existing record contract.
+        let mut bytes = [0u8; 100];
+
+        let fields = [
+            engine.descriptor,
+            u32::from(engine.fifo_tag),
+            engine.rm_type,
+            u32::from(engine.runlist),
+            u32::from(engine.mmu_fault_id),
+            engine.rc_mask,
+            u32::from(engine.reset_bit),
+            u32::from(engine.interrupt_bit),
+            engine.mc_index,
+            engine.device_type,
+            u32::from(engine.instance),
+            0,
+            1,
+            0,
+            0,
+            0,
+            engine.pbdmas.ids[0],
+            engine.pbdmas.ids[1],
+            engine.pbdmas.fault_ids[0],
+            engine.pbdmas.fault_ids[1],
+            u32::from(engine.pbdmas.count),
+        ];
+
+        for (i, value) in fields.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        bytes[84..].copy_from_slice(&engine.name);
+
+        let record = EngineRecord::from_bytes(&bytes).unwrap();
+
+        let projection = FifoProjection::correlate(topology, &[record]).unwrap();
+
+        assert_eq!(projection.mc_index(), 0x41);
+
+        // A nonzero raw CFG base must not be interpreted
+        // as the effective Pascal PBDMA fault base.
+        if base != 0 {
+            let mut wrong = bytes;
+
+            wrong[72..76].copy_from_slice(&u32::from(base).to_le_bytes());
+
+            wrong[76..80].copy_from_slice(&(u32::from(base) + 1).to_le_bytes());
+
+            let wrong = EngineRecord::from_bytes(&wrong).unwrap();
+
+            assert_eq!(
+                FifoProjection::correlate(topology, &[wrong]),
+                Err(Error::FifoMismatch)
+            );
+        }
+    }
+}
