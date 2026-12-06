@@ -2411,6 +2411,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
+    // GP104 runtime must not enter the historical ACR/FECS path: that
+    // path tolerates ACR failure and substitutes a synthetic context size.
+    // Until the native transaction owns resident resources and recovery,
+    // refuse runtime admission before enabling bus mastering here.
+    // Keep the explicit protection diagnostic available.
+    if runtime
+        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+        && !unsafe { nv_rs_gp104_protection_diagnostic() }
+    {
+        return Err(-95);
+    }
+
     let pci = lease.pci_token();
     unsafe {
         unsafe extern "C" {
