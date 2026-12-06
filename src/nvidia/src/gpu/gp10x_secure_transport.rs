@@ -1,6 +1,10 @@
-//! Offline GP104 ACR residency and low-VA instance image, derived from PR #358.
+//! GP104 ACR residency, low-VA instance image and verified PRAMIN staging.
 //! No MMIO or hardware ownership is implied by this geometry.
-use crate::mmu::vram::LegacyVramLayout;
+use crate::{
+    gpu::legacy_hal::chip::ChipId,
+    mmu::{pramin, vram::LegacyVramLayout},
+    rmapi::gp10x_layout::Projection,
+};
 
 pub const REGION: u64 = 0x40000;
 pub const CODE_BYTES: u64 = 0x10000;
@@ -24,9 +28,27 @@ impl Placement {
         if cursor > layout.internal_cursor() {
             return None;
         }
+        Self::place(layout.internal_floor(), cursor)
+    }
+
+    /// Use the exact internal heap from reservation discovery, keeping its
+    /// tail out of subsequent FECS, FIFO and context allocations.
+    pub fn split(projection: Projection) -> Option<(Self, Projection)> {
+        if projection.capacity().chip() != ChipId::Gp104 {
+            return None;
+        }
+        let heap = projection.internal();
+        let placement = Self::place(heap.start, heap.end)?;
+        Some((placement, projection.below(placement.shadow)?))
+    }
+
+    fn place(floor: u64, cursor: u64) -> Option<Self> {
+        if cursor > 1 << 40 {
+            return None;
+        }
         let span = 2 * REGION + CODE_BYTES + INSTANCE_BYTES as u64;
         let shadow = cursor.checked_sub(span)? & !(REGION - 1);
-        if shadow < layout.internal_floor() {
+        if shadow < floor {
             return None;
         }
         let protected = shadow + REGION;
@@ -79,6 +101,90 @@ impl Placement {
         }
         Some(())
     }
+}
+
+/// The load and unload images share their code VA. Unload must be staged
+/// only after the previous consumer has stopped using that VA.
+pub enum Image<'a> {
+    Load { shadow: &'a [u8], code: &'a [u8] },
+    Unload { code: &'a [u8] },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StageError {
+    Image,
+    Window(pramin::Error),
+    Mismatch { address: u64 },
+}
+
+impl From<pramin::Error> for StageError {
+    fn from(error: pramin::Error) -> Self {
+        Self::Window(error)
+    }
+}
+
+/// Caller exclusively owns the VRAM span and the serialized window. SEC2 and
+/// PMU must be quiescent. Partial writes remain owned even if readback fails.
+/// Pass the same window to recover after uncertain IO.
+pub fn stage(
+    placement: Placement,
+    image: Image<'_>,
+    tables: &mut [u8],
+    window: &mut pramin::Window,
+    io: &mut impl pramin::Registers,
+) -> Result<(), StageError> {
+    let (shadow, code) = match image {
+        Image::Load { shadow, code } if shadow.len() == REGION as usize => (Some(shadow), code),
+        Image::Unload { code } => (None, code),
+        _ => return Err(StageError::Image),
+    };
+    if !code.len().is_multiple_of(4) || placement.instance_image(code.len(), tables).is_none() {
+        return Err(StageError::Image);
+    }
+    if window.recovery_required() {
+        return Err(pramin::Error::Busy.into());
+    }
+    window.observe_window(io.read32(0x1700).map_err(pramin::Error::Register)?)?;
+    // The WPR image already contains the protected address in its descriptors.
+    // Upload to the shadow only. Establishing WPR belongs to signed ACR.
+    if let Some(shadow) = shadow {
+        write_checked(window, io, placement.shadow, shadow)?;
+    }
+    write_checked(window, io, placement.code, code)?;
+    // PTEs expose whole pages. In particular a shorter unload image must
+    // not inherit bytes of the earlier load inside its last mapped page.
+    let padding = code.len().next_multiple_of(PAGE as usize) - code.len();
+    if padding != 0 {
+        static ZERO_PAGE: [u8; PAGE as usize] = [0; PAGE as usize];
+        write_checked(
+            window,
+            io,
+            placement.code + code.len() as u64,
+            &ZERO_PAGE[..padding],
+        )?;
+    }
+    write_checked(window, io, placement.instance, tables)
+}
+
+fn write_checked(
+    window: &mut pramin::Window,
+    io: &mut impl pramin::Registers,
+    address: u64,
+    image: &[u8],
+) -> Result<(), StageError> {
+    window.write(io, address, image)?;
+    let mut buffer = [0; 256];
+    for (index, expected) in image.chunks(buffer.len()).enumerate() {
+        let start = address + (index * buffer.len()) as u64;
+        let actual = &mut buffer[..expected.len()];
+        window.read(io, start, actual)?;
+        if let Some(offset) = actual.iter().zip(expected).position(|(a, b)| a != b) {
+            return Err(StageError::Mismatch {
+                address: start + offset as u64,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,0 +1,349 @@
+//! Byte-addressed PRAMIN model. Exercises the transfer and verifies that the
+//! firmware and graphics footprints remain disjoint. No hardware required.
+use nv_rs_abi::NvStatus;
+use nv_rs_core::{
+    gpu::{
+        gp10x_secure_transport::{stage, Image, Placement, StageError, INSTANCE_BYTES, REGION},
+        legacy_hal::chip::ChipId,
+    },
+    mmu::{
+        gp10x_geometry::{GeometryRequest, Gp10xGeometry, ReservationInventory},
+        gp10x_vram::Gp10xCapacity,
+        pramin::{Error, Registers, Window},
+    },
+    rmapi::gp10x_layout::Projection,
+};
+
+fn projection(chip: ChipId, bytes: u64) -> Projection {
+    let inventory = ReservationInventory {
+        wpr: Some(&[]),
+        vpr: Some(&[]),
+        firmware: Some(&[]),
+        display: Some(&[]),
+        existing_allocations: Some(&[]),
+        other: Some(&[]),
+    };
+    let geometry = Gp10xGeometry::plan(
+        Gp10xCapacity::from_register(chip, 0x208).unwrap(),
+        inventory,
+        GeometryRequest {
+            alignment: 4096,
+            internal_bytes: bytes,
+            min_user_bytes: 0x20000,
+        },
+    )
+    .unwrap();
+    Projection::new(geometry).unwrap()
+}
+
+#[test]
+fn firmware_tail_excluded_from_all_graphics_allocations() {
+    let full = projection(ChipId::Gp104, 8 << 20);
+    let (p, gr) = Placement::split(full).unwrap();
+    assert!(p.end <= full.internal().end);
+    assert_eq!(gr.user_region(), full.user_region());
+    assert_eq!(gr.internal().start, full.internal().start);
+    assert_eq!(gr.internal().end, p.shadow);
+    let allocations = gr.preflight(0xb8b00).unwrap();
+    assert_eq!(allocations.dummy().end, p.shadow);
+    for range in allocations
+        .runlists()
+        .iter()
+        .flatten()
+        .chain([&allocations.main_context()])
+    {
+        assert!(range.start >= gr.internal().start && range.end <= p.shadow);
+    }
+    assert!(Placement::split(projection(ChipId::Gp106, 8 << 20)).is_none());
+    assert!(Placement::split(projection(ChipId::Gp104, REGION)).is_none());
+    let tight = projection(ChipId::Gp104, 5 << 20);
+    assert!(tight.preflight(0xb8b00).is_ok());
+    assert!(Placement::split(tight)
+        .unwrap()
+        .1
+        .preflight(0xb8b00)
+        .is_err());
+}
+
+struct Memory {
+    base: u64,
+    bytes: Vec<u8>,
+    raw: u32,
+    accesses: usize,
+    corrupt: Option<u64>,
+    fail_store: Option<u64>,
+}
+
+impl Memory {
+    fn new(p: Placement) -> Self {
+        Self {
+            base: p.shadow,
+            bytes: vec![0xcc; (p.end - p.shadow) as usize],
+            raw: 0x20,
+            accesses: 0,
+            corrupt: None,
+            fail_store: None,
+        }
+    }
+
+    fn physical(&self, reg: u32) -> u64 {
+        assert!((0x700000..0x800000).contains(&reg));
+        (u64::from(self.raw & 0xffffff) << 16) + u64::from(reg - 0x700000)
+    }
+
+    fn at(&self, address: u64, size: usize) -> &[u8] {
+        let start = (address - self.base) as usize;
+        &self.bytes[start..start + size]
+    }
+}
+
+impl Registers for Memory {
+    fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+        self.accesses += 1;
+        if reg == 0x1700 {
+            return Ok(self.raw);
+        }
+        let physical = self.physical(reg);
+        let value = u32::from_le_bytes(self.at(physical, 4).try_into().unwrap());
+        Ok(if self.corrupt == Some(physical) {
+            value ^ 1
+        } else {
+            value
+        })
+    }
+    fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
+        self.accesses += 1;
+        if reg == 0x1700 {
+            self.raw = value;
+            return Ok(());
+        }
+        let physical = self.physical(reg);
+        if self.fail_store == Some(physical) {
+            return Err(NvStatus(0x65));
+        }
+        let offset = (physical - self.base) as usize;
+        self.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+}
+
+fn placement() -> Placement {
+    Placement::split(projection(ChipId::Gp104, 8 << 20))
+        .unwrap()
+        .0
+}
+
+#[test]
+fn upload_and_unload_refresh_the_mapping_without_touching_protected_vram() {
+    let p = placement();
+    let mut device = Memory::new(p);
+    let mut window = Window::new();
+    let mut tables = vec![0; INSTANCE_BYTES];
+    let shadow: Vec<_> = (0..REGION).map(|i| (i >> 3) as u8).collect();
+    let code = vec![0x71; 4100];
+    stage(
+        p,
+        Image::Load {
+            shadow: &shadow,
+            code: &code,
+        },
+        &mut tables,
+        &mut window,
+        &mut device,
+    )
+    .unwrap();
+    assert_eq!(device.at(p.shadow, shadow.len()), shadow);
+    assert_eq!(device.at(p.code, code.len()), code);
+    assert_eq!(device.at(p.instance, INSTANCE_BYTES), tables);
+    assert_ne!(device.at(p.instance + 0x5088, 8), [0; 8]);
+    assert_eq!(device.raw, 0x20);
+    stage(
+        p,
+        Image::Unload { code: &[0x42; 4] },
+        &mut tables,
+        &mut window,
+        &mut device,
+    )
+    .unwrap();
+    assert_eq!(device.at(p.instance + 0x5088, 8), [0; 8]);
+    assert_eq!(device.at(p.code, 4), [0x42; 4]);
+    assert!(device.at(p.code + 4, 4092).iter().all(|&b| b == 0));
+    assert_eq!(device.at(p.shadow, shadow.len()), shadow);
+    assert!(device
+        .at(p.protected, REGION as usize)
+        .iter()
+        .all(|&b| b == 0xcc));
+    assert_eq!(device.raw, 0x20);
+}
+
+#[test]
+fn invalid_inputs_leave_registers_untouched() {
+    let p = placement();
+    let mut device = Memory::new(p);
+    let mut window = Window::new();
+    let mut tables = vec![0; INSTANCE_BYTES];
+    for image in [
+        Image::Unload { code: &[] },
+        Image::Unload { code: &[0; 3] },
+        Image::Load {
+            shadow: &[],
+            code: &[0; 4],
+        },
+    ] {
+        assert_eq!(
+            stage(p, image, &mut tables, &mut window, &mut device),
+            Err(StageError::Image)
+        );
+    }
+    assert_eq!(device.accesses, 0);
+}
+
+#[test]
+fn readback_mismatch_stops_before_publishing_instance_tables() {
+    let p = placement();
+    let mut device = Memory::new(p);
+    device.corrupt = Some(p.code + 256);
+    let mut window = Window::new();
+    let mut tables = vec![0; INSTANCE_BYTES];
+    assert_eq!(
+        stage(
+            p,
+            Image::Unload { code: &[0x44; 260] },
+            &mut tables,
+            &mut window,
+            &mut device
+        ),
+        Err(StageError::Mismatch {
+            address: p.code + 256
+        })
+    );
+    assert_eq!(device.at(p.instance, 4), [0xcc; 4]);
+    assert_eq!(device.raw, 0x20);
+}
+
+#[test]
+fn interrupted_copy_keeps_window_recoverable() {
+    let p = placement();
+    let mut device = Memory::new(p);
+    device.fail_store = Some(p.code + 4);
+    let mut window = Window::new();
+    let mut tables = vec![0; INSTANCE_BYTES];
+    let mut attempt = |w: &mut Window, d: &mut Memory| {
+        stage(p, Image::Unload { code: &[0x77; 8] }, &mut tables, w, d)
+    };
+    assert_eq!(
+        attempt(&mut window, &mut device),
+        Err(StageError::Window(Error::Register(NvStatus(0x65))))
+    );
+    assert_eq!(
+        device.at(p.code, 8),
+        [0x77, 0x77, 0x77, 0x77, 0xcc, 0xcc, 0xcc, 0xcc]
+    );
+    assert_eq!(
+        attempt(&mut window, &mut device),
+        Err(StageError::Window(Error::Busy))
+    );
+    device.fail_store = None;
+    window.recover(&mut device).unwrap();
+    assert_eq!(device.raw, 0x20);
+    attempt(&mut window, &mut device).unwrap();
+}
+
+#[test]
+#[ignore = "requires installed Linux GP104 firmware"]
+fn installed_gp104_images_round_trip_through_the_transport() {
+    use nv_rs_core::gpu::{
+        gp107_acr::AcrFirmware,
+        gp107_wpr::{self, GraphicsFirmware, Sec2Firmware},
+        gp10x_firmware::{PascalChip, Role::*},
+    };
+    use std::{ffi::CStr, fs, path::PathBuf, process::Command};
+
+    let root = std::env::var_os("NV_RS_LINUX_FIRMWARE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/lib/firmware"));
+    let firmware = |role| {
+        let path = root.join(
+            CStr::from_bytes_with_nul(PascalChip::Gp104.path(role))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        );
+        if path.is_file() {
+            return fs::read(&path).unwrap();
+        }
+        let compressed = path
+            .with_extension("bin.zst")
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let zstd = Command::new("zstd")
+            .args(["-qdc", "--"])
+            .arg(compressed)
+            .output()
+            .unwrap();
+        assert!(zstd.status.success(), "{}", path.display());
+        zstd.stdout
+    };
+    let fecs = [FecsBoot, FecsInstructions, FecsData, FecsSignature].map(firmware);
+    let gpccs = [GpccsBoot, GpccsInstructions, GpccsData, GpccsSignature].map(firmware);
+    fn graphics(assets: &[Vec<u8>; 4]) -> GraphicsFirmware<'_> {
+        GraphicsFirmware {
+            bootloader: &assets[0],
+            instructions: &assets[1],
+            data: &assets[2],
+            signature: &assets[3],
+        }
+    }
+    let p = placement();
+    let mut shadow = vec![0; REGION as usize];
+    let region = gp107_wpr::compose(
+        graphics(&fecs),
+        graphics(&gpccs),
+        Sec2Firmware {
+            descriptor: &firmware(Sec2Descriptor),
+            image: &firmware(Sec2Image),
+            signature: &firmware(Sec2Signature),
+        },
+        p.protected,
+        &mut shadow,
+    )
+    .unwrap();
+    assert_eq!(u64::from(region), REGION);
+    let [loader, boot, unloader, unload_boot] =
+        [AcrLoad, AcrBoot, AcrUnload, AcrUnloadBoot].map(firmware);
+    let load = AcrFirmware::parse(&loader, &boot).unwrap();
+    let unload = AcrFirmware::parse(&unloader, &unload_boot).unwrap();
+    let mut tables = vec![0; INSTANCE_BYTES];
+    let mut device = Memory::new(p);
+    let mut window = Window::new();
+    for sec2_debug in [false, true] {
+        let mut code = vec![0; load.image_size()];
+        load.prepare_load(p.shadow, p.protected, region, sec2_debug, &mut code)
+            .unwrap();
+        stage(
+            p,
+            Image::Load {
+                shadow: &shadow,
+                code: &code,
+            },
+            &mut tables,
+            &mut window,
+            &mut device,
+        )
+        .unwrap();
+        assert_eq!(device.at(p.shadow, shadow.len()), shadow);
+        assert_eq!(device.at(p.code, code.len()), code);
+        let mut code = vec![0; unload.image_size()];
+        unload.prepare_unload(!sec2_debug, &mut code).unwrap();
+        stage(
+            p,
+            Image::Unload { code: &code },
+            &mut tables,
+            &mut window,
+            &mut device,
+        )
+        .unwrap();
+        assert_eq!(device.at(p.code, code.len()), code);
+        assert_eq!(device.raw, 0x20);
+    }
+}

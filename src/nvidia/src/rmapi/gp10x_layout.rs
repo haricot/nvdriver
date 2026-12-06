@@ -40,6 +40,7 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Projection {
     geometry: Gp10xGeometry,
+    internal_end: u64,
 }
 
 impl Projection {
@@ -55,7 +56,10 @@ impl Projection {
         {
             return Err(Error::InternalAlignment);
         }
-        Ok(Self { geometry })
+        Ok(Self {
+            geometry,
+            internal_end: internal.end,
+        })
     }
 
     pub const fn capacity(self) -> Gp10xCapacity {
@@ -78,7 +82,24 @@ impl Projection {
 
     /// The live descending cursor would start at end, stop at start.
     pub const fn internal(self) -> Range {
-        self.geometry.internal()
+        Range {
+            start: self.geometry.internal().start,
+            end: self.internal_end,
+        }
+    }
+
+    /// Exclude a resident tail (including its padding) from every descending
+    /// allocation. Keeping the ceiling in the projection also binds FECS and
+    /// the activation plan to the same usable interval.
+    pub(crate) fn below(mut self, end: u64) -> Option<Self> {
+        if !end.is_multiple_of(INTERNAL_GRANULE)
+            || end <= self.internal().start
+            || end > self.internal_end
+        {
+            return None;
+        }
+        self.internal_end = end;
+        Some(self)
     }
 
     /// Includes reserved memory, unused gaps and alignment loss. Does NOT

@@ -1,10 +1,28 @@
-//! CPU-only secure firmware preparation. No GPU mappings or MMIO are created.
+//! GP104 CPU firmware assembly and verified upload into caller-owned VRAM.
 #![allow(dead_code)]
 use core::{ffi::c_void, ptr::NonNull};
-use crate::firmware_pack::PascalFirmwareBytes;
-use nv_rs_core::{gpu::{gp10x_firmware::{PascalChip, Role}, gp107_acr::AcrFirmware, gp107_wpr::{self, GraphicsFirmware, Sec2Firmware}}, mmu::vram::LegacyVramLayout};
+use crate::{firmware_pack::PascalFirmwareBytes, gpu::LockedGpuRegisters};
+use nv_rs_core::{gpu::gp10x_secure_transport::{self as transport, Image, Placement, StageError}, mmu::pramin, rmapi::gp10x_layout::Projection};
+use nv_rs_core::gpu::{
+    gp10x_firmware::{PascalChip, Role}, gp107_acr::AcrFirmware,
+    gp107_wpr::{self, GraphicsFirmware, Sec2Firmware},
+};
 
-const REGION: u32 = 0x40000;
+const REGION: u32 = transport::REGION as u32;
+
+pub(crate) struct SignatureModes {
+    pub sec2_debug: bool,
+    pub pmu_debug: bool,
+}
+
+impl pramin::Registers for LockedGpuRegisters {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        nv_rs_core::gpu::registers::RegisterIo::read32(self, offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        nv_rs_core::gpu::registers::RegisterIo::write32(self, offset, value)
+    }
+}
 unsafe extern "C" {
     fn nv_rs_rom_buffer_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_rom_buffer_free(buffer: *mut c_void);
@@ -46,8 +64,9 @@ pub(crate) struct PreparedSecure {
     unload_source: PascalFirmwareBytes,
     load_boot: PascalFirmwareBytes,
     unload_boot: PascalFirmwareBytes,
-    shadow_address: u64,
-    protected_address: u64,
+    placement: Placement,
+    graphics: Projection,
+    tables: Buffer,
 }
 impl PreparedSecure {
     pub(crate) fn images(&self) -> (&[u8], &[u8], &[u8]) { (self.shadow.bytes(), self.load.bytes(), self.unload.bytes()) }
@@ -56,16 +75,33 @@ impl PreparedSecure {
         let (source, boot) = if unload { (&self.unload_source, &self.unload_boot) } else { (&self.load_source, &self.load_boot) };
         AcrFirmware::parse(source.bytes(), boot.bytes()).map_err(|_| -22)
     }
-    pub(crate) fn addresses(&self) -> (u64, u64) { (self.shadow_address, self.protected_address) }
+    pub(crate) fn placement(&self) -> Placement { self.placement }
+
+    pub(crate) fn graphics_projection(&self) -> Projection { self.graphics }
+
+    /// # Safety
+    /// The caller holds the entire placement for this GPU and serializes
+    /// window access. Retain the reservation and window on partial failure.
+    pub(crate) unsafe fn stage_load(&mut self, guard: &mut LockedGpuRegisters, window: &mut pramin::Window) -> Result<(), StageError> {
+        let image = Image::Load { shadow: self.shadow.bytes(), code: self.load.bytes() };
+        transport::stage(self.placement, image, self.tables.bytes_mut(), window, guard)
+    }
+
+    /// # Safety
+    /// Same ownership as stage_load. SEC2 has retired its references to
+    /// the shared code and instance before they are replaced for PMU.
+    pub(crate) unsafe fn stage_unload(&mut self, guard: &mut LockedGpuRegisters, window: &mut pramin::Window) -> Result<(), StageError> {
+        transport::stage(self.placement, Image::Unload { code: self.unload.bytes() }, self.tables.bytes_mut(), window, guard)
+    }
 }
 /// Safety: live GP104 PCI token, sleepable context, no register lock.
-/// The caller supplies candidate addresses, not proof of allocator ownership.
-/// This does not reserve VRAM, map DMA, or authenticate firmware.
+/// The projection must belong to this device. Both signature selectors
+/// must come from the corresponding Falcon for the same boot.
 #[inline(never)]
-pub(crate) unsafe fn prepare_gp104(pci: *mut c_void, layout: LegacyVramLayout, shadow_address: u64, debug_device: bool) -> Result<PreparedSecure, i32> {
-    let protected_address = shadow_address.checked_add(u64::from(REGION)).ok_or(-22)?;
-    let end = protected_address.checked_add(u64::from(REGION)).ok_or(-22)?;
-    if shadow_address & (u64::from(REGION) - 1) != 0 || shadow_address < layout.internal_floor() || end > layout.internal_cursor() { return Err(-22); }
+pub(crate) unsafe fn prepare_gp104(pci: *mut c_void, projection: Projection, modes: SignatureModes) -> Result<PreparedSecure, i32> {
+    let (placement, graphics) = Placement::split(projection).ok_or(-22)?;
+    let shadow_address = placement.shadow;
+    let protected_address = placement.protected;
     let chip = PascalChip::Gp104;
     let request = |role| unsafe { PascalFirmwareBytes::request(pci, chip, role) };
     let fecs = unsafe { Graphics::request(pci, chip, [Role::FecsBoot, Role::FecsInstructions, Role::FecsData, Role::FecsSignature])? };
@@ -80,11 +116,19 @@ pub(crate) unsafe fn prepare_gp104(pci: *mut c_void, layout: LegacyVramLayout, s
     let load_source = request(Role::AcrLoad)?;
     let acr = AcrFirmware::parse(load_source.bytes(), load_boot.bytes()).map_err(|_| -22)?;
     let mut load = Buffer::new(acr.image_size())?;
-    acr.prepare_load(shadow_address, protected_address, REGION, debug_device, load.bytes_mut()).map_err(|_| -22)?;
+    acr.prepare_load(shadow_address, protected_address, REGION, modes.sec2_debug, load.bytes_mut()).map_err(|_| -22)?;
     let unload_boot = request(Role::AcrUnloadBoot)?;
     let unload_source = request(Role::AcrUnload)?;
     let acr = AcrFirmware::parse(unload_source.bytes(), unload_boot.bytes()).map_err(|_| -22)?;
     let mut unload = Buffer::new(acr.image_size())?;
-    acr.prepare_unload(debug_device, unload.bytes_mut()).map_err(|_| -22)?;
-    Ok(PreparedSecure { shadow, load, unload, load_source, unload_source, load_boot, unload_boot, shadow_address, protected_address })
+    acr.prepare_unload(modes.pmu_debug, unload.bytes_mut()).map_err(|_| -22)?;
+    // Validate *both* footprints before the first transfer. The signed unload
+    // must fit even if it is larger than the load.
+    let mut tables = Buffer::new(transport::INSTANCE_BYTES)?;
+    for bytes in [load.size, unload.size] {
+        if !bytes.is_multiple_of(4) || placement.instance_image(bytes, tables.bytes_mut()).is_none() {
+            return Err(-22);
+        }
+    }
+    Ok(PreparedSecure { shadow, load, unload, load_source, unload_source, load_boot, unload_boot, placement, graphics, tables })
 }
