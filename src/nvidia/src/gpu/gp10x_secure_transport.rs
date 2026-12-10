@@ -107,12 +107,13 @@ pub fn verify_wpr_readback(
     if first.end != placement.code - 1 {
         return Err(Wpr1End);
     }
-    // Preserve the existing Linux image-specific write-mask and region-2
-    // policy. Do not treat a zero decoded bound as generic absence evidence.
+    // The WPR1 write mask is specific to this signed Linux image. Region 2
+    // must not advertise either access mask; collapsed bounds alone do not
+    // establish absence or grant any right to allocate.
     if first.fourth != 0xc {
         return Err(Wpr1WriteMask);
     }
-    if second.start != 0 || second.end != 0 || second.fourth != 0 {
+    if second.start != 0 || second.end != 0 || second.third != 0 || second.fourth != 0 {
         return Err(UnexpectedWpr2);
     }
     Ok(VerifiedWpr {

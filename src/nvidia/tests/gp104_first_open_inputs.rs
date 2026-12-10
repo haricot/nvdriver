@@ -48,7 +48,10 @@ mod gpu {
     use nv_rs_abi::NvStatus;
     use nv_rs_core::{
         gpu::{gp10x_secure_transport::residency::Residency, legacy_hal::chip::ChipId},
-        mmu::gp10x_vram::Gp10xCapacity,
+        mmu::{
+            gp10x_probe::{self, Probe},
+            gp10x_vram::{Gp10xCapacity, LOCAL_MEMORY_RANGE},
+        },
     };
     use std::ffi::c_void;
     #[derive(Clone, Copy)]
@@ -83,11 +86,15 @@ mod gpu {
         pub descriptor: Vec<u32>,
         pub bad_mailbox: bool,
         pub starts: usize,
-        pub observation: Option<nv_rs_core::mmu::gp10x_probe::Gp104WprObservations>,
+        pub wpr: Option<[u32; 8]>,
+        pub wpr_selector: u32,
+        pub wpr_queries: Vec<u32>,
+        pub wpr_restore_fails: bool,
     }
     pub struct LockedGpuRegisters {
         pub gpu: GpuLease,
         pub slot: Residency,
+        pub probe: Probe,
         pub io: GpuRegisters,
     }
     impl LockedGpuRegisters {
@@ -98,7 +105,7 @@ mod gpu {
             self.gpu.0 == gpu.0
         }
         pub fn gp10x_recovery_required(&self) -> bool {
-            false
+            self.probe.recovery_required()
         }
         pub unsafe fn gp10x_read_capacity(&mut self, chip: ChipId) -> Result<Gp10xCapacity, i32> {
             Gp10xCapacity::from_register(chip, 0x208).map_err(|_| -5)
@@ -106,18 +113,45 @@ mod gpu {
         pub unsafe fn gp104_wpr_after_acr(
             &mut self,
         ) -> Result<nv_rs_core::mmu::gp10x_probe::Gp104WprObservations, i32> {
-            self.io.observation.ok_or(-5)
+            self.probe
+                .observe_gp104_wpr(ChipId::Gp104, &mut self.io)
+                .map_err(|_| -5)
         }
         pub fn gp104_residency_io(&mut self) -> (&mut Residency, &mut GpuRegisters) {
             (&mut self.slot, &mut self.io)
         }
     }
+    impl gp10x_probe::Io for GpuRegisters {
+        type Error = i32;
+
+        fn read32(&mut self, offset: u32) -> Result<u32, i32> {
+            assert_eq!(self.starts, 1, "WPR readback before SEC2 START");
+            match offset {
+                LOCAL_MEMORY_RANGE => Ok(0x208),
+                gp10x_probe::WPR_INDEX => {
+                    let words = self.wpr.as_ref().ok_or(-5)?;
+                    Ok(words[self.wpr_selector as usize])
+                }
+                _ => panic!("unexpected probe read {offset:#x}"),
+            }
+        }
+
+        fn write32(&mut self, offset: u32, word: u32) -> Result<(), i32> {
+            assert_eq!(offset, gp10x_probe::WPR_INDEX);
+            self.wpr_queries.push(word);
+            if word == 6 && self.wpr_restore_fails {
+                return Err(-5);
+            }
+            self.wpr_selector = word;
+            Ok(())
+        }
+    }
     impl nv_rs_core::gpu::registers::RegisterIo for LockedGpuRegisters {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            self.io.read32(offset)
+            nv_rs_core::gpu::registers::RegisterIo::read32(&mut self.io, offset)
         }
         fn write32(&mut self, offset: u32, word: u32) -> Result<(), NvStatus> {
-            self.io.write32(offset, word)
+            nv_rs_core::gpu::registers::RegisterIo::write32(&mut self.io, offset, word)
         }
     }
     impl nv_rs_core::gpu::registers::RegisterIo for GpuRegisters {
@@ -308,6 +342,7 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
     let mut guard = gpu::LockedGpuRegisters {
         gpu: lease,
         slot: Residency::new(),
+        probe: nv_rs_core::mmu::gp10x_probe::Probe::new(),
         io: gpu::GpuRegisters::default(),
     };
     let id = CaptureId {
@@ -414,6 +449,7 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
     let mut peer = gpu::LockedGpuRegisters {
         gpu: gpu::GpuLease(std::ptr::null_mut()),
         slot: Residency::new(),
+        probe: nv_rs_core::mmu::gp10x_probe::Probe::new(),
         io: gpu::GpuRegisters::default(),
     };
     assert!(unsafe { reservation.retire(&mut peer) }.is_err());
@@ -422,17 +458,17 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
     assert_eq!(unsafe { reservation.prepare(modes()) }, Err(-19));
     assert!(guard.slot.occupied().is_none());
     use nv_rs_core::gpu::{
-        acr_wpr_region::Region,
         gp106_sec2_boot::BASE,
         gp106_sec2_control::{ResetStatus, TIMEOUT},
         gp10x_secure_transport::Sec2Preparation,
     };
-    use nv_rs_core::mmu::gp10x_probe::Gp104WprObservations;
     // Run the kernel wrapper with a simulated SEC2 and the actual Linux images.
     // 0 success, 1 publication refused, 2 bind timeout, 3 firmware rejection,
     // 4 wrong protection bounds, 5 PRI failure during load, 6 missing halt, 7 readback unavailable.
-    // 8 incorrect instance, 9 reset scrub timeout.
-    for fault in 0..10 {
+    // 8 incorrect instance, 9 reset scrub timeout, 10 zero WPR2 bounds on the wire,
+    // 11 selector restore fails after an otherwise matching readback,
+    // 12 reversed WPR2 bounds but a nonzero region-2 read-access nibble.
+    for fault in 0..13 {
         ACR_NOTES.with_borrow_mut(Vec::clear);
         let mut r = acquire(&mut guard, protections).ok().unwrap();
         unsafe { r.prepare(modes()) }.unwrap();
@@ -443,27 +479,23 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         guard.io.registers.clear();
         guard.io.descriptor.clear();
         guard.io.starts = 0;
-        guard.io.observation = Some(Gp104WprObservations {
-            capacity,
-            raw_reads: [0; 8],
-            regions: [
-                Region {
-                    start: placement.protected,
-                    end: placement.code - 1 + u64::from(fault == 4),
-                    third: 15,
-                    fourth: 12,
-                },
-                Region {
-                    start: 0,
-                    end: 0,
-                    third: 0,
-                    fourth: 0,
-                },
-            ],
-        });
-        if fault == 7 {
-            guard.io.observation = None;
-        }
+        // Exercise the same selector transaction and original RM decoder as
+        // gpu.rs. WPR's inclusive end adds 128 KiB - 1 to selector 3's data.
+        // The reversed WPR2 bounds model an unused region, not a Max-Q trace.
+        let raw_bound = |address: u64, selector| u32::try_from(address >> 8).unwrap() | selector;
+        guard.io.wpr = (fault != 7).then_some([
+            if fault == 12 { 0x1f0 } else { 0xf0 },
+            0xc1,
+            raw_bound(placement.protected, 2),
+            raw_bound(placement.code - 0x2_0000 + (u64::from(fault == 4) << 12), 3),
+            if fault == 10 { 4 } else { 0x1fff_fe04 },
+            5,
+            6,
+            7,
+        ]);
+        guard.io.wpr_selector = 6;
+        guard.io.wpr_queries.clear();
+        guard.io.wpr_restore_fails = fault == 11;
         guard.io.bad_mailbox = fault == 3;
         let rc = unsafe {
             r.launch_acr(&mut guard, |io, instance| {
@@ -478,10 +510,18 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
                     (BASE + 0x100, if fault == 6 { 0 } else { 0x40 }),
                 ]);
                 Ok(Sec2Preparation {
-                    published_instance: if fault == 8 { instance + 4096 } else { instance },
+                    published_instance: if fault == 8 {
+                        instance + 4096
+                    } else {
+                        instance
+                    },
                     reset: ResetStatus {
                         interface_scrub: Some(nv_rs_abi::NvStatus::OK),
-                        engine_scrub: Some(if fault == 9 { TIMEOUT } else { nv_rs_abi::NvStatus::OK }),
+                        engine_scrub: Some(if fault == 9 {
+                            TIMEOUT
+                        } else {
+                            nv_rs_abi::NvStatus::OK
+                        }),
                     },
                 })
             })
@@ -497,7 +537,10 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
             assert_eq!(guard.io.starts, 0);
             assert!(guard.io.descriptor.is_empty());
         }
-        assert_eq!(r.verified_runtime_layout(&mut guard, 0x18_0000).is_ok(), fault == 0);
+        assert_eq!(
+            r.verified_runtime_layout(&mut guard, 0x18_0000).is_ok(),
+            fault == 0
+        );
         let split = |v: u64| (v as u32, (v >> 32) as u32);
         let (start_lo, start_hi) = split(placement.protected);
         let (end_lo, end_hi) = split(placement.code - 1);
@@ -510,13 +553,28 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
                 (0x4c47_0315, end_hi),
             ],
             4 => &[(0x4c47_0310, 0), (0x4c47_0311, 4)],
-            7 => &[(0x4c47_0310, 0), (0x4c47_0316, 1)],
+            7 | 11 => &[(0x4c47_0310, 0), (0x4c47_0316, 1)],
+            10 | 12 => &[(0x4c47_0310, 0), (0x4c47_0311, 6)],
             _ => &[],
         };
         ACR_NOTES.with_borrow(|notes| assert_eq!(notes, expected_notes, "case {fault}"));
 
         assert_eq!(r.verified_graphics(&mut guard).is_ok(), fault == 0);
         assert!(guard.slot.occupied().is_some());
+        if matches!(fault, 0 | 4 | 10 | 11 | 12) {
+            assert_eq!(guard.io.wpr_queries, [2, 3, 0, 1, 4, 5, 0, 1, 6]);
+        } else {
+            assert!(guard.io.wpr_queries.is_empty());
+        }
+        if fault == 11 {
+            assert!(guard.probe.recovery_required());
+            assert!(unsafe { r.retire(&mut guard) }.is_err());
+            assert!(guard.slot.occupied().is_some());
+            // Only the synthetic backend can assert continuity here.
+            guard.io.wpr_restore_fails = false;
+            guard.probe.recover(&mut guard.io).unwrap();
+        }
+        assert_eq!(guard.io.wpr_selector, 6);
         assert_eq!(
             unsafe { r.launch_acr(&mut guard, |_, _| panic!("retried")) },
             Err(-16)
