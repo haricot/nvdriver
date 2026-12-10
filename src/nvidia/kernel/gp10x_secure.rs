@@ -10,6 +10,26 @@ use nv_rs_core::gpu::{
 
 const REGION: u32 = transport::REGION as u32;
 
+/// Read-only prerequisite, not ownership. Use the same POST predicate as
+/// the existing GP104 Devinit path and the strict capacity decoder.
+pub(crate) fn posted_capacity(
+    io: &mut impl nv_rs_core::gpu::registers::RegisterIo,
+) -> Result<nv_rs_core::mmu::gp10x_vram::Gp10xCapacity, i32> {
+    use nv_rs_core::{
+        gpu::{legacy_hal::chip::ChipId, vbios_devinit::gp104_posted},
+        mmu::gp10x_vram::{Gp10xCapacity, LOCAL_MEMORY_RANGE},
+    };
+
+    match gp104_posted(io) {
+        Some(true) => {}
+        Some(false) => return Err(-11),
+        None => return Err(-5),
+    }
+    let raw = io.read32(LOCAL_MEMORY_RANGE).map_err(|_| -5)?;
+    Gp10xCapacity::from_register(ChipId::Gp104, raw).map_err(|_| -5)
+}
+
+
 pub(crate) struct SignatureModes {
     pub sec2_debug: bool,
     pub pmu_debug: bool,

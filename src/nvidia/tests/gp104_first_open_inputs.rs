@@ -117,8 +117,8 @@ mod gpu {
         pub fn gp10x_recovery_required(&self) -> bool {
             self.probe.recovery_required()
         }
-        pub unsafe fn gp10x_read_capacity(&mut self, chip: ChipId) -> Result<Gp10xCapacity, i32> {
-            Gp10xCapacity::from_register(chip, 0x208).map_err(|_| -5)
+        pub fn gp104_posted_capacity(&mut self) -> Result<Gp10xCapacity, i32> {
+            super::gp10x_secure::posted_capacity(self)
         }
         pub unsafe fn gp104_wpr_after_acr(
             &mut self,
@@ -281,6 +281,47 @@ unsafe extern "C" fn nv_rs_firmware_release(handle: *mut c_void) {
 }
 
 #[test]
+fn memory_prerequisite_reads_only_post_and_capacity() {
+    use nv_rs_abi::NvStatus;
+    use nv_rs_core::{
+        gpu::{registers::RegisterIo, vbios_devinit::REG_DEVINIT_COMPLETED as POST},
+        mmu::gp10x_vram::LOCAL_MEMORY_RANGE as CAPACITY,
+    };
+    struct Io(Result<u32, NvStatus>, Result<u32, NvStatus>, Vec<u32>);
+    impl RegisterIo for Io {
+        fn read32(&mut self, addr: u32) -> Result<u32, NvStatus> {
+            self.2.push(addr);
+            match addr {
+                POST => self.0,
+                CAPACITY => self.1,
+                _ => panic!("unexpected register read"),
+            }
+        }
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+            panic!("memory prerequisite must not write registers")
+        }
+    }
+    let failure = Err(NvStatus::INVALID_ARGUMENT);
+    for (post, cap, status, trace) in [
+        (Ok(0), Ok(0x208), Err(-11), &[POST][..]),
+        (Ok(u32::MAX), Ok(0x208), Err(-5), &[POST][..]),
+        (Ok(0xbad0_0002), Ok(0x208), Err(-5), &[POST][..]),
+        (failure, Ok(0x208), Err(-5), &[POST][..]),
+        (Ok(2), failure, Err(-5), &[POST, CAPACITY][..]),
+        (Ok(2), Ok(0xbad0_0208), Err(-5), &[POST, CAPACITY][..]),
+        (Ok(2), Ok(0), Err(-5), &[POST, CAPACITY][..]),
+        (Ok(2), Ok(0x208), Ok(0x208), &[POST, CAPACITY][..]),
+    ] {
+        let mut io = Io(post, cap, Vec::new());
+        assert_eq!(
+            gp10x_secure::posted_capacity(&mut io).map(|cap| cap.raw()),
+            status
+        );
+        assert_eq!(io.2, trace);
+    }
+}
+
+#[test]
 fn first_missing_firmware_preserves_linux_errno() {
     let mut loader = Loader {
         calls: 0,
@@ -357,6 +398,12 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         probe: nv_rs_core::mmu::gp10x_probe::Probe::new(),
         io: gpu::GpuRegisters::default(),
     };
+    let post = nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED;
+    let capacity_register = nv_rs_core::mmu::gp10x_vram::LOCAL_MEMORY_RANGE;
+    guard
+        .io
+        .registers
+        .extend([(post, 2), (capacity_register, 0x208)]);
     let id = CaptureId {
         gpu_id: 0x100,
         generation: 1.try_into().unwrap(),
@@ -420,6 +467,12 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         ),
         Err(-22)
     ));
+    for (word, errno) in [(0, -11), (u32::MAX, -5), (0xbad0_0002, -5)] {
+        guard.io.registers.insert(post, word);
+        assert!(matches!(acquire(&mut guard, protections), Err(e) if e == errno));
+        assert!(guard.slot.occupied().is_none());
+    }
+    guard.io.registers.insert(post, 2);
     let other_ranges = [Range {
         start: 0x100000,
         end: 0x140000,
@@ -488,7 +541,8 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
     // 8 incorrect instance, 9 reset scrub timeout, 10 zero WPR2 bounds on the wire,
     // 11 selector restore fails after an otherwise matching readback,
     // 12 WPR2 read access, 13 failed PRAMIN readback before SEC2 publication.
-    for fault in 0..14 {
+    // 14 POST no longer complete after prepare, 15 valid capacity changed.
+    for fault in 0..16 {
         ACR_NOTES.with_borrow_mut(Vec::clear);
         let mut r = acquire(&mut guard, protections).ok().unwrap();
         unsafe { r.prepare(modes()) }.unwrap();
@@ -496,6 +550,10 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         assert!(r.verified_graphics(&mut guard).is_err());
         guard.io.clear_pramin_fixture();
         guard.io.registers.clear();
+        guard.io.registers.extend([
+            (post, if fault == 14 { 0 } else { 2 }),
+            (capacity_register, if fault == 15 { 0x206 } else { 0x208 }),
+        ]);
         guard.io.descriptor.clear();
         guard.io.starts = 0;
         // Exercise the same selector transaction and original RM decoder as
@@ -554,6 +612,8 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         };
         let expected = match fault {
             0 => Ok(()),
+            14 => Err(-11),
+            15 => Err(-116),
             1 => Err(-12),
             2 | 6 | 9 => Err(-110),
             _ => Err(-5),
@@ -563,7 +623,11 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
             expected.map(|()| (placement.protected, placement.code - 1)),
             "case {fault}",
         );
-        if matches!(fault, 8 | 9 | 13) {
+        if matches!(fault, 14 | 15) {
+            assert_eq!(guard.io.word_at(placement.shadow), None);
+            assert_eq!(guard.io.word_at(placement.instance), None);
+        }
+        if matches!(fault, 8 | 9 | 13 | 14 | 15) {
             assert_eq!(guard.io.starts, 0);
             assert!(guard.io.descriptor.is_empty());
         }
@@ -619,6 +683,10 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
             );
         }
         unsafe { r.retire(&mut guard) }.unwrap();
+        guard
+            .io
+            .registers
+            .extend([(post, 2), (capacity_register, 0x208)]);
     }
     HANDLES.with(|live| assert_eq!(live.get(), 0));
 }

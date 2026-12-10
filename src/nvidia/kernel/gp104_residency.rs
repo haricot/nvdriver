@@ -80,7 +80,7 @@ impl Reservation {
         }
         // Read capacity under the same retained device lock. Refuse stale,
         // incomplete or uncovered protection data before recording a grant.
-        let capacity = unsafe { guard.gp10x_read_capacity(profile.id) }.map_err(|_| -5)?;
+        let capacity = guard.gp104_posted_capacity()?;
         let geometry = gp10x_reservations::plan_from_protection_evidence(
             owner,
             capacity,
@@ -192,13 +192,17 @@ impl Reservation {
         if self.launch != LaunchState::New {
             return Err(-16);
         }
-        if self.claim.is_none() {
-            return Err(-19);
-        }
+        let claim = self.claim.as_ref().ok_or(-19)?;
         if self.firmware.is_none() {
             return Err(-22);
         }
+        // Firmware allocation ran outside the operation mutex. A failed
+        // observation or changed capacity invalidates this claim for launch:
+        // do not retry an old grant after a possible loss of continuity.
         self.launch = LaunchState::Attempted;
+        if guard.gp104_posted_capacity()? != claim.graphics().capacity() {
+            return Err(-116);
+        }
         unsafe { self.stage(guard, false) }.map_err(|_| -5)?;
         unsafe { self.launch_staged_acr(guard, publish_and_reset) }
     }

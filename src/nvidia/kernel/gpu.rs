@@ -729,6 +729,20 @@ impl LockedGpuRegisters {
         unsafe { (&*(*self.registers.gpu.raw.as_ptr()).gp10x_probe.get()).recovery_required() }
     }
 
+    /// The caller has already checked GP104 and holds first-open power.
+    /// No selector or engine state is changed by this prerequisite.
+    pub(crate) fn gp104_posted_capacity(&mut self) -> Result<Gp10xCapacity, i32> {
+        if self.gp10x_recovery_required()
+            || !matches!(
+                self.devinit_progress().get(),
+                DevinitProgress::Fresh | DevinitProgress::Idle
+            )
+        {
+            return Err(-16);
+        }
+        crate::gp10x_secure::posted_capacity(self)
+    }
+
     /// Capacity-only observation on the retained owner, under the same
     /// operation mutex. A pending selector recovery refuses even this read.
     /// # Safety

@@ -2437,6 +2437,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 return Err(errno);
             }
         }
+        // On the Max-Q, report only the read-only memory prerequisite.
+        // nv_rs_gpu_first_open already holds power; no indexed queries, DMA
+        // enable, Devinit launch, or framebuffer writes occur at this gate.
+        if lease.device()? == 0x1be0 {
+            let memory = unsafe { lease.lock_register_io() }
+                .and_then(|mut guard| guard.gp104_posted_capacity());
+            match memory {
+                Ok(capacity) => unsafe {
+                    nv_rs_bringup_note(pci, 0x4c47_0305, capacity.raw());
+                },
+                Err(errno) => unsafe {
+                    nv_rs_bringup_note(pci, 0x4c47_0306, errno as u32);
+                },
+            }
+        }
         // ReservationProvider reports candidates; it cannot exclusively
         // reserve Placement yet. Never stage into that unowned interval.
         // Distinguish the intentionally closed gate from a Falcon error.
