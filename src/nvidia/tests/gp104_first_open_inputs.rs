@@ -85,11 +85,21 @@ mod gpu {
         pub registers: std::collections::BTreeMap<u32, u32>,
         pub descriptor: Vec<u32>,
         pub bad_mailbox: bool,
+        pub fail_pramin_readback: bool,
         pub starts: usize,
         pub wpr: Option<[u32; 8]>,
         pub wpr_selector: u32,
         pub wpr_queries: Vec<u32>,
         pub wpr_restore_fails: bool,
+    }
+    impl GpuRegisters {
+        pub fn clear_pramin_fixture(&mut self) {
+            self.memory.clear();
+        }
+
+        pub fn word_at(&self, address: u64) -> Option<u32> {
+            self.memory.get(&address).copied()
+        }
     }
     pub struct LockedGpuRegisters {
         pub gpu: GpuLease,
@@ -161,7 +171,9 @@ mod gpu {
             }
             if (0x700000..0x800000).contains(&offset) {
                 let address = (u64::from(self.window) << 16) + u64::from(offset - 0x700000);
-                return Ok(*self.memory.get(&address).unwrap_or(&0));
+                return Ok(
+                    *self.memory.get(&address).unwrap_or(&0) ^ u32::from(self.fail_pramin_readback)
+                );
             }
             Ok(*self.registers.get(&offset).unwrap_or(&0))
         }
@@ -441,6 +453,10 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         sec2_debug: false,
         pmu_debug: false,
     };
+    assert_eq!(
+        unsafe { reservation.start_acr(&mut guard, |_, _| panic!("unprepared firmware")) },
+        Err(-22)
+    );
     assert_eq!(unsafe { reservation.prepare(modes()) }, Err(-2));
     assert!(matches!(acquire(&mut guard, protections), Err(-16)));
     unsafe { reservation.prepare(modes()) }.unwrap();
@@ -452,6 +468,10 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         probe: nv_rs_core::mmu::gp10x_probe::Probe::new(),
         io: gpu::GpuRegisters::default(),
     };
+    assert_eq!(
+        unsafe { reservation.start_acr(&mut peer, |_, _| panic!("foreign guard")) },
+        Err(-19)
+    );
     assert!(unsafe { reservation.retire(&mut peer) }.is_err());
     assert!(guard.slot.occupied().is_some());
     unsafe { reservation.retire(&mut guard) }.unwrap();
@@ -467,15 +487,14 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
     // 4 wrong protection bounds, 5 PRI failure during load, 6 missing halt, 7 readback unavailable.
     // 8 incorrect instance, 9 reset scrub timeout, 10 zero WPR2 bounds on the wire,
     // 11 selector restore fails after an otherwise matching readback,
-    // 12 reversed WPR2 bounds but a nonzero region-2 read-access nibble.
-    for fault in 0..13 {
+    // 12 WPR2 read access, 13 failed PRAMIN readback before SEC2 publication.
+    for fault in 0..14 {
         ACR_NOTES.with_borrow_mut(Vec::clear);
         let mut r = acquire(&mut guard, protections).ok().unwrap();
         unsafe { r.prepare(modes()) }.unwrap();
         let placement = r.firmware().unwrap().placement();
-        assert!(unsafe { r.launch_acr(&mut guard, |_, _| panic!("unpublished")) }.is_err());
-        unsafe { r.stage(&mut guard, false) }.unwrap();
         assert!(r.verified_graphics(&mut guard).is_err());
+        guard.io.clear_pramin_fixture();
         guard.io.registers.clear();
         guard.io.descriptor.clear();
         guard.io.starts = 0;
@@ -497,8 +516,15 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         guard.io.wpr_queries.clear();
         guard.io.wpr_restore_fails = fault == 11;
         guard.io.bad_mailbox = fault == 3;
+        guard.io.fail_pramin_readback = fault == 13;
         let rc = unsafe {
-            r.launch_acr(&mut guard, |io, instance| {
+            r.start_acr(&mut guard, |io, instance| {
+                assert_ne!(fault, 13, "publication after failed staging");
+                // These tables were written in this transaction, before
+                // the publisher was given their instance address.
+                let pdb = (placement.instance + 0x1000) | 0xc00;
+                assert_eq!(io.io.word_at(instance + 0x200), Some(pdb as u32));
+                assert_eq!(io.io.word_at(instance + 0x204), Some((pdb >> 32) as u32));
                 assert_eq!(instance, placement.instance);
                 if fault == 1 {
                     return Err(-12);
@@ -532,8 +558,12 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
             2 | 6 | 9 => Err(-110),
             _ => Err(-5),
         };
-        assert_eq!(rc, expected, "case {fault}");
-        if fault == 8 || fault == 9 {
+        assert_eq!(
+            rc.map(|receipt| receipt.bounds()),
+            expected.map(|()| (placement.protected, placement.code - 1)),
+            "case {fault}",
+        );
+        if matches!(fault, 8 | 9 | 13) {
             assert_eq!(guard.io.starts, 0);
             assert!(guard.io.descriptor.is_empty());
         }
@@ -576,7 +606,7 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         }
         assert_eq!(guard.io.wpr_selector, 6);
         assert_eq!(
-            unsafe { r.launch_acr(&mut guard, |_, _| panic!("retried")) },
+            unsafe { r.start_acr(&mut guard, |_, _| panic!("retried")) },
             Err(-16)
         );
         if fault == 0 {

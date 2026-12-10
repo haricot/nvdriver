@@ -6,7 +6,10 @@ use crate::{
 };
 use nv_rs_core::{
     gpu::{
-        gp10x_secure_transport::residency::{Claim, Error},
+        gp10x_secure_transport::{
+            residency::{Claim, Error},
+            Sec2Preparation, VerifiedWpr,
+        },
         legacy_hal::chip::{profile_for_arch_impl, ChipId},
         registers::RegisterIo,
     },
@@ -31,9 +34,10 @@ impl pramin::Registers for GpuRegisters {
 enum LaunchState {
     New,
     Attempted,
-    Verified(nv_rs_core::gpu::gp10x_secure_transport::VerifiedWpr),
+    Verified(VerifiedWpr),
 }
 
+#[must_use = "retain the reservation for the GPU lifetime or explicitly retire it"]
 pub(crate) struct Reservation {
     launch: LaunchState,
     gpu: GpuLease,
@@ -153,11 +157,7 @@ impl Reservation {
     /// # Safety
     /// The powered engines are quiescent and this caller serializes PRAMIN.
     /// Before unloading, SEC2 has retired all references to the load image.
-    pub(crate) unsafe fn stage(
-        &mut self,
-        guard: &mut LockedGpuRegisters,
-        unload: bool,
-    ) -> Result<(), Error> {
+    unsafe fn stage(&mut self, guard: &mut LockedGpuRegisters, unload: bool) -> Result<(), Error> {
         self.check_gpu(guard)?;
         let claim = self.claim.as_ref().ok_or(Error::Foreign)?;
         let (slot, io) = guard.gp104_residency_io();
@@ -169,38 +169,59 @@ impl Reservation {
         slot.stage(claim, image, tables, io)
     }
 
-    /// Submit the resident Linux v1 load image once, under the reservation's
-    /// operation lock. On any uncertain write, retain the claim for recovery.
+    /// Stage and run the signed load once under a single operation guard.
+    /// No consumer may observe a staged load as a successful first open. After
+    /// any attempted write retain this reservation until verified retirement.
     ///
     /// # Safety
-    /// Caller holds continuous power and the physical grant and owns a tested
-    /// PMU unload/recovery path. publish_and_reset must publish this instance's
-    /// page tables and reset/quiesce SEC2 with working clocks and interrupts
-    /// on this GPU before returning success. The caller has qualified the SEC2
-    /// loader/start leaves for this chip and exclusive WPR selector access.
+    /// The caller retains the validated physical grant and continuous power,
+    /// has quiesced powered engines, serializes PRAMIN and WPR selectors, and
+    /// has a qualified PMU unload/recovery path. publish_and_reset must publish
+    /// the staged tables and prepare SEC2 on this GPU before reporting success.
+    /// This does not discover a physical owner or qualify the provider.
     #[inline(never)]
-    pub(crate) unsafe fn launch_acr(
+    pub(crate) unsafe fn start_acr(
         &mut self,
         guard: &mut LockedGpuRegisters,
-        publish_and_reset: impl FnOnce(&mut LockedGpuRegisters, u64) -> Result<
-            nv_rs_core::gpu::gp10x_secure_transport::Sec2Preparation,
-            i32,
-        >,
-    ) -> Result<(), i32> {
+        publish_and_reset: impl FnOnce(&mut LockedGpuRegisters, u64) -> Result<Sec2Preparation, i32>,
+    ) -> Result<VerifiedWpr, i32> {
+        self.check_gpu(guard).map_err(|error| match error {
+            Error::Busy => -16,
+            _ => -19,
+        })?;
+        if self.launch != LaunchState::New {
+            return Err(-16);
+        }
+        if self.claim.is_none() {
+            return Err(-19);
+        }
+        if self.firmware.is_none() {
+            return Err(-22);
+        }
+        self.launch = LaunchState::Attempted;
+        unsafe { self.stage(guard, false) }.map_err(|_| -5)?;
+        unsafe { self.launch_staged_acr(guard, publish_and_reset) }
+    }
+
+    /// # Safety
+    /// Same as start_acr. Must follow load staging under the same retained
+    /// operation guard; the externally visible entry point is start_acr.
+    #[inline(never)]
+    unsafe fn launch_staged_acr(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        publish_and_reset: impl FnOnce(&mut LockedGpuRegisters, u64) -> Result<Sec2Preparation, i32>,
+    ) -> Result<VerifiedWpr, i32> {
         use nv_rs_core::gpu::{
             gp106_sec2_boot as boot,
-            gp10x_secure_transport::{CODE_VA, Sec2PreparationError},
+            gp10x_secure_transport::{Sec2PreparationError, CODE_VA},
         };
-        self.check_gpu(guard).map_err(|_| -19)?;
         let claim = self.claim.as_ref().ok_or(-19)?;
         guard
             .gp104_residency_io()
             .0
             .check_load(claim)
             .map_err(|_| -22)?;
-        if self.launch != LaunchState::New {
-            return Err(-16);
-        }
         let placement = claim.placement();
         let acr = self.firmware.as_ref().ok_or(-22)?.acr(false)?;
         let mut descriptor = [0; 0x4c];
@@ -208,7 +229,6 @@ impl Reservation {
             .map_err(|_| -22)?;
         let loader =
             boot::Loader::new(acr.bootloader, acr.boot_address >> 8, 511 * 64).map_err(|_| -22)?;
-        self.launch = LaunchState::Attempted;
         publish_and_reset(guard, placement.instance)?
             .check(placement)
             .map_err(|why| match why {
@@ -255,7 +275,7 @@ impl Reservation {
             self.note(guard, 0x4c47_0312 + i as u32, word);
         }
         self.launch = LaunchState::Verified(verified);
-        Ok(())
+        Ok(verified)
     }
 
     fn note(&self, guard: &LockedGpuRegisters, stage: u32, value: u32) {
