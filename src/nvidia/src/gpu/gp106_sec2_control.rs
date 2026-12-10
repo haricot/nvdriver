@@ -55,14 +55,24 @@ fn bind_wait<I: Io>(io: &mut I, request: bool) -> Result<NvStatus, NvStatus> {
 /// void binder discards wait statuses; return them for the owner to record,
 /// preserving the original second-wait ordering and timeout diagnostic reads.
 pub fn bind<I: Io>(io: &mut I, mapping: &Mapping, skip_wait: bool) -> Result<BindStatus, NvStatus> {
+    bind_vid_instance(io, mapping.address(0), skip_wait)
+}
+
+/// Bind the page-aligned physical address of a resident VID instance.
+/// The caller has completed reset and published all its page tables.
+pub fn bind_vid_instance<I: Io>(
+    io: &mut I,
+    instance: u64,
+    skip_wait: bool,
+) -> Result<BindStatus, NvStatus> {
+    if instance & 0xfff != 0 || instance >= 1u64 << 40 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
     let value = io.read32(BASE + 0x48)?;
     io.write32(BASE + 0x48, value | 1)?;
     let value = io.read32(BASE + 0x604)?;
     io.write32(BASE + 0x604, value & !4)?;
-    io.write32(
-        BASE + 0x54,
-        ((mapping.address(0) >> 12) as u32 & 0x0fff_ffff) | 0x4000_0000,
-    )?;
+    io.write32(BASE + 0x54, ((instance >> 12) as u32) | 0x4000_0000)?;
     let value = io.read32(BASE + 0x90)?;
     io.write32(BASE + 0x90, value | 0x1_0000)?;
     let value = io.read32(BASE + 0xa4)?;

@@ -699,12 +699,13 @@ impl Topology {
 pub(crate) unsafe fn bootstrap_context_controllers(
     guard: &mut LockedGpuRegisters,
     graphics: &NonContextInit,
-    secure: &crate::gp10x_secure::PreparedSecure,
+    secure: &crate::gp104_residency::Reservation,
 ) -> Result<(GrFloorsweeping, nv_rs_core::rmapi::gp10x_layout::InitialAllocations), i32> {
     use nv_rs_core::gpu::{gp107_sec2, gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH}};
     const FECS: u32 = 0x409000;
     const GPCCS: u32 = 0x41a000;
     const SEC2: u32 = gp107_sec2::GP107_SEC2;
+    let projection = secure.verified_graphics(guard).map_err(|_| -22)?;
     let floors = graphics.initialize(guard)?;
     guard.write(SEC2 + 0x014, u32::MAX)?;
     start_secure_falcon(guard, SEC2)?;
@@ -729,7 +730,7 @@ pub(crate) unsafe fn bootstrap_context_controllers(
     guard.write(FECS_METHOD_DATA, 0)?;
     guard.write(FECS_METHOD_PUSH, 0x10)?;
     let size = poll_context_word(guard, &mut clock, start)?;
-    let allocations = secure.graphics_projection().preflight(size).map_err(|_| -22)?;
+    let allocations = projection.preflight(size).map_err(|_| -22)?;
     unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_004a, size) };
     Ok((floors, allocations))
 }

@@ -44,6 +44,7 @@ mod fifo_reset;
 mod firmware;
 mod firmware_pack;
 mod gp10x_secure;
+mod gp104_residency;
 mod gp104_gr;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x;

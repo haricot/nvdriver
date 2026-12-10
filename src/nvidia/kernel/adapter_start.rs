@@ -2420,6 +2420,25 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
         && !unsafe { nv_rs_gp104_protection_diagnostic() }
     {
+        if lease.pci_identity()?.is_virtfn {
+            return Err(-95);
+        }
+        let pci = lease.pci_token();
+        // Keep firmware requests outside the register lock. These notes
+        // describe host buffers only. No Falcon has consumed them yet.
+        match unsafe { crate::gp10x_secure::first_open_inputs(pci) } {
+            Ok([region, load, unload]) => unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0300, region);
+                nv_rs_bringup_note(pci, 0x4c47_0301, load);
+                nv_rs_bringup_note(pci, 0x4c47_0302, unload);
+            },
+            Err(errno) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_0303, errno as u32) };
+                return Err(errno);
+            }
+        }
+        // ReservationProvider reports candidates; it cannot exclusively
+        // reserve Placement yet. Never stage into that unowned interval.
         return Err(-95);
     }
 

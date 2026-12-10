@@ -1,0 +1,324 @@
+//! One secure firmware reservation per retained GP104 probe.
+#![allow(dead_code)]
+use crate::{
+    gp10x_secure::{self, PreparedSecure, SignatureModes},
+    gpu::{GpuLease, GpuRegisters, LockedGpuRegisters},
+};
+use nv_rs_core::{
+    gpu::{
+        gp10x_secure_transport::residency::{Claim, Error},
+        legacy_hal::chip::{profile_for_arch_impl, ChipId},
+        registers::RegisterIo,
+    },
+    mmu::{
+        gp10x_geometry::GeometryRequest,
+        gp10x_reservations::{self, OwnershipReport, ProtectionEvidence, ReservationSnapshot},
+        pramin,
+    },
+    rmapi::gp10x_layout::Projection,
+};
+
+impl pramin::Registers for GpuRegisters {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        RegisterIo::read32(self, offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        RegisterIo::write32(self, offset, value)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum LaunchState {
+    New,
+    Attempted,
+    Verified,
+}
+
+pub(crate) struct Reservation {
+    launch: LaunchState,
+    gpu: GpuLease,
+    claim: Option<Claim>,
+    firmware: Option<PreparedSecure>,
+}
+
+impl Reservation {
+    /// # Safety
+    /// The complete, current physical inventory has granted this GPU's internal
+    /// arena exclusively. Every allocator must honor the narrowed graphics
+    /// projection until retirement. Caller holds runtime power, validates the
+    /// capture generation and serializes MMIO, selectors, PM and removal.
+    pub(crate) unsafe fn acquire(
+        lease: &GpuLease,
+        guard: &mut LockedGpuRegisters,
+        owner: OwnershipReport,
+        snapshot: ReservationSnapshot<'_>,
+        protections: ProtectionEvidence<'_>,
+        request: GeometryRequest,
+    ) -> Result<Self, i32> {
+        if !guard.matches_gpu(lease) {
+            return Err(-19);
+        }
+        let (arch, implementation) = lease.identity()?;
+        let profile = profile_for_arch_impl(
+            u8::try_from(arch).map_err(|_| -95)?,
+            u8::try_from(implementation).map_err(|_| -95)?,
+        )
+        .ok_or(-95)?;
+        let identity = lease.pci_identity()?;
+        if identity.gpu_id() != owner.id.gpu_id {
+            return Err(-19);
+        }
+        if profile.id != ChipId::Gp104 || identity.is_virtfn {
+            return Err(-95);
+        }
+        if guard.gp104_residency_io().0.occupied().is_some() || guard.gp10x_recovery_required() {
+            return Err(-16);
+        }
+        // Read capacity under the same retained device lock. Refuse stale,
+        // incomplete or uncovered protection data before recording a grant.
+        let capacity = unsafe { guard.gp10x_read_capacity(profile.id) }.map_err(|_| -5)?;
+        let geometry = gp10x_reservations::plan_from_protection_evidence(
+            owner,
+            capacity,
+            snapshot,
+            protections,
+            request,
+        )
+        .map_err(|_| -22)?;
+        // A free span beside an existing WPR does not grant authority to
+        // replace it. This loader programs WPR1 and expects WPR2 unused.
+        if snapshot.wpr1 != gp10x_reservations::Wpr1Observation::DisabledVerified
+            || protections.additional_wpr != Some(&[][..])
+            || snapshot.inventory.wpr != Some(&[][..])
+        {
+            return Err(-16);
+        }
+        let heap = Projection::new(geometry).map_err(|_| -22)?;
+        let gpu = lease.try_clone()?;
+        let claim = guard
+            .gp104_residency_io()
+            .0
+            .reserve(heap)
+            .map_err(|e| match e {
+                Error::Busy => -16,
+                Error::Exhausted => -75,
+                _ => -22,
+            })?;
+        Ok(Self {
+            gpu,
+            launch: LaunchState::New,
+            claim: Some(claim),
+            firmware: None,
+        })
+    }
+
+    /// # Safety
+    /// Sleepable context outside the register lock. Signature modes belong
+    /// to the corresponding Falcons in this GPU's current powered generation.
+    pub(crate) unsafe fn prepare(&mut self, modes: SignatureModes) -> Result<(), i32> {
+        let claim = self.claim.as_ref().ok_or(-19)?;
+        if self.firmware.is_some() {
+            return Err(-16);
+        }
+        self.gpu.identity()?;
+        self.firmware = Some(unsafe {
+            gp10x_secure::prepare_gp104(self.gpu.pci_token(), claim.placement(), modes)?
+        });
+        Ok(())
+    }
+
+    /// # Safety
+    /// DMA and Falcon users have retired, WPR is released and no stale work
+    /// can reach this span. The external grant persists until this succeeds.
+    pub(crate) unsafe fn retire(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), Error> {
+        self.check_gpu(guard)?;
+        let claim = self.claim.as_ref().ok_or(Error::Foreign)?;
+        let (slot, io) = guard.gp104_residency_io();
+        slot.retire_after_quiescence(claim, io)?;
+        self.claim = None;
+        self.firmware = None;
+        Ok(())
+    }
+
+    fn check_gpu(&self, guard: &LockedGpuRegisters) -> Result<(), Error> {
+        if !guard.matches_gpu(&self.gpu) || self.gpu.identity().is_err() {
+            return Err(Error::Foreign);
+        }
+        if guard.gp10x_recovery_required() {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// The powered engines are quiescent and this caller serializes PRAMIN.
+    /// Before unloading, SEC2 has retired all references to the load image.
+    pub(crate) unsafe fn stage(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        unload: bool,
+    ) -> Result<(), Error> {
+        self.check_gpu(guard)?;
+        let claim = self.claim.as_ref().ok_or(Error::Foreign)?;
+        let (slot, io) = guard.gp104_residency_io();
+        let (image, tables) = self
+            .firmware
+            .as_mut()
+            .ok_or(Error::Sequence)?
+            .staging_parts(unload);
+        slot.stage(claim, image, tables, io)
+    }
+
+    /// Submit the resident Linux v1 load image once, under the reservation's
+    /// operation lock. On any uncertain write, retain the claim for recovery.
+    ///
+    /// # Safety
+    /// Caller holds continuous power and the physical grant and owns a tested
+    /// PMU unload/recovery path. publish_and_reset must publish this instance's
+    /// page tables and reset/quiesce SEC2 with working clocks and interrupts
+    /// on this GPU before returning success. The caller has qualified the SEC2
+    /// loader/start leaves for this chip and exclusive WPR selector access.
+    #[inline(never)]
+    pub(crate) unsafe fn launch_acr(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        publish_and_reset: impl FnOnce(&mut LockedGpuRegisters, u64) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        use nv_rs_core::gpu::{gp106_sec2_boot as boot, gp10x_secure_transport::CODE_VA};
+        self.check_gpu(guard).map_err(|_| -19)?;
+        let claim = self.claim.as_ref().ok_or(-19)?;
+        guard
+            .gp104_residency_io()
+            .0
+            .check_load(claim)
+            .map_err(|_| -22)?;
+        if self.launch != LaunchState::New {
+            return Err(-16);
+        }
+        let placement = claim.placement();
+        let acr = self.firmware.as_ref().ok_or(-22)?.acr(false)?;
+        let mut descriptor = [0; 0x4c];
+        acr.boot_descriptor(CODE_VA, &mut descriptor)
+            .map_err(|_| -22)?;
+        let loader =
+            boot::Loader::new(acr.bootloader, acr.boot_address >> 8, 511 * 64).map_err(|_| -22)?;
+        self.launch = LaunchState::Attempted;
+        publish_and_reset(guard, placement.instance)?;
+        let mut io = Sec2Io(guard);
+        use nv_rs_core::gpu::gp106_sec2_control as control;
+        let bound =
+            control::bind_vid_instance(&mut io, placement.instance, false).map_err(|_| -5)?;
+        for status in [bound.request, bound.finish] {
+            match status {
+                Some(nv_rs_abi::NvStatus::OK) => {}
+                Some(control::TIMEOUT) => return Err(-110),
+                _ => return Err(-5),
+            }
+        }
+        loader.load_linux_v1(&mut io, &descriptor).map_err(|_| -5)?;
+        boot::start(&mut io).map_err(|_| -5)?;
+        io.wait_for_acr()?;
+        let observed = unsafe { guard.gp104_wpr_after_acr() }.map_err(|_| -5)?;
+        let [first, second] = observed.regions;
+        // The Linux image requests WPR1 write mask 0xc. Region ends from
+        // OBJACR+150 are inclusive. Region 2 has no requested allocation.
+        if observed.capacity != claim.graphics().capacity()
+            || first.start != placement.protected
+            || first.end != placement.code - 1
+            || first.fourth != 0xc
+            || second.start != 0
+            || second.end != 0
+            || second.fourth != 0
+        {
+            return Err(-5);
+        }
+        self.launch = LaunchState::Verified;
+        Ok(())
+    }
+
+    pub(crate) fn verified_graphics(
+        &self,
+        guard: &mut LockedGpuRegisters,
+    ) -> Result<Projection, Error> {
+        self.check_gpu(guard)?;
+        let claim = self.claim.as_ref().ok_or(Error::Foreign)?;
+        guard.gp104_residency_io().0.check_load(claim)?;
+        if self.launch != LaunchState::Verified {
+            return Err(Error::Sequence);
+        }
+        Ok(claim.graphics())
+    }
+
+    pub(crate) fn firmware(&self) -> Option<&PreparedSecure> {
+        self.firmware.as_ref()
+    }
+}
+
+/// Filter PRI error words before a status-bit test can mistake them for HALTED.
+struct Sec2Io<'a>(&'a mut LockedGpuRegisters);
+
+impl RegisterIo for Sec2Io<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        let word = RegisterIo::read32(self.0, offset)?;
+        if word == u32::MAX || word >> 20 == 0xbad {
+            return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+        }
+        Ok(word)
+    }
+    fn write32(&mut self, offset: u32, word: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        RegisterIo::write32(self.0, offset, word)
+    }
+}
+
+impl Sec2Io<'_> {
+    fn wait_for_acr(&mut self) -> Result<(), i32> {
+        use nv_rs_core::gpu::gp106_sec2_boot::BASE;
+        unsafe extern "C" {
+            fn nv_rs_os_schedule_tick();
+        }
+        let mut clock = crate::clock::LinuxClock;
+        let start = clock.monotonic_ns();
+        for _ in 0..500_000 {
+            let control = self.read32(BASE + 0x100).map_err(|_| -5)?;
+            if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+                return Err(-110);
+            }
+            if control & 0x10 != 0 {
+                let mailbox = self.read32(BASE + 0x40).map_err(|_| -5)?;
+                return if mailbox == 0 { Ok(()) } else { Err(-5) };
+            }
+            unsafe { nv_rs_os_schedule_tick() };
+        }
+        Err(-110)
+    }
+}
+
+impl nv_rs_core::gpu::gp106_sec2_control::Io for Sec2Io<'_> {
+    type Timer = (u64, u32);
+    fn timeout_start(&mut self) -> Result<Self::Timer, nv_rs_abi::NvStatus> {
+        Ok((crate::clock::LinuxClock.monotonic_ns(), 0))
+    }
+    fn timeout_check(
+        &mut self,
+        timer: &mut Self::Timer,
+        _: u32,
+    ) -> Result<nv_rs_abi::NvStatus, nv_rs_abi::NvStatus> {
+        timer.1 += 1;
+        if timer.1 >= 500_000
+            || crate::clock::LinuxClock
+                .monotonic_ns()
+                .wrapping_sub(timer.0)
+                >= 2_000_000_000
+        {
+            return Ok(nv_rs_core::gpu::gp106_sec2_control::TIMEOUT);
+        }
+        Ok(nv_rs_abi::NvStatus::OK)
+    }
+    fn delay_us(&mut self, us: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        unsafe extern "C" {
+            fn nv_rs_os_busy_us(us: u32);
+        }
+        unsafe { nv_rs_os_busy_us(us) };
+        Ok(())
+    }
+}

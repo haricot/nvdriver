@@ -72,6 +72,7 @@ struct Memory {
     accesses: usize,
     corrupt: Option<u64>,
     fail_store: Option<u64>,
+    fail_selector_write: bool,
 }
 
 impl Memory {
@@ -83,6 +84,7 @@ impl Memory {
             accesses: 0,
             corrupt: None,
             fail_store: None,
+            fail_selector_write: false,
         }
     }
 
@@ -114,6 +116,9 @@ impl Registers for Memory {
     fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
         self.accesses += 1;
         if reg == 0x1700 {
+            if self.fail_selector_write {
+                return Err(NvStatus(0x65));
+            }
             self.raw = value;
             return Ok(());
         }
@@ -346,4 +351,121 @@ fn installed_gp104_images_round_trip_through_the_transport() {
         assert_eq!(device.at(p.code, code.len()), code);
         assert_eq!(device.raw, 0x20);
     }
+}
+
+#[test]
+fn residency_rejects_duplicate_foreign_and_retired_claims_before_io() {
+    use nv_rs_core::gpu::gp10x_secure_transport::residency::{Error as R, Residency};
+    let heap = projection(ChipId::Gp104, 8 << 20);
+    let mut slot = Residency::new();
+    let mut peer = Residency::new();
+    assert!(matches!(
+        slot.reserve(projection(ChipId::Gp106, 8 << 20)),
+        Err(R::Geometry)
+    ));
+    let claim = slot.reserve(heap).unwrap();
+    let foreign = peer.reserve(heap).unwrap();
+    let p = claim.placement();
+    let span = slot.occupied().unwrap();
+    assert_eq!((span.start, span.end), (p.shadow, heap.internal().end));
+    assert!(span.end > p.end);
+    assert_eq!(claim.graphics().internal().end, span.start);
+    assert!(matches!(slot.reserve(heap), Err(R::Busy)));
+    let mut device = Memory::new(p);
+    let mut tables = vec![0; INSTANCE_BYTES];
+    let shadow = vec![0x31; REGION as usize];
+    let load = || Image::Load {
+        shadow: &shadow,
+        code: &[0x21; 8],
+    };
+    let unload = || Image::Unload { code: &[0x45; 8] };
+    assert_eq!(
+        slot.retire_after_quiescence(&foreign, &mut device),
+        Err(R::Foreign)
+    );
+    assert_eq!(
+        slot.stage(&foreign, load(), &mut tables, &mut device),
+        Err(R::Foreign)
+    );
+    assert_eq!(
+        slot.stage(&claim, unload(), &mut tables, &mut device),
+        Err(R::Sequence)
+    );
+    assert_eq!(device.accesses, 0);
+    slot.stage(&claim, load(), &mut tables, &mut device)
+        .unwrap();
+    slot.check_load(&claim).unwrap();
+    assert_eq!(
+        slot.stage(&claim, load(), &mut tables, &mut device),
+        Err(R::Sequence)
+    );
+    slot.stage(&claim, unload(), &mut tables, &mut device)
+        .unwrap();
+    assert_eq!(slot.check_load(&claim), Err(R::Sequence));
+    assert_eq!(
+        slot.stage(&claim, unload(), &mut tables, &mut device),
+        Err(R::Sequence)
+    );
+    slot.retire_after_quiescence(&claim, &mut device).unwrap();
+    let replacement = slot.reserve(heap).unwrap();
+    assert_eq!(slot.check_load(&claim), Err(R::Foreign));
+    assert_eq!(
+        slot.retire_after_quiescence(&claim, &mut device),
+        Err(R::Foreign)
+    );
+    slot.retire_after_quiescence(&replacement, &mut device)
+        .unwrap();
+    assert_eq!(slot.occupied(), None);
+}
+
+#[test]
+fn partial_stage_and_failed_retirement_keep_the_span_and_window() {
+    use nv_rs_core::gpu::gp10x_secure_transport::residency::{Error as R, Residency};
+    let heap = projection(ChipId::Gp104, 8 << 20);
+    let mut slot = Residency::new();
+    let claim = slot.reserve(heap).unwrap();
+    let p = claim.placement();
+    let span = slot.occupied();
+    let mut device = Memory::new(p);
+    let raw = device.raw;
+    device.fail_store = Some(p.shadow + 4);
+    let shadow = vec![0x31; REGION as usize];
+    let load = || Image::Load {
+        shadow: &shadow,
+        code: &[7; 8],
+    };
+    let mut tables = vec![0; INSTANCE_BYTES];
+    assert!(matches!(
+        slot.stage(&claim, load(), &mut tables, &mut device),
+        Err(R::Transfer(_))
+    ));
+    assert_ne!(device.raw, raw);
+    let accesses = device.accesses;
+    assert_eq!(
+        slot.stage(&claim, load(), &mut tables, &mut device),
+        Err(R::Sequence)
+    );
+    assert_eq!(device.accesses, accesses);
+    device.fail_selector_write = true;
+    assert!(matches!(
+        slot.retire_after_quiescence(&claim, &mut device),
+        Err(R::Restore(_))
+    ));
+    assert_eq!(slot.occupied(), span);
+    assert!(matches!(slot.reserve(heap), Err(R::Busy)));
+    device.fail_selector_write = false;
+    slot.retire_after_quiescence(&claim, &mut device).unwrap();
+    assert_eq!(device.raw, raw);
+    assert_eq!(slot.occupied(), None);
+}
+
+#[test]
+fn discarding_the_claim_preserves_exclusion() {
+    use nv_rs_core::gpu::gp10x_secure_transport::residency::{Error as R, Residency};
+    let heap = projection(ChipId::Gp104, 8 << 20);
+    let mut slot = Residency::new();
+    {
+        let _owner = slot.reserve(heap).unwrap();
+    }
+    assert!(matches!(slot.reserve(heap), Err(R::Busy)));
 }

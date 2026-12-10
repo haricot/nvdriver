@@ -47,6 +47,19 @@ impl<'a> Loader<'a> {
     /// No CPU start is issued here. On a transport error the caller retains
     /// its bound resources and must recover the engine before releasing them.
     pub fn load<R: RegisterIo>(&self, io: &mut R, descriptor: &[u8; 0x54]) -> Result<(), Error> {
+        self.load_words(io, descriptor)
+    }
+
+    /// The Linux v1 ACR bootloader defines 0x4c bytes in DMEM.
+    pub fn load_linux_v1<R: RegisterIo>(
+        &self,
+        io: &mut R,
+        descriptor: &[u8; 0x4c],
+    ) -> Result<(), Error> {
+        self.load_words(io, descriptor)
+    }
+
+    fn load_words<R: RegisterIo>(&self, io: &mut R, descriptor: &[u8]) -> Result<(), Error> {
         io.write32(BASE + 0x1c0, 0x0100_0000)?;
         for word in descriptor.as_chunks::<4>().0 {
             io.write32(BASE + 0x1c4, u32::from_le_bytes(*word))?;

@@ -1,0 +1,144 @@
+//! Driver-local ownership of the secure tail of an already granted GP104 heap.
+use super::{stage, Image, Placement, StageError};
+use crate::{
+    mmu::{pramin, vram::Range},
+    rmapi::gp10x_layout::Projection,
+};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Busy,
+    Geometry,
+    Exhausted,
+    Foreign,
+    Sequence,
+    Transfer(StageError),
+    Restore(pramin::Error),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Reserved,
+    LoadStaged,
+    UnloadStaged,
+    Interrupted,
+}
+
+/// A key to a particular reservation. Dropping it does not free VRAM.
+#[must_use]
+pub struct Claim {
+    id: u64,
+    placement: Placement,
+    graphics: Projection,
+}
+
+impl Claim {
+    pub fn placement(&self) -> Placement {
+        self.placement
+    }
+    pub fn graphics(&self) -> Projection {
+        self.graphics
+    }
+}
+
+struct Active {
+    id: u64,
+    span: Range,
+    phase: Phase,
+}
+
+/// Keep this slot in the per-device owner, across register-lock acquisitions.
+/// The external physical allocator must grant and exclude the original
+/// interval for the entire lifetime of the claim, including failed transfers.
+#[derive(Default)]
+pub struct Residency {
+    active: Option<Active>,
+    window: pramin::Window,
+}
+
+impl Residency {
+    pub const fn new() -> Self {
+        Self {
+            active: None,
+            window: pramin::Window::new(),
+        }
+    }
+
+    pub fn occupied(&self) -> Option<Range> {
+        self.active.as_ref().map(|a| a.span)
+    }
+
+    pub fn reserve(&mut self, heap: Projection) -> Result<Claim, Error> {
+        if self.active.is_some() {
+            return Err(Error::Busy);
+        }
+        let (placement, graphics) = Placement::split(heap).ok_or(Error::Geometry)?;
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Exhausted)?;
+        self.active = Some(Active {
+            id,
+            span: Range {
+                start: placement.shadow,
+                end: heap.internal().end,
+            },
+            phase: Phase::Reserved,
+        });
+        Ok(Claim {
+            id,
+            placement,
+            graphics,
+        })
+    }
+
+    fn active(&mut self, claim: &Claim) -> Result<&mut Active, Error> {
+        self.active
+            .as_mut()
+            .filter(|a| a.id == claim.id)
+            .ok_or(Error::Foreign)
+    }
+
+    /// The caller verifies engine quiescence before reusing the shared code VA.
+    pub fn stage(
+        &mut self,
+        claim: &Claim,
+        image: Image<'_>,
+        tables: &mut [u8],
+        io: &mut impl pramin::Registers,
+    ) -> Result<(), Error> {
+        let active = self.active(claim)?;
+        let next = match (active.phase, &image) {
+            (Phase::Reserved, Image::Load { .. }) => Phase::LoadStaged,
+            (Phase::LoadStaged, Image::Unload { .. }) => Phase::UnloadStaged,
+            _ => return Err(Error::Sequence),
+        };
+        active.phase = Phase::Interrupted;
+        stage(claim.placement, image, tables, &mut self.window, io).map_err(Error::Transfer)?;
+        self.active(claim)?.phase = next;
+        Ok(())
+    }
+
+    /// Confirms image staging only. Authentication must be observed separately.
+    pub fn check_load(&mut self, claim: &Claim) -> Result<(), Error> {
+        if self.active(claim)?.phase != Phase::LoadStaged {
+            return Err(Error::Sequence);
+        }
+        Ok(())
+    }
+
+    /// Caller supplies hardware retirement, WPR teardown and allocator exclusion.
+    /// Keep the claim on a failed selector restore so the same owner can retry.
+    pub fn retire_after_quiescence(
+        &mut self,
+        claim: &Claim,
+        io: &mut impl pramin::Registers,
+    ) -> Result<(), Error> {
+        self.active(claim)?;
+        self.window.recover(io).map_err(Error::Restore)?;
+        self.active = None;
+        Ok(())
+    }
+}

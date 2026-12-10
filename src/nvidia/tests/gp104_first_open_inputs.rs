@@ -1,0 +1,484 @@
+//! Run the kernel firmware validation with a userspace implementation of the
+//! two Linux firmware-loader calls. No register or GPU access is available.
+#![allow(dead_code)]
+#[path = "../kernel/firmware_pack.rs"]
+mod firmware_pack;
+#[path = "../kernel/gp104_residency.rs"]
+mod gp104_residency;
+#[path = "../kernel/gp10x_secure.rs"]
+mod gp10x_secure;
+
+use std::{
+    cell::Cell,
+    ffi::{c_void, CStr},
+    fs,
+    path::PathBuf,
+    process::Command,
+};
+
+mod clock {
+    pub struct LinuxClock;
+    impl LinuxClock {
+        pub fn monotonic_ns(&mut self) -> u64 {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NOW: AtomicU64 = AtomicU64::new(0);
+            NOW.fetch_add(1_000_000, Ordering::Relaxed)
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_os_schedule_tick() {}
+
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_os_busy_us(_: u32) {}
+
+mod gpu {
+    use nv_rs_abi::NvStatus;
+    use nv_rs_core::{
+        gpu::{gp10x_secure_transport::residency::Residency, legacy_hal::chip::ChipId},
+        mmu::gp10x_vram::Gp10xCapacity,
+    };
+    use std::ffi::c_void;
+    #[derive(Clone, Copy)]
+    pub struct GpuLease(pub *mut c_void);
+    impl GpuLease {
+        pub fn identity(&self) -> Result<(u32, u32), i32> {
+            Ok((0x13, 4))
+        }
+        pub fn try_clone(&self) -> Result<Self, i32> {
+            Ok(*self)
+        }
+        pub fn pci_token(&self) -> *mut c_void {
+            self.0
+        }
+        pub fn pci_identity(&self) -> Result<Identity, i32> {
+            Ok(Identity { is_virtfn: false })
+        }
+    }
+    pub struct Identity {
+        pub is_virtfn: bool,
+    }
+    impl Identity {
+        pub fn gpu_id(&self) -> u32 {
+            0x100
+        }
+    }
+    #[derive(Default)]
+    pub struct GpuRegisters {
+        window: u32,
+        memory: std::collections::BTreeMap<u64, u32>,
+        pub registers: std::collections::BTreeMap<u32, u32>,
+        pub descriptor: Vec<u32>,
+        pub bad_mailbox: bool,
+        pub starts: usize,
+        pub observation: Option<nv_rs_core::mmu::gp10x_probe::Gp104WprObservations>,
+    }
+    pub struct LockedGpuRegisters {
+        pub gpu: GpuLease,
+        pub slot: Residency,
+        pub io: GpuRegisters,
+    }
+    impl LockedGpuRegisters {
+        pub fn matches_gpu(&self, gpu: &GpuLease) -> bool {
+            self.gpu.0 == gpu.0
+        }
+        pub fn gp10x_recovery_required(&self) -> bool {
+            false
+        }
+        pub unsafe fn gp10x_read_capacity(&mut self, chip: ChipId) -> Result<Gp10xCapacity, i32> {
+            Gp10xCapacity::from_register(chip, 0x208).map_err(|_| -5)
+        }
+        pub unsafe fn gp104_wpr_after_acr(
+            &mut self,
+        ) -> Result<nv_rs_core::mmu::gp10x_probe::Gp104WprObservations, i32> {
+            self.io.observation.ok_or(-5)
+        }
+        pub fn gp104_residency_io(&mut self) -> (&mut Residency, &mut GpuRegisters) {
+            (&mut self.slot, &mut self.io)
+        }
+    }
+    impl nv_rs_core::gpu::registers::RegisterIo for LockedGpuRegisters {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.io.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, word: u32) -> Result<(), NvStatus> {
+            self.io.write32(offset, word)
+        }
+    }
+    impl nv_rs_core::gpu::registers::RegisterIo for GpuRegisters {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == 0x1700 {
+                return Ok(self.window);
+            }
+            if (0x700000..0x800000).contains(&offset) {
+                let address = (u64::from(self.window) << 16) + u64::from(offset - 0x700000);
+                return Ok(*self.memory.get(&address).unwrap_or(&0));
+            }
+            Ok(*self.registers.get(&offset).unwrap_or(&0))
+        }
+        fn write32(&mut self, offset: u32, word: u32) -> Result<(), NvStatus> {
+            const SEC2: u32 = nv_rs_core::gpu::gp106_sec2_boot::BASE;
+            if offset == 0x1700 {
+                self.window = word;
+                return Ok(());
+            }
+            if (0x700000..0x800000).contains(&offset) {
+                let address = (u64::from(self.window) << 16) + u64::from(offset - 0x700000);
+                self.memory.insert(address, word);
+                return Ok(());
+            }
+            self.registers.insert(offset, word);
+            if offset == SEC2 + 0x58 {
+                self.registers.insert(SEC2 + 0xdc, 0);
+            }
+            if offset == SEC2 + 0x1c4 {
+                self.descriptor.push(word);
+            }
+            if offset == SEC2 + 0x130 {
+                self.starts += 1;
+                self.registers.insert(SEC2 + 0x100, 0x50);
+                self.registers
+                    .insert(SEC2 + 0x40, u32::from(self.bad_mailbox));
+            }
+            Ok(())
+        }
+    }
+}
+
+thread_local! {
+    static HANDLES: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Loader {
+    calls: usize,
+    fail_at: Option<usize>,
+    corrupt_method: bool,
+}
+
+impl Loader {
+    fn run(&mut self) -> Result<[u32; 3], i32> {
+        self.calls = 0;
+        let result = unsafe { gp10x_secure::first_open_inputs(std::ptr::from_mut(self).cast()) };
+        HANDLES.with(|live| assert_eq!(live.get(), 0, "leaked firmware on call {}", self.calls));
+        result
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_firmware_request(
+    pci: *mut c_void,
+    name: *const u8,
+    data: *mut *const u8,
+    size: *mut usize,
+    handle: *mut *mut c_void,
+) -> i32 {
+    let loader = unsafe { &mut *pci.cast::<Loader>() };
+    loader.calls += 1;
+    if loader.fail_at == Some(loader.calls) {
+        return -2;
+    }
+    let Ok(name) = unsafe { CStr::from_ptr(name.cast()) }.to_str() else {
+        return -22;
+    };
+    let root = std::env::var_os("NV_RS_LINUX_FIRMWARE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/lib/firmware"));
+    let path = root.join(name);
+    let bytes = if loader.corrupt_method && name.ends_with("/sw_method_init.bin") {
+        vec![0; 7]
+    } else if let Ok(bytes) = fs::read(&path) {
+        bytes
+    } else {
+        let Ok(resolved) = path.with_extension("bin.zst").canonicalize() else {
+            return -2;
+        };
+        let Ok(output) = Command::new("zstd")
+            .args(["-qdc", "--"])
+            .arg(resolved)
+            .output()
+        else {
+            return -5;
+        };
+        if !output.status.success() {
+            return -5;
+        }
+        output.stdout
+    };
+    unsafe {
+        *data = bytes.as_ptr();
+        *size = bytes.len();
+        *handle = Box::into_raw(Box::new(bytes)).cast();
+    }
+    HANDLES.with(|live| live.set(live.get() + 1));
+    0
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_firmware_release(handle: *mut c_void) {
+    drop(unsafe { Box::from_raw(handle.cast::<Vec<u8>>()) });
+    HANDLES.with(|live| live.set(live.get() - 1));
+}
+
+#[test]
+fn first_missing_firmware_preserves_linux_errno() {
+    let mut loader = Loader {
+        calls: 0,
+        fail_at: Some(1),
+        corrupt_method: false,
+    };
+    assert_eq!(loader.run(), Err(-2));
+    assert_eq!(loader.calls, 1);
+}
+
+#[test]
+#[ignore = "requires installed Linux GP104 firmware"]
+fn first_open_validates_real_images_and_releases_every_handle_on_failure() {
+    let mut loader = Loader {
+        calls: 0,
+        fail_at: None,
+        corrupt_method: false,
+    };
+    let [region, load, unload] = loader.run().unwrap();
+    assert_eq!(region, 0x40000);
+    assert!(load > 0 && unload > 0);
+    assert_eq!(loader.calls, 19);
+    for failure in 1..=19 {
+        loader.fail_at = Some(failure);
+        assert_eq!(loader.run(), Err(-2));
+        assert_eq!(loader.calls, failure);
+    }
+    loader.fail_at = None;
+    loader.corrupt_method = true;
+    assert_eq!(loader.run(), Err(-22));
+    assert_eq!(loader.calls, 19);
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_rom_buffer_alloc(size: usize) -> *mut c_void {
+    unsafe extern "C" {
+        fn malloc(size: usize) -> *mut c_void;
+    }
+    unsafe { malloc(size) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_rom_buffer_free(buffer: *mut c_void) {
+    unsafe extern "C" {
+        fn free(buffer: *mut c_void);
+    }
+    unsafe { free(buffer) }
+}
+
+#[test]
+#[ignore = "requires installed Linux GP104 firmware"]
+fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
+    use gp104_residency::Reservation;
+    use nv_rs_core::{
+        gpu::{gp10x_secure_transport::residency::Residency, legacy_hal::chip::ChipId},
+        mmu::{
+            gp10x_geometry::{GeometryRequest, ReservationInventory},
+            gp10x_reservations::{
+                CaptureId, Evidence::Confirmed, OwnershipReport, ProtectionEvidence,
+                ReservationSnapshot, Wpr1Observation, VBIOS_GUARD_BYTES, VGA_GUARD_BYTES,
+            },
+            gp10x_vram::Gp10xCapacity,
+            vram::Range,
+        },
+    };
+    let mut loader = Loader {
+        calls: 0,
+        fail_at: Some(1),
+        corrupt_method: false,
+    };
+    let lease = gpu::GpuLease(std::ptr::from_mut(&mut loader).cast());
+    let mut guard = gpu::LockedGpuRegisters {
+        gpu: lease,
+        slot: Residency::new(),
+        io: gpu::GpuRegisters::default(),
+    };
+    let id = CaptureId {
+        gpu_id: 0x100,
+        generation: 1.try_into().unwrap(),
+    };
+    let owner = OwnershipReport {
+        id,
+        exclusive_driver: Confirmed,
+        memory_initialized: Confirmed,
+        prior_engines_quiesced: Confirmed,
+        display_detached: Confirmed,
+        selectors_restored: Confirmed,
+        inventory_complete: Confirmed,
+    };
+    let capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x208).unwrap();
+    let end = capacity.addressable_bytes();
+    let firmware = [
+        Range {
+            start: 0,
+            end: VGA_GUARD_BYTES,
+        },
+        Range {
+            start: end - VBIOS_GUARD_BYTES,
+            end,
+        },
+    ];
+    let snapshot = ReservationSnapshot {
+        id,
+        capacity,
+        wpr1: Wpr1Observation::DisabledVerified,
+        vpr_status: Some(2),
+        inventory: ReservationInventory {
+            wpr: Some(&[]),
+            vpr: Some(&[]),
+            firmware: Some(&firmware),
+            display: Some(&[]),
+            existing_allocations: Some(&[]),
+            other: Some(&[]),
+        },
+    };
+    let protections = ProtectionEvidence {
+        id,
+        capacity,
+        additional_wpr: Some(&[]),
+        vpr: Some(&[]),
+    };
+    let request = GeometryRequest {
+        alignment: 0x1000,
+        internal_bytes: 8 << 20,
+        min_user_bytes: 0x20000,
+    };
+    let acquire = |guard: &mut gpu::LockedGpuRegisters, protections| unsafe {
+        Reservation::acquire(&lease, guard, owner, snapshot, protections, request)
+    };
+    assert!(matches!(
+        acquire(
+            &mut guard,
+            ProtectionEvidence {
+                vpr: None,
+                ..protections
+            }
+        ),
+        Err(-22)
+    ));
+    let other_ranges = [Range {
+        start: 0x100000,
+        end: 0x140000,
+    }];
+    let occupied_snapshot = ReservationSnapshot {
+        inventory: ReservationInventory {
+            wpr: Some(&other_ranges),
+            ..snapshot.inventory
+        },
+        ..snapshot
+    };
+    assert!(matches!(
+        unsafe {
+            Reservation::acquire(
+                &lease,
+                &mut guard,
+                owner,
+                occupied_snapshot,
+                ProtectionEvidence {
+                    additional_wpr: Some(&other_ranges),
+                    ..protections
+                },
+                request,
+            )
+        },
+        Err(-16)
+    ));
+    assert!(guard.slot.occupied().is_none());
+    let mut reservation = acquire(&mut guard, protections).ok().unwrap();
+    let modes = || gp10x_secure::SignatureModes {
+        sec2_debug: false,
+        pmu_debug: false,
+    };
+    assert_eq!(unsafe { reservation.prepare(modes()) }, Err(-2));
+    assert!(matches!(acquire(&mut guard, protections), Err(-16)));
+    unsafe { reservation.prepare(modes()) }.unwrap();
+    assert_eq!(unsafe { reservation.prepare(modes()) }, Err(-16));
+    assert!(reservation.verified_graphics(&mut guard).is_err());
+    let mut peer = gpu::LockedGpuRegisters {
+        gpu: gpu::GpuLease(std::ptr::null_mut()),
+        slot: Residency::new(),
+        io: gpu::GpuRegisters::default(),
+    };
+    assert!(unsafe { reservation.retire(&mut peer) }.is_err());
+    assert!(guard.slot.occupied().is_some());
+    unsafe { reservation.retire(&mut guard) }.unwrap();
+    assert_eq!(unsafe { reservation.prepare(modes()) }, Err(-19));
+    assert!(guard.slot.occupied().is_none());
+    use nv_rs_core::gpu::{acr_wpr_region::Region, gp106_sec2_boot::BASE};
+    use nv_rs_core::mmu::gp10x_probe::Gp104WprObservations;
+    // Run the kernel wrapper with a simulated SEC2 and the actual Linux images.
+    // 0 success, 1 publication refused, 2 bind timeout, 3 firmware rejection,
+    // 4 wrong protection bounds, 5 PRI failure during load, 6 missing halt.
+    for fault in 0..7 {
+        let mut r = acquire(&mut guard, protections).ok().unwrap();
+        unsafe { r.prepare(modes()) }.unwrap();
+        let placement = r.firmware().unwrap().placement();
+        assert!(unsafe { r.launch_acr(&mut guard, |_, _| panic!("unpublished")) }.is_err());
+        unsafe { r.stage(&mut guard, false) }.unwrap();
+        assert!(r.verified_graphics(&mut guard).is_err());
+        guard.io.registers.clear();
+        guard.io.descriptor.clear();
+        guard.io.starts = 0;
+        guard.io.observation = Some(Gp104WprObservations {
+            capacity,
+            raw_reads: [0; 8],
+            regions: [
+                Region {
+                    start: placement.protected,
+                    end: placement.code - 1 + u64::from(fault == 4),
+                    third: 15,
+                    fourth: 12,
+                },
+                Region {
+                    start: 0,
+                    end: 0,
+                    third: 0,
+                    fourth: 0,
+                },
+            ],
+        });
+        guard.io.bad_mailbox = fault == 3;
+        let rc = unsafe {
+            r.launch_acr(&mut guard, |io, instance| {
+                assert_eq!(instance, placement.instance);
+                if fault == 1 {
+                    return Err(-12);
+                }
+                io.io.registers.extend([
+                    (BASE + 8, if fault == 2 { 0 } else { 8 }),
+                    (BASE + 0xdc, 0x5000),
+                    (BASE + 0x108, if fault == 5 { u32::MAX } else { 0x100 }),
+                    (BASE + 0x100, if fault == 6 { 0 } else { 0x40 }),
+                ]);
+                Ok(())
+            })
+        };
+        let expected = match fault {
+            0 => Ok(()),
+            1 => Err(-12),
+            2 | 6 => Err(-110),
+            _ => Err(-5),
+        };
+        assert_eq!(rc, expected, "case {fault}");
+        assert_eq!(r.verified_graphics(&mut guard).is_ok(), fault == 0);
+        assert!(guard.slot.occupied().is_some());
+        assert_eq!(
+            unsafe { r.launch_acr(&mut guard, |_, _| panic!("retried")) },
+            Err(-16)
+        );
+        if fault == 0 {
+            assert_eq!(guard.io.starts, 1);
+            assert_eq!(guard.io.descriptor.len(), 0x4c / 4);
+            assert_eq!(guard.io.descriptor[9], 0x10000);
+            assert_eq!(
+                guard.io.registers[&(BASE + 0x54)],
+                0x40000000 | ((placement.instance >> 12) as u32)
+            );
+        }
+        unsafe { r.retire(&mut guard) }.unwrap();
+    }
+    HANDLES.with(|live| assert_eq!(live.get(), 0));
+}

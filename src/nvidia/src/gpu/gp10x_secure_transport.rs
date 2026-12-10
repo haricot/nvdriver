@@ -6,6 +6,8 @@ use crate::{
     rmapi::gp10x_layout::Projection,
 };
 
+pub mod residency;
+
 pub const REGION: u64 = 0x40000;
 pub const CODE_BYTES: u64 = 0x10000;
 pub const INSTANCE_BYTES: usize = 0x6000;

@@ -96,6 +96,7 @@ pub struct KernelGpu {
     // Persistent selector recovery for this exact probe generation. Only the
     // operation mutex grants access; no self-pinning lease and no Drop MMIO.
     gp10x_probe: UnsafeCell<gp10x_probe::Probe>,
+    gp104_residency: UnsafeCell<nv_rs_core::gpu::gp10x_secure_transport::residency::Residency>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -716,6 +717,12 @@ impl LockedGpuRegisters {
     pub(crate) fn pci_token(&self) -> *mut c_void {
         self.registers.gpu.pci_token()
     }
+    pub(crate) fn gp104_residency_io(&mut self) -> (&mut nv_rs_core::gpu::gp10x_secure_transport::residency::Residency, &mut GpuRegisters) {
+        // The operation mutex serializes this cell. GpuRegisters only exposes PCI I/O.
+        let slot = unsafe { &mut *(*self.registers.gpu.raw.as_ptr()).gp104_residency.get() };
+        (slot, &mut self.registers)
+    }
+
     /// Recovery lives in the retained GPU, not in a temporary provider.
     /// The operation mutex is held by self, including across this read.
     pub(crate) fn gp10x_recovery_required(&self) -> bool {
@@ -768,6 +775,14 @@ impl LockedGpuRegisters {
             let probe = (*self.registers.gpu.raw.as_ptr()).gp10x_probe.get();
             (&mut *probe).recover(&mut Gp10xRegisterIo(self))
         }
+    }
+
+    /// Same power, access and selector exclusivity contract as gp10x_capture.
+    pub(crate) unsafe fn gp104_wpr_after_acr(
+        &mut self,
+    ) -> Result<gp10x_probe::Gp104WprObservations, gp10x_probe::Error<i32>> {
+        let probe = unsafe { (*self.registers.gpu.raw.as_ptr()).gp10x_probe.get() };
+        unsafe { (&mut *probe).observe_gp104_wpr(ChipId::Gp104, &mut Gp10xRegisterIo(self)) }
     }
 
     /// Experimental grouped protection observation.
@@ -1045,6 +1060,9 @@ impl KernelGpu {
             ptr::addr_of_mut!((*storage).software)
                 .write(UnsafeCell::new(None));
 
+            ptr::addr_of_mut!((*storage).gp104_residency).write(UnsafeCell::new(
+                nv_rs_core::gpu::gp10x_secure_transport::residency::Residency::new(),
+            ));
             ptr::addr_of_mut!((*storage).gp10x_probe)
                 .write(UnsafeCell::new(gp10x_probe::Probe::new()));
 

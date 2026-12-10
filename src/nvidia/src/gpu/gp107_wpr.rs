@@ -331,6 +331,18 @@ fn write_sec2(
     write_entry(&sec2(input)?, cursor, index, wpr_address, output, boot)
 }
 
+/// Validate the three clients and size their WPR before a physical reservation exists.
+pub fn region_bytes(
+    fecs: GraphicsFirmware<'_>,
+    gpccs: GraphicsFirmware<'_>,
+    controller: Sec2Firmware<'_>,
+) -> Result<u32, Error> {
+    let next = next_entry(FIRST_LSB, inspect_graphics(fecs, FALCON_FECS)?)?;
+    let next = next_entry(next, inspect_graphics(gpccs, FALCON_GPCCS)?)?;
+    let next = next_entry(next, inspect_sec2(controller)?)?;
+    aligned(next, WPR_ALIGNMENT)
+}
+
 /// Builds the signed GP107 shadow image for a caller-provided final WPR
 /// address. The returned size is one region; the paired shadow and protected
 /// regions each occupy that many bytes. Signature verification belongs to ACR.
@@ -344,10 +356,7 @@ pub fn compose(
     if wpr_address & u64::from(WPR_ALIGNMENT - 1) != 0 {
         return Err(Error::Placement);
     }
-    let next = next_entry(FIRST_LSB, inspect_graphics(fecs, FALCON_FECS)?)?;
-    let next = next_entry(next, inspect_graphics(gpccs, FALCON_GPCCS)?)?;
-    let next = next_entry(next, inspect_sec2(controller)?)?;
-    let region = aligned(next, WPR_ALIGNMENT)?;
+    let region = region_bytes(fecs, gpccs, controller)?;
     wpr_address
         .checked_add(u64::from(region))
         .ok_or(Error::Placement)?;
