@@ -42,6 +42,12 @@ impl Claim {
     pub fn graphics(&self) -> Projection {
         self.graphics
     }
+
+    /// Legacy allocator bounds tied to the same reserved tail as this claim.
+    /// This does not certify the physical grant or signed firmware state.
+    pub fn legacy_layout(&self) -> Option<crate::mmu::vram::LegacyVramLayout> {
+        crate::mmu::vram::LegacyVramLayout::from_gp104_projection(self.graphics)
+    }
 }
 
 struct Active {

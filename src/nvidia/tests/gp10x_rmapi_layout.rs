@@ -307,3 +307,57 @@ fn matches_reviewed_legacy_activation_source_inventory() {
     assert!(body.contains("self.alloc_vram(main_sz, 0x1000)"));
     assert_eq!(body.matches("self.alloc_vram(").count(), 3);
 }
+
+#[test]
+fn legacy_rm_consumers_cannot_widen_gp104_residency() {
+    use nv_rs_core::{
+        gpu::gp10x_secure_transport::residency::Residency,
+        mmu::vram::LegacyVramLayout,
+    };
+
+    let reserved = [
+        Range { start: 0, end: 4 * GIB },
+        Range { start: 7 * GIB, end: 8 * GIB },
+    ];
+    let p = Projection::new(geometry(ChipId::Gp104, 0x208, &reserved, 64 * MIB, 2 * MIB)).unwrap();
+
+    let mut residency = Residency::new();
+    let claim = residency.reserve(p).unwrap();
+    let persistent = residency.occupied().unwrap();
+    let narrower = claim.graphics();
+    let layout = claim.legacy_layout().unwrap();
+    let user = narrower.user_region();
+
+    assert_eq!(layout.bytes(), 8 * GIB);
+    assert_eq!(layout.user_base(), 4 * GIB);
+    assert_eq!(layout.user_last(), user.last);
+    assert_eq!(layout.internal_floor(), user.last + 1);
+    assert_eq!(layout.internal_cursor(), persistent.start);
+    assert_eq!(persistent.start, claim.placement().shadow);
+    assert_eq!(persistent.end, p.internal().end);
+    assert!(layout.internal_cursor() < p.internal().end);
+    assert!(layout.admits_chip(ChipId::Gp104));
+    assert!(!layout.admits_chip(ChipId::Gp107));
+
+    let preflight = narrower.preflight(0x18_0000).unwrap();
+    assert_layout(narrower, &preflight);
+    assert!(preflight.dummy().end <= persistent.start);
+
+    let classic = LegacyVramLayout::from_detected(8 * GIB, 0).unwrap();
+    assert_eq!(classic.user_base(), 0);
+    assert!(classic.admits_chip(ChipId::Gp107));
+    assert!(!classic.admits_chip(ChipId::Gp104));
+}
+
+#[test]
+fn gp104_layout_rejects_missing_low_vram_guard_and_other_chips() {
+    use nv_rs_core::gpu::gp10x_secure_transport::residency::{Error as ClaimError, Residency};
+
+    let unguarded = projected(64 * MIB);
+    let mut slot = Residency::new();
+    let claim = slot.reserve(unguarded).unwrap();
+    assert_eq!(claim.legacy_layout(), None);
+    let reserved = [Range { start: 0, end: 2 * MIB }];
+    let foreign = Projection::new(geometry(ChipId::Gp106, 0x208, &reserved, 64 * MIB, 2 * MIB)).unwrap();
+    assert!(matches!(Residency::new().reserve(foreign), Err(ClaimError::Geometry)));
+}

@@ -421,12 +421,18 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
     unsafe { reservation.retire(&mut guard) }.unwrap();
     assert_eq!(unsafe { reservation.prepare(modes()) }, Err(-19));
     assert!(guard.slot.occupied().is_none());
-    use nv_rs_core::gpu::{acr_wpr_region::Region, gp106_sec2_boot::BASE};
+    use nv_rs_core::gpu::{
+        acr_wpr_region::Region,
+        gp106_sec2_boot::BASE,
+        gp106_sec2_control::{ResetStatus, TIMEOUT},
+        gp10x_secure_transport::Sec2Preparation,
+    };
     use nv_rs_core::mmu::gp10x_probe::Gp104WprObservations;
     // Run the kernel wrapper with a simulated SEC2 and the actual Linux images.
     // 0 success, 1 publication refused, 2 bind timeout, 3 firmware rejection,
     // 4 wrong protection bounds, 5 PRI failure during load, 6 missing halt, 7 readback unavailable.
-    for fault in 0..8 {
+    // 8 incorrect instance, 9 reset scrub timeout.
+    for fault in 0..10 {
         ACR_NOTES.with_borrow_mut(Vec::clear);
         let mut r = acquire(&mut guard, protections).ok().unwrap();
         unsafe { r.prepare(modes()) }.unwrap();
@@ -471,16 +477,27 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
                     (BASE + 0x108, if fault == 5 { u32::MAX } else { 0x100 }),
                     (BASE + 0x100, if fault == 6 { 0 } else { 0x40 }),
                 ]);
-                Ok(())
+                Ok(Sec2Preparation {
+                    published_instance: if fault == 8 { instance + 4096 } else { instance },
+                    reset: ResetStatus {
+                        interface_scrub: Some(nv_rs_abi::NvStatus::OK),
+                        engine_scrub: Some(if fault == 9 { TIMEOUT } else { nv_rs_abi::NvStatus::OK }),
+                    },
+                })
             })
         };
         let expected = match fault {
             0 => Ok(()),
             1 => Err(-12),
-            2 | 6 => Err(-110),
+            2 | 6 | 9 => Err(-110),
             _ => Err(-5),
         };
         assert_eq!(rc, expected, "case {fault}");
+        if fault == 8 || fault == 9 {
+            assert_eq!(guard.io.starts, 0);
+            assert!(guard.io.descriptor.is_empty());
+        }
+        assert_eq!(r.verified_runtime_layout(&mut guard, 0x18_0000).is_ok(), fault == 0);
         let split = |v: u64| (v as u32, (v >> 32) as u32);
         let (start_lo, start_hi) = split(placement.protected);
         let (end_lo, end_hi) = split(placement.code - 1);

@@ -84,3 +84,31 @@ fn rejects_each_wrong_bound_and_write_mask() {
         );
     }
 }
+
+#[test]
+fn sec2_needs_same_resident_instance_and_two_successful_scrubs() {
+    use nv_rs_abi::NvStatus;
+    use nv_rs_core::gpu::{
+        gp106_sec2_control::{ResetStatus, TIMEOUT},
+        gp10x_secure_transport::{Sec2Preparation, Sec2PreparationError::*},
+    };
+    let (placement, _) = fixture();
+    let mut result = Sec2Preparation {
+        published_instance: placement.instance,
+        reset: ResetStatus {
+            interface_scrub: Some(NvStatus::OK),
+            engine_scrub: Some(NvStatus::OK),
+        },
+    };
+    assert_eq!(result.check(placement), Ok(()));
+    result.published_instance += 4096;
+    assert_eq!(result.check(placement), Err(WrongInstance));
+    result.published_instance = placement.instance;
+    result.reset.interface_scrub = Some(TIMEOUT);
+    assert_eq!(result.check(placement), Err(ResetTimedOut));
+    result.reset.interface_scrub = Some(NvStatus::OK);
+    for failure in [None, Some(NvStatus::INVALID_ARGUMENT)] {
+        result.reset.engine_scrub = failure;
+        assert_eq!(result.check(placement), Err(IncompleteReset));
+    }
+}

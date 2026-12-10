@@ -271,8 +271,10 @@ pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LegacyVramLayout {
     bytes: u64,
+    user_base: u64,
     floor: u64,
     cursor: u64,
+    gp104_projection: bool,
 }
 
 impl LegacyVramLayout {
@@ -292,13 +294,51 @@ impl LegacyVramLayout {
 
         Some(Self {
             bytes,
+            user_base: 0,
             floor,
             cursor,
+            gp104_projection: false,
         })
+    }
+
+    /// Convert the narrowed graphics interval from a GP104 residency claim.
+    /// This is allocator geometry, not evidence that the hardware is owned,
+    /// that SEC2 has retired, or that WPR was successfully programmed.
+    pub(crate) fn from_gp104_projection(
+        projection: crate::rmapi::gp10x_layout::Projection,
+    ) -> Option<Self> {
+        use crate::gpu::legacy_hal::chip::ChipId;
+        let capacity = projection.capacity();
+        let user = projection.user_region();
+        let internal = projection.internal();
+        let bytes = capacity.addressable_bytes();
+        if capacity.chip() != ChipId::Gp104
+            || user.base < super::gp10x_reservations::VGA_GUARD_BYTES
+            || user.last.checked_add(1) != Some(internal.start)
+            || internal.start >= internal.end
+            || internal.end > bytes
+        {
+            return None;
+        }
+        Some(Self {
+            bytes,
+            user_base: user.base,
+            floor: internal.start,
+            cursor: internal.end,
+            gp104_projection: true,
+        })
+    }
+
+    pub fn admits_chip(self, chip: crate::gpu::legacy_hal::chip::ChipId) -> bool {
+        self.gp104_projection == (chip == crate::gpu::legacy_hal::chip::ChipId::Gp104)
     }
 
     pub const fn bytes(self) -> u64 {
         self.bytes
+    }
+
+    pub const fn user_base(self) -> u64 {
+        self.user_base
     }
 
     pub const fn user_last(self) -> u64 {

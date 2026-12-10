@@ -23,6 +23,41 @@ pub struct Placement {
     pub end: u64,
 }
 
+/// Result of publishing the resident instance and preparing SEC2. These
+/// fields come from the hardware owner; constructing this value does not
+/// publish tables, establish ownership, or perform a reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sec2Preparation {
+    pub published_instance: u64,
+    pub reset: super::gp106_sec2_control::ResetStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sec2PreparationError {
+    WrongInstance,
+    IncompleteReset,
+    ResetTimedOut,
+}
+
+impl Sec2Preparation {
+    pub fn check(self, placement: Placement) -> Result<(), Sec2PreparationError> {
+        use self::Sec2PreparationError::*;
+        use super::gp106_sec2_control::TIMEOUT;
+        use nv_rs_abi::NvStatus;
+        if self.published_instance != placement.instance {
+            return Err(WrongInstance);
+        }
+        let statuses = [self.reset.interface_scrub, self.reset.engine_scrub];
+        if statuses.contains(&Some(TIMEOUT)) {
+            return Err(ResetTimedOut);
+        }
+        if statuses != [Some(NvStatus::OK); 2] {
+            return Err(IncompleteReset);
+        }
+        Ok(())
+    }
+}
+
 /// Why the post-ACR observation cannot certify the resident claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]

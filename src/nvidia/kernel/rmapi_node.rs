@@ -2056,6 +2056,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
     main_ctx_size: u64,
     layout: nv_rs_core::mmu::vram::LegacyVramLayout,
 ) -> Result<(), i32> {
+    // Refuse the historical zero-based heap for GP104 before publication.
+    if !layout.admits_chip(profile.id) {
+        return Err(-95);
+    }
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -2094,7 +2098,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 Some(v)
             };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-                base: 0,
+                base: layout.user_base(),
                 last: layout.user_last(),
             });
             facts.vram_total_bytes = total_vram;

@@ -182,9 +182,15 @@ impl Reservation {
     pub(crate) unsafe fn launch_acr(
         &mut self,
         guard: &mut LockedGpuRegisters,
-        publish_and_reset: impl FnOnce(&mut LockedGpuRegisters, u64) -> Result<(), i32>,
+        publish_and_reset: impl FnOnce(&mut LockedGpuRegisters, u64) -> Result<
+            nv_rs_core::gpu::gp10x_secure_transport::Sec2Preparation,
+            i32,
+        >,
     ) -> Result<(), i32> {
-        use nv_rs_core::gpu::{gp106_sec2_boot as boot, gp10x_secure_transport::CODE_VA};
+        use nv_rs_core::gpu::{
+            gp106_sec2_boot as boot,
+            gp10x_secure_transport::{CODE_VA, Sec2PreparationError},
+        };
         self.check_gpu(guard).map_err(|_| -19)?;
         let claim = self.claim.as_ref().ok_or(-19)?;
         guard
@@ -203,7 +209,12 @@ impl Reservation {
         let loader =
             boot::Loader::new(acr.bootloader, acr.boot_address >> 8, 511 * 64).map_err(|_| -22)?;
         self.launch = LaunchState::Attempted;
-        publish_and_reset(guard, placement.instance)?;
+        publish_and_reset(guard, placement.instance)?
+            .check(placement)
+            .map_err(|why| match why {
+                Sec2PreparationError::ResetTimedOut => -110,
+                Sec2PreparationError::WrongInstance | Sec2PreparationError::IncompleteReset => -5,
+            })?;
         let mut io = Sec2Io(guard);
         use nv_rs_core::gpu::gp106_sec2_control as control;
         let bound =
@@ -265,6 +276,24 @@ impl Reservation {
             return Err(Error::Sequence);
         }
         Ok(claim.graphics())
+    }
+
+    /// The live allocator must retain both ends of the narrowed geometry.
+    /// This method is deliberately unavailable before verified ACR/WPR.
+    pub(crate) fn verified_runtime_layout(
+        &self,
+        guard: &mut LockedGpuRegisters,
+        observed_main_context_bytes: u32,
+    ) -> Result<nv_rs_core::mmu::vram::LegacyVramLayout, Error> {
+        let projection = self.verified_graphics(guard)?;
+        projection
+            .preflight(observed_main_context_bytes)
+            .map_err(|_| Error::Geometry)?;
+        self.claim
+            .as_ref()
+            .ok_or(Error::Foreign)?
+            .legacy_layout()
+            .ok_or(Error::Geometry)
     }
 
     pub(crate) fn firmware(&self) -> Option<&PreparedSecure> {
