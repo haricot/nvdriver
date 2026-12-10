@@ -33,6 +33,17 @@ extern "C" fn nv_rs_os_schedule_tick() {}
 #[unsafe(no_mangle)]
 extern "C" fn nv_rs_os_busy_us(_: u32) {}
 
+std::thread_local! {
+    static ACR_NOTES: std::cell::RefCell<Vec<(u32, u32)>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_bringup_note(_: *mut c_void, stage: u32, word: u32) {
+    ACR_NOTES.with_borrow_mut(|notes| notes.push((stage, word)));
+}
+
 mod gpu {
     use nv_rs_abi::NvStatus;
     use nv_rs_core::{
@@ -80,6 +91,9 @@ mod gpu {
         pub io: GpuRegisters,
     }
     impl LockedGpuRegisters {
+        pub fn pci_token(&self) -> *mut c_void {
+            self.gpu.pci_token()
+        }
         pub fn matches_gpu(&self, gpu: &GpuLease) -> bool {
             self.gpu.0 == gpu.0
         }
@@ -411,8 +425,9 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
     use nv_rs_core::mmu::gp10x_probe::Gp104WprObservations;
     // Run the kernel wrapper with a simulated SEC2 and the actual Linux images.
     // 0 success, 1 publication refused, 2 bind timeout, 3 firmware rejection,
-    // 4 wrong protection bounds, 5 PRI failure during load, 6 missing halt.
-    for fault in 0..7 {
+    // 4 wrong protection bounds, 5 PRI failure during load, 6 missing halt, 7 readback unavailable.
+    for fault in 0..8 {
+        ACR_NOTES.with_borrow_mut(Vec::clear);
         let mut r = acquire(&mut guard, protections).ok().unwrap();
         unsafe { r.prepare(modes()) }.unwrap();
         let placement = r.firmware().unwrap().placement();
@@ -440,6 +455,9 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
                 },
             ],
         });
+        if fault == 7 {
+            guard.io.observation = None;
+        }
         guard.io.bad_mailbox = fault == 3;
         let rc = unsafe {
             r.launch_acr(&mut guard, |io, instance| {
@@ -463,6 +481,23 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
             _ => Err(-5),
         };
         assert_eq!(rc, expected, "case {fault}");
+        let split = |v: u64| (v as u32, (v >> 32) as u32);
+        let (start_lo, start_hi) = split(placement.protected);
+        let (end_lo, end_hi) = split(placement.code - 1);
+        let expected_notes: &[(u32, u32)] = match fault {
+            0 => &[
+                (0x4c47_0310, 0),
+                (0x4c47_0312, start_lo),
+                (0x4c47_0313, start_hi),
+                (0x4c47_0314, end_lo),
+                (0x4c47_0315, end_hi),
+            ],
+            4 => &[(0x4c47_0310, 0), (0x4c47_0311, 4)],
+            7 => &[(0x4c47_0310, 0), (0x4c47_0316, 1)],
+            _ => &[],
+        };
+        ACR_NOTES.with_borrow(|notes| assert_eq!(notes, expected_notes, "case {fault}"));
+
         assert_eq!(r.verified_graphics(&mut guard).is_ok(), fault == 0);
         assert!(guard.slot.occupied().is_some());
         assert_eq!(

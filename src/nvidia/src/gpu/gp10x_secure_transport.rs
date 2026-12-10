@@ -23,6 +23,69 @@ pub struct Placement {
     pub end: u64,
 }
 
+/// Why the post-ACR observation cannot certify the resident claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum WprReadbackError {
+    CapacityChanged = 1,
+    InvalidPlacement = 2,
+    Wpr1Start = 3,
+    Wpr1End = 4,
+    Wpr1WriteMask = 5,
+    UnexpectedWpr2 = 6,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedWpr {
+    start: u64,
+    end_inclusive: u64,
+}
+
+impl VerifiedWpr {
+    pub fn bounds(self) -> (u64, u64) {
+        (self.start, self.end_inclusive)
+    }
+}
+
+/// Compare the signed loader's readback against an already owned placement.
+/// A matching readback is not a way to acquire ownership or prove SEC2 halted;
+/// the caller must independently verify a successful ACR completion first.
+pub fn verify_wpr_readback(
+    placement: Placement,
+    expected_capacity: crate::mmu::gp10x_vram::Gp10xCapacity,
+    observation: crate::mmu::gp10x_probe::Gp104WprObservations,
+) -> Result<VerifiedWpr, WprReadbackError> {
+    use WprReadbackError::*;
+    if observation.capacity != expected_capacity {
+        return Err(CapacityChanged);
+    }
+    if placement.protected.checked_add(REGION) != Some(placement.code)
+        || placement.protected % REGION != 0
+        || placement.code > expected_capacity.addressable_bytes()
+    {
+        return Err(InvalidPlacement);
+    }
+    let [first, second] = observation.regions;
+    if first.start != placement.protected {
+        return Err(Wpr1Start);
+    }
+    if first.end != placement.code - 1 {
+        return Err(Wpr1End);
+    }
+    // Preserve the existing Linux image-specific write-mask and region-2
+    // policy. Do not treat a zero decoded bound as generic absence evidence.
+    if first.fourth != 0xc {
+        return Err(Wpr1WriteMask);
+    }
+    if second.start != 0 || second.end != 0 || second.fourth != 0 {
+        return Err(UnexpectedWpr2);
+    }
+    Ok(VerifiedWpr {
+        start: first.start,
+        end_inclusive: first.end,
+    })
+}
+
 impl Placement {
     /// Descending legacy arena placement; caller must reserve the entire span
     /// before publishing it, including alignment padding above `end`.

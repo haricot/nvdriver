@@ -31,7 +31,7 @@ impl pramin::Registers for GpuRegisters {
 enum LaunchState {
     New,
     Attempted,
-    Verified,
+    Verified(nv_rs_core::gpu::gp10x_secure_transport::VerifiedWpr),
 }
 
 pub(crate) struct Reservation {
@@ -218,22 +218,40 @@ impl Reservation {
         loader.load_linux_v1(&mut io, &descriptor).map_err(|_| -5)?;
         boot::start(&mut io).map_err(|_| -5)?;
         io.wait_for_acr()?;
-        let observed = unsafe { guard.gp104_wpr_after_acr() }.map_err(|_| -5)?;
-        let [first, second] = observed.regions;
-        // The Linux image requests WPR1 write mask 0xc. Region ends from
-        // OBJACR+150 are inclusive. Region 2 has no requested allocation.
-        if observed.capacity != claim.graphics().capacity()
-            || first.start != placement.protected
-            || first.end != placement.code - 1
-            || first.fourth != 0xc
-            || second.start != 0
-            || second.end != 0
-            || second.fourth != 0
-        {
-            return Err(-5);
+        // Completion of the signed loader is separate from WPR admission.
+        self.note(guard, 0x4c47_0310, 0);
+        let observed = unsafe { guard.gp104_wpr_after_acr() }.map_err(|_| {
+            self.note(guard, 0x4c47_0316, 1);
+            -5
+        })?;
+        let verified = nv_rs_core::gpu::gp10x_secure_transport::verify_wpr_readback(
+            placement,
+            claim.graphics().capacity(),
+            observed,
+        )
+        .map_err(|why| {
+            self.note(guard, 0x4c47_0311, why as u32);
+            -5
+        })?;
+        let (start, end) = verified.bounds();
+        let words = [
+            start as u32,
+            (start >> 32) as u32,
+            end as u32,
+            (end >> 32) as u32,
+        ];
+        for (i, word) in words.into_iter().enumerate() {
+            self.note(guard, 0x4c47_0312 + i as u32, word);
         }
-        self.launch = LaunchState::Verified;
+        self.launch = LaunchState::Verified(verified);
         Ok(())
+    }
+
+    fn note(&self, guard: &LockedGpuRegisters, stage: u32, value: u32) {
+        unsafe extern "C" {
+            fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, stage: u32, value: u32);
+        }
+        unsafe { nv_rs_bringup_note(guard.pci_token(), stage, value) };
     }
 
     pub(crate) fn verified_graphics(
@@ -243,7 +261,7 @@ impl Reservation {
         self.check_gpu(guard)?;
         let claim = self.claim.as_ref().ok_or(Error::Foreign)?;
         guard.gp104_residency_io().0.check_load(claim)?;
-        if self.launch != LaunchState::Verified {
+        if !matches!(self.launch, LaunchState::Verified(_)) {
             return Err(Error::Sequence);
         }
         Ok(claim.graphics())

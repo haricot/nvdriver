@@ -2439,6 +2439,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
         // ReservationProvider reports candidates; it cannot exclusively
         // reserve Placement yet. Never stage into that unowned interval.
+        // Distinguish the intentionally closed gate from a Falcon error.
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0304, 1) };
         return Err(-95);
     }
 
