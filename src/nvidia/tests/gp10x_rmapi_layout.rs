@@ -361,3 +361,33 @@ fn gp104_layout_rejects_missing_low_vram_guard_and_other_chips() {
     let foreign = Projection::new(geometry(ChipId::Gp106, 0x208, &reserved, 64 * MIB, 2 * MIB)).unwrap();
     assert!(matches!(Residency::new().reserve(foreign), Err(ClaimError::Geometry)));
 }
+
+#[test]
+fn gp104_rm_publication_cannot_use_unverified_geometry_or_legacy_pma() {
+    // Source inventory: covers the kernel entry points which the pure
+    // geometry tests cannot execute. This is not hardware ownership proof.
+    let node = include_str!("../kernel/rmapi_node.rs");
+    let start = node.find("unsafe fn activate_legacy_runtime(").unwrap();
+    let end = node.find("/// Deactivates the live").unwrap();
+    let activation = &node[start..end];
+    let (legacy, native) = activation
+        .split_once("unsafe fn activate_gp104_runtime(")
+        .unwrap();
+    let (native, publisher) = native
+        .split_once("unsafe fn publish_legacy_runtime(")
+        .unwrap();
+    assert!(legacy.contains("profile.id == ChipId::Gp104 || !layout.admits_chip(profile.id)"));
+    assert!(native.contains(".verified_runtime_layout(guard, observed_main_context_bytes)"));
+    assert!(native.contains("guard.pci_token()"));
+    let (checks, writes) = publisher.split_once(").activate_legacy(").unwrap();
+    assert!(checks.contains(".by_gpu(gpu_id).is_some()"));
+    assert!(checks.contains("facts.video.is_some()"));
+    assert!(checks.contains("node.classes.memory.video_extent(gpu_id, 0).is_some()"));
+    assert!(writes.contains("base: layout.user_base()"));
+    assert!(writes.contains("last: layout.user_last()"));
+    let (_, unbounded) = writes.split_once("if !gp104 {").unwrap();
+    let block = unbounded.split_once("\n        }").unwrap().0;
+    assert!(block.contains("register_live_gv100("));
+    assert!(block.contains("register_live_gpu("));
+    assert_eq!(node.matches(").activate_legacy(").count(), 1);
+}

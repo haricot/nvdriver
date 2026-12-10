@@ -2056,10 +2056,54 @@ pub(crate) unsafe fn activate_legacy_runtime(
     main_ctx_size: u64,
     layout: nv_rs_core::mmu::vram::LegacyVramLayout,
 ) -> Result<(), i32> {
-    // Refuse the historical zero-based heap for GP104 before publication.
-    if !layout.admits_chip(profile.id) {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    // A narrowed geometry is not proof of GP104 ownership or ACR completion.
+    if profile.id == ChipId::Gp104 || !layout.admits_chip(profile.id) {
         return Err(-95);
     }
+    unsafe { publish_legacy_runtime(pci, profile, main_ctx_size, layout) }
+}
+
+/// GP104's only RM publication entry accepts the live reservation, not
+/// caller-supplied geometry. No first-open caller is enabled yet.
+///
+/// # Safety
+/// Caller holds continuous power and the physical grant and keeps the
+/// reservation until runtime teardown. Caller has serialized RM publication
+/// and verified FECS context sizing. Lock ordering must be established before
+/// wiring a caller; neither this routine nor its callees may reacquire the
+/// supplied GPU operation guard.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+pub(crate) unsafe fn activate_gp104_runtime(
+    guard: &mut crate::gpu::LockedGpuRegisters,
+    reservation: &crate::gp104_residency::Reservation,
+    observed_main_context_bytes: u32,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::legacy_hal::chip::{profile_for_chip, ChipId};
+    let layout = reservation
+        .verified_runtime_layout(guard, observed_main_context_bytes)
+        .map_err(|_| -95)?;
+    unsafe {
+        publish_legacy_runtime(
+            guard.pci_token(),
+            profile_for_chip(ChipId::Gp104),
+            u64::from(observed_main_context_bytes),
+            layout,
+        )
+    }
+}
+
+/// Caller holds the applicable RM locks and has validated the heap for the
+/// exact GPU. Keep this private so the GP104 proof cannot be skipped.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn publish_legacy_runtime(
+    pci: *mut core::ffi::c_void,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    main_ctx_size: u64,
+    layout: nv_rs_core::mmu::vram::LegacyVramLayout,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -2073,6 +2117,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
             return Err(-19);
+        }
+        let gp104 = profile.id == ChipId::Gp104;
+        if gp104 {
+            let facts = node.gpus.facts_mut(gpu_id).ok_or(-19)?;
+            // A duplicate legacy activation can otherwise return success
+            // while retaining the previous engine's wider internal cursor.
+            if facts.video.is_some()
+                || (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some()
+                || node.classes.memory.video_extent(gpu_id, 0).is_some()
+            {
+                return Err(-16);
+            }
         }
         let total_vram = layout.bytes();
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
@@ -2123,17 +2179,23 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
-        crate::uvm_interface_ffi::register_live_gv100(
-            gpu_id,
-            legacy_uuid,
-            legacy_pci_dev_id,
-            total_vram,
-            0,
-            0,
-            0,
-            0,
-        );
-        crate::modeset_ffi::register_live_gpu(gpu_id);
+        if !gp104 {
+            crate::uvm_interface_ffi::register_live_gv100(
+                gpu_id,
+                legacy_uuid,
+                legacy_pci_dev_id,
+                total_vram,
+                0,
+                0,
+                0,
+                0,
+            );
+            crate::modeset_ffi::register_live_gpu(gpu_id);
+        }
+        // The legacy UVM PMA cursor has an independent physical address
+        // range based on total capacity. Never publish that allocator for
+        // GP104 until it uses bounded, disjoint ownership. Likewise do not
+        // advertise GP104 scanout from this path until display handoff exists.
         if (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
             .is_some_and(|engine| engine.has_pascal_userd_bar1())
