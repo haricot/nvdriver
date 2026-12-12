@@ -2053,6 +2053,79 @@ fn run_gp104_protection_diagnostic(
     Ok(())
 }
 
+/// Opt-in first-open physical inventory, before legacy bus-master enable.
+/// The OS aperture claim is retained on the PCI lease; it does not grant
+/// a VRAM interval, prove the prior engines idle or detach hardware scanout.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn run_gp104_first_open_inventory(lease: &GpuLease) -> Result<(), i32> {
+    unsafe extern "C" {
+        fn nv_rs_pci_gp104_claim_framebuffer(
+            pci: *mut core::ffi::c_void,
+            primary: *mut u32,
+        ) -> i32;
+        fn nv_rs_pci_quiesce_dma(pci: *mut core::ffi::c_void) -> i32;
+    }
+    let pci = lease.pci_token();
+    let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
+    note(NOTE_GP104_PROTECTION_STATUS, 1);
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(guard) => guard,
+        Err(errno) => {
+            note(NOTE_GP104_PROTECTION_STATUS, 3);
+            note(NOTE_GP104_PROTECTION_ERRNO, errno as u32);
+            return Err(errno);
+        }
+    };
+    let result = (|| {
+        if lease.pci_identity()?.is_virtfn || lease.device()? != 0x1be0 {
+            return Err(-95);
+        }
+        let capacity = guard.gp104_posted_capacity().inspect_err(|&errno| {
+            note(0x4c47_0306, errno as u32);
+        })?;
+        note(0x4c47_0305, capacity.raw());
+        let mut primary = u32::MAX;
+        let claimed = unsafe { nv_rs_pci_gp104_claim_framebuffer(pci, &mut primary) };
+        note(0x4c47_0308, claimed as u32);
+        note(0x4c47_0309, primary);
+        if claimed != 0 {
+            return Err(claimed);
+        }
+        // Drain host PCI transactions; this is not an on-GPU engine reset.
+        let drained = unsafe { nv_rs_pci_quiesce_dma(pci) };
+        note(0x4c47_030a, drained as u32);
+        if drained != 0 {
+            return Err(drained);
+        }
+        // Preserve the actual hardware engine-enable and PCI class words,
+        // without interpreting either as a quiescence or display proof.
+        for (reg, code) in [(0x200, 0x4c47_030b), (PCI_CLASS_REGISTER, 0x4c47_030c)] {
+            let word = guard.read(reg)?;
+            if word == u32::MAX || word >> 20 == 0xbad {
+                return Err(-5);
+            }
+            note(code, word);
+        }
+        run_gp104_protection_diagnostic(lease, &mut guard)?;
+        // Capacity must remain stable across the indexed observation.
+        if guard.gp104_posted_capacity()? != capacity {
+            return Err(-116);
+        }
+        Ok(())
+    })();
+    note(NOTE_GP104_PROTECTION_PENDING, guard.gp10x_recovery_required() as u32);
+    note(NOTE_GP104_PROTECTION_STATUS, if result.is_ok() { 2 } else { 3 });
+    if let Err(errno) = result {
+        note(NOTE_GP104_PROTECTION_ERRNO, errno as u32);
+        return Err(errno);
+    }
+    // Inventory only. The physical allocator still requires complete
+    // firmware/display/engine ownership and protection enablement evidence.
+    note(0x4c47_0304, 2);
+    Err(-95)
+}
+
 /// Live pre-GSP bring-up for Maxwell (`GM107`–`GM206`) and Pascal (`GP100`–`GP108`),
 /// wired directly to `nv_rs_core::gpu::legacy_hal::{chip, mmu_v1, mmu_v2_pascal, pre_gsp_boot, fifo}`.
 ///
@@ -2410,6 +2483,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{mmu_v2_pascal, pre_gsp_boot, MmioOp};
+
+    // Max-Q opt-in inventory precedes the historical path. Do not change
+    // the existing diagnostic on other GP104 boards in this experiment.
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+        && lease.device()? == 0x1be0
+    {
+        if unsafe { nv_rs_gp104_protection_diagnostic() } {
+            #[cfg(not(nv_rs_edu_guest))]
+            return run_gp104_first_open_inventory(lease);
+            #[cfg(nv_rs_edu_guest)]
+            return Err(-95);
+        }
+        if !runtime {
+            return Err(-95);
+        }
+    }
 
     // GP104 runtime must not enter the historical ACR/FECS path: that
     // path tolerates ACR failure and substitutes a synthetic context size.

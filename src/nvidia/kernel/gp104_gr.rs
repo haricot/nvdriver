@@ -724,6 +724,7 @@ pub(crate) unsafe fn bootstrap_context_controllers(
     let start = clock.monotonic_ns();
     let ready = poll_context_word(guard, &mut clock, start)?;
     if ready != 1 { return Err(-5); }
+    unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0317, ready) };
     guard.write(FECS_MAILBOX0, 0)?;
     if guard.read(FECS_MAILBOX0)? != 0 { return Err(-5); }
     if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 { return Err(-110); }

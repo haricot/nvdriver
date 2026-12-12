@@ -71,6 +71,7 @@ struct Memory {
     raw: u32,
     accesses: usize,
     corrupt: Option<u64>,
+    alias: Option<(u64, u64)>,
     fail_store: Option<u64>,
     fail_selector_write: bool,
 }
@@ -83,6 +84,7 @@ impl Memory {
             raw: 0x20,
             accesses: 0,
             corrupt: None,
+            alias: None,
             fail_store: None,
             fail_selector_write: false,
         }
@@ -125,6 +127,11 @@ impl Registers for Memory {
         let physical = self.physical(reg);
         if self.fail_store == Some(physical) {
             return Err(NvStatus(0x65));
+        }
+        if let Some((source, victim)) = self.alias {
+            if source == physical {
+                self.bytes[(victim - self.base) as usize] ^= 1;
+            }
         }
         let offset = (physical - self.base) as usize;
         self.bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -224,6 +231,33 @@ fn readback_mismatch_stops_before_publishing_instance_tables() {
     );
     assert_eq!(device.at(p.instance, 4), [0xcc; 4]);
     assert_eq!(device.raw, 0x20);
+}
+
+#[test]
+fn last_table_write_corrupting_an_earlier_segment_quarantines_the_claim() {
+    use nv_rs_core::gpu::gp10x_secure_transport::residency::{Error as R, Residency};
+    let heap = projection(ChipId::Gp104, 8 << 20);
+    let p = placement();
+    let last = p.instance + INSTANCE_BYTES as u64 - 4;
+    for address in [p.shadow + REGION - 1, p.code + 3, p.code + 4095, last - 1] {
+        let mut slot = Residency::new();
+        let claim = slot.reserve(heap).unwrap();
+        let mut device = Memory::new(p);
+        device.alias = Some((last, address));
+        let shadow = vec![0x31; REGION as usize];
+        let image = Image::Load {
+            shadow: &shadow,
+            code: &[7; 4],
+        };
+        let mut tables = vec![0; INSTANCE_BYTES];
+        assert_eq!(
+            slot.stage(&claim, image, &mut tables, &mut device),
+            Err(R::Transfer(StageError::Mismatch { address }))
+        );
+        assert_eq!(device.raw, 0x20);
+        assert_eq!(slot.check_load(&claim), Err(R::Sequence));
+        assert!(matches!(slot.reserve(heap), Err(R::Busy)));
+    }
 }
 
 #[test]

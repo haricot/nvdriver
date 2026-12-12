@@ -95,7 +95,7 @@ pub fn verify_wpr_readback(
         return Err(CapacityChanged);
     }
     if placement.protected.checked_add(REGION) != Some(placement.code)
-        || placement.protected % REGION != 0
+        || !placement.protected.is_multiple_of(REGION)
         || placement.code > expected_capacity.addressable_bytes()
     {
         return Err(InvalidPlacement);
@@ -248,32 +248,37 @@ pub fn stage(
     window.observe_window(io.read32(0x1700).map_err(pramin::Error::Register)?)?;
     // The WPR image already contains the protected address in its descriptors.
     // Upload to the shadow only. Establishing WPR belongs to signed ACR.
-    if let Some(shadow) = shadow {
-        write_checked(window, io, placement.shadow, shadow)?;
-    }
-    write_checked(window, io, placement.code, code)?;
-    // PTEs expose whole pages. In particular a shorter unload image must
-    // not inherit bytes of the earlier load inside its last mapped page.
+    // Verify the final contents after all writes. A later write through an
+    // aliased window can otherwise corrupt an already verified segment.
+    static ZERO_PAGE: [u8; PAGE as usize] = [0; PAGE as usize];
     let padding = code.len().next_multiple_of(PAGE as usize) - code.len();
-    if padding != 0 {
-        static ZERO_PAGE: [u8; PAGE as usize] = [0; PAGE as usize];
-        write_checked(
-            window,
-            io,
-            placement.code + code.len() as u64,
-            &ZERO_PAGE[..padding],
-        )?;
+    let segments: [(u64, &[u8]); 4] = [
+        (placement.shadow, shadow.unwrap_or_default()),
+        (placement.code, code),
+        (placement.code + code.len() as u64, &ZERO_PAGE[..padding]),
+        (placement.instance, tables),
+    ];
+    // Keep the original fail-fast checks before writing instance tables.
+    // The final pass also covers padding exposed by the last mapped page.
+    for &(address, bytes) in &segments[..3] {
+        if !bytes.is_empty() {
+            window.write(io, address, bytes)?;
+            verify_bytes(window, io, address, bytes)?;
+        }
     }
-    write_checked(window, io, placement.instance, tables)
+    window.write(io, placement.instance, tables)?;
+    for (address, bytes) in segments {
+        verify_bytes(window, io, address, bytes)?;
+    }
+    Ok(())
 }
 
-fn write_checked(
+fn verify_bytes(
     window: &mut pramin::Window,
     io: &mut impl pramin::Registers,
     address: u64,
     image: &[u8],
 ) -> Result<(), StageError> {
-    window.write(io, address, image)?;
     let mut buffer = [0; 256];
     for (index, expected) in image.chunks(buffer.len()).enumerate() {
         let start = address + (index * buffer.len()) as u64;

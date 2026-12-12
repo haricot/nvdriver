@@ -38,6 +38,11 @@ static char *pci_target = "*";
 module_param(pci_target, charp, 0400);
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
 
+static bool gp104_display_handoff;
+module_param(gp104_display_handoff, bool, 0400);
+MODULE_PARM_DESC(gp104_display_handoff,
+    "Laboratory only: detach firmware display during GP104 Max-Q probe (loses local console)");
+
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {
     size_t bdf_len;
@@ -88,6 +93,15 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  pdev->subsystem_vendor, pdev->subsystem_device);
         return -ENODEV;
     }
+    /* Never evict a console via wildcard binding, normal startup or a
+     * userspace open. Validate policy before even considering ReBAR. */
+    if (gp104_display_handoff &&
+        (strcmp(pci_target, "0000:01:00.0") ||
+         !nv_rs_gp104_protection_diagnostic() || !nv_rs_runtime_engines() ||
+         nv_rs_live_pci_irq() || nv_rs_gp104_cold_topology() ||
+         nv_rs_hardware_inventory() || nv_rs_bringup_level() ||
+         !nv_rs_pci_gp104_handoff_allowed(pdev)))
+        return -EINVAL;
     error = nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     error = nv_rs_pci_read32(lease, 0, &info.boot0);
@@ -98,6 +112,12 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (error) goto fail_lease;
     if (info.boot0 == U32_MAX || info.boot42 == U32_MAX) {
         error = -ENODEV; goto fail_lease;
+    }
+    /* The BAR0 lease is valid but still private. No owner, RM node,
+     * operation mutex or open callback can race the platform removal. */
+    if (gp104_display_handoff) {
+        error = nv_rs_pci_gp104_handoff(lease);
+        if (error) goto fail_lease;
     }
     info.vendor = pdev->vendor; info.device = pdev->device;
     info.subvendor = pdev->subsystem_vendor; info.subdevice = pdev->subsystem_device;

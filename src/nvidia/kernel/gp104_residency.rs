@@ -102,18 +102,36 @@ impl Reservation {
         let claim = guard
             .gp104_residency_io()
             .0
-            .reserve(heap)
+            .reserve_capture(heap, owner.id.generation)
             .map_err(|e| match e {
                 Error::Busy => -16,
                 Error::Exhausted => -75,
+                Error::StaleCapture => -116,
                 _ => -22,
             })?;
-        Ok(Self {
+        let placement = claim.placement();
+        let reservation = Self {
             gpu,
             launch: LaunchState::New,
             claim: Some(claim),
             firmware: None,
-        })
+        };
+        // Half-open grant includes any alignment gap at the top. Record
+        // protected bounds separately from the complete exclusion interval.
+        for (i, address) in [
+            placement.shadow,
+            heap.internal().end,
+            placement.protected,
+            placement.code,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let code = 0x4c47_0320 + 2 * i as u32;
+            reservation.note(guard, code, address as u32);
+            reservation.note(guard, code + 1, (address >> 32) as u32);
+        }
+        Ok(reservation)
     }
 
     /// # Safety
@@ -204,6 +222,7 @@ impl Reservation {
             return Err(-116);
         }
         unsafe { self.stage(guard, false) }.map_err(|_| -5)?;
+        self.note(guard, 0x4c47_0328, 0);
         unsafe { self.launch_staged_acr(guard, publish_and_reset) }
     }
 

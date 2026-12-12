@@ -127,17 +127,24 @@ impl PascalFirmwareBytes {
         chip: nv_rs_core::gpu::gp10x_firmware::PascalChip,
         role: nv_rs_core::gpu::gp10x_firmware::Role,
     ) -> Result<Self, i32> {
-        use nv_rs_core::gpu::gp10x_firmware::{Role, validate_gr_table};
+        use nv_rs_core::gpu::gp10x_firmware::{validate_gr_table, Role};
         let mut data = core::ptr::null();
         let mut size = 0;
         let mut handle = core::ptr::null_mut();
         let error = unsafe {
-            nv_rs_firmware_request(pci, chip.path(role).as_ptr(), &mut data, &mut size, &mut handle)
+            nv_rs_firmware_request(
+                pci,
+                chip.path(role).as_ptr(),
+                &mut data,
+                &mut size,
+                &mut handle,
+            )
         };
         if error != 0 {
             return Err(error);
         }
-        let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut())) else {
+        let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
+        else {
             if !handle.is_null() {
                 unsafe { nv_rs_firmware_release(handle) };
             }
@@ -147,7 +154,10 @@ impl PascalFirmwareBytes {
         if size == 0 || size > isize::MAX as usize {
             return Err(-22);
         }
-        if matches!(role, Role::NonContext | Role::Context | Role::Bundle | Role::Method) {
+        if matches!(
+            role,
+            Role::NonContext | Role::Context | Role::Bundle | Role::Method
+        ) {
             validate_gr_table(role, owner.bytes()).map_err(|_| -22)?;
         }
         Ok(owner)

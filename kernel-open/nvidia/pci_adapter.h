@@ -33,6 +33,12 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
  * Inputs stay wide until validated, before PCI_DEVFN can truncate them. */
 /* Disable bus mastering, verify it in PCI config, and drain pending transactions. */
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
+/* Probe only, before publishing the lease. */
+bool nv_rs_pci_gp104_handoff_allowed(struct pci_dev *pdev);
+int nv_rs_pci_gp104_handoff(struct nv_rs_pci *pci);
+/* GP104 Max-Q lab only: claim CPU apertures, report primary-display status.
+ * Does not establish ownership of physical VRAM or stop scanout. */
+int nv_rs_pci_gp104_claim_framebuffer(struct nv_rs_pci *pci, u32 *primary);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,

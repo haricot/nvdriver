@@ -82,6 +82,25 @@ pub fn gp104_posted<I: RegisterIo>(io: &mut I) -> Option<bool> {
     (word != u32::MAX && word >> 20 != 0xbad).then_some(word & DEVINIT_COMPLETED_BIT != 0)
 }
 
+/// Read-only prerequisite, not ownership. Use the same POST predicate as
+/// the existing GP104 Devinit path and the strict capacity decoder.
+pub fn gp104_posted_capacity(
+    io: &mut impl RegisterIo,
+) -> Result<crate::mmu::gp10x_vram::Gp10xCapacity, i32> {
+    use crate::{
+        gpu::legacy_hal::chip::ChipId,
+        mmu::gp10x_vram::{Gp10xCapacity, LOCAL_MEMORY_RANGE},
+    };
+
+    match gp104_posted(io) {
+        Some(true) => {}
+        Some(false) => return Err(-11),
+        None => return Err(-5),
+    }
+    let raw = io.read32(LOCAL_MEMORY_RANGE).map_err(|_| -5)?;
+    Gp10xCapacity::from_register(ChipId::Gp104, raw).map_err(|_| -5)
+}
+
 /// GP104 first-open admission. Read the framebuffer geometry only after Devinit
 /// has completed, under the same register lock used to start the adapter.
 pub fn gp104_posted_vram_bytes<I: RegisterIo>(io: &mut I) -> Option<u64> {

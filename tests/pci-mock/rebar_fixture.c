@@ -1,6 +1,8 @@
 /* Host fixture exercising the production PCIe ReBAR guard, fallback, and rollback path. */
 #define NV_RS_PCI_HOST_FIXTURE
 #define NV_RS_PCI_TEST_REBAR
+#define NV_RS_HAVE_LINUX_APERTURE_H
+#define CONFIG_APERTURE_HELPERS 1
 #include "../../../kernel-open/nvidia/pci_adapter.c"
 #include <stdio.h>
 
@@ -166,6 +168,57 @@ int main(void)
     CHECK(rebar_pci_cmd == (PCI_COMMAND_MEMORY | 0x04));
     nv_rs_pci_put(lease);
 
+    /* Max-Q probe runs before the first-open lease is published. */
+    u32 primary;
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    p.device = 0x1be0;
+    p.subsystem_vendor = 0x1043;
+    p.subsystem_device = 0x1bf0;
+    p.resource[1].start = 0xb0000000;
+    p.resource[3].start = 0xc0000000;
+    CHECK(!nv_rs_pci_gp104_handoff_allowed(&p));
+    enable_resizable_bar = false;
+    rebar_vga_default = &p;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    p.is_virtfn = true;
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EINVAL);
+    p.is_virtfn = false;
+    p.subsystem_device++;
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EINVAL);
+    p.subsystem_device--;
+    p.resource[3].flags |= IORESOURCE_UNSET;
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EINVAL && !handoffs);
+    p.resource[3].flags &= ~IORESOURCE_UNSET;
+    handoff_error = -EIO;
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EIO && handoffs == 1 && !requests);
+    handoff_error = 0;
+    busy_bar = 1;
+    CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY);
+    CHECK(primary == 1 && requests == 1 && !acquired);
+    busy_bar = 3;
+    CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY);
+    CHECK(requests == 3 && !acquired && !lease->gp104_fb_size[0]);
+    busy_bar = 0;
+    lease->bar1 = mmio;
+    CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY && requests == 3);
+    lease->bar1 = NULL;
+    CHECK(!nv_rs_pci_gp104_handoff(lease) && requests == 5 && acquired == 10);
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EINVAL && handoffs == 2);
+    CHECK(!nv_rs_pci_gp104_claim_framebuffer(lease, &primary) && primary == 1);
+    CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY && requests == 5);
+    CHECK(nv_rs_pci_get(lease));
+    nv_rs_pci_put(lease);
+    CHECK(acquired == 10);
+    nv_rs_pci_put(lease);
+    CHECK(!acquired);
+    CHECK(!nv_rs_pci_open(&p, &lease) && !nv_rs_pci_gp104_handoff(lease));
+    p.resource[3].start++;
+    CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -ESTALE);
+    p.resource[3].start--;
+    CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY);
+    nv_rs_pci_put(lease);
+    CHECK(!acquired);
     CHECK(allocations == 0 && warnings == 0);
     printf("{\"production_rebar_checks\":%u,\"physical_device_access\":false}\n", checks);
     return 0;

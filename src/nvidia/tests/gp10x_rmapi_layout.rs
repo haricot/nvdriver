@@ -311,13 +311,18 @@ fn matches_reviewed_legacy_activation_source_inventory() {
 #[test]
 fn legacy_rm_consumers_cannot_widen_gp104_residency() {
     use nv_rs_core::{
-        gpu::gp10x_secure_transport::residency::Residency,
-        mmu::vram::LegacyVramLayout,
+        gpu::gp10x_secure_transport::residency::Residency, mmu::vram::LegacyVramLayout,
     };
 
     let reserved = [
-        Range { start: 0, end: 4 * GIB },
-        Range { start: 7 * GIB, end: 8 * GIB },
+        Range {
+            start: 0,
+            end: 4 * GIB,
+        },
+        Range {
+            start: 7 * GIB,
+            end: 8 * GIB,
+        },
     ];
     let p = Projection::new(geometry(ChipId::Gp104, 0x208, &reserved, 64 * MIB, 2 * MIB)).unwrap();
 
@@ -357,9 +362,16 @@ fn gp104_layout_rejects_missing_low_vram_guard_and_other_chips() {
     let mut slot = Residency::new();
     let claim = slot.reserve(unguarded).unwrap();
     assert_eq!(claim.legacy_layout(), None);
-    let reserved = [Range { start: 0, end: 2 * MIB }];
-    let foreign = Projection::new(geometry(ChipId::Gp106, 0x208, &reserved, 64 * MIB, 2 * MIB)).unwrap();
-    assert!(matches!(Residency::new().reserve(foreign), Err(ClaimError::Geometry)));
+    let reserved = [Range {
+        start: 0,
+        end: 2 * MIB,
+    }];
+    let foreign =
+        Projection::new(geometry(ChipId::Gp106, 0x208, &reserved, 64 * MIB, 2 * MIB)).unwrap();
+    assert!(matches!(
+        Residency::new().reserve(foreign),
+        Err(ClaimError::Geometry)
+    ));
 }
 
 #[test]

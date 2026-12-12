@@ -740,7 +740,7 @@ impl LockedGpuRegisters {
         {
             return Err(-16);
         }
-        crate::gp10x_secure::posted_capacity(self)
+        nv_rs_core::gpu::vbios_devinit::gp104_posted_capacity(self)
     }
 
     /// Capacity-only observation on the retained owner, under the same

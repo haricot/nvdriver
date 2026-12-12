@@ -14,6 +14,7 @@ pub enum Error {
     Geometry,
     Exhausted,
     Foreign,
+    StaleCapture,
     Sequence,
     Transfer(StageError),
     Restore(pramin::Error),
@@ -62,6 +63,9 @@ struct Active {
 #[derive(Default)]
 pub struct Residency {
     active: Option<Active>,
+    // Retain the high-water mark across retirement. A previous inventory
+    // must never grant the same memory again after a later hardware user.
+    last_generation: u64,
     window: pramin::Window,
 }
 
@@ -69,12 +73,32 @@ impl Residency {
     pub const fn new() -> Self {
         Self {
             active: None,
+            last_generation: 0,
             window: pramin::Window::new(),
         }
     }
 
     pub fn occupied(&self) -> Option<Range> {
         self.active.as_ref().map(|a| a.span)
+    }
+
+    /// Consume the validated capture once on this retained adapter. The
+    /// caller still supplies the physical grant and a monotonically increasing
+    /// generation under the GPU lock. Failure leaves the previous grant intact.
+    pub fn reserve_capture(
+        &mut self,
+        heap: Projection,
+        generation: core::num::NonZeroU64,
+    ) -> Result<Claim, Error> {
+        if self.active.is_some() {
+            return Err(Error::Busy);
+        }
+        if generation.get() <= self.last_generation {
+            return Err(Error::StaleCapture);
+        }
+        let claim = self.reserve(heap)?;
+        self.last_generation = generation.get();
+        Ok(claim)
     }
 
     pub fn reserve(&mut self, heap: Projection) -> Result<Claim, Error> {

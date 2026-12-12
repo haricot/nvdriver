@@ -118,7 +118,7 @@ mod gpu {
             self.probe.recovery_required()
         }
         pub fn gp104_posted_capacity(&mut self) -> Result<Gp10xCapacity, i32> {
-            super::gp10x_secure::posted_capacity(self)
+            nv_rs_core::gpu::vbios_devinit::gp104_posted_capacity(self)
         }
         pub unsafe fn gp104_wpr_after_acr(
             &mut self,
@@ -314,7 +314,7 @@ fn memory_prerequisite_reads_only_post_and_capacity() {
     ] {
         let mut io = Io(post, cap, Vec::new());
         assert_eq!(
-            gp10x_secure::posted_capacity(&mut io).map(|cap| cap.raw()),
+            nv_rs_core::gpu::vbios_devinit::gp104_posted_capacity(&mut io).map(|cap| cap.raw()),
             status
         );
         assert_eq!(io.2, trace);
@@ -530,6 +530,7 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
     unsafe { reservation.retire(&mut guard) }.unwrap();
     assert_eq!(unsafe { reservation.prepare(modes()) }, Err(-19));
     assert!(guard.slot.occupied().is_none());
+    assert!(matches!(acquire(&mut guard, protections), Err(-116)));
     use nv_rs_core::gpu::{
         gp106_sec2_boot::BASE,
         gp106_sec2_control::{ResetStatus, TIMEOUT},
@@ -544,7 +545,31 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
     // 14 POST no longer complete after prepare, 15 valid capacity changed.
     for fault in 0..16 {
         ACR_NOTES.with_borrow_mut(Vec::clear);
-        let mut r = acquire(&mut guard, protections).ok().unwrap();
+        let capture = CaptureId {
+            generation: (fault as u64 + 2).try_into().unwrap(),
+            ..id
+        };
+        let mut r = unsafe {
+            Reservation::acquire(
+                &lease,
+                &mut guard,
+                OwnershipReport {
+                    id: capture,
+                    ..owner
+                },
+                ReservationSnapshot {
+                    id: capture,
+                    ..snapshot
+                },
+                ProtectionEvidence {
+                    id: capture,
+                    ..protections
+                },
+                request,
+            )
+        }
+        .ok()
+        .unwrap();
         unsafe { r.prepare(modes()) }.unwrap();
         let placement = r.firmware().unwrap().placement();
         assert!(r.verified_graphics(&mut guard).is_err());
@@ -651,7 +676,20 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
             10 | 12 => &[(0x4c47_0310, 0), (0x4c47_0311, 6)],
             _ => &[],
         };
-        ACR_NOTES.with_borrow(|notes| assert_eq!(notes, expected_notes, "case {fault}"));
+        let span = guard.slot.occupied().unwrap();
+        assert_eq!(span.start, placement.shadow);
+        assert!(span.end >= placement.end);
+        let mut expected = Vec::new();
+        for address in [span.start, span.end, placement.protected, placement.code] {
+            let code = 0x4c47_0320 + expected.len() as u32;
+            expected.push((code, address as u32));
+            expected.push((code + 1, (address >> 32) as u32));
+        }
+        if !matches!(fault, 13..=15) {
+            expected.push((0x4c47_0328, 0));
+        }
+        expected.extend_from_slice(expected_notes);
+        ACR_NOTES.with_borrow(|notes| assert_eq!(notes, &expected, "case {fault}"));
 
         assert_eq!(r.verified_graphics(&mut guard).is_ok(), fault == 0);
         assert!(guard.slot.occupied().is_some());

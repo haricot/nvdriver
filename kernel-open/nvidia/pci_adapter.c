@@ -11,6 +11,10 @@
 #include <linux/bitops.h>
 #include <linux/string.h>
 #include <linux/io.h>
+#include <linux/ioport.h>
+#ifdef NV_RS_HAVE_LINUX_APERTURE_H
+#include <linux/aperture.h>
+#endif
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
@@ -50,6 +54,10 @@ struct nv_rs_pci {
     resource_size_t bar1_length;
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
+    /* CPU aperture claims, not ownership of GPU-local VRAM intervals. */
+    resource_size_t gp104_fb_start[2];
+    resource_size_t gp104_fb_size[2];
+    bool gp104_probe_claim;
     struct mutex access;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
@@ -86,6 +94,12 @@ static void nv_rs_pci_release(struct kref *ref)
     if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
+#if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
+    if (p->gp104_fb_size[1])
+        release_mem_region(p->gp104_fb_start[1], p->gp104_fb_size[1]);
+    if (p->gp104_fb_size[0])
+        release_mem_region(p->gp104_fb_start[0], p->gp104_fb_size[0]);
+#endif
     pci_release_region(p->pdev, 0);
     pci_disable_device(p->pdev);
     if (retained) {
@@ -469,6 +483,124 @@ static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
         return -EIO;
     return 0;
 }
+
+#if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
+static const int gp104_bars[] = { 1, 3 };
+
+static bool gp104_maxq(struct pci_dev *pdev)
+{
+    return pdev->vendor == 0x10de && pdev->device == 0x1be0 &&
+           pdev->subsystem_vendor == 0x1043 && pdev->subsystem_device == 0x1bf0 &&
+           !pdev->is_virtfn;
+}
+
+static bool gp104_valid_bar(struct pci_dev *pdev, int bar)
+{
+    unsigned long flags = pci_resource_flags(pdev, bar);
+    return (flags & IORESOURCE_MEM) && !(flags & IORESOURCE_UNSET) &&
+           pci_resource_start(pdev, bar) && pci_resource_len(pdev, bar);
+}
+
+bool nv_rs_pci_gp104_handoff_allowed(struct pci_dev *pdev)
+{
+    return !enable_resizable_bar && gp104_maxq(pdev) &&
+           gp104_valid_bar(pdev, 1) && gp104_valid_bar(pdev, 3);
+}
+
+/* No access mutex across the synchronous sysfb/platform removal. The
+ * caller owns the unpublished lease. A failed claim aborts probe, without
+ * trying to reconstruct the firmware console or reset the device. */
+int nv_rs_pci_gp104_handoff(struct nv_rs_pci *p)
+{
+#if defined(NV_RS_HAVE_LINUX_APERTURE_H) && IS_ENABLED(CONFIG_APERTURE_HELPERS)
+    u32 primary;
+    int error;
+    if (!nv_rs_pci_gp104_handoff_allowed(p->pdev) || p->gp104_probe_claim)
+        return -EINVAL;
+    error = aperture_remove_conflicting_pci_devices(p->pdev, "nvidia_rs");
+    dev_info(&p->pdev->dev, "gp104 handoff rc=%d\n", error);
+    if (error)
+        return error;
+    error = nv_rs_pci_gp104_claim_framebuffer(p, &primary);
+    if (!error)
+        p->gp104_probe_claim = true;
+    return error;
+#else
+    return -EOPNOTSUPP;
+#endif
+}
+
+/* The claims exclude conflicting CPU resource requests only. They do
+ * not revoke old mappings, stop scanout or grant a VRAM interval. */
+int nv_rs_pci_gp104_claim_framebuffer(struct nv_rs_pci *p, u32 *primary)
+{
+    struct pci_dev *pdev;
+    int i, error = 0;
+
+    if (!p || !primary)
+        return -EINVAL;
+    *primary = U32_MAX;
+    mutex_lock(&p->access);
+    pdev = p->pdev;
+    if (nv_rs_pci_is_removed(p) || !pdev->driver ||
+        strcmp(pdev->driver->name, "nvidia_rs")) {
+        error = -ENODEV;
+        goto out;
+    }
+    if (!gp104_maxq(pdev)) {
+        error = -EOPNOTSUPP;
+        goto out;
+    }
+    *primary = nv_rs_pci_is_primary_display(pdev) ? 1 : 0;
+    if (p->bar1 || p->bar1_wc || p->bar2 ||
+        (!p->gp104_probe_claim && (p->gp104_fb_size[0] || p->gp104_fb_size[1]))) {
+        dev_info(&pdev->dev, "gp104 busy claimed=%d bar1=%d wc=%d bar3=%d\n",
+                 !!(p->gp104_fb_size[0] || p->gp104_fb_size[1]),
+                 !!p->bar1, !!p->bar1_wc, !!p->bar2);
+        error = -EBUSY;
+        goto out;
+    }
+    for (i = 0; i < 2; i++) {
+        int bar = gp104_bars[i];
+        if (!gp104_valid_bar(pdev, bar)) {
+            dev_info(&pdev->dev, "gp104 aperture BAR%d rc=%d\n", bar, -ENXIO);
+            error = -ENXIO;
+            goto out;
+        }
+        if (p->gp104_probe_claim &&
+            (pci_resource_start(pdev, bar) != p->gp104_fb_start[i] ||
+             pci_resource_len(pdev, bar) != p->gp104_fb_size[i])) {
+            dev_info(&pdev->dev, "gp104 aperture BAR%d rc=%d\n", bar, -ESTALE);
+            error = -ESTALE;
+            goto out;
+        }
+    }
+    /* A probe grant can be consumed exactly once, with both BARs unchanged. */
+    if (p->gp104_probe_claim)
+        goto out;
+    for (i = 0; i < 2; i++) {
+        int bar = gp104_bars[i];
+        resource_size_t start = pci_resource_start(pdev, bar);
+        resource_size_t size = pci_resource_len(pdev, bar);
+        if (!request_mem_region_exclusive(start, size, "nvidia_rs_gp104_fb")) {
+            error = -EBUSY;
+            dev_info(&pdev->dev, "gp104 aperture BAR%d rc=%d\n", bar, error);
+            if (i) {
+                release_mem_region(p->gp104_fb_start[0], p->gp104_fb_size[0]);
+                p->gp104_fb_size[0] = 0;
+            }
+            goto out;
+        }
+        dev_info(&pdev->dev, "gp104 aperture BAR%d rc=0\n", bar);
+        p->gp104_fb_start[i] = start;
+        p->gp104_fb_size[i] = size;
+    }
+out:
+    p->gp104_probe_claim = false;
+    mutex_unlock(&p->access);
+    return error;
+}
+#endif
 
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
 {

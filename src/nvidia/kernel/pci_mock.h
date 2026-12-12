@@ -78,6 +78,8 @@ int command_read_error, device_status_read_error;
 u16 device_status;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource resource[6];
+unsigned int device, subsystem_vendor, subsystem_device;
+bool is_virtfn;
 #endif
 };
 static int fail_at,allocations,warnings;
@@ -113,6 +115,36 @@ static resource_size_t pci_resource_start(struct pci_dev*p,int bar){return bar==
 static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:p->resource[bar].len;}
 static unsigned long rebar_possible_sizes;
 static struct pci_host_bridge rebar_host_bridge;
+static int handoffs, handoff_error, busy_bar;
+static unsigned int acquired, requests;
+static int aperture_remove_conflicting_pci_devices(struct pci_dev *p, const char *name)
+{
+    assert(p == current && !strcmp(name, "nvidia_rs"));
+    handoffs++;
+    return handoff_error;
+}
+static int mock_bar(resource_size_t start, resource_size_t size)
+{
+    int bar = start == current->resource[1].start ? 1 : 3;
+    assert(current->resource[bar].start == start && current->resource[bar].len == size);
+    return bar;
+}
+static struct resource *request_mem_region_exclusive(resource_size_t start,
+                                                     resource_size_t size, const char *name)
+{
+    int bar = mock_bar(start, size);
+    assert(!strcmp(name, "nvidia_rs_gp104_fb") && !(acquired & (1u << bar)));
+    requests++;
+    if (busy_bar == bar) return NULL;
+    acquired |= 1u << bar;
+    return &current->resource[bar];
+}
+static void release_mem_region(resource_size_t start, resource_size_t size)
+{
+    int bar = mock_bar(start, size);
+    assert(acquired & (1u << bar));
+    acquired &= ~(1u << bar);
+}
 static struct pci_dev *rebar_vga_default;
 static bool rebar_video_primary;
 static u16 rebar_pci_cmd;
