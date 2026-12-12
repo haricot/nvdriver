@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run the original GP106/GV100 OBJACR +150 (_nv016745rm) and write an oracle.
+"""Run the original GP104/GP106/GV100 OBJACR +150 (_nv016745rm) and write an oracle.
 
 Executed original code: _nv016745rm and the region-count function _nv016916rm
 it calls at OBJACR+148, both reached through the pointers the original OBJACR
-binder _nv005947rm stores with chip HAL 0x20 or 0x23 and RM HAL 2.
-The default is GV100 (0x23). Use --chip-hal 0x20 for GP106 and its own output paths.
+binder _nv005947rm stores with chip HAL 0x1f, 0x20 or 0x23 and RM HAL 2.
+The default is GV100 (0x23). Use --chip-hal 0x1f for GP104 or 0x20 for GP106.
 
 Fixture-supplied services: register read _nv053907rm and write _nv053912rm,
 the check _nv031156rm and the diagnostic _nv047869rm. No hardware is involved.
@@ -28,11 +28,14 @@ from unicorn.x86_const import (UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RAX, UC_
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--chip-hal", type=lambda value: int(value, 0),
-                    choices=(0x20, 0x23), default=0x23)
+                    choices=(0x1f, 0x20, 0x23), default=0x23)
 parser.add_argument("--output-dir", type=Path)
 parser.add_argument("--report", type=Path)
 args = parser.parse_args()
-if args.chip_hal == 0x20:
+if args.chip_hal == 0x1f:
+    default_output_dir = ROOT / "target/gp104-memory"
+    default_report = ROOT / "target/gp104-reports/gp104-acr-wpr-region-original.json"
+elif args.chip_hal == 0x20:
     default_output_dir = ROOT / "target/gp106-memory"
     default_report = ROOT / "target/gp106-reports/gp106-acr-wpr-region-original.json"
 else:
