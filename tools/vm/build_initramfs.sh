@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT="$ROOT/target/vm"
 FS="$OUT/root"
 mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
@@ -76,8 +76,11 @@ stage_elf_deps "$FS/rmapi_test" "$FS"
 if [ -n "${NV_RS_VMLINUZ:-}" ]; then cat "$NV_RS_VMLINUZ" > "$OUT/vmlinuz"
 elif [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then cat "/usr/lib/modules/$(uname -r)/vmlinuz" > "$OUT/vmlinuz"
 elif [ -r "/boot/vmlinuz-$(uname -r)" ]; then cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"
-else sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"; fi
-if [ ! -e "$FS/dev/console" ]; then sudo -n mknod "$FS/dev/console" c 5 1; fi
+else
+    # Only the input requires root. The guest image stays user-owned.
+    # shellcheck disable=SC2024
+    sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"
+fi
 cat > "$FS/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
@@ -111,8 +114,25 @@ trap 'rm -f "$stage/files" "$stage/archive" "$stage/archive.gz"; rmdir "$stage"'
 trap 'exit 1' HUP INT TERM
 (
     cd "$FS"
-    find . -print0 > "$stage/files"
-    cpio --null -o -H newc < "$stage/files" > "$stage/archive"
+    # Keep the emulated node and the archiver in the same fakeroot
+    # session. Never package a stale regular file as the guest console.
+    set -- sh
+    if [ ! -e dev/console ] && [ -z "${FAKEROOTKEY:-}" ]; then
+        if command -v fakeroot >/dev/null 2>&1; then
+            set -- fakeroot -- sh
+        else
+            sudo -n mknod dev/console c 5 1
+        fi
+    fi
+    "$@" -es -- "$stage" <<'ARCHIVE'
+if [ ! -e dev/console ]; then
+    mknod -m 600 dev/console c 5 1
+    trap 'rm -f dev/console' 0
+fi
+test -c dev/console
+find . -print0 > "$1/files"
+cpio --null -o -H newc < "$1/files" > "$1/archive"
+ARCHIVE
 )
 gzip -n -1 < "$stage/archive" > "$stage/archive.gz"
 mv "$stage/archive.gz" "$OUT/initramfs.cpio.gz"
