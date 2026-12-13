@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""NV-I3.0A.2B.1: original mode1 CPU preparation to final HAL boundary.
+"""GP104 original ACR CPU preparation, modes 1 and 6.
 
 No physical GPU, signature authentication, payload export or admission.
-The final HAL call is observed but not executed. Missing services refuse.
+The default path stops before the final HAL call. Missing services refuse.
 """
 import argparse
 import json
@@ -11,7 +11,7 @@ import struct
 import sys
 
 from nvi3_gp104_firmware_provenance import (
-    ACR_ROOT, DIGEST, Image, MAX_OBJECT, Refusal, inventory, require, sha,
+    ACR_ROOT, DIGEST, Image, MAX_OBJECT, Refusal, bundle, inventory, require, sha,
 )
 import nvi3_gp104_acr_selector_oracle as selector
 
@@ -37,6 +37,10 @@ PMU_VECTORS = (0, 0xffffffff, 0x55555555, 0xaaaaaaaa) + tuple(
     1 << bit for bit in range(32))
 OUTPUTS = {0x23: 0x08, 0x18: 0x30, 0x3d: 0x38,
            0x39: 0x40, 0x3b: 0x48, 0x3a: 0x50}
+UNLOAD_BUNDLES = (
+    (0x2d0, "_nv016852rm", 0x11413c0, (0x23, 0x18)),
+    (0x2e0, "_nv016843rm", 0x11410e8, (0x3d, 0x39, 0x3b, 0x3a)),
+)
 MAX_ALLOC = 4 * 1024 * 1024
 MAX_TOTAL = 32 * 1024 * 1024
 MAX_CALLS = 4096
@@ -120,8 +124,29 @@ def pmu_read_contract(args, gpu):
     return tuple(args[:5]) == (gpu+0x4120, 0, 0, PMU_REGISTER, 0)
 
 
+def unload_inventory(image, selector_report, emu, acr):
+    gp104 = next(row for row in selector_report["pascal_selectors"] if row["chip"] == "gp104")
+    methods = {row["slot"]: row for row in gp104["methods"]}
+    require(all(emu.b(acr + off) == 0 for off in (0x378, 0x379, 0x383, 0x384)),
+            "unexpected mode6 flags")
+    records = []
+    for slot, method, label, tags in UNLOAD_BUNDLES:
+        binding = methods[hex(slot)]
+        require(binding["method"] == method and binding.get("bundle_label") == hex(label)
+                and emu.q(acr + slot) == emu.by_name[method], "unexpected mode6 getter")
+        entries = bundle(image, label)
+        require(len(entries) == len(tags) and {int(row["tag"], 16) for row in entries} == set(tags),
+                "unexpected mode6 bundle contents")
+        records.extend(entries)
+    require(len({row["descriptor"] for row in records}) == len(OUTPUTS),
+            "aliased mode6 descriptors")
+    return records
+
+
 def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
-        test_vectors=False):
+        test_vectors=False, mode=1, cycle=False, resident=False):
+    require(type(mode) is int and (mode == 1 or (mode == 6 and pmu_word is not None)),
+            "invalid parent mode or PMU")
     require(pmu_word is None or complete, "PMU requires complete parent path")
     require(not test_vectors or pmu_word is not None, "vectors require PMU")
     expected_lookups = DEBUG_LOOKUPS if pmu_word is not None and pmu_bit(pmu_word) else LOOKUPS
@@ -154,7 +179,7 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
         require(value is not None, "invalid data label")
         return value
 
-    def invoke(name, *args, boundary=False):
+    def invoke(name, *args, boundary=False, until=up.STOP):
         for reg in (*up.ARGS, UC_X86_REG_RAX, UC_X86_REG_RBX,
                     UC_X86_REG_R10, UC_X86_REG_R11, UC_X86_REG_R12,
                     UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15):
@@ -168,14 +193,14 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
         emu.cpu.reg_write(UC_X86_REG_RSP, rsp)
         emu.wq(rsp, up.STOP)
         try:
-            emu.cpu.emu_start(emu.by_name[name], up.STOP,
+            emu.cpu.emu_start(emu.by_name[name], until,
                               timeout=30_000_000, count=80_000_000)
         except Exception as exc:
             rip = emu.cpu.reg_read(UC_X86_REG_RIP)
             raise Refusal(f"{exc} at {rip:#x} {emu.function_at(rip)} "
                           f"lookups={observed} recent={emu.calls[-12:]}") from exc
         require(emu.cpu.reg_read(UC_X86_REG_RIP) ==
-                (text + FINAL_CALL if boundary else up.STOP),
+                (text + FINAL_CALL if boundary else until),
                 "unexpected stop or execution budget exhausted")
 
     observed, pending = [], {}
@@ -183,7 +208,7 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
     gpu = emu.allocate(0x8000)
     acr = emu.allocate(0x2000)
     hal = emu.allocate(0x100)
-    output = emu.allocate(0x70)
+    output = acr + 0x3c0 if mode == 6 else emu.allocate(0x70)
     emu.write(hal + 0x10, struct.pack("<H", selector.CHIPS["gp104"]))
     emu.write(hal + 0x30, struct.pack("<H", 2))
     invoke("_nv005947rm", acr, hal)
@@ -193,7 +218,12 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
             "unexpected mode1 HAL")
     pmu = None
     if pmu_word is not None:
-        pmu = emu.allocate(0x2000)
+        if cycle or resident:
+            owner = emu.allocate(0x2008)
+            invoke("_nv005744rm", owner, hal, hal + 0x20)
+            pmu = owner + 8
+        else:
+            pmu = emu.allocate(0x2000)
         invoke(PMU_SETTER, pmu, hal)
         getter = emu.q(pmu+PMU_SLOT)
         require(getter == emu.by_name[PMU_GETTER] == text+PMU_GETTER_OFFSET
@@ -207,9 +237,15 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
             and emu.by_name[selector.LOOKUP_SYMBOL] == text + 0x9da0
             and emu.by_name[selector.CONTEXT_SYMBOL] == text + 0x73b40,
             "original symbol mismatch")
-    root = address(ACR_ROOT)
+    if mode == 6:
+        records = unload_inventory(image, selector_report, emu, acr)
+        primary, auxiliary = (address(label) for _, _, label, _ in UNLOAD_BUNDLES)
+        roots = [primary] * 4 + [auxiliary] * 6
+    else:
+        records = actual["records"]
+        roots = [address(ACR_ROOT)] * len(expected_lookups)
     descriptors = {int(r["tag"], 16): address(int(r["descriptor"], 16))
-                   for r in actual["records"]}
+                   for r in records}
     live, events, boundary_record = {}, [], {}
     final_state = {"active": False, "entered": False, "returned": False}
     final_writes = []
@@ -223,7 +259,7 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
                       for label, name in DECODE_RETURN_LABELS.items()}
     require(emu.by_name[DECODE_SYMBOL] == decode_entry,
             "original decoder entry mismatch")
-    record_by_tag = {int(r["tag"], 16): r for r in actual["records"]}
+    record_by_tag = {int(r["tag"], 16): r for r in records}
     tag_by_descriptor = {ptr: tag for tag, ptr in descriptors.items()}
     total = 0
 
@@ -247,7 +283,7 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
                 "unexpected context caller")
         if name == selector.LOOKUP_SYMBOL:
             require(pc == text + 0x9db5 and len(pending) == 1
-                    and emu.cpu.reg_read(UC_X86_REG_R12) == root
+                    and emu.cpu.reg_read(UC_X86_REG_R12) == roots[len(observed)]
                     and emu.cpu.reg_read(UC_X86_REG_RBX) & 0xffffffff ==
                     next(iter(pending.values())),
                     "lookup context does not match pending original call")
@@ -390,7 +426,7 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
         require(name == PARENT and direct_call(ret, pc) and not pending,
                 "lookup not called directly by parent")
         tag = args[1] & 0xffffffff
-        require(args[0] == root and len(observed) < len(expected_lookups)
+        require(len(observed) < len(expected_lookups) and args[0] == roots[len(observed)]
                 and tag == expected_lookups[len(observed)], "unexpected parent lookup")
         pending[ret] = tag
 
@@ -415,7 +451,7 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
             target = cpu.reg_read(UC_X86_REG_RAX)
             require(target == emu.q(acr + 0x1c8) and target in emu.entry_names,
                     "unexpected final HAL target")
-            require([cpu.reg_read(r) for r in up.ARGS[:3]] == [gpu, acr, 1],
+            require([cpu.reg_read(r) for r in up.ARGS[:3]] == [gpu, acr, mode],
                     "unexpected final HAL ABI")
             boundary_record.update({"slot": "0x1c8", "symbol": emu.entry_names[target],
                                     "executed": False, "parent_returned": False})
@@ -427,7 +463,7 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
                     "unexpected final HAL identity or repeated call")
             require(not decode_active and tuple(decoded_tags) == tuple(OUTPUTS),
                     "decoder not closed before final HAL")
-            validate_outputs(emu, output, actual["records"], live)
+            validate_outputs(emu, output, records, live)
             final_before.update({"gpu": emu.read(gpu, 0x8000),
                                  "acr": emu.read(acr, 0x2000),
                                  "output": emu.read(output, 0x70)})
@@ -496,11 +532,11 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
                     finish_pmu(value)
                     vector_results.append({"input": hex(word), "result": value})
             arm_pmu(pmu_word, "parent")
-        invoke(PARENT, gpu, acr, 1, output, boundary=not complete)
+        invoke(PARENT, gpu, acr, mode, output, boundary=not complete)
         require(boundary_record, "final HAL boundary not observed")
         require(not decode_active and tuple(decoded_tags) == tuple(OUTPUTS),
                 "original decoder coverage mismatch")
-        outputs = validate_outputs(emu, output, actual["records"], live)
+        outputs = validate_outputs(emu, output, records, live)
         require(sum(e["kind"] == "fallback_diagnostic" for e in events) == 1,
                 "missing fallback diagnostic")
         if complete:
@@ -520,7 +556,7 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
     finally:
         for hook in hooks:
             emu.cpu.hook_del(hook)
-    report = {"source_sha256": DIGEST, "requested_chip": "gp104", "mode": 1,
+    report = {"source_sha256": DIGEST, "requested_chip": "gp104", "mode": mode,
             "rm_hal": 2, "pmu_present": pmu_word is not None, "synthetic_context": True,
             "process_context_validated": False, "original_parent": PARENT,
             "lookup_sequence": [hex(tag) for tag in observed],
@@ -533,7 +569,7 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
             "physical_gpu_access": False, "payload_exported": False}
     if pmu_word is not None:
         report.update({
-            "scope": "original mode1 parent return with synthetic CPU-only PMU read",
+            "scope": f"original mode{mode} parent return with synthetic CPU-only PMU read",
             "pmu_read_fixture": {"synthetic": True, "register": hex(PMU_REGISTER),
                                  "input": hex(pmu_word), "getter": PMU_GETTER,
                                  "original_getter_result": pmu_scope["parent_result"],
@@ -541,6 +577,35 @@ def run(source, candidate, selector_report, *, complete=False, pmu_word=None,
             "pmu_getter_vectors": vector_results,
             "pmu_policy_validated": False,
         })
+    if mode == 6:
+        from nvi3_gp104_acr_unload_oracle import probe_unload
+        def decode_resident(ptr, expected):
+            size = len(expected)
+            require(0 < size <= MAX_ALLOC and emu.d(ptr) == size and not decode_active,
+                    "invalid resident descriptor")
+            dst = emu.allocate(size + 64, fill=0xa5)
+            live[dst] = size
+            before = dict(live)
+            decode_active["dst"] = dst
+            temporary = [emu.install(symbol, callback) for symbol, callback in (
+                (selector.CONTEXT_SYMBOL, context), ("_nv052687rm", allocate),
+                ("_nv052701rm", free), ("os_mem_copy", copy), ("os_mem_set", memset))]
+            try:
+                invoke(DECODE_SYMBOL, ptr, dst, size)
+                require(emu.cpu.reg_read(UC_X86_REG_RAX) & 0xffffffff == 0
+                        and emu.read(dst, size) == expected
+                        and emu.read(dst + size, 64) == bytes([0xa5]) * 64
+                        and live == before, "resident decode mismatch or leaked allocation")
+            finally:
+                for hook in temporary:
+                    emu.cpu.hook_del(hook)
+                decode_active.clear()
+                del live[dst]
+            return dst
+
+        report["unload"] = probe_unload(emu, invoke, gpu, acr, pmu, pmu_word, hal, image,
+                                        cycle=cycle, resident_decoder=decode_resident if resident else None)
+        validate_outputs(emu, output, records, live)
     if complete and pmu_word is None:
         # Run the original PMU setter independently for each chip. No
         # register/fuse read and no assumption that Pascal uses GV100 getter.
@@ -616,6 +681,14 @@ def self_test():
         else:
             raise AssertionError("invalid PMU input accepted")
     print("NVDRIVER_NVI3_0A2B2B_SELF_TEST=PASS pmu_negative_cases=8 vectors=36")
+    for mode, complete, word in ((True, True, 0), (2, True, 0), (6, True, None), (6, False, 0)):
+        try:
+            run(None, None, None, mode=mode, complete=complete, pmu_word=word)
+        except Refusal:
+            pass
+        else:
+            raise AssertionError("invalid mode or incomplete PMU path accepted")
+    print("NVDRIVER_GP104_PMU_UNLOAD_SELF_TEST=PASS negative_cases=4")
 
 
 def main():
@@ -624,6 +697,14 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--reconcile-final", action="store_true")
     modes.add_argument("--reconcile-pmu", action="store_true")
+    modes.add_argument("--pmu-unload", action="store_true",
+                       help="trace mode 6 with synthetic PMU inputs on GP104")
+    modes.add_argument("--pmu-cycle", action="store_true",
+                       help="trace GP104 mode 6 through reset and CPU-side launch with synthetic registers")
+    modes.add_argument("--pmu-resident", action="store_true",
+                       help="trace GP104 host LS selection, mapping, launch, wait and explicit reset offline")
+    parser.add_argument("--cycle-vectors", type=Path, help="exclusive output for Rust PMU tests")
+    parser.add_argument("--lifecycle-vectors", type=Path, help="GP104 LS, PMU wait and reset test rows")
     parser.add_argument("--final-json", type=Path)
     parser.add_argument("--parent-json", type=Path)
     for option in ("rm-object", "candidate-json", "selector-json", "json-out"):
@@ -638,7 +719,14 @@ def main():
         parser.error("reconciliation requires --parent-json")
     if a.reconcile_pmu and not a.final_json:
         parser.error("--reconcile-pmu requires --final-json")
-    marker = ("NVDRIVER_NVI3_0A2B2B_PMU_SELECTION" if a.reconcile_pmu else
+    if a.cycle_vectors and not (a.pmu_cycle or a.pmu_resident):
+        parser.error("--cycle-vectors requires --pmu-cycle or --pmu-resident")
+    if a.lifecycle_vectors and not a.pmu_resident:
+        parser.error("--lifecycle-vectors requires --pmu-resident")
+    marker = ("NVDRIVER_GP104_PMU_RESIDENT" if a.pmu_resident else
+              "NVDRIVER_GP104_PMU_CYCLE" if a.pmu_cycle else
+              "NVDRIVER_GP104_PMU_UNLOAD" if a.pmu_unload else
+              "NVDRIVER_NVI3_0A2B2B_PMU_SELECTION" if a.reconcile_pmu else
               "NVDRIVER_NVI3_0A2B2A_FINAL_HAL" if a.reconcile_final else
               "NVDRIVER_NVI3_0A2B1_CPU_PREPARATION")
     try:
@@ -649,12 +737,62 @@ def main():
             inputs.add(a.final_json.resolve())
         require(not a.json_out.exists() and a.json_out.resolve() not in inputs,
             "output exists or aliases input")
+        used = inputs | {a.json_out.resolve()}
+        for path in (a.cycle_vectors, a.lifecycle_vectors):
+            if path:
+                require(not path.exists() and path.resolve() not in used, "vector output exists or aliases another path")
+                used.add(path.resolve())
         with a.rm_object.open("rb") as f:
             source = f.read(MAX_OBJECT+1)
         require(len(source) <= MAX_OBJECT, "object too large")
         candidate = json.loads(a.candidate_json.read_text())
         selected = json.loads(a.selector_json.read_text())
-        report = run(source, candidate, selected)
+        if a.pmu_resident:
+            case = run(source, candidate, selected, complete=True, pmu_word=0, mode=6, resident=True)
+            report = case["unload"]["resident"]
+        elif a.pmu_cycle:
+            case = run(source, candidate, selected, complete=True, pmu_word=0, mode=6, cycle=True)
+            report = case["unload"]["cycle"]
+        elif a.pmu_unload:
+            cases = [run(source, candidate, selected, complete=True, pmu_word=word,
+                         test_vectors=(word == 0), mode=6) for word in (0, 1 << PMU_BIT)]
+            require(cases[0]["outputs"] == cases[1]["outputs"]
+                    and len(cases[0]["pmu_getter_vectors"]) == 36,
+                    "inconsistent mode6 outputs or missing PMU vectors")
+            rows = [row for case in cases for row in case["unload"]["cases"]]
+            require(len(rows) == 24 and sum(row["status"] == 0 for row in rows) == 10
+                    and sum(len(row["launcher_inputs"]) for row in rows) == 2,
+                    "incomplete GP104 unload coverage")
+            mc_rows = [row for case in cases for row in case["unload"]["mc_present"]]
+            prefixes = [row for case in cases for row in case["unload"]["before_reset"]]
+            status_rows = cases[0]["unload"]["status_probe"]["cases"]
+            require(len(mc_rows) == 28 and sum(row["status"] == 0x63 for row in mc_rows) == 12
+                    and sum(row["status"] == 0x3d for row in mc_rows) == 16
+                    and len(status_rows) == 522 and len(prefixes) == 40,
+                    "incomplete PMU or status coverage")
+            trace = sha("\n".join(row["launcher_trace"] for row in prefixes).encode("ascii"))
+            outputs = sha("".join(row["decoded_sha256"] for row in cases[0]["outputs"]).encode("ascii"))
+            require(outputs == "8b74b0f24274b4fdd0e7e450d1000fd29e2701154a7b144026393149865a1d1e"
+                    and trace == "88c87cd9e86706d545f5c81dc7077ac0eb9e7653af9041522db933c89e354cfe"
+                    and cases[0]["unload"]["status_probe"]["trace_sha256"] ==
+                    "6efb63b487afaf879f093a99ef578b19fa2e240580e4ed1c691ef90c6abe571f",
+                    "GP104 traces diverge from the Rust test vectors")
+            report = {"source_sha256": DIGEST, "requested_chip": "gp104", "mode": 6,
+                      "scope": "CPU emulation of GP104 unload, PMU preconditions and status",
+                      "unload_cases": len(rows) + len(mc_rows), "wpr_release_verified": False,
+                      "mc_present_cases": len(mc_rows), "separate_status_cases": len(status_rows),
+                      "before_reset_cases": len(prefixes), "reset_read_executed": False,
+                      "before_reset_trace_sha256": trace,
+                      "decoded_outputs_sha256": outputs,
+                      "bundles": [{"slot": hex(slot), "method": method, "label": hex(label),
+                                   "tags": list(map(hex, tags))}
+                                  for slot, method, label, tags in UNLOAD_BUNDLES],
+                      "cases": cases, "synthetic_register_inputs": True,
+                      "pmu_recovery_validated": False, "firmware_admitted": False,
+                      "hardware_authenticated": False, "physical_gpu_access": False,
+                      "payload_exported": False}
+        else:
+            report = run(source, candidate, selected)
         if a.reconcile_final or a.reconcile_pmu:
             require(report == json.loads(a.parent_json.read_text()),
                     "parent boundary report differs from fresh A.2B.1 execution")
@@ -682,7 +820,34 @@ def main():
         with a.json_out.open("x") as f:
             json.dump(report, f, indent=2)
             f.write("\n")
-        if a.reconcile_pmu:
+        if a.pmu_resident:
+            if a.lifecycle_vectors:
+                from nvi3_gp104_pmu_lifecycle_oracle import lifecycle_bytes
+                with a.lifecycle_vectors.open("xb") as stream:
+                    stream.write(lifecycle_bytes(report))
+            if a.cycle_vectors:
+                from nvi3_gp104_pmu_resident_oracle import vector_bytes
+                with a.cycle_vectors.open("xb") as stream:
+                    stream.write(vector_bytes(report["cases"]))
+            print(marker + f"=PASS cases={len(report['cases'])} "
+                  f"ls_cases={len(report['firmware']['admission']['vectors'])} "
+                  f"wait_cases={len(report['readiness']['vectors'])} "
+                  f"reset_cases={len(report['recovery']['vectors'])} "
+                  f"deadline_cases={len(report['timeout_policy']['vectors'])} firmware_executed=false "
+                  "physical_gpu_access=false pmu_ready=false")
+        elif a.pmu_cycle:
+            if a.cycle_vectors:
+                from nvi3_gp104_pmu_cycle_oracle import vector_bytes
+                with a.cycle_vectors.open("xb") as stream:
+                    stream.write(vector_bytes(report["cases"]))
+            print(marker + f"=PASS cases={len(report['cases'])} "
+                  f"deadline_cases={len(report['timeout_policy']['vectors'])} firmware_executed=false "
+                  "physical_gpu_access=false pmu_recovery_validated=false")
+        elif a.pmu_unload:
+            print(marker + "=PASS vectors=36 parent_cases=2 unload_cases=52 mc_present=28 "
+                  "before_reset_cases=40 separate_status_cases=522 synthetic_register=true "
+                  "pmu_recovery_validated=false")
+        elif a.reconcile_pmu:
             print(marker + "=PASS vectors=36 parent_cases=2 output_matches=2 "
                   "synthetic_register=true pmu_policy_validated=false firmware_admitted=false")
         elif a.reconcile_final:

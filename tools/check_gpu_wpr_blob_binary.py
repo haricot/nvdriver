@@ -56,6 +56,10 @@ at +40 of the vtable of the PMU+b08 object, the netlist views in the FECS and
 GPCCS objects (code and data regions of the original netlist descriptor), the
 order in which the five Falcons were registered, and the memory descriptor
 stored by OBJACR InitLocked in the region record. No hardware is involved.
+
+--gp104-out NEW_DIRECTORY selects a separate offline GP104 suite. Its BOOT42,
+order, address grants and registers are fixtures, not a Maxwell/Pascal trace.
+Only metadata and digests are exported. The default remains the V100 trace.
 """
 import bisect
 from _binary_path import resolve_580_binary
@@ -106,7 +110,13 @@ HOOKED = ("_nv053907rm", "_nv053912rm", "_nv052687rm", "_nv052701rm", "_nv059714
           "_nv031478rm", "_nv000333rm", "_nv043743rm", "_nv017883rm", "_nv017897rm",
           "_nv031521rm", "_nv030258rm") + DIAGNOSTICS
 # Register values of the traced V100 (target/trace/b3-bar0.txt).
-BOOT0, BOOT42 = 0x140000a1, 0x140a1000
+GP104 = globals().get("GP104_INIT", False) or "--gp104-out" in sys.argv
+if "--gp104-out" in sys.argv and (not __debug__ or len(sys.argv) != 3 or sys.argv[1] != "--gp104-out"):
+    raise SystemExit("use unoptimized Python with --gp104-out NEW_DIRECTORY")
+if GP104:
+    BOOT0, BOOT42, HAL, ARCH, IMPL, NETLIST_DESC = 0x134000a1, 0x134a1000, 31, 0x130, 4, 0x11484f8
+else:
+    BOOT0, BOOT42, HAL, ARCH, IMPL, NETLIST_DESC = 0x140000a1, 0x140a1000, 35, 0x140, 0, 0x1148528
 PHYSICAL = dict(base=0x7fde80000, r10ac08=0, r21644=1, r10a108=0x400e0100, r87108=0x20420100)
 
 assert hashlib.sha256(ORIGINAL.read_bytes()).hexdigest() == DIGEST
@@ -448,20 +458,20 @@ def call(name, *arguments):
 # ---------------------------------------------------------------- setup
 case.update(inputs=dict(vb=0, sli=0, pmu_child=0, base=0), registers={}, subs=[])
 track(True)
-cpu.mem_write(CHIP + 0x10, struct.pack("<H", 0x23))
+cpu.mem_write(CHIP + 0x10, struct.pack("<H", HAL))
 cpu.mem_write(RM + 0x10, struct.pack("<H", 2))
 q(GPU + 0x80, CHIP)
 q(GPU + 0x88, RM)
 # Chip identification as the GPU constructor performs it.
 q(BSS + by_name["_nv029075rm"]["st_value"], SYSTEM)
 q(SYSTEM + 0x258, MANAGER)
-q(MANAGER + 0x48 + 35 * 8, FACTORY)
+q(MANAGER + 0x48 + HAL * 8, FACTORY)
 assert call("_nv030179rm", GPU, BOOT0, BOOT42, 0) == 0
 call("_nv030823rm", GPU)
 identity = {"GPU+0x9e8": word(GPU + 0x9e8), "GPU+0xd00": word(GPU + 0xd00),
             "GPU+0xd04": word(GPU + 0xd04), "GPU+0xde0": word(GPU + 0xde0),
             "GPU+0xde4": word(GPU + 0xde4)}
-assert identity == {"GPU+0x9e8": 0x23, "GPU+0xd00": 0x140, "GPU+0xd04": 0, "GPU+0xde0": BOOT0,
+assert identity == {"GPU+0x9e8": HAL, "GPU+0xd00": ARCH, "GPU+0xd04": IMPL, "GPU+0xde0": BOOT0,
                     "GPU+0xde4": BOOT42}, identity
 call("_nv005980rm", GPU)
 call("_nv005982rm", GPU)
@@ -555,9 +565,9 @@ assert properties == {"OBJSEC2+0x509": 1, "OBJSEC2+0x50f": 0, "OBJSEC2+0x513": 0
 # the original unpacker. Its code and data regions are what Graphics stores in
 # the FECS and GPCCS objects (regions 1, 0, 3, 2; netlist slot 3).
 q(SCRATCH, 0)
-assert call("_nv017879rm", rodata(0x1148528), SCRATCH) == 0
+assert call("_nv017879rm", rodata(NETLIST_DESC), SCRATCH) == 0
 NETLIST = pointer(SCRATCH)
-netlist = bytes(cpu.mem_read(NETLIST, call("_nv017874rm", rodata(0x1148528))))
+netlist = bytes(cpu.mem_read(NETLIST, call("_nv017874rm", rodata(NETLIST_DESC))))
 NETLIST_SHA256 = hashlib.sha256(netlist).hexdigest()
 REGIONS = {struct.unpack_from("<I", netlist, 8 + 12 * index)[0]:
            struct.unpack_from("<II", netlist, 12 + 12 * index)
@@ -656,6 +666,8 @@ def run(kind, **changes):
     inputs["pre"] = int(kind not in ("V", "R") and kind in counts)
     track(kind not in counts)
     prepare(inputs)
+    if GP104:
+        d(LSFM + 0x198, inputs.get("mask", 0))
     apply_patches(inputs)
     del reads[:]
     status = [call("_nv043236rm", GPU, LSFM), 0, 0]
@@ -666,6 +678,8 @@ def run(kind, **changes):
     # descriptor of the allocation.
     record = pointer(LSFM + 0x1a8)
     request = (struct.unpack("<5I", cpu.mem_read(record - 0x18, 20)) if record else ())
+    if GP104:
+        assert not record or (pointer(ACR + 0x3a8) == record - 0x20 and not pointer(record + 8))
     clients, order = [], nodes()
     if status[0] == 0 and count and record:
         # OBJACR InitLocked allocates the region and stores its descriptor here.
@@ -711,6 +725,58 @@ def run(kind, **changes):
             "phases": phases, "nodes": order, "clients": clients, "request": request,
             "subs": list(case["subs"])}
 
+
+if "--gp104-out" in sys.argv:
+    # The five-client cases compare with #758 and two independent locations.
+    # Kind R always restores RAW, never NVDEC state from the other selector.
+    def gp104_cases(out):
+        results, vectors = [], []
+        expected = ("d8ca8a15087a1d4f578e07fb50fcd43553cf9d9152df2cf09a707b28aa6bedac",
+                    "1b45fc93d3a68d5dccd9729af0a2cef7b13d626e9a2e2bf3b880c6e72532b327")
+        for base in (0x1defe0000, 0xffea0000, 0x1ffea0000):
+            for selection in (0, 1, 2):
+                single = selection == 2
+                skip = "NVDEC,GPCCS,FECS,SEC2" if single else ""
+                result = run("R", base=base, r21644=selection & 1, skip=skip)
+                names = [entry.partition(":")[0] for entry in result["clients"]]
+                assert result["status"] == [0, 0, 0] and not result["inputs"]["pre"]
+                assert names == (["PMU"] if single else list(CLIENTS))
+                used, request = len(result["blob"]), result["request"]
+                assert request == (1, (used + 0x1ffff) & ~0x1ffff, 0x20000, 12, 12)
+                digest = hashlib.sha256(result["blob"]).hexdigest()
+                if not single and base == 0x1defe0000:
+                    assert digest == expected[selection]
+                fields = (len(names), base, selection & 1, used, *request)
+                vectors.append(" ".join(f"{n:x}" for n in fields) + " " + digest + "\n")
+                results.append(dict(base=base, clients=names, nvdec=selection & 1,
+                                    statuses=result["status"], used=used, request=request,
+                                    sha256=digest, reads=result["phases"], writes=len(result["writes"])))
+        # A skip flag on the PMU differs from masking it with LSFM+198.
+        # With the cold GP104 properties neither produces a three-client image.
+        controls = []
+        for changes in (dict(skip="NVDEC,PMU"), dict(mask=0x11)):
+            result = run("R", base=0x1defe0000, r21644=0, **changes)
+            names = [entry.partition(":")[0] for entry in result["clients"]]
+            if "skip" in changes:
+                assert result["status"][0] == 0x57 and not result["request"]
+            else:
+                assert result["status"] == [0, 0, 0] and names == ["SEC2"]
+            controls.append(dict(inputs=changes, init_status=result["status"][0], nodes=names,
+                                 mask_after=word(LSFM + 0x198), request=result["request"]))
+        data = "".join(vectors).encode("ascii")
+        report = dict(original_sha256=DIGEST, identity=identity, properties=properties,
+                      netlist=NETLIST_DESC, netlist_sha256=NETLIST_SHA256,
+                      synthetic="boot inputs, register replies, registration order, VRAM grant",
+                      physical_gpu_access=False, firmware_executed=False, authenticated=False,
+                      vectors_sha256=hashlib.sha256(data).hexdigest(), cases=results, controls=controls)
+        out.mkdir()
+        (out / "wpr.txt").write_bytes(data)
+        (out / "wpr.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"GP104_WPR=PASS images={len(results)} controls={len(controls)} "
+              f"vectors_sha256={report['vectors_sha256']} physical_gpu_access=false")
+
+    gp104_cases(Path(sys.argv[2]))
+    sys.exit(0)
 
 # ------------------------------------------------- the traced V100 case
 physical = run("V")

@@ -73,6 +73,7 @@ pub mod gmcapi;
 pub mod gmmu_fault_buffer_size;
 pub mod gp104_nvdec_ownership;
 pub mod gp104_nvdec_signature;
+pub mod gp104_pmu;
 pub mod gp106_acr;
 pub mod gp106_acr_verify;
 pub mod gp106_early;

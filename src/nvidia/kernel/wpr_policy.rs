@@ -29,9 +29,7 @@ impl<'r, 'p> CpuShadowPolicy<'r, 'p> {
         if result.status != NvStatus::OK {
             return Err(Error::NeedsCompleteRegistry(result.status));
         }
-        // Original assigns the low byte, not a Rust bool conversion of the whole
-        // DWORD. Values256,512 etc therefore explicitly select the CPU path too.
-        if result.value as u8 != 0 {
+        if nv_rs_core::gpu::acr_inputs::shadow_uses_copy_engine(result.value) {
             return Err(Error::CopyEngineRequired(result.value));
         }
         Ok(Self {

@@ -8,6 +8,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include "pci_adapter.h"
+#include "gp104_pmu_observe.h"
 #include "pci_driver.h"
 #include "platform_driver.h"
 #include "gpu_owner.h"
@@ -42,6 +43,10 @@ static bool gp104_display_handoff;
 module_param(gp104_display_handoff, bool, 0400);
 MODULE_PARM_DESC(gp104_display_handoff,
     "Laboratory only: detach firmware display during GP104 Max-Q probe (loses local console)");
+
+static bool gp104_pmu_observe;
+module_param(gp104_pmu_observe, bool, 0400);
+MODULE_PARM_DESC(gp104_pmu_observe, "Read GP104 Max-Q PMU state once during Laboratory handoff");
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {
@@ -95,6 +100,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     /* Never evict a console via wildcard binding, normal startup or a
      * userspace open. Validate policy before even considering ReBAR. */
+    if (gp104_pmu_observe && !gp104_display_handoff)
+        return -EINVAL;
     if (gp104_display_handoff &&
         (strcmp(pci_target, "0000:01:00.0") ||
          !nv_rs_gp104_protection_diagnostic() || !nv_rs_runtime_engines() ||
@@ -118,6 +125,17 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (gp104_display_handoff) {
         error = nv_rs_pci_gp104_handoff(lease);
         if (error) goto fail_lease;
+        if (gp104_pmu_observe) {
+            struct nv_rs_pmu_sample sample;
+
+            error = nv_rs_pmu_sample_once(lease, &sample);
+            if (error) {
+                dev_info(&pdev->dev, "gp104 pmu observe rc=%d\n", error);
+                goto fail_lease;
+            }
+            dev_info(&pdev->dev, "gp104 pmu observe reset=%08x allowed=%08x cpuctl=%08x dmactl=%08x idle=%08x\n",
+                     sample.reset, sample.allowed, sample.cpuctl, sample.dmactl, sample.idle);
+        }
     }
     info.vendor = pdev->vendor; info.device = pdev->device;
     info.subvendor = pdev->subsystem_vendor; info.subdevice = pdev->subsystem_device;

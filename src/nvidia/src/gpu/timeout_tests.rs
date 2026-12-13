@@ -5,6 +5,7 @@ struct Services {
     now: u64,
     gpu_now: u64,
     thread: NvStatus,
+    journal_line: u32,
     states: [GpuState; 2],
     calls: Vec<&'static str>,
     unavailable: Option<&'static str>,
@@ -15,6 +16,7 @@ impl Services {
             now: 1000,
             gpu_now: 1000,
             thread,
+            journal_line: 0x2a3,
             states: [GpuState {
                 attached_915: true,
                 reset_917: false,
@@ -79,7 +81,7 @@ impl Io for Services {
         Ok(self.thread)
     }
     fn journal_timeout(&mut self, _: Option<GpuId>, line: u32) -> Result<(), NvStatus> {
-        assert_eq!(line, 0x2a3);
+        assert_eq!(line, self.journal_line);
         self.call("journal")
     }
     fn log_gpu_deadline(&mut self, _: u64, _: u64) -> Result<(), NvStatus> {
@@ -120,6 +122,55 @@ fn original_c_policy_vectors() {
         assert_eq!((t.remaining_or_deadline(), t.flags()), (after, after_flags));
     }
 }
+// Original _nv059509rm and _nv059505rm run separately at each line
+// observed by --pmu-cycle and --pmu-resident. Synthetic OS services.
+#[test]
+fn gp104_pmu_default_deadlines_match_binary() {
+    use crate::gpu::wpr_blob::tests::sha256;
+    use std::{fmt::Write, string::String};
+
+    let mut cycle = String::new();
+    let mut resident = String::new();
+    for line in [0x56, 0x5b, 0x72, 0xc4, 0x101, 0x16b] {
+        let mut vectors = String::new();
+        for thread in [0, 0x40, 0x65] {
+            for sample in [18099, 18100, 18101] {
+                let mut io = Services::new(NvStatus(thread));
+                io.journal_line = line;
+                let mut token = Token::start(&mut io, &data(), 0, 0).unwrap();
+                let deadline = token.remaining_or_deadline();
+                let flags = token.flags();
+                io.now = sample;
+                let status = token.check(&mut io, &data(), line).unwrap().0;
+                assert_eq!(token.remaining_or_deadline(), deadline);
+                // The original reads the GPU state directly, outside the services.
+                io.calls.retain(|call| *call != "state");
+                writeln!(
+                    vectors,
+                    "{line} {thread} {sample} {deadline} {flags} {status} {} {}",
+                    token.flags(),
+                    io.calls.join(",")
+                )
+                .unwrap();
+            }
+        }
+        if line != 0x72 {
+            cycle.push_str(&vectors);
+        }
+        if matches!(line, 0x56 | 0x72 | 0x16b) {
+            resident.push_str(&vectors);
+        }
+    }
+    assert_eq!(
+        sha256(resident.as_bytes()),
+        "2fbb2cd98a1c6f3040465dc4f6590a709b4b1e0c2168ad31bf499a318548d9b4"
+    );
+    assert_eq!(
+        sha256(cycle.as_bytes()),
+        "5377bbeba4ce6275835c4a8061d9faae0db2ed2b572598ce2cf412113217ea71"
+    );
+}
+
 #[test]
 fn unavailable_thread_service_never_becomes_executed_fallback() {
     let mut io = Services::new(INVALID_STATE);

@@ -28,6 +28,7 @@ pub(crate) struct Allocation {
 #[derive(Default)]
 pub(crate) struct Model {
     pub(crate) reads: BTreeMap<u32, Vec<u32>>,
+    pub(crate) stop_before_read: Option<u32>,
     pub(crate) checks: Vec<u32>,
     pub(crate) inputs: BTreeMap<String, String>,
     pub(crate) trace: Vec<String>,
@@ -91,6 +92,10 @@ impl Model {
 
 impl RegisterIo for Model {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.stop_before_read == Some(offset) {
+            self.trace.push(format!("stop:{offset:x}"));
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         let values = self
             .reads
             .get_mut(&offset)
@@ -626,6 +631,71 @@ fn record(regions: &Regions<usize>) -> String {
         place(regions.shadow),
         place(regions.backup)
     )
+}
+
+#[test]
+#[ignore = "requires --gp104-init-out and the GP104 runtime container"]
+fn gp104_acr_init_and_failure_cleanup_match_original() {
+    let vectors =
+        std::fs::read_to_string(std::env::var_os("NV_RS_GP104_ACR_INIT").unwrap()).unwrap();
+    assert_eq!(
+        sha256(vectors.as_bytes()),
+        "714c347ebe99f04f5a97cb5c442c629a96a3345b23be9cd51ff0efb1d3cb7089"
+    );
+    let bytes = std::fs::read(std::env::var_os("NV_RS_GP104_WPR_FIRMWARE").unwrap()).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let firmware = wpr_blob::Firmware::Gp104;
+    let mut scratch = vec![0; firmware.scratch_bytes(&pack, 1).unwrap()];
+    let mut output = vec![0; 0xe0000];
+    let mut image = Composed::EMPTY;
+    let mut successes = 0;
+    for row in vectors.lines() {
+        let fields: Vec<_> = row.split('|').collect();
+        assert_eq!((fields[0], fields[2], fields[8]), ("I", "lsfm", "0"));
+        let addresses = numbers(fields[3], ',');
+        let mut io = model(&format!("{} a385=1", fields[1]), "", "", &addresses);
+        let input = wpr_blob::Inputs {
+            region_base: addresses[0],
+            ..TRACED
+        };
+        if successes == 0 || fields[4] == "0" {
+            firmware
+                .compose_into(
+                    &pack,
+                    &input,
+                    &mut workspace,
+                    &mut scratch,
+                    &mut output,
+                    &mut image,
+                )
+                .unwrap();
+        }
+        let request = Request::from_image(&image);
+        let chosen = properties(&io);
+        let result = init_locked(&mut io, Some(request), chosen).unwrap();
+        assert_eq!(io.trace.join(" "), fields[9], "{row}");
+        match result {
+            Ok(Some(regions)) => {
+                assert_eq!((fields[4], fields[5]), ("0", "1:2:1"));
+                assert_eq!(record(&regions), fields[6]);
+                let (size, alignment) = registered_bytes(request, chosen);
+                assert_eq!(size, image.request.allocation_bytes);
+                assert!(regions.request_mapped);
+                assert_eq!(
+                    fields[7],
+                    format!("1:{size:x}:{alignment:x}:c:c:1:1:0+{size:x}")
+                );
+                successes += 1;
+            }
+            Err(status) => {
+                assert_eq!(format!("{:x}", status.0), fields[4]);
+                assert_eq!((fields[5], fields[7]), ("0:0:0", ""));
+            }
+            Ok(None) => panic!("missing LSFM region"),
+        }
+    }
+    assert_eq!((vectors.lines().count(), successes), (15, 3));
 }
 
 #[test]

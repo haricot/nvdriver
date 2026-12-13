@@ -1,4 +1,6 @@
-//! GV100 light-secure PMU start: the Load body of the PMU class (_nv051860rm).
+//! Light-secure PMU start, the Load body of the PMU class (_nv051860rm).
+//! The GP104 profile is isolated in `load_gp104_resident` and uses a separate
+//! service provider. The following description concerns the GV100 `load`.
 //!
 //! Scope: a GV100 whose PMU Falcon is managed by the light-secure manager
 //! (Falcon+3a7 = 1, Falcon+3a4 = 0, Falcon+650 = 1), whose instance block and
@@ -280,14 +282,21 @@ fn scrub_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
     Ok(status)
 }
 
+// The existing GV100 provider does not expose the interrupt dispatcher.
+// The GP104 profile requires it on each busy read, even the final recheck.
+type Interrupt<S> = Option<fn(&mut S) -> Result<(), NvStatus>>;
+
 /// PMU+a48 (_nv052213rm).
-fn idle_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
+fn idle_wait<S: Io>(io: &mut S, interrupt: Interrupt<S>) -> Result<NvStatus, NvStatus> {
     let mut timeout = io.timeout_start()?;
     let mut last = NvStatus::OK;
     loop {
         let value = io.read32(IDLESTATE)?;
         if (value >> 1) & 0x7fff == 0 && value & 1 == 0 {
             return Ok(NvStatus::OK);
+        }
+        if let Some(service) = interrupt {
+            service(io)?;
         }
         if last == TIMEOUT {
             io.state_dump()?;
@@ -298,7 +307,7 @@ fn idle_wait<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
 }
 
 /// _nv052192rm(gpu, object, true).
-fn reset_engine<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
+fn reset_engine<S: Io>(io: &mut S, interrupt: Interrupt<S>) -> Result<NvStatus, NvStatus> {
     io.read32(REG_1221FC)?;
     if io.read32(ENGINE_RESET_STATUS)? >> 4 & 1 == 0 {
         return Ok(RESET_NOT_READY);
@@ -312,7 +321,7 @@ fn reset_engine<S: Io>(io: &mut S) -> Result<NvStatus, NvStatus> {
         return Ok(status);
     }
     gating(io)?;
-    let status = idle_wait(io)?;
+    let status = idle_wait(io, interrupt)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
@@ -498,6 +507,89 @@ fn boot<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
     Ok(NvStatus::OK)
 }
 
+// _nv051860rm discards the first pair's statuses. _nv052253rm logs a
+// failed idle wait and still performs the second, checked pair.
+fn reset_for_load<S: Io>(io: &mut S, interrupt: Interrupt<S>) -> Result<NvStatus, NvStatus> {
+    reset_release(io)?;
+    reset_engine(io, interrupt)?;
+    checked_reset(io, interrupt)
+}
+
+// _nv052253rm. No implicit restart on a readiness timeout.
+fn checked_reset<S: Io>(io: &mut S, interrupt: Interrupt<S>) -> Result<NvStatus, NvStatus> {
+    idle_wait(io, interrupt)?;
+    let status = reset_release(io)?;
+    if status != NvStatus::OK {
+        return Ok(status);
+    }
+    reset_engine(io, interrupt)
+}
+
+fn transfer_indices<S: Io>(io: &mut S) -> Result<(), NvStatus> {
+    // Framebuffer physical, virtual, and the three system-memory forms.
+    for (index, value) in [4, 0, 4, 5, 6].into_iter().enumerate() {
+        io.write32(TRANSFER_INDEX + 4 * index as u32, value)?;
+    }
+    Ok(())
+}
+
+/// Required services for the GP104 resident oracle. No kernel provider.
+pub trait Gp104ResidentIo: Io {
+    /// _nv031481rm, with the engine mask and interrupt context supplied by the provider.
+    fn service_busy(&mut self) -> Result<(), NvStatus>;
+    /// _nv052030rm on the PMU child at +b10.
+    fn load_child(&mut self) -> Result<(), NvStatus>;
+}
+
+/// Offline GP104 LS profile of _nv051860rm. Requires a managed Falcon in
+/// mode 1, cold load, one virtual framebuffer surface in a fresh PMU
+/// address space, no GCX, no auxiliary buffer, no Lpwr child and no
+/// second surface. Admission and WPR placement are external prerequisites.
+/// State 2 means the host requested start. It says nothing about readiness.
+pub fn load_gp104_resident<S: Gp104ResidentIo>(
+    io: &mut S,
+    inputs: &Inputs,
+    review: &super::gp104_pmu::LsReview,
+) -> Result<Outcome, NvStatus> {
+    let words = review.candidate_words().ok_or(NOT_SUPPORTED)?;
+    if inputs.gcx || inputs.lpwr_gating || inputs.buffer || inputs.second_surface {
+        return Err(NOT_SUPPORTED);
+    }
+    if inputs.surface_bytes == 0
+        || inputs.surface_bytes >= 0x2000_0000
+        || inputs.instance_address & 0xfff != 0
+        || inputs.boot_vector != words.boot_vector
+        || inputs.os_version != words.os_version
+    {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let mut run = Run {
+        arguments: [0; ARGUMENT_BYTES],
+        state: 0,
+        surface_va: 0,
+    };
+    let mut status = reset_for_load(io, Some(S::service_busy))?;
+    if status == NvStatus::OK {
+        io.load_child()?;
+        // _nv052610rm -> _nv052346rm -> _nv052341rm. The latter keeps
+        // 0x1f on a page-size rejection, regardless of the service status.
+        status = if io.page_size(Memory::Surface)? != NvStatus::OK {
+            NvStatus::INVALID_ARGUMENT
+        } else {
+            map_first_surface(io, inputs, &mut run)?
+        };
+        if status == NvStatus::OK {
+            transfer_indices(io)?;
+            status = boot(io, inputs, &mut run)?;
+        }
+    }
+    Ok(Outcome {
+        status,
+        arguments: run.arguments,
+        state: run.state,
+    })
+}
+
 fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, NvStatus> {
     if inputs.gcx {
         // PMU+2f8 (_nv052412rm): scratch register 6, then CPUCTL. A halted
@@ -511,15 +603,7 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
             return Err(NOT_SUPPORTED);
         }
     }
-    reset_release(io)?;
-    reset_engine(io)?;
-    // _nv052253rm.
-    idle_wait(io)?;
-    let status = reset_release(io)?;
-    if status != NvStatus::OK {
-        return Ok(status);
-    }
-    let status = reset_engine(io)?;
+    let status = reset_for_load(io, None)?;
     if status != NvStatus::OK {
         return Ok(status);
     }
@@ -534,32 +618,15 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
     if status != NvStatus::OK {
         return Ok(status);
     }
-    run.surface_va = match io.address_space_map(Memory::Surface)? {
-        Ok(address) => address,
-        Err(status) => return Ok(status),
-    };
-    // First use of the address space: _nv052399rm(gpu, pmu, space, 1).
-    let status = io.instance_block_init()?;
+    let status = map_first_surface(io, inputs, run)?;
     if status != NvStatus::OK {
         return Ok(status);
-    }
-    io.bus_flush()?;
-    let status = bind(io, inputs)?;
-    if status != NvStatus::OK {
-        return Ok(status);
-    }
-    if !io.surface_store_address(inputs.surface_address)? {
-        return Ok(INVALID_STATE);
     }
     // _nv052321rm: neither result changes the Load status.
     if inputs.buffer && io.page_size(Memory::Buffer)? == NvStatus::OK {
         let _ = io.address_space_map(Memory::Buffer)?;
     }
-    // Transfer indices: framebuffer physical, virtual, and the three
-    // system-memory forms.
-    for (index, value) in [4, 0, 4, 5, 6].into_iter().enumerate() {
-        io.write32(TRANSFER_INDEX + 4 * index as u32, value)?;
-    }
+    transfer_indices(io)?;
     if inputs.second_surface {
         // _nv052625rm(gpu, PMU+e88, …, true) -> _nv052610rm.
         let status = io.page_size(Memory::Second)?;
@@ -576,6 +643,33 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
     }
     if inputs.lpwr_gating {
         gating(io)?;
+    }
+    Ok(NvStatus::OK)
+}
+
+// _nv052341rm requests a virtual mapping. On first use the DMA provider
+// calls _nv052399rm -> _nv052304rm for the instance block and first bind.
+// _nv052584rm only publishes the surface address after this succeeds.
+fn map_first_surface<S: Io>(
+    io: &mut S,
+    inputs: &Inputs,
+    run: &mut Run,
+) -> Result<NvStatus, NvStatus> {
+    run.surface_va = match io.address_space_map(Memory::Surface)? {
+        Ok(address) => address,
+        Err(status) => return Ok(status),
+    };
+    let status = io.instance_block_init()?;
+    if status != NvStatus::OK {
+        return Ok(status);
+    }
+    io.bus_flush()?;
+    let status = bind(io, inputs)?;
+    if status != NvStatus::OK {
+        return Ok(status);
+    }
+    if !io.surface_store_address(inputs.surface_address)? {
+        return Ok(INVALID_STATE);
     }
     Ok(NvStatus::OK)
 }

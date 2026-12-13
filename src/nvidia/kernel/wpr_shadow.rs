@@ -1,5 +1,5 @@
 //! Actual standalone native-GPU CPU-shadow configuration and owned VRAM access.
-//! This does not require a proprietary/PF heap image. Explicit registry policy0,
+//! This does not require a proprietary/PF heap image. A clear registry bit 0,
 //! an admitted unique framebuffer owner, the same operation guard and real
 //! constructed WPR request metadata are required. No physical admission here.
 use crate::{
@@ -93,7 +93,7 @@ impl NativeCpuPolicy {
         if status != 0 {
             return Err(Error::RegistryFallbackRequired(NvStatus(status)));
         }
-        if value as u8 != 0 {
+        if nv_rs_core::gpu::acr_inputs::shadow_uses_copy_engine(value) {
             return Err(Error::CopyEngineRequired(value));
         }
         self.configured = Some(value);

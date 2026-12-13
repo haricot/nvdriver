@@ -67,12 +67,12 @@ PY
 fi
 source tools/gp104/session.sh
 case "$mode" in
-    check|status|local|live|handoff|inventory)
+    check|status|local|live|handoff|inventory|pmu-observe)
         (( EUID != 0 )) || fail "Start from an unprivileged session"
         start_user
         exit 0 ;;
     control|worker) (( EUID == 0 )) || fail "Internal mode" ;;
-    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|status|decode" ;;
+    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|status|decode" ;;
 esac
 phase=$mode
 mode=${2:-}
@@ -96,6 +96,7 @@ uid=$6 gid=$7
 local_signal=false
 case $mode in
     local) local_signal=true; mode=handoff ;;
+    pmu-observe) local_signal=true ;;
     handoff|inventory) ;;
     *) fail "Unsupported probe mode" ;;
 esac
@@ -145,6 +146,11 @@ printf '%s  %s\n' "$digest" "$ko" | sha256sum -c -
 read -r vermagic _ <<< "$(modinfo -F vermagic "$ko")"
 [[ $vermagic == "$release" ]] || fail "Vermagic"
 modinfo -F parm "$ko" | grep '^gp104_display_handoff:'
+pmu_args=()
+if [[ $mode == pmu-observe ]]; then
+    modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
+    pmu_args=(gp104_pmu_observe=1)
+fi
 objcopy --dump-section .note.gnu.build-id="$out/build-id" "$ko" "$out/elf-copy"
 [[ -s $out/build-id ]] || fail "No ELF build ID"
 snapshot() {
@@ -180,7 +186,7 @@ kill -0 "$watch"
 attempted=true
 timeout -k 2s 20s insmod "$ko" pci_target="$bdf" bringup=0 runtime_engines=1 \
     gp104_protection_diagnostic=1 gp104_display_handoff=1 gp104_cold_topology=0 \
-    enable_resizable_bar=0 live_pci_irq=0 || fail "insmod failed or timed out"
+    enable_resizable_bar=0 live_pci_irq=0 "${pmu_args[@]}" || fail "insmod failed or timed out"
 health
 phase=after
 udevadm settle --timeout=10
@@ -189,12 +195,14 @@ readlink "$pci/driver" > "$out/after.driver" || true
 resources_rc=0
 python3 -IB tools/gp104/resources.py "$out" after || resources_rc=$?
 cmp "$out/build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id
-verify_module_parameters /sys/module/nvidia_rs/parameters
+verify_module_parameters /sys/module/nvidia_rs/parameters "$mode"
 echo verified > "$out/identity"
 (( resources_rc == 0 )) || fail "BAR resource check failed"
 [[ $(realpath -e "$pci/driver") == /sys/bus/pci/drivers/nvidia_rs ]] || fail "Probe failed"
 capture
-python3 -IB tools/gp104/report.py "$out" handoff > "$out/probe.verdict" || fail "Probe evidence incomplete or unexpected open"
+probe_mode=handoff
+if [[ $mode == pmu-observe ]]; then probe_mode=pmu-observe; fi
+python3 -IB tools/gp104/report.py "$out" "$probe_mode" > "$out/probe.verdict" || fail "Probe evidence incomplete or unexpected open"
 [[ $mode == inventory ]] || exit 0
 node=/dev/nvidia-rs-$bdf
 [[ -c $node ]] || fail "Device node missing"

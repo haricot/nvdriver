@@ -95,6 +95,399 @@ référence PCI libère les deux plages.
   vérifient le décodage WPR et les refus. Ils ne valident pas la sûreté
   d’un accès indexé physique.
 
+## Déchargement ACR par le PMU hors ligne
+
+**[A] Appels dans 580.178.04.** Dans `_nv016731rm`, l’appel à
+`.text+0xa3ae6a` passe le mode 6 et la sortie `OBJACR+0x3c0` à
+`_nv016905rm`. L’oracle entre directement dans ce dernier. Il ne valide
+pas les conditions d’entrée du constructeur. Pour le déchargement,
+`_nv016962rm` appelle la méthode `OBJACR+0x130`. Le chemin étudié passe
+par `_nv016925rm` pour WPR1 puis par `_nv016965rm` pour la signature.
+
+**[E] Exécution des instructions CPU sous Unicorn.** Le HAL GP104
+`0x1f`, RM 2, sélectionne deux groupes de descripteurs pour le mode 6
+aux emplacements `+0x2d0` et `+0x2e0`. L’oracle compare les six sorties
+au décodage indépendant. Il vérifie 36 mots de lecture PMU, puis deux
+préparations de 5 376 octets. Chaque préparation donne lieu à 26 appels
+menés jusqu’au retour et 20 appels interrompus avant la lecture de
+`0x10a3c0`. Le compteur `unload_cases` regroupe les 52 appels terminés.
+La seconde lecture du bit 20 de `0x10ac08` sélectionne la source
+`0x3d` ou `0x39`, y compris quand les deux lectures simulées diffèrent.
+
+| Cas simulé | Retour de la fonction externe | Observation |
+|---|---|---|
+| Sortie anticipée GPU, PMU ou ACR | `0` | Aucun appel au lanceur |
+| Contrôle WPR refusé avec `0x56` ou bornes inversées donnant une fin nulle | `0` | `OBJACR+0x37d` passe de 1 à 0 sans déchargement |
+| Données WPR nulles ou bornes inversées donnant une fin non nulle | `0x51` injecté | La création du descripteur est atteinte |
+| Échec de l’allocation ou du mappage | `0x1a` | `PMU+0xf60` vaut `0x14` avant la libération du descripteur |
+| Objet MC absent | `0x56` | Copie vérifiée en mémoire simulée, entrée dans `_nv052043rm` avec index DMA 4 et type 6, puis refus et nettoyage |
+| État PMU non signé supérieur à 1 | `0x63` | 12 refus avant toute sauvegarde de la boîte aux lettres |
+| État 0 ou 1 et pointeur d’en-tête ou de code absent | `0x3d` | 16 refus après sauvegarde de `0x10a040` ou conservation de la valeur en cache |
+
+**[A] Chargeur du PMU.** Le constructeur `_nv051982rm` cherche les
+étiquettes `0x12` et `0x23` dans le groupe renvoyé par `PMU+0x370`.
+Il range les pointeurs décodés en `+0x17d0` et `+0x17d8`. Le code
+occupe 768 octets après décompression. Le champ à l’offset 12 de
+l’en-tête indique 512 octets pour le transfert en mémoire d’instructions.
+Le lanceur lit ce champ à `.text+0xa1b261` et le transmet à
+`_nv028523rm` à `.text+0xa1b588`.
+
+**[E] Entrée dans la séquence de réinitialisation.** L’oracle fournit les
+deux pointeurs à partir d’un décodage indépendant en mémoire. Les 40 cas
+croisent les deux préparations, les états 0 et 1, la présence de la
+sauvegarde et cinq configurations du contrôleur MC. Les instructions
+d’origine exécutent `_nv043581rm` et `_nv043589rm` avec des services de
+registre et de temporisation simulés. Unicorn s’arrête à
+`.text+0xa1cb6b`, juste avant l’appel de lecture de `0x10a3c0`.
+Le rapport inscrit `status: null` pour ces appels interrompus, dont le
+résultat reste inconnu.
+
+**[E] Vérification séparée du résultat.** Le chemin de déchargement
+n’appelle `_nv016730rm` qu’après un retour réussi du lanceur. L’oracle
+appelle cette fonction isolément avec 261 valeurs de la boîte 0 sur SEC2
+(`OBJACR+0x37f = 1`), puis 261 sur le PMU en forçant cet octet à zéro.
+Les bases des deux moteurs sont fournies par le simulateur. La fonction
+lit les boîtes 0 et 1 dans cet ordre. Seule la valeur zéro de la boîte 0
+donne un succès. La valeur `0x0b` entraîne une nouvelle lecture de la
+boîte 1 et le statut reste `0xffff`.
+
+Les services de registre et de mémoire sont simulés. Le rapport ne
+contient aucun octet de firmware. Un retour nul ne prouve ni le démarrage
+du PMU, ni la libération de WPR, ni la quiescence. La suite exige toujours
+une preuve indépendante pour chaque condition. Aucun résultat de cette
+simulation ne permet d’attribuer la VRAM à un moteur.
+
+### Cycle de déchargement et récupération
+
+**[E] Comparaison complète côté hôte.** Avec `--pmu-cycle`, le binaire
+580.178.04 exécute la configuration GP104 sélectionnée par `PMU+0x308`
+jusqu’à `.text+0x579031`. Le Falcon a alors les champs `+0x621` et
+`+0x650` à 1. Les accès au registre de limite DMEM font partie de la
+trace comparée. Les services de mémoire, registres, horloge, journal et
+diagnostic sont simulés. Les tables et les objets nécessaires sont
+reconstitués en mémoire. Aucun accès à la carte.
+
+| Appel original | Cas | Contrôle effectué |
+|---|---:|---|
+| Déchargement ACR `_nv016962rm` | 24 | Image de 5 376 octets en mémoire hôte, 21 mots du descripteur DMEM, 128 mots du chargeur IMEM, vecteur, demande de démarrage et attente de l’arrêt simulé |
+| Réinitialisation `_nv052253rm` | 18 | Attente initiale, mise en réinitialisation puis levée si la première phase réussit, sans transfert ni redémarrage |
+
+Dans huit cas, `_nv052043rm` ignore une erreur de `_nv052192rm`
+aux retours `.text+0xa1b303` ou `.text+0xa1b31a`. Le déchargement
+renvoie ensuite zéro avec les réponses simulées. L’appel distinct
+`_nv052253rm` propage les erreurs des deux phases, mais peut lui aussi
+ignorer l’expiration de l’attente initiale. Conserver le résultat de
+chaque phase. Un succès final isolé ne qualifie aucune récupération.
+Une expiration pendant l’exécution simulée du chargeur donne `0x65`
+et laisse `PMU+0x42f` à 1. Le chemin saute le contrôle des boîtes SEC2,
+positionne `PMU+0xf60` à `0x14` et libère la mémoire simulée.
+
+**[E] Échéances.** Les cinq sites observés utilisent les arguments
+`(0, 0)` du service de temporisation. Un essai séparé exécute
+`_nv059509rm` et `_nv059505rm` pour chaque site, trois résultats
+du service du fil d’exécution et trois instants autour de l’échéance.
+Les 17 µs du modèle proviennent de `tools/generate_timeout_oracle.py`.
+La date limite locale est incluse dans l’expiration si le service du
+fil renvoie `0x40`. Avec `0` ou `0x65`, le service du fil décide.
+La durée effective sur le portable reste inconnue.
+
+Le test Rust compare les états, retours intermédiaires, empreintes des
+images et traces de service pour les 42 cas. Il compare séparément les
+45 vecteurs d’échéance. Le code Falcon, ses lectures DMA et son
+authentification ne s’exécutent pas dans Unicorn. Le démarrage du
+gestionnaire PMU résident et le chemin complet de détachement restent
+à vérifier indépendamment du déchargement ACR.
+
+Pour reproduire la vérification avec un répertoire privé neuf, définir
+`NV_RS_580_BINARY` et `REA_PYTHON` comme indiqué ci-dessous.
+
+```bash
+out=$(mktemp -d)
+"$REA_PYTHON" -B tools/nvi3_gp104_firmware_provenance.py \
+  --rm-object "$NV_RS_580_BINARY" --chip gp104 --json-out "$out/candidates.json"
+"$REA_PYTHON" -B tools/nvi3_gp104_acr_selector_oracle.py \
+  --rm-object "$NV_RS_580_BINARY" --candidate-json "$out/candidates.json" \
+  --json-out "$out/selector.json"
+"$REA_PYTHON" -B tools/nvi3_gp104_acr_parent_oracle.py --pmu-unload \
+  --rm-object "$NV_RS_580_BINARY" --candidate-json "$out/candidates.json" \
+  --selector-json "$out/selector.json" --json-out "$out/gp104-pmu-unload.json"
+"$REA_PYTHON" -B tools/nvi3_gp104_acr_parent_oracle.py --pmu-cycle \
+  --rm-object "$NV_RS_580_BINARY" --candidate-json "$out/candidates.json" \
+  --selector-json "$out/selector.json" --json-out "$out/cycle.json" \
+  --cycle-vectors "$out/cycle.txt"
+NV_RS_RM_OBJECT="$NV_RS_580_BINARY" NV_RS_GP104_PMU_ORACLE="$out/cycle.txt" \
+  cargo test --offline --locked -p nv-rs-core --lib -- \
+  gpu::acr_unload::tests::gp104_mode6_ gp104_pmu_default_deadlines_match_binary --include-ignored
+```
+
+**Tests Rust sur hôte.** Les tests `gp104_mode6_` utilisent les mêmes
+empreintes que l’oracle pour les six sorties, les deux images après
+signature, le code du chargeur, les 40 traces de lancement partielles et
+les 522 contrôles du résultat. Ils comparent aussi le refus et le nettoyage
+des 14 cas où MC manque ou le PMU est occupé. Le test utilise directement
+`prepare_tagged` avec les deux groupes GP104. La fonction publique
+`acr_unload::prepare` conserve sa sélection GV100. L’arrêt injecté avant
+la lecture de `0x10a3c0` ne concerne que les 40 comparaisons partielles.
+Les 16 cas de pointeurs manquants relèvent uniquement de l’émulation
+du binaire original.
+
+`gp104_unload_gate_matches_emulated_wpr_cases`
+recoupe cinq décisions du contrôle WPR. Dans `gp104_first_open_inputs`,
+`incomplete_engine_and_vram_evidence_never_grants_a_reservation` vérifie
+25 refus dans le code de réservation du noyau avec des objets simulés.
+Le même identifiant de capture reste disponible après ces refus.
+
+## Démarrage du PMU résident côté hôte
+
+**[A/E]** Le profil `--pmu-resident` utilise les instructions x86 de
+580.178.04 et les tables de fonctions du GP104. La sélection normale
+du PMU résident passe par `_nv052119rm` et `_nv052142rm`. Les fonctions
+`_nv052098rm` et `_nv052124rm` donnent le groupe `0x1143768` et la
+signature directe `0x114b120`. Le descripteur de révision 4 occupe
+940 octets, l’image 300 288 octets et la signature 192 octets.
+Le décodeur original, le décodage indépendant et le lecteur Rust
+`gp104_pmu::prepare` produisent les mêmes empreintes. Le lecteur Rust
+contrôle aussi la taille et le CRC32 en fin de chaque flux compressé.
+Ces contrôles locaux ne prouvent aucune authentification.
+
+### Sélection du PMU et limites de l’authentification
+
+L’émulateur interrompt la configuration à `.text+0x579072` après le
+choix de la liste des emplacements. Il fournit une liste réduite au PMU.
+`_nv028614rm` et `_nv052184rm` préparent les données d’origine.
+Le gestionnaire LS `_nv043236rm` décide du sort du client. L’émulateur
+n’impose plus le bit de gestion à `Falcon+0x3a7`. Les variantes de test
+de signature ne modifient que la mémoire de l’émulateur.
+
+| 11 cas de sélection LS | Décision du code x86 et du modèle Rust |
+|---|---|
+| 5 demandes de zone protégée | `_nv016949rm` enregistre 384 Kio pour 300 Kio utiles. Le descripteur reste nul et le gestionnaire retourne zéro |
+| 4 exclusions | Aucun client en cas de masque PMU, d’ACR désactivé, d’emplacement refusé ou de signature absente, malgré un retour nul |
+| 2 signatures actives vides | Retour `0x57` en production et en débogage, gestion et exclusion toutes deux signalées |
+
+Dans les lignes `ls`, l’avant-dernier champ indique si la demande a
+été enregistrée. Le dernier champ est le statut de retour x86. Les cinq
+couples demande et enregistrement figurent dans `resident.json`.
+`gp104_pmu::Resident::review` exige un seul client PMU
+retenu sans erreur pour fournir les mots au modèle de chargement.
+Cette sélection laisse ouverte la vérification cryptographique.
+
+### Mappage et demande de démarrage
+
+Un essai indépendant reprend le cas nominal pour un chargement à froid
+avec une seule surface virtuelle, sans GCX, tampon auxiliaire ou enfant
+Lpwr. `_nv051860rm` appelle la boucle `_nv052584rm`. Le mappage passe
+par `_nv052610rm`, `_nv052346rm` et `_nv052341rm`. Si le service de
+taille de page renvoie `0x56`, ce chemin rend `0x1f` avant la liaison.
+Le profil `--pmu-resident` isole les retours du fournisseur DMA pour
+tester les refus. Le banc complémentaire `nvi3_gp104_pmu_dma_oracle.py`
+appelle `_nv052584rm` sur des descripteurs construits par le binaire
+NVIDIA. Le cas nominal Rust relie les deux traces à la première liaison.
+
+Le binaire écrit l’adresse de surface à `+0x10600`, programme les
+indices de transfert puis appelle `_nv051841rm`. L’émulateur contrôle
+la seconde liaison `_nv052272rm`, la construction des arguments
+`_nv051947rm` et la copie `_nv051929rm` de douze mots en DMEM simulée.
+
+| Cas du chargement résident | Résultat dans le modèle |
+|---|---|
+| 42 demandes de démarrage | État 2, 48 octets transférés, commande de démarrage émise |
+| 4 échecs du second cycle de réinitialisation | Arrêt avant le mappage, état 0 |
+| 6 échecs de taille de page, de mappage, d’instance, de première liaison ou d’accès CPU | Arrêt avant les écritures des indices, état 0 |
+| 5 échecs de seconde liaison, d’horloge ou de fusible | État 1, aucun transfert des arguments ni démarrage |
+
+Le premier cycle ignore quatre erreurs injectées. Dans un cinquième
+scénario, l’expiration de l’attente intermédiaire laisse le second
+cycle se poursuivre. Le diagnostic et le code de retour final doivent
+donc être examinés ensemble. Le dernier contrôle d’occupation appelle
+encore le service d’interruptions si le moteur reste occupé.
+`pmu_ls_start::load_gp104_resident` reproduit les traces de ces
+57 scénarios. Les trois sites de délai `0x56`, `0x72` et `0x16b`
+ont 27 contrôles séparés avec une horloge synthétique.
+
+### Espace d’adressage du PMU GP104
+
+**[A/E]** Le banc DMA réutilise le chargeur ELF et les services BAR2 du
+dépôt. Le binaire configure les objets avec le HAL GP104 `0x1f` et le
+HAL RM 2. La disposition des 8 Gio, les adresses des allocations, le
+cache de mappages BAR2, l’itérateur de surface et les réponses des
+registres proviennent du banc. Le binaire crée l’espace via `_nv052643rm`,
+alloue le mappage via `_nv026096rm`, initialise le bloc d’instance via
+`_nv040832rm` et écrit les deux mots de l’adresse physique à `+0x10600`.
+Il retire ensuite le mappage via `_nv026107rm` et détruit l’espace.
+La liaison et son retrait sont des marqueurs dans le banc DMA.
+Le banc de chargement contrôle séparément les registres de liaison.
+
+| Point vérifié | GP104 | GV100 |
+|---|---|---|
+| `KernelBus+0x1c0` | `_nv039578rm`, synchronisation par registre | `_nv039577rm`, page de synchronisation |
+| Méthode de l’espace à `+0x78` | `_nv052296rm`, retour zéro sans écriture | `_nv052298rm`, écritures des sous-contextes et du mot à `+0x298` |
+| `KernelGmmu+0x178` | `_nv040946rm`, invalidation `0x80000081` puis une synchronisation | `_nv040947rm`, invalidation `0x800000c1` puis deux synchronisations |
+
+Quand les octets GPU `+0x914` et `+0x52fc` sont nuls, la branche vidéo
+de `_nv052522rm` à `.text+0xa0b3de` donne l’attribut de cache 1.
+Après `_nv052601rm`, le descripteur mémoire porte 1 à `+0x7c`.
+`_nv052341rm` passe alors zéro au sixième argument de `_nv026096rm`.
+L’ancien descripteur initialisé à zéro produisait `0x10`. Le scénario
+`cache_zero` conserve cette variante comme contrôle distinct.
+
+Les neuf cas couvrent aussi les limites de 1 et 2 Mio, trois tables
+de pages, une surface qui franchit 4 Gio et des réponses MMU tardives.
+Dans le cas nominal, `pmu_bar2::Space::gp104` fournit à Rust l’adresse
+`0x04000000` calculée pour une surface de `0x207a00` octets. L’essai
+vérifie les arguments du démarrage, le retrait et la libération de
+la racine. Aucune adresse de cet essai ne vaut réservation matérielle.
+
+### Attente de la réponse du PMU et réinitialisation explicite
+
+Sur l’état de sortie nominal de `Load`, `_nv051854rm` ne reçoit aucun
+signal INIT et renvoie `0x65` après trois passages dans le service
+d’interruptions simulé. Les 48 variantes suivantes repartent chacune
+du même état sauvegardé. Le total inclut 39 disponibilités simulées,
+5 expirations et 5 retours `0x3f`. Un état de défaut à `provider+0x48`
+empêche de conclure à la disponibilité avec le seul octet `Falcon+0x583`.
+
+L’émulateur appelle séparément `_nv052253rm` sur huit copies de l’état
+après expiration sans INIT. Quatre appels renvoient zéro, quatre
+échouent. Aucun ne relance le PMU. Cette expérience ne démontre ni
+une récupération automatique par le pilote ni la reprise physique.
+
+### Reproduction hors ligne
+
+Pour reproduire la comparaison après la création des fichiers
+`candidates.json` et `selector.json` ci-dessus, utiliser le même
+répertoire privé. Le profil explicite `gp104-pmu` ne change aucun des
+conteneurs existants. Garder le fichier extrait local et temporaire.
+
+```bash
+NV_RS_580_BINARY="$NV_RS_580_BINARY" "$REA_PYTHON" -B \
+  tools/nvi3_gp104_pmu_dma_oracle.py --out "$out/dma"
+"$REA_PYTHON" -B tools/nvi3_gp104_acr_parent_oracle.py --pmu-resident \
+  --rm-object "$NV_RS_580_BINARY" --candidate-json "$out/candidates.json" \
+  --selector-json "$out/selector.json" --json-out "$out/resident.json" \
+  --cycle-vectors "$out/resident.txt" --lifecycle-vectors "$out/lifecycle.txt"
+"$REA_PYTHON" -B tools/extract_gv100_firmware.py --family gp104-pmu \
+  --rm-object "$NV_RS_580_BINARY" --out "$out/gp104-pmu.fw"
+NV_RS_GP104_PMU_PACK="$out/gp104-pmu.fw" NV_RS_GP104_RESIDENT_ORACLE="$out/resident.txt" \
+  NV_RS_GP104_LIFECYCLE="$out/lifecycle.txt" \
+  NV_RS_GP104_DMA_ORACLE="$out/dma/dma.txt" \
+  cargo test --offline --locked -p nv-rs-core --lib -- \
+  gp104_resident gp104_pmu_dma gp104_pmu_default_deadlines_match_binary --include-ignored
+```
+
+### Enregistrement et composition WPR du GP104
+
+La [PR amont #758](https://github.com/nvdriver/nvdriver/pull/758) à
+[`aab894d7`](https://github.com/forkymcforkface/nvdriver/commit/aab894d710805574fe5b7dc3a34892d3bc5a723a)
+fournit le compositeur, les deux réservations dans `InternalHeap` et leurs
+tests. Cette copie reprend ce code et adapte son extracteur en conservant
+`gp104-pmu` et les sorties habituelles de `--family all`. La famille
+explicite `gp104-runtime` contient 34 enregistrements.
+
+Les nouveaux contrôles comparent le Rust aux instructions x86 de 580.178.04
+sous Unicorn. Le HAL vaut `0x1f`, l’architecture `0x130` et la variante 4.
+Les registres, l’ordre d’inscription, les adresses et les services de
+descripteurs sont simulés. Le choix de la liste de clients sur la Max-Q
+reste à établir.
+
+| Profil fourni | Taille utile | Taille enregistrée par région |
+|---|---:|---:|
+| PMU seul | 300 Kio | 384 Kio |
+| NVDEC, GPCCS, FECS, PMU, SEC2 | 792 Kio | 896 Kio |
+
+L’oracle WPR exécute `_nv043236rm`, `_nv016949rm`, `_nv043238rm` et
+`_nv043215rm`. Après enregistrement, il fournit un descripteur simulé au
+rédacteur d’image. Il compare deux sélections NVDEC et le PMU isolé à
+chacune des trois adresses `0x1defe0000`, `0xffea0000` et `0x1ffea0000`.
+Le test Rust contrôle les neuf SHA-256, le contenu exact du PMU, les
+octets après la fin utile et la séparation des allocations graphiques.
+À froid, ignorer NVDEC et PMU via `+0x3a8` produit `0x57`. Le masque
+`LSFM+0x198 = 0x11` laisse SEC2 seul. Ces deux contrôles ne reproduisent
+pas l’image locale FECS, GPCCS et SEC2.
+
+L’oracle ACR exécute séparément `_nv016955rm` sur la demande des cinq
+clients. Il vérifie la table ACR du GP104, notamment `+0x1f0` lié à
+`_nv016888rm`. Les valeurs initiales `+0x385` et `+0x386` valent 1.
+Les trois succès et douze échecs de création ou d’attribution comparent
+l’ordre des appels, les retours et les libérations au modèle `acr_load`.
+
+L’oracle du constructeur ACR exécute `_nv016731rm` sur onze cas GP104.
+À `.text+0xa3ab5d`, le binaire écrit l’octet bas du réglage
+`RMAcrUseCeForShadowCopy`. À `.text+0xa3ab66`, il applique un masque de 1.
+Les deux lecteurs du noyau et le modèle Rust utilisent désormais le même
+bit de sélection. Une lecture réussie avec 2 sélectionne le CPU et 3 le
+moteur de copie. Avec une clé absente, le constructeur simulé conserve 1.
+Les lecteurs du noyau refusent toujours de sélectionner la copie CPU
+sans lecture explicite réussie. Le profil de test GV100 a imposé 0 pour
+la copie CPU. Les deux puces ont la même valeur initiale pour ce champ.
+Le modèle `acr_load` refuse encore le chemin par moteur lors de la copie.
+Ces essais n’exécutent ni le transfert ni le code Falcon.
+
+Avec le même répertoire privé et les variables de la section précédente,
+créer les deux dossiers de résultats en lançant les commandes suivantes.
+Choisir un nouveau répertoire pour chaque reproduction.
+
+```bash
+NV_RS_580_BINARY="$NV_RS_580_BINARY" "$REA_PYTHON" -B \
+  tools/check_gpu_wpr_blob_binary.py --gp104-out "$out/wpr"
+NV_RS_580_BINARY="$NV_RS_580_BINARY" "$REA_PYTHON" -B \
+  tools/check_gpu_acr_load_binary.py --gp104-init-out "$out/acr"
+NV_RS_580_BINARY="$NV_RS_580_BINARY" "$REA_PYTHON" -B \
+  tools/check_gpu_lsfm_mask_binary.py --gp104-shadow-out "$out/shadow.json"
+sh tools/test_pf_software.sh
+sh tools/test_wpr_shadow_owner.sh
+"$REA_PYTHON" -B tools/extract_gv100_firmware.py --family gp104-runtime \
+  --rm-object "$NV_RS_580_BINARY" --out "$out/gp104-runtime.fw"
+NV_RS_GP104_WPR_FIRMWARE="$out/gp104-runtime.fw" NV_RS_GP104_PMU_PACK="$out/gp104-pmu.fw" \
+  NV_RS_GP104_WPR_VECTORS="$out/wpr/wpr.txt" NV_RS_GP104_ACR_INIT="$out/acr/init.txt" \
+  cargo test --offline --locked -p nv-rs-core --lib -- \
+  gpu::wpr_blob::tests::gp104 gp104_acr_init --include-ignored
+```
+
+Le transport matériel `gp10x_secure_transport` conserve sa région de
+256 Kio. Les nouveaux tests refusent cette taille pour les cinq clients
+et restituent les deux réservations en cas d’erreur de décompression.
+Changer la constante seule serait incorrect. Le placement existant
+utilise la taille comme alignement avec un masque de bits, alors que
+896 Kio ne sont pas une puissance de deux. Le chemin à cinq clients
+exige un alignement de 128 Kio et deux régions de 896 Kio. La propriété
+réelle de la VRAM, les protections, l’authentification, les transferts,
+le signal INIT du PMU et la récupération restent à démontrer.
+
+## Essai PMU à la console locale
+
+Le mode distinct `pmu-observe` prépare un premier relevé. L’option
+`gp104_pmu_observe` est désactivée par défaut. Le mode `local` demeure
+limité à la reprise de l’affichage et au contrôle des BAR. Le module
+utilisé pour le relevé doit provenir d’un commit intégrant la sonde,
+avec son propre reçu, 35 validations hors ligne et le contrôle isolé
+du même module. Ne pas réutiliser le reçu d’un ancien module.
+
+Attendre la confirmation du transfert d’affichage et des deux BAR dans
+le rapport du laboratoire. Le test appartient à l’utilisateur, sur
+une console texte locale du démarrage Laboratory. Une fois les deux
+clignotements observés, le mode dédié exige la confirmation explicite
+`OUI PMU`. La reprise peut laisser l’écran noir. Les quatre
+clignotements de fin indiquent la sauvegarde du rapport, y compris si
+l’essai échoue. En cas de blocage, ne pas réessayer ni réinitialiser
+le bus PCI.
+
+Après la reprise des BAR, la sonde lit `0x10a3c0`, `0x10a3c4`,
+`0x10a100`, `0x10a10c`, `0x10a04c` et de nouveau `0x10a3c0`.
+Arrêt au premier refus d’accès, mot invalide, reset maintenu, bit
+d’autorisation absent ou changement du premier mot. Aucune écriture
+PMU, ouverture du nœud GPU, réinitialisation ou commande de démarrage
+dans cette sonde. Le transfert d’affichage lui-même modifie l’état
+de la machine.
+
+Exiger ensemble `LAB_EXIT=0`, `DISPLAY_HANDOFF=PASS`,
+`HOST_APERTURES=PASS` et `PMU_OBSERVATION=PASS`. Les valeurs brutes
+restent à analyser. `PMU_RESET` et `PMU_START` restent à
+`NON_ATTEINT`, de même que la quiescence des moteurs. Aucun enchaînement
+automatique vers un essai actif. Qualifier d’abord la quiescence, la
+propriété de la VRAM, les protections WPR/VPR et une procédure de
+récupération. Aucun retour nul du lanceur ne remplace ces preuves.
+
 ## Préparation et contrôle
 
 Exécuter `tools/gp104/laboratory.sh prepare` sans sudo dans un dépôt de

@@ -1,5 +1,5 @@
 //! Selected016753 CPU-shadow branch, explicitly configured by original016731
-//! registry RMAcrUseCeForShadowCopy low byte0. Real VRAM, physical addresses,
+//! registry RMAcrUseCeForShadowCopy bit 0 clear. Real VRAM, physical addresses,
 //! GPU-group ownership and CPU mappings are mandatory. No WPR-ready token.
 use super::acr_image::ServiceError;
 use core::num::NonZeroU64;

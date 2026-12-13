@@ -10,6 +10,9 @@ a GV100 (chip HAL 0x23, RM HAL 2) with the object's real relocations for
 .text, .rodata and .data, function tables filled by the original binders and
 creators, and writes the cases core gpu::lsfm_mask is compared with.
 
+--gp104-shadow-out NEW_FILE runs just the GP104 OBJACR constructor cases
+with synthetic boot inputs and registry replies, without any device access.
+
 Executed original code:
 
   OBJLSFM   ConstructEngine _nv043185rm with the table entries +108, +128,
@@ -58,6 +61,7 @@ import itertools
 import json
 from pathlib import Path
 import struct
+import sys
 import warnings
 
 warnings.simplefilter("ignore")
@@ -92,8 +96,14 @@ GRAPHICS_FALCONS = (("FECS", FECS, (0x4db66c0, 0x4db66d8, 0x4db6838), "_nv005875
                     ("GPCCS", GPCCS, (0x4db69e0, 0x4db69f8, 0x4db6b58), "_nv005879rm",
                      "_nv005781rm"))
 DIAGNOSTICS = ("_nv047869rm", "_nv047868rm", "_nv046745rm", "_nv046747rm", "_nv046751rm")
+GP104_SHADOW = "--gp104-shadow-out" in sys.argv
+if GP104_SHADOW:
+    if not __debug__ or len(sys.argv) != 3 or sys.argv[1] != "--gp104-shadow-out":
+        raise SystemExit("use unoptimized Python with --gp104-shadow-out NEW_FILE")
+    BOOT0, BOOT42, HAL, ARCH, IMPL = 0x134000a1, 0x134a1000, 31, 0x130, 4
+else:
+    BOOT0, BOOT42, HAL, ARCH, IMPL = 0x140000a1, 0x140a1000, 35, 0x140, 0
 # Register values of the traced V100 (target/trace/b3-bar0.txt).
-BOOT0, BOOT42 = 0x140000a1, 0x140a1000
 PHYSICAL = {0x10ac08: 0, 0x21644: 1, 0x10a108: 0x400e0100, 0x87108: 0x20420100,
             0x1373a0: 0xa, 0x21434: 1}
 JTAG_REGISTER, FUSE_REGISTER, DEBUG_REGISTER = 0x1373a0, 0x21434, 0x10ac08
@@ -443,20 +453,20 @@ def conditional_remove(name):
 # ---------------------------------------------------------------- setup
 case.update(registers=dict(PHYSICAL), registry={})
 track(True)
-cpu.mem_write(CHIP + 0x10, struct.pack("<H", 0x23))
+cpu.mem_write(CHIP + 0x10, struct.pack("<H", HAL))
 cpu.mem_write(RM + 0x10, struct.pack("<H", 2))
 q(GPU + 0x80, CHIP)
 q(GPU + 0x88, RM)
 # Chip identification as the GPU constructor performs it.
 q(BSS + by_name["_nv029075rm"]["st_value"], SYSTEM)
 q(SYSTEM + 0x258, MANAGER)
-q(MANAGER + 0x48 + 35 * 8, FACTORY)
+q(MANAGER + 0x48 + HAL * 8, FACTORY)
 assert call("_nv030179rm", GPU, BOOT0, BOOT42, 0) == 0
 call("_nv030823rm", GPU)
 identity = {"GPU+0x9e8": word(GPU + 0x9e8), "GPU+0xd00": word(GPU + 0xd00),
             "GPU+0xd04": word(GPU + 0xd04), "GPU+0xde0": word(GPU + 0xde0),
             "GPU+0xde4": word(GPU + 0xde4)}
-assert identity == {"GPU+0x9e8": 0x23, "GPU+0xd00": 0x140, "GPU+0xd04": 0, "GPU+0xde0": BOOT0,
+assert identity == {"GPU+0x9e8": HAL, "GPU+0xd00": ARCH, "GPU+0xd04": IMPL, "GPU+0xde0": BOOT0,
                     "GPU+0xde4": BOOT42}, identity
 call("_nv005980rm", GPU)
 call("_nv005982rm", GPU)
@@ -484,8 +494,9 @@ VBIOS_270 = function_at(pointer(VBIOS + 0x270))
 call("_nv005974rm", FUSE, CHIP, RM)
 FUSE_SLOTS = {offset: function_at(pointer(FUSE + offset)) for offset in range(0x100, 0x300, 8)
               if TEXT <= pointer(FUSE + offset) < TEXT + len(sections[text_index][1])}
-assert (FUSE_SLOTS[0x100], FUSE_SLOTS[0x118], FUSE_SLOTS[0x168]) == (
-    "_nv029045rm", "_nv029006rm", "_nv029047rm"), FUSE_SLOTS
+expected_fuse = ("_nv029044rm", "_nv029004rm") if GP104_SHADOW else ("_nv029045rm", "_nv029006rm")
+assert (FUSE_SLOTS[0x100], FUSE_SLOTS[0x118]) == expected_fuse, FUSE_SLOTS
+assert FUSE_SLOTS[0x168] == "_nv029047rm", FUSE_SLOTS
 # OBJFUSE ConstructEngine _nv028937rm calls the function at +270, on GV100
 # _nv028936rm: one register-aperture object over [0x21000, 0x22000) (the
 # bounds are those of +278, _nv028942rm), built by _nv006535rm below the
@@ -521,6 +532,49 @@ def aperture_read(a, low):
 
 
 hooks[APERTURE_READ] = ("register-aperture read " + function_at(APERTURE_READ), aperture_read)
+
+
+def link_gpu_objects():
+    for offset, target in ((0x2080, NVDEC), (0x20c8, VBIOS), (0x2120, PMU), (0x2308, SEC2),
+                           (0x2310, LSFM), (0x2318, ACR), (0x1e78, FUSE), (0x1e70, JTAG),
+                           (0x1e20, GPU), (0x1fb8, GRAPHICS), (0x1ed0, MEMMGR)):
+        q(GPU + offset, target)
+    d(GPU + 0xcac, 0x20)
+    q(GRAPHICS + 0x15e8, FECS)
+    q(GRAPHICS + 0x15f0, GPCCS)
+    q(PMU_CHILD, PMU_CHILD + 0x100)
+    q(PMU_CHILD + 0x140, pmu_child)
+    q(PMU + 0xb08, PMU_CHILD)
+
+
+if GP104_SHADOW:
+    link_gpu_objects()
+    q(ACR + 0x130, acr_130)
+    initial = bytes(cpu.mem_read(DATA, DATA_BYTES))
+    mark = heap[0]
+    saved = bytes(cpu.mem_read(HEAP, mark - HEAP))
+    key = "RMAcrUseCeForShadowCopy"
+    samples = []
+    for value in (None, 0, 1, 2, 3, 0xfe, 0xff, 0x100, 0x101, 0xfffffffe, 0xffffffff):
+        cpu.mem_write(DATA, initial)
+        cpu.mem_write(HEAP, saved)
+        heap[0] = mark
+        del reads[:], calls[:]
+        case.clear()
+        case.update(registers={FUSE_REGISTER: 1}, registry={} if value is None else {key: value})
+        assert byte(ACR + 0x385) == 1
+        status = call("_nv016731rm", GPU, ACR)
+        selector = byte(ACR + 0x385)
+        assert status == 0 and calls.count("k:" + key) == 1 and byte(ACR + 0x386) == 1
+        assert selector == (1 if value is None else value & 1)
+        samples.append(dict(value=value, status=status, copy_engine=selector, reads=list(reads)))
+    with Path(sys.argv[2]).open("x", encoding="utf-8") as stream:
+        json.dump(dict(original_sha256=DIGEST, identity=identity, fuse_slots=expected_fuse,
+                       fixture_fuse=1, key=key, samples=samples, physical_gpu_access=False),
+                  stream, indent=2)
+        stream.write("\n")
+    print(f"GP104_ACR_SHADOW=PASS cases={len(samples)} physical_gpu_access=false")
+    sys.exit(0)
 # Jtag: object creation in place (flags 3: no parent link, caller's storage).
 # Its class cast of the parent to the chip selector is the fixture's.
 q(SCRATCH, JTAG)
@@ -554,16 +608,7 @@ for falcon, owner in OWNERS.values():
     call("_nv005876rm", falcon, CHIP, RM)
     assert call("_nv021629rm", falcon, owner) == 0
     q(owner + 0x18, falcon)
-for offset, target in ((0x2080, NVDEC), (0x20c8, VBIOS), (0x2120, PMU), (0x2308, SEC2),
-                       (0x2310, LSFM), (0x2318, ACR), (0x1e78, FUSE), (0x1e70, JTAG),
-                       (0x1e20, GPU), (0x1fb8, GRAPHICS), (0x1ed0, MEMMGR)):
-    q(GPU + offset, target)
-d(GPU + 0xcac, 0x20)
-q(GRAPHICS + 0x15e8, FECS)
-q(GRAPHICS + 0x15f0, GPCCS)
-q(PMU_CHILD, PMU_CHILD + 0x100)
-q(PMU_CHILD + 0x140, pmu_child)
-q(PMU + 0xb08, PMU_CHILD)
+link_gpu_objects()
 # The PMU class constructor _nv003396rm calls _nv051986rm, which clears
 # Falcon+650 (OBJPMU+435 is clear on GV100) and calls the function at +330
 # before it builds further objects. The ancestor lookup (class 0x7ef3cb) and

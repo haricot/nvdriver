@@ -36,6 +36,7 @@ impl Services for ServicesFixture<'_> {
     fn service_interrupts(&mut self, sources: &[u8; 4]) -> Result<(), NvStatus> {
         assert_eq!(*sources, [0xe, 2, 1, 7]);
         let mut trace = self.trace.borrow_mut();
+        assert!(trace.serviced < 64, "unexpected unbounded fixture wait");
         trace.events.push("service".into());
         trace.serviced += 1;
         Ok(())
@@ -135,6 +136,21 @@ impl timeout::Io for Clock<'_> {
 fn compare_original_pmu_wait() {
     let path = std::env::var_os("NV_RS_PMU_WAIT_ORACLE").unwrap();
     let data = std::fs::read_to_string(path).unwrap();
+    compare_wait_rows(&data, 48);
+}
+
+#[test]
+#[ignore = "requires --lifecycle-vectors from GP104 resident Load"]
+fn gp104_resident_wait_matches_original() {
+    let data = crate::gpu::gp104_pmu::tests::rows(
+        "wait ",
+        "f47641a381cd6162329089035b6c05a13029b18ef70d66a062a4061b7d59c671",
+    );
+    assert!(data.starts_with("1 0 0 0 0 2 65;"));
+    compare_wait_rows(&data, 49);
+}
+
+fn compare_wait_rows(data: &str, expected_rows: usize) {
     let mut count = 0;
     for row in data.lines() {
         let (input, expected) = row.split_once(';').unwrap();
@@ -179,7 +195,7 @@ fn compare_original_pmu_wait() {
         assert_eq!(trace.borrow().events.join(" "), expected, "{row}");
         count += 1;
     }
-    assert_eq!(count, 48);
+    assert_eq!(count, expected_rows);
 }
 
 #[test]

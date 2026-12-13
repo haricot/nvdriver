@@ -11,6 +11,9 @@ RM_RUNTIME_ACTIVATION""".split()
 PREFIX = re.compile(r"(?:^|\s)nvidia_rs " + re.escape(BDF) + r": (.*)$")
 NOTE = re.compile(r"bringup note 4c47([0-9a-f]{4}) ([0-9a-f]{8})")
 PROBE = ["gp104 handoff rc=0", "gp104 aperture BAR1 rc=0", "gp104 aperture BAR3 rc=0"]
+PMU_FIELDS = ("reset", "allowed", "cpuctl", "dmactl", "idle")
+SAMPLE = re.compile("gp104 pmu observe " + " ".join(
+    field + "=([0-9a-f]{8})" for field in PMU_FIELDS))
 WPR = list(range(0x110, 0x118))
 VPR = list(range(0x120, 0x123))
 INVENTORY = [0x100, 0x305, 0x308, 0x309, 0x30a, 0x30b, 0x30c, 0x102,
@@ -41,11 +44,29 @@ def verdict(directory, mode):
     display = result["DISPLAY_HANDOFF"] == "PASS"
     if len(probe) > 1:
         result["HOST_APERTURES"] = "FAIL"
-    claimed = display and probe == PROBE and read("claims") == "1 3"
+    pmu = mode == "pmu-observe"
+    claimed = (display and (probe[:3] if pmu else probe) == PROBE
+               and read("claims") == "1 3")
     if claimed:
         result["HOST_APERTURES"] = "PASS"
     if mode == "handoff":
         return result, claimed and not notes
+    if pmu:
+        result.update(PMU_OBSERVATION="FAIL", PMU_RESET="NON_ATTEINT", PMU_START="NON_ATTEINT")
+        if not claimed or notes or len(probe) != 4 or (directory / "first-open.errno").exists():
+            return result, False
+        sample = SAMPLE.fullmatch(probe[-1])
+        if not sample:
+            return result, False
+        values = [int(word, 16) for word in sample.groups()]
+        if (any(word == 0xffffffff or word >> 20 == 0xbad for word in values)
+                or values[0] & 1 or not values[1] & 0x10):
+            return result, False
+        result.pop("PCI_REFUSAL", None)
+        result.update(("PMU_RAW_" + field.upper(), word)
+                      for field, word in zip(PMU_FIELDS, sample.groups()))
+        result["PMU_OBSERVATION"] = "PASS"
+        return result, True
 
     keys = [k for k, _ in notes]
     words = dict(notes)

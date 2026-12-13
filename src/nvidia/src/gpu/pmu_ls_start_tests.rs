@@ -1,5 +1,9 @@
 extern crate std;
 use super::*;
+use crate::gpu::pmu_bar2::{
+    self,
+    tests::{gp104_dma_vectors, gp104_plan, Replay},
+};
 use std::{collections::BTreeMap, format, string::String, string::ToString, vec::Vec};
 
 const BUFFER_ADDRESS: u64 = 0x7_fdf7_d000;
@@ -13,9 +17,66 @@ const SERVICE_REGISTERS: [u32; 6] = [
     0x10_0c80, 0x10_0cb8, 0x10_0cec, 0x10_0cbc, 0x7_0000, 0x13_73a0,
 ];
 
+/// Join the two independent x86 oracles at the first bind. The address
+/// returned to Load comes from Space::map_begin, never from the boot row.
+struct Dma<'a> {
+    io: Replay<'a>,
+    space: pmu_bar2::Space,
+    va: Option<u64>,
+}
+
+impl<'a> Dma<'a> {
+    fn new(vectors: &'a str, plan: &'a crate::mmu::bar2_setup::Plan, inputs: &Inputs) -> Self {
+        let fields: Vec<_> = vectors.lines().next().unwrap().split(';').collect();
+        assert_eq!(fields[0], "nominal");
+        let mut words = fields[1]
+            .split_whitespace()
+            .map(|s| u64::from_str_radix(s, 16).unwrap());
+        assert_eq!(words.next(), Some(inputs.instance_address));
+        assert_eq!(words.next(), Some(inputs.surface_address));
+        assert_eq!(words.next(), Some(inputs.surface_bytes.into()));
+        assert_eq!(words.next(), Some(0));
+        let mut space = pmu_bar2::Space::gp104(words.next().unwrap().try_into().unwrap());
+        let mut io = Replay::new(fields[0], fields[4], plan);
+        io.expect(&format!("a:e:{:x}", inputs.instance_address));
+        space
+            .instance_block_zero(&mut io, plan, inputs.instance_address)
+            .unwrap();
+        io.expect(&format!("a:e:{:x}", inputs.surface_address));
+        space
+            .surface_zero(
+                &mut io,
+                plan,
+                inputs.surface_address,
+                inputs.surface_bytes.into(),
+            )
+            .unwrap();
+        Self {
+            io,
+            space,
+            va: None,
+        }
+    }
+
+    // Independent Unload, after the simulated Load. No firmware is running.
+    fn retire(mut self, inputs: &Inputs) {
+        let plan = self.io.plan;
+        self.space.surface_cpu_unmap(&mut self.io).unwrap();
+        assert_eq!(
+            self.space.unmap(&mut self.io, plan, self.va.unwrap()),
+            Ok(NvStatus::OK)
+        );
+        self.io.expect(&format!("x:{:x}", inputs.surface_address));
+        self.io.expect(&format!("x:{:x}", inputs.instance_address));
+        self.space.release().unwrap();
+        assert!(self.io.exhausted() && self.space.root().is_none() && !self.space.in_use());
+    }
+}
+
 /// Records every service call in the notation of the oracle harness.
 #[derive(Default)]
-struct Model {
+struct Model<'a> {
+    dma: Option<Dma<'a>>,
     reads: BTreeMap<u32, Vec<u32>>,
     checks: Vec<u32>,
     used_checks: Vec<u32>,
@@ -24,9 +85,10 @@ struct Model {
     fail: BTreeMap<String, (u32, u32)>,
     counts: BTreeMap<String, u32>,
     inputs: Option<Inputs>,
+    strict_checks: bool,
 }
 
-impl Model {
+impl Model<'_> {
     fn setting(&self, name: &str) -> u32 {
         u32::from_str_radix(&self.settings[name], 16).unwrap()
     }
@@ -50,7 +112,7 @@ impl Model {
     }
 }
 
-impl Io for Model {
+impl Io for Model<'_> {
     type Timeout = ();
 
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -79,6 +141,7 @@ impl Io for Model {
 
     fn timeout_check(&mut self, _: &mut (), line: u32) -> Result<NvStatus, NvStatus> {
         let status = if self.checks.is_empty() {
+            assert!(!self.strict_checks, "unexpected extra timer check");
             0
         } else {
             self.checks.remove(0)
@@ -128,14 +191,29 @@ impl Io for Model {
     fn address_space_map(&mut self, memory: Memory) -> Result<Result<u64, NvStatus>, NvStatus> {
         let status = self.failing("vmap");
         let (address, bytes) = self.address(memory);
+        let flags = if self.settings.contains_key("cache") && self.setting("cache") != 0 {
+            0
+        } else {
+            0x10
+        };
         self.trace.push(format!(
-            "vm:{address:x}:{bytes:x}:10:0:0:ffffffffffffffff:{status:x}"
+            "vm:{address:x}:{bytes:x}:{flags:x}:0:0:ffffffffffffffff:{status:x}"
         ));
         if status != 0 {
             return Ok(Err(NvStatus(status)));
         }
         if memory == Memory::Surface {
             self.trace.push("pin".to_string());
+            if let Some(dma) = &mut self.dma {
+                assert_eq!(flags, 0);
+                let plan = dma.io.plan;
+                let result = dma.space.map_begin(&mut dma.io, plan)?;
+                dma.va = result.ok();
+                return Ok(result);
+            }
+            if let Some(va) = self.settings.get("va") {
+                return Ok(Ok(u64::from_str_radix(va, 16).unwrap()));
+            }
             return Ok(Ok(SURFACE_VA));
         }
         Ok(Ok(BUFFER_VA))
@@ -146,12 +224,21 @@ impl Io for Model {
         let instance = self.inputs.unwrap().instance_address;
         self.trace
             .push(format!("vi:{instance:x}:ffffffff:{status:x}"));
+        if let Some(dma) = &mut self.dma {
+            assert_eq!(status, 0);
+            let plan = dma.io.plan;
+            return dma.space.instance_block_init(&mut dma.io, plan);
+        }
         Ok(NvStatus(status))
     }
 
     fn bus_flush(&mut self) -> Result<(), NvStatus> {
         self.trace.push("kb:1".to_string());
         self.trace.push("kf".to_string());
+        if let Some(dma) = &mut self.dma {
+            let plan = dma.io.plan;
+            pmu_bar2::bus_flush(&mut dma.io, plan)?;
+        }
         Ok(())
     }
 
@@ -162,6 +249,15 @@ impl Io for Model {
             self.trace
                 .push(format!("m:{address:x}:{:x}:0:fail", inputs.surface_bytes));
             return Ok(false);
+        }
+        if let Some(dma) = &mut self.dma {
+            // The first bind's registers were already checked by the Load
+            // trace. The address-space trace has a single marker there.
+            dma.io.expect("bind");
+            let plan = dma.io.plan;
+            assert_eq!(dma.space.map_finish(&mut dma.io, plan)?, NvStatus::OK);
+            dma.space.surface_cpu_map(&mut dma.io, plan)?;
+            assert!(dma.space.surface_store_address(&mut dma.io)?);
         }
         self.trace
             .push(format!("m:{address:x}:{:x}:0", inputs.surface_bytes));
@@ -188,6 +284,18 @@ impl Io for Model {
 
     fn state_dump(&mut self) -> Result<(), NvStatus> {
         self.trace.push("dump:1".to_string());
+        Ok(())
+    }
+}
+
+impl Gp104ResidentIo for Model<'_> {
+    fn service_busy(&mut self) -> Result<(), NvStatus> {
+        self.trace.push("is:0".to_string());
+        Ok(())
+    }
+
+    fn load_child(&mut self) -> Result<(), NvStatus> {
+        self.trace.push("child".to_string());
         Ok(())
     }
 }
@@ -255,6 +363,201 @@ fn pairs(text: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn model_for_row<'a>(fields: &[&str]) -> Model<'a> {
+    let mut model = Model {
+        settings: pairs(fields[1]),
+        ..Model::default()
+    };
+    for (offset, values) in pairs(fields[2]) {
+        model.reads.insert(
+            u32::from_str_radix(&offset, 16).unwrap(),
+            values
+                .split(',')
+                .map(|value| u32::from_str_radix(value, 16).unwrap())
+                .collect(),
+        );
+    }
+    model.checks = fields[3]
+        .split(',')
+        .filter(|value| !value.is_empty())
+        .map(|value| u32::from_str_radix(value, 16).unwrap())
+        .collect();
+    model
+}
+
+#[test]
+#[ignore = "requires gp104-pmu.fw, --pmu-resident and GP104 DMA vectors for 580.178.04"]
+fn gp104_resident_boot_matches_original() {
+    use crate::gpu::{
+        firmware_pack::Pack, firmware_unpack::Workspace, gp104_pmu, wpr_blob::tests::sha256,
+    };
+
+    let bytes = std::fs::read(std::env::var_os("NV_RS_GP104_PMU_PACK").unwrap()).unwrap();
+    assert_eq!(
+        sha256(&bytes),
+        "945041b8522af2bf709d1d4e9e18841327a00d686a14172caf9fa48ecc25d9d2"
+    );
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut scratch = std::vec![0xa5; gp104_pmu::SCRATCH_BYTES + 16];
+    let resident = gp104_pmu::prepare(&pack, &mut scratch, &mut Workspace::new()).unwrap();
+    assert_eq!(
+        sha256(resident.layout),
+        "02f2af6553e42fa4cdb07613799cff5a3abd62056bf59685806f910e68b6733a"
+    );
+    assert_eq!(
+        sha256(resident.image),
+        "2980c0eea45a0bfcb93a5138b8ab222826e8248672672caef2a88b6eb0a45b5f"
+    );
+    assert_eq!(
+        sha256(resident.signature.bytes()),
+        "5f61eef8f1749300e248e7d5aa196d7abfc106d38ee00f3a4a924c9cb32211b5"
+    );
+    let mut mode = gp104_pmu::tests::Mode {
+        debug: false,
+        reads: 0,
+    };
+    let review = resident.review(&mut mode, false, 0, 2).unwrap();
+    assert_eq!(mode.reads, 2);
+    let words = review.candidate_words().unwrap();
+
+    let path = std::env::var_os("NV_RS_GP104_RESIDENT_ORACLE").unwrap();
+    let oracle = std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        sha256(oracle.as_bytes()),
+        "448827aa202bd304d83bc61a0d7ce2c8149e848f13b5c6054bfb95f02abc4e13"
+    );
+    let dma_vectors = gp104_dma_vectors();
+    let plan = gp104_plan();
+    let (mut started, mut stopped) = (0, 0);
+    for row in oracle.lines() {
+        let fields: Vec<&str> = row.split('|').collect();
+        assert_eq!(fields.len(), 9);
+        let name = fields[0];
+        let mut model = model_for_row(&fields);
+        model.strict_checks = true;
+        for (service, field) in [
+            ("pagesize", "pagesize"),
+            ("vmap", "mapping"),
+            ("instance", "init"),
+            ("m", "cpu_fail"),
+        ] {
+            model
+                .fail
+                .insert(service.to_string(), (1, model.setting(field)));
+        }
+        assert_eq!(model.setting("vector"), words.boot_vector, "{name}");
+        assert_eq!(model.setting("os"), words.os_version, "{name}");
+        let inputs = Inputs {
+            instance_address: u64::from_str_radix(&model.settings["instance"], 16).unwrap(),
+            surface_address: u64::from_str_radix(&model.settings["surface"], 16).unwrap(),
+            surface_bytes: model.setting("size"),
+            buffer: false,
+            boot_vector: words.boot_vector,
+            os_version: words.os_version,
+            gpu_90c: model.setting("g90c") != 0,
+            gpu_916: model.setting("g916") != 0,
+            gpu_6d59: model.setting("g6d59") != 0,
+            argument_cb0: model.setting("cb0"),
+            gcx: false,
+            lpwr_gating: false,
+            second_surface: false,
+        };
+        model.inputs = Some(inputs);
+        if name == "nominal" {
+            let masked = resident.review(&mut mode, false, 1, 2).unwrap();
+            assert_eq!(
+                load_gp104_resident(&mut model, &inputs, &masked),
+                Err(NOT_SUPPORTED)
+            );
+            assert!(model.trace.is_empty());
+            for (invalid, expected) in [
+                (
+                    Inputs {
+                        gcx: true,
+                        ..inputs
+                    },
+                    NOT_SUPPORTED,
+                ),
+                (
+                    Inputs {
+                        boot_vector: inputs.boot_vector ^ 1,
+                        ..inputs
+                    },
+                    NvStatus::INVALID_ARGUMENT,
+                ),
+            ] {
+                assert_eq!(
+                    load_gp104_resident(&mut model, &invalid, &review),
+                    Err(expected)
+                );
+                assert!(model.trace.is_empty());
+            }
+        }
+        if name == "nominal" {
+            model.dma = Some(Dma::new(&dma_vectors, &plan, &inputs));
+            model.settings.remove("va");
+        }
+        let run = load_gp104_resident(&mut model, &inputs, &review).unwrap();
+        if name == "nominal" {
+            assert_eq!(run.status, NvStatus::OK);
+            assert_eq!(run.state, 2);
+            model.dma.take().unwrap().retire(&inputs);
+        }
+        let status = run.status;
+        assert_eq!(
+            status.0,
+            u32::from_str_radix(fields[4], 16).unwrap(),
+            "{name}"
+        );
+        assert_eq!(run.state, fields[5].parse::<u32>().unwrap(), "{name}");
+        assert_eq!(sha256(&run.arguments), fields[6], "{name}");
+        assert!(model.checks.is_empty(), "{name}");
+        assert_eq!(
+            model.trace.len(),
+            fields[8].parse::<usize>().unwrap(),
+            "{name}"
+        );
+        assert_eq!(
+            sha256(model.trace.join(" ").as_bytes()),
+            fields[7],
+            "{name} {:?}",
+            model.trace
+        );
+        if status == NvStatus::OK {
+            started += 1;
+        } else {
+            stopped += 1;
+        }
+    }
+    assert_eq!((started, stopped), (42, 15));
+    assert_eq!(scratch[gp104_pmu::SCRATCH_BYTES..], [0xa5; 16]);
+}
+
+#[test]
+#[ignore = "requires --lifecycle-vectors on the GP104 no-INIT snapshot"]
+fn gp104_resident_explicit_reset_after_timeout() {
+    let oracle = crate::gpu::gp104_pmu::tests::rows(
+        "reset ",
+        "becba58b1015cd39f7f366e661894d01adf46df2c1403804e9bd41c9450e63bf",
+    );
+    assert_eq!(oracle.lines().count(), 8);
+    for row in oracle.lines() {
+        let fields: Vec<_> = row.split('|').collect();
+        assert_eq!(fields.len(), 6);
+        let mut model = model_for_row(&fields);
+        model.strict_checks = true;
+        let status = checked_reset(&mut model, Some(Model::service_busy)).unwrap();
+        assert_eq!(
+            status.0,
+            u32::from_str_radix(fields[4], 16).unwrap(),
+            "{}",
+            fields[0]
+        );
+        assert!(model.checks.is_empty());
+        assert_eq!(model.trace.join(" "), fields[5], "{}", fields[0]);
+    }
+}
+
 #[test]
 #[ignore = "requires the original-instruction oracle (tools/check_gpu_pmu_ls_start_binary.py)"]
 fn load_matches_the_original_instruction_oracle() {
@@ -264,26 +567,7 @@ fn load_matches_the_original_instruction_oracle() {
     for (number, row) in oracle.lines().enumerate() {
         let fields: Vec<&str> = row.split('|').collect();
         assert_eq!(fields.len(), 8, "row {number}");
-        let mut model = Model {
-            settings: pairs(fields[1]),
-            ..Model::default()
-        };
-        for (offset, values) in pairs(fields[2]) {
-            model.reads.insert(
-                u32::from_str_radix(&offset, 16).unwrap(),
-                values
-                    .split(',')
-                    .map(|value| u32::from_str_radix(value, 16).unwrap())
-                    .collect(),
-            );
-        }
-        // The oracle lists the checks a case consumed; further checks of an
-        // expired wait repeat the timeout status.
-        model.checks = fields[3]
-            .split(',')
-            .filter(|value| !value.is_empty())
-            .map(|value| u32::from_str_radix(value, 16).unwrap())
-            .collect();
+        let mut model = model_for_row(&fields);
         if let Some(fail) = model.settings.get("fail").filter(|value| !value.is_empty()) {
             for item in fail.clone().split(',') {
                 let parts: Vec<&str> = item.split(':').collect();

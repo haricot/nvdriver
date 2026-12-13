@@ -21,20 +21,45 @@ fn v100_plan() -> Plan {
     .unwrap()
 }
 
+// Synthetic 8 GiB framebuffer of nvi3_gp104_pmu_dma_oracle.py.
+pub(in crate::gpu) fn gp104_plan() -> Plan {
+    Plan::build(
+        Inputs {
+            reserved_base: 0x1_fffa_0000,
+            default_window: 0x1_fff0_0000,
+            flush_page: 0,
+            verify_page: 0x1_fe00_0000,
+            ..v100_plan().inputs()
+        },
+        bar2_setup::FlushPointer::Absent,
+    )
+    .unwrap()
+}
+
+pub(in crate::gpu) fn gp104_dma_vectors() -> String {
+    let path = std::env::var_os("NV_RS_GP104_DMA_ORACLE").expect("generate dma.txt first");
+    let fixture = std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        crate::gpu::wpr_blob::tests::sha256(fixture.as_bytes()),
+        "9bd13e0a890cadc533d9a4d35144ccf947b63521f2ec7956a1513fdd023ab06b"
+    );
+    fixture
+}
+
 /// Replays one oracle row: every device access and service call must be the
 /// next recorded event. The placement of BAR2 mappings (v, d), the phase
 /// markers (P) and the subcontext-count marker are fixture events.
-struct Replay<'a> {
+pub(in crate::gpu) struct Replay<'a> {
     tokens: Vec<&'a str>,
     position: usize,
     name: &'a str,
-    plan: &'a Plan,
+    pub(in crate::gpu) plan: &'a Plan,
     /// BAR2 page number to framebuffer page, from the entries this module
     /// writes into the BAR2 page table.
     pages: BTreeMap<u64, u64>,
 }
 impl<'a> Replay<'a> {
-    fn new(name: &'a str, events: &'a str, plan: &'a Plan) -> Self {
+    pub(in crate::gpu) fn new(name: &'a str, events: &'a str, plan: &'a Plan) -> Self {
         Self {
             tokens: events
                 .split_whitespace()
@@ -46,7 +71,11 @@ impl<'a> Replay<'a> {
             pages: BTreeMap::new(),
         }
     }
-    fn expect(&mut self, token: &str) {
+    pub(in crate::gpu) fn exhausted(&self) -> bool {
+        self.position == self.tokens.len()
+    }
+
+    pub(in crate::gpu) fn expect(&mut self, token: &str) {
         let recorded = self
             .tokens
             .get(self.position)
@@ -72,7 +101,7 @@ impl<'a> Replay<'a> {
         let offset = u64::from(offset);
         if offset >= self.plan.page_levels_va() {
             self.plan.page_directory() + (offset - self.plan.page_levels_va())
-        } else if offset & !0xfff == self.plan.flush_va() {
+        } else if Some(offset & !0xfff) == self.plan.flush_pointer_va() {
             self.plan.inputs().flush_page + (offset & 0xfff)
         } else {
             let page = self
@@ -173,7 +202,16 @@ impl Io for Replay<'_> {
 fn compare_original_pmu_vaspace() {
     let path = std::env::var_os("NV_RS_PMU_VASPACE_ORACLE").expect("generate the oracle first");
     let fixture = std::fs::read_to_string(path).unwrap();
-    let plan = v100_plan();
+    compare_space(&fixture, v100_plan(), false);
+}
+
+#[test]
+#[ignore = "requires GP104 DMA vectors for 580.178.04"]
+fn gp104_pmu_dma_matches_original() {
+    compare_space(&gp104_dma_vectors(), gp104_plan(), true);
+}
+
+fn compare_space(fixture: &str, plan: Plan, gp104: bool) {
     let (mut count, mut accesses) = (0, 0usize);
     for line in fixture.lines() {
         let fields: Vec<&str> = line.split(';').collect();
@@ -200,7 +238,14 @@ fn compare_original_pmu_vaspace() {
         assert_eq!(addresses[..2], [VA_START, VA_EXTENT]);
         let mut replay = Replay::new(name, events, &plan);
         let total = replay.tokens.len();
-        let mut space = Space::new(bar2_base as u32, subcontexts as u32);
+        let mut space = if gp104 {
+            assert!(buffers.is_empty() && subcontexts == 0);
+            assert_eq!(words(statuses).len(), 8);
+            assert_eq!(addresses.len(), 3);
+            Space::gp104(bar2_base as u32)
+        } else {
+            Space::new(bar2_base as u32, subcontexts as u32)
+        };
         // InitLocked.
         replay.expect(&format!("a:e:{instance:x}"));
         space
@@ -260,7 +305,11 @@ fn compare_original_pmu_vaspace() {
         count += 1;
         accesses += total;
     }
-    assert!(count >= 40);
+    if gp104 {
+        assert_eq!(count, 9);
+    } else {
+        assert!(count >= 40);
+    }
     std::println!("{count} original PMU address-space cases, {accesses} events equal");
 }
 
@@ -761,6 +810,32 @@ fn entries_and_constants() {
         Err(NvStatus::NOT_SUPPORTED)
     );
     assert!(core::mem::size_of::<Space>() <= 512);
+}
+
+#[test]
+fn gp104_pmu_dma_refuses_incompatible_services_before_io() {
+    let plan = gp104_plan();
+    let mut io = Replay::new("no access", "", &plan);
+    let mut space = Space::gp104(0x1000);
+    assert_eq!(
+        space.instance_block_zero(&mut io, &v100_plan(), 0x1000),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    for (address, size) in [
+        (0x2000, 0x1060f),
+        (0x2000, 0x80_0001),
+        (u64::MAX - 0xfff, 0x20000),
+    ] {
+        assert_eq!(
+            space.surface_zero(&mut io, &plan, address, size),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+    }
+    assert_eq!(
+        space.map_system(&mut io, &plan, 0x3000, 4096),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    assert!(io.exhausted() && !space.in_use() && space.root().is_none());
 }
 
 #[test]

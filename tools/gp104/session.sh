@@ -39,11 +39,15 @@ lab_boot() {
 }
 
 verify_module_parameters() {
-    local directory=$1 pair
+    local directory=$1 pair expected=N
     for pair in "pci_target:$bdf" bringup:0 runtime_engines:Y gp104_display_handoff:Y \
         gp104_protection_diagnostic:Y gp104_cold_topology:N enable_resizable_bar:N live_pci_irq:N; do
         [[ $(<"$directory/${pair%%:*}") == "${pair#*:}" ]] || fail "Parameter $pair"
     done
+    if [[ ${2:-} == pmu-observe ]]; then expected=Y; fi
+    if [[ $expected == Y || -e $directory/gp104_pmu_observe ]]; then
+        [[ $(<"$directory/gp104_pmu_observe") == "$expected" ]] || fail "Parameter gp104_pmu_observe"
+    fi
 }
 
 read_receipt() {
@@ -87,6 +91,17 @@ last_status() {
     journalctl -k -b "$previous" -g 'nvidia_rs 0000:01:00.0: (gp104 |bringup note )' --no-pager -o cat || true
 }
 
+confirm_local() {
+    local answer confirmation=OUI
+    if [[ $mode == pmu-observe ]]; then
+        confirmation="OUI PMU"
+        echo "Lecture des registres PMU uniquement. Aucun demarrage ni reset du PMU."
+    fi
+    echo "Si les 2 clignotements sont visibles et que tu acceptes la reprise, tape $confirmation puis Entree."
+    IFS= read -r answer || fail "Reprise annulee"
+    [[ $answer == "$confirmation" ]] || fail "Reprise annulee"
+}
+
 start_user() {
     local run peer rc=0
     if [[ $mode == status ]]; then
@@ -96,6 +111,12 @@ start_user() {
     mkdir -p "$state"
     exec 8>"$state/prepare.lock"
     flock -n 8 || fail "Concurrent preparation or attempt"
+    if [[ $mode == pmu-observe ]]; then
+        # Preserve the last report if the module predates the PMU sampler.
+        [[ $(tty) =~ ^/dev/tty[0-9]+$ ]] || fail "Utiliser la console texte locale"
+        read_receipt
+        modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_pmu_observe:' >/dev/null || fail "Module sans observation PMU"
+    fi
     if [[ $mode != check ]]; then
         run=$(mktemp -d "$state/run-XXXXXXXX")
         echo "$boot" > "$run/boot"
@@ -105,7 +126,7 @@ start_user() {
         printf 'RAPPORT=%s/%s\nMODE=%s\n' "$PWD" "$run" "$mode"
         lab_boot
     fi
-    read_receipt
+    if [[ $mode != pmu-observe ]]; then read_receipt; fi
     # Collector and documentation updates do not rebuild or relabel the module.
     [[ -z $(git status --porcelain) ]] || fail "Working tree changed"
     git merge-base --is-ancestor "$head" HEAD || fail "Unknown build"
@@ -116,11 +137,11 @@ start_user() {
         python3 -IB tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out "$state/compat32-check"
         return
     fi
-    [[ $mode == live || $mode == local || $mode == handoff || $mode == inventory ]] || fail "Unknown mode"
+    [[ $mode == live || $mode == local || $mode == handoff || $mode == inventory || $mode == pmu-observe ]] || fail "Unknown mode"
     if [[ $mode == local || ( $mode == handoff && -z ${SSH_CONNECTION:-} ) ]]; then
         [[ $(tty) =~ ^/dev/tty[0-9]+$ ]] || fail "Utiliser la console texte locale"
         mode=local
-    elif [[ $mode != live ]]; then
+    elif [[ $mode != live && $mode != pmu-observe ]]; then
         read -r peer _ _ _ <<< "${SSH_CONNECTION:-}"
         [[ -n $peer && $peer != 127.* && $peer != ::1 && $peer != ::ffff:127.* ]] || fail "External SSH required"
     fi
@@ -137,8 +158,11 @@ verified_live() {
 }
 
 start_control() {
-    local control="$dir/control" parent file answer
+    local control="$dir/control" parent file
     [[ ${SUDO_UID:-} =~ ^[1-9][0-9]*$ && ${SUDO_GID:-} =~ ^[0-9]+$ ]] || fail "Start without sudo"
+    if [[ $mode == pmu-observe ]]; then
+        [[ -t 0 ]] || fail "Confirmation locale requise"
+    fi
     if [[ $mode == inventory || $mode == handoff ]]; then
         parent=$PPID
         while (( parent > 1 )); do
@@ -170,14 +194,12 @@ start_control() {
     verified_live || fail "Controle incomplet. Ne pas reessayer."
     echo "LIVE=PASS VALIDATION=36/36"
     [[ $mode != live ]] || return 0
-    if [[ $mode == local ]]; then
+    if [[ $mode == local || $mode == pmu-observe ]]; then
         echo "Test du retroeclairage du clavier ASUS"
         signal_keyboard 2
         echo "La console peut rester noire jusqu'au redemarrage manuel. Aucun redemarrage automatique."
         echo "Attendre les 4 clignotements de fin de collecte. Ne pas relancer en cas de blocage."
-        echo "Si les 2 clignotements sont visibles et que tu acceptes la reprise, tape OUI puis Entree."
-        read -r answer
-        [[ $answer == OUI ]] || fail "Reprise annulee"
+        confirm_local
     fi
     # No PTY, pipes or user-session lifetime dependency for the service.
     flock -u 9

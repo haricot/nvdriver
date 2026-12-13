@@ -491,12 +491,13 @@ cpu.mem_write(RM + 0x10, struct.pack("<H", 2))
 PRISTINE = {name: bytes(sections[name]) for name in (".data", ".bss")}
 
 
-def prepare(case):
+def prepare(case, *, chip_hal=0x23):
     """Objects as the engine constructors and the memory manager leave them."""
+    _require(chip_hal in (0x23, 0x1f), "unsupported BAR2 fixture")
     cpu.mem_write(OBJ, bytes(OBJ_SIZE))
     for name, content in PRISTINE.items():
         cpu.mem_write(BASES[name], content)
-    cpu.mem_write(CHIP + 0x10, struct.pack("<H", 0x23))
+    cpu.mem_write(CHIP + 0x10, struct.pack("<H", chip_hal))
     cpu.mem_write(RM + 0x10, struct.pack("<H", 2))
     state.update(heap=HEAP, events=[], fb={}, continuations=[], mapped={}, cached=set(),
                  case=case,
@@ -513,6 +514,8 @@ def prepare(case):
         call(binder, target, CHIP, RM)
     for label, base in (("KernelBus", BUS), ("KernelGmmu", MMU), ("OBJBUS", OBUS)):
         for slot, function in EXPECTED[label].items():
+            if chip_hal == 0x1f and (label, slot) == ("KernelBus", "0x1c0"):
+                function = "_nv039578rm"  # GP104 has no CPU flush pointer.
             _require(q(base + int(slot, 16)) == by_name[function], (label, slot))
     # Page-table format: the steps of the KernelGmmu constructor _nv040666rm for version 2.
     family = allocate(0x530)
@@ -560,7 +563,7 @@ def prepare(case):
     return relative
 
 
-def run(name, **changes):
+def run(name, *, chip_hal=0x23, **changes):
     case = dict(reserved_base=0x7fffa0000, fb_megabytes=0x8000, visible_limit=0x3fffff,
                 hidden_base=0x400000, hidden_limit=0x500fff, rm_limit=0x3fffff,
                 window_register=0x7fff0, window_cache=0x7fff00000,
@@ -571,7 +574,7 @@ def run(name, **changes):
                                     "hidden_limit", "rm_limit", "window_register", "window_cache")]
     inputs += case["pages"]
     case = {key: list(value) if isinstance(value, list) else value for key, value in case.items()}
-    relative = prepare(case)
+    relative = prepare(case, chip_hal=chip_hal)
     status = call("_nv039592rm", GPU, BUS) & 0xffffffff
     _require(not state["continuations"])
     layout = (*relative, q(BUS + 0x4620), q(BUS + 0x4608), q(BUS + 0x4618), q(BUS + 0x4600),

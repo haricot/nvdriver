@@ -70,6 +70,9 @@ from _gpu_acr_falcon_oracle_check import (  # noqa: E402
 )
 
 HERE = Path(__file__).resolve()
+GP104_INIT = "--gp104-init-out" in sys.argv
+if GP104_INIT and (not __debug__ or len(sys.argv) != 3 or sys.argv[1] != "--gp104-init-out"):
+    raise SystemExit("use unoptimized Python with --gp104-init-out NEW_DIRECTORY")
 SOURCE = HERE.with_name("check_gpu_wpr_blob_binary.py")
 MARKER = "# ------------------------------------------------- the traced V100 case"
 source = SOURCE.read_text()
@@ -79,7 +82,7 @@ exec(compile(source[:source.index(MARKER)], str(SOURCE), "exec", optimize=0), gl
 from unicorn import UC_HOOK_MEM_WRITE as MEM_WRITE  # noqa: E402
 from unicorn.x86_const import UC_X86_REG_RSP as RSP  # noqa: E402
 
-TRANSCRIPT_LINES = TRANSCRIPT.read_text().split("\n")
+TRANSCRIPT_LINES = [] if GP104_INIT else TRANSCRIPT.read_text().split("\n")
 FBMEM, FBMEM_BYTES = 0x70000000, 0x400000
 DESCRIPTORS, DESCRIPTOR_BYTES = 0x68000000, 0x10000
 cpu.mem_map(FBMEM, FBMEM_BYTES)
@@ -554,6 +557,10 @@ BOUND = {
     "OBJSEC2": (SEC2, {0x3a0: "_nv055663rm"}),
     "PMU class": (PMU, {0x2f0: "_nv052403rm", 0x2f8: "_nv052412rm", 0x3d8: "_nv052308rm"}),
 }
+if GP104_INIT:
+    # Check the GP104 ACR dispatch table, including the different +1f0.
+    # Do not impose GV100-only bindings for later phases not run here.
+    BOUND = {"OBJACR": (ACR, {**BOUND["OBJACR"][1], 0x1f0: "_nv016888rm"})}
 bound = {}
 for label, (base, slots) in BOUND.items():
     for offset, function in slots.items():
@@ -722,6 +729,37 @@ def init_case(registered=None, addresses=(V100["primary"], V100["shadow"], 0x7fd
         f"{status:x}", f"{word(ACR + 0x398):x}:{word(ACR + 0x3b8):x}:{byte(ACR + 0x510):x}",
         region_records(), requests(), f"{diagnostics[0]:x}", " ".join(trace))))
     return status
+
+
+if GP104_INIT:
+    # GP104 _nv005809rm property bytes. Preserve them in begin(), without
+    # importing the GV100 registry override for CPU shadow copy.
+    cold = {f"a{offset:x}": byte(ACR + offset)
+            for offset in (0x385, 0x386, 0x392, 0x529, 0x37f, 0x382)}
+    require(cold == dict(a385=1, a386=1, a392=0, a529=0, a37f=1, a382=1), cold)
+    require(identity["GPU+0x9e8"] == 31)
+    track(False)
+    for primary in (0x1defe0000, 0xffea0000, 0x1ffea0000):
+        addresses = (primary, primary - 0xe0000)
+        for fault in ("", "create:1:51", "create:2:51", "allocate:1:1a", "allocate:2:1a"):
+            status = init_case(addresses=addresses, fail=fault, **cold)
+            require(status == (int(fault.split(":")[-1], 16) if fault else 0))
+            if not fault:
+                require(requests() == "1:e0000:20000:c:c:1:1:0+e0000", requests())
+            else:
+                require(not requests() and not word(ACR + 0x398) and not byte(ACR + 0x510))
+    data = ("\n".join(rows) + "\n").encode("ascii")
+    report = dict(original_sha256=DIGEST, identity=identity, bindings=bound, cold=cold,
+                  synthetic="constructor storage, register values, descriptor services and addresses",
+                  vectors_sha256=hashlib.sha256(data).hexdigest(), cases=len(rows),
+                  physical_gpu_access=False, firmware_executed=False, authenticated=False)
+    directory = Path(sys.argv[2])
+    directory.mkdir()
+    (directory / "init.txt").write_bytes(data)
+    (directory / "init.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"GP104_ACR_INIT=PASS cases={len(rows)} vectors_sha256={report['vectors_sha256']} "
+          "physical_gpu_access=false")
+    sys.exit(0)
 
 
 def loaded_state():

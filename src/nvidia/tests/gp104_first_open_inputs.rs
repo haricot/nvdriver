@@ -78,7 +78,7 @@ mod gpu {
             0x100
         }
     }
-    #[derive(Default)]
+    #[derive(Clone, Default, Debug, PartialEq)]
     pub struct GpuRegisters {
         window: u32,
         memory: std::collections::BTreeMap<u64, u32>,
@@ -370,28 +370,31 @@ unsafe extern "C" fn nv_rs_rom_buffer_free(buffer: *mut c_void) {
     unsafe { free(buffer) }
 }
 
-#[test]
-#[ignore = "requires installed Linux GP104 firmware"]
-fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
-    use gp104_residency::Reservation;
-    use nv_rs_core::{
-        gpu::{gp10x_secure_transport::residency::Residency, legacy_hal::chip::ChipId},
-        mmu::{
-            gp10x_geometry::{GeometryRequest, ReservationInventory},
-            gp10x_reservations::{
-                CaptureId, Evidence::Confirmed, OwnershipReport, ProtectionEvidence,
-                ReservationSnapshot, Wpr1Observation, VBIOS_GUARD_BYTES, VGA_GUARD_BYTES,
-            },
-            gp10x_vram::Gp10xCapacity,
-            vram::Range,
+use gp104_residency::Reservation;
+use nv_rs_core::{
+    gpu::{gp10x_secure_transport::residency::Residency, legacy_hal::chip::ChipId},
+    mmu::{
+        gp10x_geometry::{GeometryRequest, ReservationInventory},
+        gp10x_reservations::{
+            CaptureId, Evidence, OwnershipReport, ProtectionEvidence, ReservationSnapshot,
+            Wpr1Observation, VBIOS_GUARD_BYTES, VGA_GUARD_BYTES,
         },
-    };
-    let mut loader = Loader {
-        calls: 0,
-        fail_at: Some(1),
-        corrupt_method: false,
-    };
-    let lease = gpu::GpuLease(std::ptr::from_mut(&mut loader).cast());
+        gp10x_vram::Gp10xCapacity,
+        vram::Range,
+    },
+};
+
+struct ReservationFixture {
+    guard: gpu::LockedGpuRegisters,
+    owner: OwnershipReport,
+    snapshot: ReservationSnapshot<'static>,
+    protections: ProtectionEvidence<'static>,
+    request: GeometryRequest,
+}
+
+fn posted_gp104(loader: &mut Loader) -> ReservationFixture {
+    use Evidence::Confirmed;
+    let lease = gpu::GpuLease(std::ptr::from_mut(loader).cast());
     let mut guard = gpu::LockedGpuRegisters {
         gpu: lease,
         slot: Residency::new(),
@@ -418,15 +421,16 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         inventory_complete: Confirmed,
     };
     let capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x208).unwrap();
-    let end = capacity.addressable_bytes();
-    let firmware = [
+    const END: u64 = 8 << 30;
+    assert_eq!(capacity.addressable_bytes(), END);
+    const FIRMWARE: [Range; 2] = [
         Range {
             start: 0,
             end: VGA_GUARD_BYTES,
         },
         Range {
-            start: end - VBIOS_GUARD_BYTES,
-            end,
+            start: END - VBIOS_GUARD_BYTES,
+            end: END,
         },
     ];
     let snapshot = ReservationSnapshot {
@@ -437,7 +441,7 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         inventory: ReservationInventory {
             wpr: Some(&[]),
             vpr: Some(&[]),
-            firmware: Some(&firmware),
+            firmware: Some(&FIRMWARE),
             display: Some(&[]),
             existing_allocations: Some(&[]),
             other: Some(&[]),
@@ -454,19 +458,174 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         internal_bytes: 8 << 20,
         min_user_bytes: 0x20000,
     };
+    ReservationFixture {
+        guard,
+        owner,
+        snapshot,
+        protections,
+        request,
+    }
+}
+
+#[test]
+fn incomplete_engine_and_vram_evidence_never_grants_a_reservation() {
+    let mut loader = Loader {
+        calls: 0,
+        fail_at: Some(1),
+        corrupt_method: false,
+    };
+    let ReservationFixture {
+        mut guard,
+        owner,
+        snapshot,
+        protections,
+        request,
+    } = posted_gp104(&mut loader);
+    let lease = guard.gpu;
+    let initial = guard.io.clone();
+    ACR_NOTES.with_borrow_mut(Vec::clear);
+    let mut refuse = |owner, snapshot, protections| {
+        let result = unsafe {
+            Reservation::acquire(&lease, &mut guard, owner, snapshot, protections, request)
+        };
+        assert!(
+            matches!(result, Err(-22)),
+            "{owner:?} {snapshot:?} {protections:?}"
+        );
+        assert!(guard.slot.occupied().is_none());
+        assert_eq!(guard.io, initial);
+        assert!(ACR_NOTES.with_borrow(Vec::is_empty));
+    };
+    for evidence in [Evidence::Unknown, Evidence::Refused] {
+        for incomplete in [
+            OwnershipReport {
+                exclusive_driver: evidence,
+                ..owner
+            },
+            OwnershipReport {
+                memory_initialized: evidence,
+                ..owner
+            },
+            OwnershipReport {
+                prior_engines_quiesced: evidence,
+                ..owner
+            },
+            OwnershipReport {
+                display_detached: evidence,
+                ..owner
+            },
+            OwnershipReport {
+                selectors_restored: evidence,
+                ..owner
+            },
+            OwnershipReport {
+                inventory_complete: evidence,
+                ..owner
+            },
+        ] {
+            refuse(incomplete, snapshot, protections);
+        }
+    }
+    let known = snapshot.inventory;
+    for inventory in [
+        ReservationInventory { wpr: None, ..known },
+        ReservationInventory { vpr: None, ..known },
+        ReservationInventory {
+            display: None,
+            ..known
+        },
+        ReservationInventory {
+            firmware: None,
+            ..known
+        },
+        ReservationInventory {
+            existing_allocations: None,
+            ..known
+        },
+        ReservationInventory {
+            other: None,
+            ..known
+        },
+    ] {
+        refuse(
+            owner,
+            ReservationSnapshot {
+                inventory,
+                ..snapshot
+            },
+            protections,
+        );
+    }
+    for wpr1 in [
+        Wpr1Observation::Unknown,
+        Wpr1Observation::Bounds {
+            start_word: 2,
+            last_word: 3,
+        },
+        Wpr1Observation::Bounds {
+            start_word: 0x1fff_fe02,
+            last_word: 3,
+        },
+    ] {
+        refuse(owner, ReservationSnapshot { wpr1, ..snapshot }, protections);
+    }
+    for vpr_status in [None, Some(0x3a)] {
+        refuse(
+            owner,
+            ReservationSnapshot {
+                vpr_status,
+                ..snapshot
+            },
+            protections,
+        );
+    }
+    refuse(
+        owner,
+        snapshot,
+        ProtectionEvidence {
+            additional_wpr: None,
+            ..protections
+        },
+    );
+    refuse(
+        owner,
+        snapshot,
+        ProtectionEvidence {
+            vpr: None,
+            ..protections
+        },
+    );
+    assert_eq!(loader.calls, 0);
+    let mut reservation =
+        unsafe { Reservation::acquire(&lease, &mut guard, owner, snapshot, protections, request) }
+            .ok()
+            .unwrap();
+    assert!(guard.slot.occupied().is_some());
+    unsafe { reservation.retire(&mut guard) }.unwrap();
+}
+
+#[test]
+#[ignore = "requires installed Linux GP104 firmware"]
+fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
+    let mut loader = Loader {
+        calls: 0,
+        fail_at: Some(1),
+        corrupt_method: false,
+    };
+    let ReservationFixture {
+        mut guard,
+        owner,
+        snapshot,
+        protections,
+        request,
+    } = posted_gp104(&mut loader);
+    let id = owner.id;
+    let lease = guard.gpu;
+    let post = nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED;
+    let capacity_register = nv_rs_core::mmu::gp10x_vram::LOCAL_MEMORY_RANGE;
     let acquire = |guard: &mut gpu::LockedGpuRegisters, protections| unsafe {
         Reservation::acquire(&lease, guard, owner, snapshot, protections, request)
     };
-    assert!(matches!(
-        acquire(
-            &mut guard,
-            ProtectionEvidence {
-                vpr: None,
-                ..protections
-            }
-        ),
-        Err(-22)
-    ));
     for (word, errno) in [(0, -11), (u32::MAX, -5), (0xbad0_0002, -5)] {
         guard.io.registers.insert(post, word);
         assert!(matches!(acquire(&mut guard, protections), Err(e) if e == errno));

@@ -252,6 +252,13 @@ pub struct AcrConstruct {
     pub gpu_92b: bool,
 }
 
+/// A successful RMAcrUseCeForShadowCopy read in _nv016731rm stores AL
+/// at +0x385, then masks it to bit 0 (.text+0xa3ab5d, .text+0xa3ab66).
+/// Do not use this to synthesize an answer for an unavailable registry.
+pub const fn shadow_uses_copy_engine(value: u32) -> bool {
+    value & 1 != 0
+}
+
 /// OBJACR ConstructEngine `_nv016731rm` on a GV100 (the chip predicates
 /// `_nv054304rm`, `_nv054310rm`, `_nv054315rm` and `_nv054316rm` are false
 /// there): the bytes it leaves from `GV100_ACR_BYTES`.
@@ -271,7 +278,7 @@ pub fn acr_construct_gv100(inputs: AcrConstruct) -> AcrBytes {
         _ => {}
     }
     if let Some(value) = key(7) {
-        acr.byte_385 = value & 1 != 0;
+        acr.byte_385 = shadow_uses_copy_engine(value);
     }
     if let Some(value) = key(9) {
         let field = |shift: u32, byte: &mut bool| match value >> shift & 3 {

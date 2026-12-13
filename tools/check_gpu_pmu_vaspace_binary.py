@@ -194,12 +194,14 @@ def surface_object(pmu, size, space, cache, contiguous):
     return obj
 
 
-def pmu_case(name, record=False, **changes):  # noqa: C901
+def pmu_case(name, record=False, *, gp104=None, **changes):  # noqa: C901
     case = dict(TRACED)
     case.update(changes)
-    status, unused, unused = run("bar2", **V100)  # noqa: F821
+    status, setup_events, layout = run("bar2", **(V100 if gp104 is None else gp104.bar2))  # noqa: F821
     rows.pop()
     require(status == 0)
+    if gp104 is not None:
+        gp104.verify_setup(setup_events, layout)
     hook = None
     if record:
         cpu.ctl_flush_tb()  # noqa: F821
@@ -212,10 +214,15 @@ def pmu_case(name, record=False, **changes):  # noqa: C901
     fifo, object_22d8, slot = allocate(0x4000), allocate(0x1000), allocate(16)  # noqa: F821
     for binder in ("_nv005912rm", "_nv005792rm"):
         call(binder, fifo, CHIP, RM)  # noqa: F821
-    # Subcontexts supported (property initializer), and the cached count of _nv040326rm.
-    require(cpu.mem_read(fifo + 0x44d, 1)[0] == 1)  # noqa: F821
-    require(q(fifo + 0x170) == by_name["_nv040326rm"])  # noqa: F821
-    wd(fifo + 0x3c0, case["subcontexts"])  # noqa: F821
+    if gp104 is None:
+        # GV100 supports subcontexts and caches the count of _nv040326rm.
+        require(cpu.mem_read(fifo + 0x44d, 1)[0] == 1)  # noqa: F821
+        require(q(fifo + 0x170) == by_name["_nv040326rm"])  # noqa: F821
+        wd(fifo + 0x3c0, case["subcontexts"])  # noqa: F821
+    else:
+        require(not case["subcontexts"] and not case["buffers"])
+        require(cpu.mem_read(fifo + 0x44d, 1)[0] == 0)  # noqa: F821
+        require(q(fifo + 0x170) == by_name["_nv040327rm"])  # noqa: F821
     wq(GPU + 0x22d0, fifo)  # noqa: F821
     wq(GPU + 0x22d8, object_22d8)  # noqa: F821
     require(d(by_name["_nv003171rm"] + 4) == 0xa030ab)  # noqa: F821
@@ -234,7 +241,8 @@ def pmu_case(name, record=False, **changes):  # noqa: C901
     wq(kernel + 0x10 + 0x58, by_name["_nv052296rm"])  # noqa: F821  (answers 0)
     call("_nv006033rm", pmu + 0xc20, CHIP)  # noqa: F821
     require(q(pmu + 0xc20 + 0x48) == by_name["_nv052303rm"])  # noqa: F821
-    require(q(pmu + 0xc20 + 0x78) == by_name["_nv052298rm"])  # noqa: F821
+    slot78 = "_nv052298rm" if gp104 is None else "_nv052296rm"
+    require(q(pmu + 0xc20 + 0x78) == by_name[slot78])  # noqa: F821
     wq(GPU + 0x2120, pmu)  # noqa: F821
     state["case"].update(pages=[], bar2_base=case["bar2_base"], mmu=list(case["mmu"]))  # noqa: F821
     state.update(falcon=True, events=[], phases=[], address={}, map_flags=None)  # noqa: F821
@@ -268,18 +276,22 @@ def pmu_case(name, record=False, **changes):  # noqa: C901
     # two-word store, then the system-memory mappings.
     emit("P:load")  # noqa: F821
     state["case"]["pages"] = list(case["levels"])  # noqa: F821
-    statuses.append(call("_nv052610rm", GPU, surface) & 0xffffffff)  # noqa: F821
+    if gp104 is not None:
+        # The GP104 oracle enters the caller. Both address stores run in x86.
+        statuses.append(gp104.map_surface(entry, case))
+    else:
+        statuses.append(call("_nv052610rm", GPU, surface) & 0xffffffff)  # noqa: F821
+        out = allocate(16)  # noqa: F821
+        statuses.append(call("_nv052575rm", GPU, entry + 0x38, out, 0) & 0xffffffff)  # noqa: F821
+        mapping = q(out) - BAR2  # noqa: F821
+        address = call("_nv043721rm", q(surface + 0x58), 1, 0)  # noqa: F821
+        if case["surface_bytes"] >= 0x10608:
+            for position, word in ((0x10600, address & 0xffffffff), (0x10604, address >> 32)):
+                physical = translate(mapping + position)  # noqa: F821
+                fb_store(physical, word.to_bytes(4, "little"))  # noqa: F821
+                emit(f"S4:{mapping + position:x}:{physical:x}:{word:x}")  # noqa: F821
     addresses = [q(surface + 0x70)]  # noqa: F821
     require(cpu.mem_read(surface + 0x78, 1)[0] == 1)  # noqa: F821
-    out = allocate(16)  # noqa: F821
-    statuses.append(call("_nv052575rm", GPU, entry + 0x38, out, 0) & 0xffffffff)  # noqa: F821
-    mapping = q(out) - BAR2  # noqa: F821
-    address = call("_nv043721rm", q(surface + 0x58), 1, 0)  # noqa: F821
-    if case["surface_bytes"] >= 0x10608:
-        for position, word in ((0x10600, address & 0xffffffff), (0x10604, address >> 32)):
-            physical = translate(mapping + position)  # noqa: F821
-            fb_store(physical, word.to_bytes(4, "little"))  # noqa: F821
-            emit(f"S4:{mapping + position:x}:{physical:x}:{word:x}")  # noqa: F821
     buffers = []
     for size, where in case["buffers"]:
         emit("P:buffer")  # noqa: F821

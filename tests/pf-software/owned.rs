@@ -351,7 +351,7 @@ fn complete_original_register_access_prefixes_match_owned_kernel_production() {
 }
 
 #[test]
-fn actual_named_registry_zero_is_required_for_cpu_shadow_policy() {
+fn cpu_shadow_policy_requires_an_explicit_clear_bit_zero() {
     let _lock = FIXTURE_LOCK.lock().unwrap();
     unsafe {
         fixture_process(true);
@@ -372,30 +372,33 @@ fn actual_named_registry_zero_is_required_for_cpu_shadow_policy() {
         parent
             .attach_system_os(sys.reference().unwrap().logical_base())
             .unwrap();
-        for (options, kind) in [
-            (c"", 0),
-            (c"RMAcrUseCeForShadowCopy=0", 1),
-            (c"RMAcrUseCeForShadowCopy=1", 2),
-            (c"RMAcrUseCeForShadowCopy=256", 1),
+        for (options, expected) in [
+            (c"", None),
+            (c"RMAcrUseCeForShadowCopy=0", Some(Ok(0))),
+            (c"RMAcrUseCeForShadowCopy=1", Some(Err(1))),
+            (c"RMAcrUseCeForShadowCopy=2", Some(Ok(2))),
+            (c"RMAcrUseCeForShadowCopy=3", Some(Err(3))),
+            (c"RMAcrUseCeForShadowCopy=256", Some(Ok(256))),
+            (c"RMAcrUseCeForShadowCopy=257", Some(Err(257))),
         ] {
             fixture_registry_options(options.as_ptr());
             let mut registry = registry::LinuxRegistry::open(&parent, sys.reference().unwrap())
                 .unwrap_or_else(|_| panic!("registry"));
             let result = wpr_policy::CpuShadowPolicy::read(&mut registry, &parent);
-            match kind {
-                0 => assert!(matches!(
+            match expected {
+                None => assert!(matches!(
                     result,
                     Err(wpr_policy::Error::NeedsCompleteRegistry(_))
                 )),
-                1 => {
+                Some(Ok(value)) => {
                     let policy = result.unwrap();
-                    assert_eq!(policy.value() as u8, 0);
+                    assert_eq!(policy.value(), value);
                     policy.validate().unwrap();
                 }
-                _ => assert!(matches!(
-                    result,
-                    Err(wpr_policy::Error::CopyEngineRequired(1))
-                )),
+                Some(Err(value)) => assert_eq!(
+                    result.err(),
+                    Some(wpr_policy::Error::CopyEngineRequired(value))
+                ),
             }
             assert_eq!(registry.executed_reads(), 1);
             assert_eq!(registry.last_base_status(), None);

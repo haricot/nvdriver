@@ -1,3 +1,8 @@
+//! PMU address space on BAR0 and BAR2. The opt-in GP104 framebuffer
+//! profile is checked by tools/nvi3_gp104_pmu_dma_oracle.py, chip HAL
+//! 0x1f. It uses register flushes, no subcontext writes, and one
+//! post-invalidate flush. The description below covers the GV100 profile.
+//!
 //! The GV100 PMU address space on BAR0 and BAR2: instance block, super
 //! surface, page levels, mappings and their removal, for a GV100 whose BAR2
 //! space `mmu::bar2_setup` bound.
@@ -74,6 +79,9 @@ pub const VA_EXTENT: u64 = 0x2000_0000;
 pub const VA_LIMIT: u64 = VA_START + VA_EXTENT - 1;
 /// Trigger, all VA, replay none, hub and engine TLBs (transcript line 147380).
 pub const INVALIDATE_SPACE: u32 = 0x8000_00c1;
+// KernelGmmu+178 on GP104 (_nv040946rm) adds 0x80 to the VID PDB
+// command and returns 1. GV100 (_nv040947rm) adds 0xc0 and returns 2.
+const GP104_INVALIDATE_SPACE: u32 = 0x8000_0081;
 /// The piece size of the surface's zero fill (_nv044059rm).
 pub const FILL_PIECE: u64 = 0x10_0000;
 /// Offset inside the surface where its own framebuffer address is stored.
@@ -147,6 +155,12 @@ struct Pending {
     va: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Profile {
+    Gv100 { subcontexts: u32 },
+    Gp104,
+}
+
 /// The PMU address space and what is mapped through BAR2 for it. About 300
 /// bytes; no part of it is larger than a few words.
 #[derive(Debug)]
@@ -155,7 +169,7 @@ pub struct Space {
     /// module makes its first mapping; every mapping is placed at the lowest
     /// free offset from there.
     bar2_base: u32,
-    subcontexts: u32,
+    profile: Profile,
     instance: Option<Level>,
     upper: [Option<Level>; UPPER],
     tables: [Option<Table>; TABLES],
@@ -209,9 +223,19 @@ impl Space {
     /// `subcontexts` is what KernelFifo+170 (_nv040326rm) answers: 64 on the
     /// traced V100.
     pub const fn new(bar2_base: u32, subcontexts: u32) -> Self {
+        Self::with_profile(bar2_base, Profile::Gv100 { subcontexts })
+    }
+
+    /// GP104 cold, single virtual framebuffer surface. Supply a BAR2 plan
+    /// with FlushPointer::Absent. No device or memory ownership is implied.
+    pub const fn gp104(bar2_base: u32) -> Self {
+        Self::with_profile(bar2_base, Profile::Gp104)
+    }
+
+    const fn with_profile(bar2_base: u32, profile: Profile) -> Self {
         Self {
             bar2_base,
-            subcontexts,
+            profile,
             instance: None,
             upper: [None; UPPER],
             tables: [None; TABLES],
@@ -241,8 +265,12 @@ impl Space {
         self.ranges.iter().any(Option::is_some)
     }
 
-    fn usable(&self) -> Result<(), NvStatus> {
-        if self.failed || self.subcontexts >= SUBCONTEXT_LIMIT {
+    fn usable(&self, plan: &Plan) -> Result<(), NvStatus> {
+        let unsupported = match self.profile {
+            Profile::Gv100 { subcontexts } => subcontexts >= SUBCONTEXT_LIMIT,
+            Profile::Gp104 => plan.flush_pointer().present(),
+        };
+        if self.failed || unsupported {
             Err(NvStatus::NOT_SUPPORTED)
         } else {
             Ok(())
@@ -320,7 +348,7 @@ impl Space {
         plan: &Plan,
         address: u64,
     ) -> Result<(), NvStatus> {
-        self.usable()?;
+        self.usable(plan)?;
         if self.instance.is_some() || address & (PAGE - 1) != 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -340,7 +368,14 @@ impl Space {
         address: u64,
         bytes: u64,
     ) -> Result<(), NvStatus> {
-        self.usable()?;
+        self.usable(plan)?;
+        if self.profile == Profile::Gp104
+            && (!(u64::from(SURFACE_ADDRESS_OFFSET) + 16..=TABLES as u64 * 0x20_0000)
+                .contains(&bytes)
+                || address.checked_add(bytes).is_none())
+        {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         if self.surface.is_some() || bytes == 0 || address & (PAGE - 1) != 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -440,7 +475,7 @@ impl Space {
         io: &mut I,
         plan: &Plan,
     ) -> Result<Result<u64, NvStatus>, NvStatus> {
-        self.usable()?;
+        self.usable(plan)?;
         let (address, bytes) = self.surface.ok_or(NvStatus::INVALID_ARGUMENT)?;
         if self.pending.is_some()
             || self.in_use()
@@ -470,7 +505,7 @@ impl Space {
         io: &mut I,
         plan: &Plan,
     ) -> Result<NvStatus, NvStatus> {
-        self.usable()?;
+        self.usable(plan)?;
         let (instance, root) = self
             .instance
             .zip(self.upper[0])
@@ -482,7 +517,12 @@ impl Space {
         io.bar2_write32(instance.bar2 + PDB_HIGH, high)?;
         io.bar2_write32(instance.bar2 + PDB_LOW, low)?;
         Self::unmap_kept(io, plan)?;
-        for subcontext in 0..self.subcontexts {
+        // GP104 +78 is _nv052296rm (return 0). Even a GV100 with zero
+        // subcontexts would write 0x298 and flush, so keep them distinct.
+        let Profile::Gv100 { subcontexts } = self.profile else {
+            return Ok(NvStatus::OK);
+        };
+        for subcontext in 0..subcontexts {
             let at = instance.bar2 + SUBCONTEXT_PDB + 16 * subcontext;
             let (high, low) = if subcontext == 0 { (high, low) } else { (1, 1) };
             io.bar2_write32(at + 4, high)?;
@@ -576,8 +616,14 @@ impl Space {
 
     fn invalidate<I: Io>(&self, io: &mut I) -> Result<(), NvStatus> {
         let root = self.upper[0].ok_or(NvStatus::INVALID_ARGUMENT)?;
-        bar2_setup::invalidate_space(io, root.address, INVALIDATE_SPACE).map_err(status)?;
-        bar2_setup::flush_bus(io).map_err(status)?;
+        let command = match self.profile {
+            Profile::Gp104 => GP104_INVALIDATE_SPACE,
+            Profile::Gv100 { .. } => INVALIDATE_SPACE,
+        };
+        bar2_setup::invalidate_space(io, root.address, command).map_err(status)?;
+        if let Profile::Gv100 { .. } = self.profile {
+            bar2_setup::flush_bus(io).map_err(status)?;
+        }
         bar2_setup::flush_bus(io).map_err(status)
     }
 
@@ -594,7 +640,7 @@ impl Space {
     /// The rest of the surface's mapping after the caller's bind: the three
     /// directories, the page tables, the entries, the invalidate.
     pub fn map_finish<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<NvStatus, NvStatus> {
-        self.usable()?;
+        self.usable(plan)?;
         let pending = self.pending.ok_or(NvStatus::INVALID_ARGUMENT)?;
         let count = pages(pending.bytes);
         if self.ranges.iter().all(Option::is_some) {
@@ -626,7 +672,10 @@ impl Space {
         address: u64,
         bytes: u64,
     ) -> Result<Result<u64, NvStatus>, NvStatus> {
-        self.usable()?;
+        self.usable(plan)?;
+        if self.profile == Profile::Gp104 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
         if self.pending.is_some() || !self.in_use() || address & (PAGE - 1) != 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -652,7 +701,7 @@ impl Space {
     /// The CPU mapping of the whole surface (_nv052575rm -> _nv018651rm).
     /// Returns its BAR2 offset.
     pub fn surface_cpu_map<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<u32, NvStatus> {
-        self.usable()?;
+        self.usable(plan)?;
         let (address, bytes) = self.surface.ok_or(NvStatus::INVALID_ARGUMENT)?;
         if let Some(offset) = self.surface_cpu {
             return Ok(offset);
@@ -712,7 +761,7 @@ impl Space {
     /// again, `Io::unbind` runs and the root directory is released; nothing
     /// is invalidated then.
     pub fn unmap<I: Io>(&mut self, io: &mut I, plan: &Plan, va: u64) -> Result<NvStatus, NvStatus> {
-        self.usable()?;
+        self.usable(plan)?;
         if self.pending.is_some() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -808,4 +857,4 @@ impl Space {
 
 #[cfg(test)]
 #[path = "pmu_bar2_tests.rs"]
-mod tests;
+pub(super) mod tests;

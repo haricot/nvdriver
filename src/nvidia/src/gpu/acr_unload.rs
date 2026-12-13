@@ -529,8 +529,9 @@ fn reset<S: Services>(
 ///
 /// The order is the one `pmu_ls_start` reproduces for the light-secure
 /// Falcon (rows of its oracle); the bodies are those of this module's
-/// launcher (rows of the unload oracle). The combination itself was not
-/// executed as one original call.
+/// launcher (rows of the unload oracle). For GP104, the mode 6 cycle
+/// oracle also executes the original _nv052253rm as a single call with
+/// simulated register and timer services. It does not execute detach.
 pub fn pmu_reset_sequence<S: Services>(
     io: &mut S,
     state: &PmuFalcon,

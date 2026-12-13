@@ -96,7 +96,20 @@ LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
     "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
+    # Opt-in resident PMU only. _nv052098rm plus the direct _nv052124rm below.
+    "gp104-pmu": (0x1143768,),
+    # Opt-in five-client staging inputs from nvdriver/nvdriver#758 (aab894d7).
+    "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),
 }
+
+GP104_WPR_DESCRIPTORS = (
+    0x11484f8,  # Graphics netlist
+    0x11492f0, 0x11493f8, 0x1148cc0,  # FECS boot loader, metadata, signature
+    0x114a478, 0x114a568, 0x1149e60,  # GPCCS
+    0x1147148, 0x1147118, 0x1147160, 0x1147130, 0x11475e0,  # NVDEC
+    0x114f698, 0x114f680, 0x114b120,  # PMU
+    0x1153af0, 0x1153b08, 0x1153b20,  # SEC2
+)
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -186,7 +199,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
-    parser.add_argument("--family", choices=("gv100", "gm20x", "gp100", "gp10x", "all"),
+    parser.add_argument("--family", choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
                         default="gv100",
                         help="target firmware family to extract (default: gv100; 'all' extracts gv100+gm20x+gp100+gp10x)")
     parser.add_argument("--out", type=Path,
@@ -334,8 +347,18 @@ def main(argv=None) -> int:
                 rec = descriptor(desc_addr, bundle, word(entry))
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
+        if family_name == "gp104-pmu":
+            if len(fam_records) != 2 or {(r["tag"], r["descriptor"]) for r in fam_records} != {
+                (0x12, 0x114f680), (0x23, 0x114f698)
+            }:
+                raise SystemExit("unexpected GP104 PMU resident bundle")
+            fam_records.append(descriptor(0x114b120))
+        elif family_name == "gp104-runtime":
+            fam_records.extend(descriptor(address) for address in GP104_WPR_DESCRIPTORS)
         blob = pack_container(fam_records)
         out_path = arguments.out.parent / f"{family_name}.fw"
+        if not arguments.check and out_path.exists() and out_path.samefile(arguments.rm_object):
+            raise SystemExit("output path conflicts with RM source")
         if arguments.check:
             if not out_path.exists() or out_path.read_bytes() != blob:
                 raise SystemExit(f"the {family_name}.fw firmware container is missing or stale: {out_path}")

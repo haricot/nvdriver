@@ -46,6 +46,32 @@ class Laboratory(unittest.TestCase):
         self.write("kernel.log", "".join(f"nvidia_rs {bdf}: {line}\n" for line in lines))
         return report.verdict(self.directory, mode)
 
+    def test_pmu_observation_is_separate_from_handoff_and_recovery(self):
+        self.check_resources()
+        line = ("gp104 pmu observe reset=00000000 allowed=00000010 cpuctl=00000032 "
+                "dmactl=00000080 idle=00000003")
+        probe = report.PROBE + [line]
+        mode = "pmu-observe"
+        self.assertFalse(self.run_report([], mode, probe)[1])
+        (self.directory / "first-open.errno").unlink()
+        values, ok = self.run_report([], mode, probe)
+        self.assertTrue(ok)
+        self.assertEqual(values["PMU_OBSERVATION"], "PASS")
+        self.assertEqual(values["PMU_RAW_IDLE"], "00000003")
+        self.assertNotIn("PCI_REFUSAL", values)
+        for key in ("PMU_RESET", "PMU_START", "GPU_ENGINES_QUIESCED", "ACR_SEC2_BOOT"):
+            self.assertEqual(values[key], "NON_ATTEINT")
+        self.assertFalse(self.run_report([], "handoff", probe)[1])
+        self.assertFalse(self.run_report(self.notes, mode, probe)[1])
+        for lines in (report.PROBE, probe + [line], probe[1:], [line] + report.PROBE):
+            self.assertFalse(self.run_report([], mode, lines)[1])
+        for bad in ("gp104 pmu observe rc=-5", line[:-1], line + " x",
+                    line.replace("00000000", "00000001"), line.replace("00000010", "00000000"),
+                    line.replace("00000032", "ffffffff"), line.replace("00000080", "bad00000")):
+            self.assertFalse(self.run_report([], mode, report.PROBE + [bad])[1])
+        (self.directory / "identity").unlink()
+        self.assertFalse(self.run_report([], mode, probe)[1])
+
     def test_primary_handoff_does_not_certify_scanout_or_idle(self):
         self.check_resources()
         values, ok = self.run_report([], "handoff")

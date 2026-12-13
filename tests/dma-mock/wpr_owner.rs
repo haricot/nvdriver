@@ -43,15 +43,19 @@ fn actual_native_registry_policy_and_same_guard_pramin_shadow_copy() {
         );
         fixture_vram_enable(false);
         let lease = kernel_gpu::GpuLease::acquire_pinned(gpu).unwrap();
-        for (options, kind) in [
-            (c"", 0),
-            (c"RMAcrUseCeForShadowCopy=1", 1),
-            (c"RMAcrUseCeForShadowCopy=0", 2),
+        for (options, expected) in [
+            (c"", None),
+            (c"RMAcrUseCeForShadowCopy=1", Some(Err(1))),
+            (c"RMAcrUseCeForShadowCopy=0", Some(Ok(0))),
+            (c"RMAcrUseCeForShadowCopy=2", Some(Ok(2))),
+            (c"RMAcrUseCeForShadowCopy=3", Some(Err(3))),
+            (c"RMAcrUseCeForShadowCopy=256", Some(Ok(256))),
+            (c"RMAcrUseCeForShadowCopy=257", Some(Err(257))),
         ] {
             fixture_native_registry_options(options.as_ptr());
             let result = native_shadow::NativeCpuPolicy::read(lease.try_clone().unwrap());
-            match kind {
-                0 => {
+            match expected {
+                None => {
                     let mut failure = result.err().unwrap();
                     assert!(matches!(
                         failure.error,
@@ -59,14 +63,17 @@ fn actual_native_registry_policy_and_same_guard_pramin_shadow_copy() {
                     ));
                     failure.retained.close().unwrap();
                 }
-                1 => {
+                Some(Err(value)) => {
                     let mut failure = result.err().unwrap();
-                    assert_eq!(failure.error, native_shadow::Error::CopyEngineRequired(1));
+                    assert_eq!(
+                        failure.error,
+                        native_shadow::Error::CopyEngineRequired(value)
+                    );
                     failure.retained.close().unwrap();
                 }
-                _ => {
-                    let mut policy = result.unwrap_or_else(|_| panic!("policy0"));
-                    assert_eq!(policy.value(), Ok(0));
+                Some(Ok(value)) => {
+                    let mut policy = result.unwrap_or_else(|_| panic!("CPU policy for {value}"));
+                    assert_eq!(policy.value(), Ok(value));
                     fixture_native_registry_process(false);
                     assert_eq!(policy.close(), Err(native_shadow::Error::Kernel(-11)));
                     fixture_native_registry_process(true);

@@ -78,6 +78,17 @@ class Session(unittest.TestCase):
             (self.root / name).write_text(value + "\n")
         command = f'bdf={gates.BDF}; fail() {{ exit 1; }}; verify_module_parameters .'
         self.shell(command)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(command + " pmu-observe")
+        flag = self.root / "gp104_pmu_observe"
+        flag.write_text("Y\n")
+        self.shell(command + " pmu-observe")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(command)
+        flag.write_text("N\n")
+        self.shell(command)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(command + " pmu-observe")
         for name, value in parameters.items():
             with self.subTest(parameter=name):
                 parameter = self.root / name
@@ -88,6 +99,36 @@ class Session(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     self.shell(command)
                 parameter.write_text(value + "\n")
+
+    def test_local_confirmations_are_distinct(self):
+        for mode, word in (("local", "OUI"), ("pmu-observe", "OUI PMU")):
+            command = f'mode={mode}; fail() {{ exit 1; }}; confirm_local'
+            self.shell(command + f' <<< "{word}"')
+            for other in ("", "OUI", "OUI PMU", "OUI PMU "):
+                if other != word:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self.shell(command + f' <<< "{other}"')
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.shell(command + ' < /dev/null')
+
+    def test_pmu_old_module_preserves_last(self):
+        last = self.root / "last"
+        last.mkdir()
+        command = ('mode=pmu-observe; state=.; fail() { exit 1; }; '
+                   'tty() { echo /dev/tty1; }; read_receipt() { true; }; '
+                   'modinfo() { echo "gp104_display_handoff:old"; }; start_user')
+        with self.assertRaises(subprocess.CalledProcessError) as failed:
+            self.shell(command)
+        self.assertEqual(failed.exception.returncode, 1)
+        self.assertTrue(last.is_dir())
+        self.assertEqual(list(self.root.glob("run-*")), [])
+
+    def test_pmu_read_sequence(self):
+        source = Path(__file__).with_name("test_pmu_observe.c")
+        binary = self.root / "sample"
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        str(source), "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
 
     def test_keyboard_restores_level_and_counts_pulses(self):
         for flashes in [2, 4]:
