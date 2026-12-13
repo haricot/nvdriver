@@ -68,8 +68,16 @@ La première ouverture vérifie que les deux plages sont inchangées et
 consomme le droit d’utiliser les réservations une seule fois. La dernière
 référence PCI libère les deux plages.
 
-## Traces disponibles avant ce changement
+## Observations sur la Max-Q
 
+- **Exécution physique du pilote de remplacement, 13 décembre 2026 à 13 h 06**.
+  Après les 36 contrôles, le noyau a renvoyé zéro pour la reprise et les
+  deux réservations. La relecture des captures montre que le framebuffer
+  Linux a disparu et que `nvidia_rs_gp104_fb` occupait intégralement BAR1
+  (256 Mio) et BAR3 (32 Mio). Le collecteur a pris une partie de l’adresse
+  PCI pour le nom du paramètre `pci_target`. La vérification d’identité
+  est restée incomplète et le verdict enregistré reste `LAB_EXIT=1` en
+  phase `after`. La première ouverture reste à qualifier.
 - **Exécution physique du pilote de remplacement, 12 décembre 2026**. Le journal place le framebuffer
   à l’offset `0x01000000` dans BAR3 `0xc0000000–0xc1ffffff`. BAR1 couvre
   `0xb0000000–0xbfffffff`. Le refus global `-16` ne permet pas de désigner

@@ -186,13 +186,12 @@ phase=after
 udevadm settle --timeout=10
 snapshot after
 readlink "$pci/driver" > "$out/after.driver" || true
+resources_rc=0
+python3 -IB tools/gp104/resources.py "$out" after || resources_rc=$?
 cmp "$out/build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id
-for pair in "pci_target:$bdf" bringup:0 runtime_engines:Y gp104_display_handoff:Y \
-    gp104_protection_diagnostic:Y gp104_cold_topology:N enable_resizable_bar:N live_pci_irq:N; do
-    [[ $(<"/sys/module/nvidia_rs/parameters/${pair%:*}") == "${pair#*:}" ]] || fail "Parameter $pair"
-done
+verify_module_parameters /sys/module/nvidia_rs/parameters
 echo verified > "$out/identity"
-python3 -IB tools/gp104/resources.py "$out" after
+(( resources_rc == 0 )) || fail "BAR resource check failed"
 [[ $(realpath -e "$pci/driver") == /sys/bus/pci/drivers/nvidia_rs ]] || fail "Probe failed"
 capture
 python3 -IB tools/gp104/report.py "$out" handoff > "$out/probe.verdict" || fail "Probe evidence incomplete or unexpected open"

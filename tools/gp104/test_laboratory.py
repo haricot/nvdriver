@@ -60,6 +60,17 @@ class Laboratory(unittest.TestCase):
                 self.assertEqual(values[key], "NON_ATTEINT")
         self.assertFalse(self.run_report(self.notes, "handoff")[1])
 
+    def test_complete_claims_without_verified_module_cannot_pass_handoff(self):
+        (self.directory / "identity").unlink()
+        self.write("before.iomem", " c1000000-c17e8fff : BOOTFB\n"
+                   " c1000000-c17e8fff : simpledrm\n")
+        self.check_resources()
+        values, ok = self.run_report([], "handoff")
+        self.assertFalse(ok)
+        self.assertEqual(values["DISPLAY_HANDOFF"], "FAIL")
+        self.assertEqual(values["HOST_APERTURES"], "FAIL")
+        self.assertEqual(values["WPR_VPR_CAPTURE"], "NON_ATTEINT")
+
     def test_exact_claim_extent_and_detachment(self):
         for file, value in [("after.fb", "fb0"), ("after.platform", "simple-framebuffer.0"),
                             ("before.iomem", " 0-0 : simpledrm"),

@@ -38,6 +38,14 @@ lab_boot() {
     [[ $(</proc/sys/kernel/modules_disabled) == 0 ]] || fail "Modules disabled"
 }
 
+verify_module_parameters() {
+    local directory=$1 pair
+    for pair in "pci_target:$bdf" bringup:0 runtime_engines:Y gp104_display_handoff:Y \
+        gp104_protection_diagnostic:Y gp104_cold_topology:N enable_resizable_bar:N live_pci_irq:N; do
+        [[ $(<"$directory/${pair%%:*}") == "${pair#*:}" ]] || fail "Parameter $pair"
+    done
+}
+
 read_receipt() {
     read -r head release digest < "$state/receipt"
     [[ $head =~ ^[0-9a-f]{40}$ && $release == "$(uname -r)" &&

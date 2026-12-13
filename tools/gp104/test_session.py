@@ -70,6 +70,25 @@ class Session(unittest.TestCase):
             ["/usr/bin/bash", "-euc", 'source "$1"; ' + command, "test", str(session)],
             text=True, capture_output=True, check=True, cwd=self.root)
 
+    def test_module_parameters_require_full_pci_target_and_exact_flags(self):
+        parameters = dict(pci_target=gates.BDF, bringup="0", runtime_engines="Y",
+                          gp104_display_handoff="Y", gp104_protection_diagnostic="Y",
+                          gp104_cold_topology="N", enable_resizable_bar="N", live_pci_irq="N")
+        for name, value in parameters.items():
+            (self.root / name).write_text(value + "\n")
+        command = f'bdf={gates.BDF}; fail() {{ exit 1; }}; verify_module_parameters .'
+        self.shell(command)
+        for name, value in parameters.items():
+            with self.subTest(parameter=name):
+                parameter = self.root / name
+                parameter.write_text("0001:01:00.0\n" if name == "pci_target" else "unexpected\n")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.shell(command)
+                parameter.unlink()
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.shell(command)
+                parameter.write_text(value + "\n")
+
     def test_keyboard_restores_level_and_counts_pulses(self):
         for flashes in [2, 4]:
             (self.root / "brightness").write_text("1")
