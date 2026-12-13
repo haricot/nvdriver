@@ -43,6 +43,7 @@ if [[ $mode == prepare ]]; then
         ko=kernel-open/nvidia_rs.ko
         [[ $(modinfo -F name "$ko") == nvidia_rs ]]
         modinfo -F parm "$ko" | grep '^gp104_display_handoff:'
+        modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
         read -r release _ <<< "$(modinfo -F vermagic "$ko")"
         [[ $release == "$(uname -r)" ]]
         python3 - "$ko" <<'PY'
@@ -125,6 +126,11 @@ finish() {
     {
         echo "REPORT=$out"
         echo "LIVE=PASS VALIDATION=36/36"
+        if [[ $mode == pmu-observe ]]; then
+            echo "PMU_BUILD=$head"
+            echo "PMU_MODULE_SHA256=$digest"
+            echo "PMU_KERNEL=$release"
+        fi
         tail -n 25 "$out/session.log" | grep -vE '^(BOOT=|REPORT=)' || true
         [[ ! -f $out/verdict ]] || cat "$out/verdict"
         printf 'LAB_EXIT=%d PHASE=%s\n' "$rc" "$phase"

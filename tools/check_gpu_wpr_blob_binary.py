@@ -115,6 +115,11 @@ if "--gp104-out" in sys.argv and (not __debug__ or len(sys.argv) != 3 or sys.arg
     raise SystemExit("use unoptimized Python with --gp104-out NEW_DIRECTORY")
 if GP104:
     BOOT0, BOOT42, HAL, ARCH, IMPL, NETLIST_DESC = 0x134000a1, 0x134a1000, 31, 0x130, 4, 0x11484f8
+    # A saved laboratory transcript can supply the two identification
+    # words. Keep the original constructor and HAL/arch checks below.
+    if globals().get("GP104_INIT", False):
+        BOOT0, BOOT42 = globals().get("GP104_BOOT_WORDS", (BOOT0, BOOT42))
+        assert BOOT0 >> 20 == 0x134 and 0 <= BOOT42 < 0xffffffff and BOOT42 >> 20 != 0xbad
 else:
     BOOT0, BOOT42, HAL, ARCH, IMPL, NETLIST_DESC = 0x140000a1, 0x140a1000, 35, 0x140, 0, 0x1148528
 PHYSICAL = dict(base=0x7fde80000, r10ac08=0, r21644=1, r10a108=0x400e0100, r87108=0x20420100)

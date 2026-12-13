@@ -120,21 +120,32 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (info.boot0 == U32_MAX || info.boot42 == U32_MAX) {
         error = -ENODEV; goto fail_lease;
     }
+    if (gp104_pmu_observe && (info.boot0 >> 20 != 0x134 ||
+                              info.boot42 >> 20 == 0xbad)) {
+        error = -ENODEV;
+        goto fail_lease;
+    }
     /* The BAR0 lease is valid but still private. No owner, RM node,
      * operation mutex or open callback can race the platform removal. */
     if (gp104_display_handoff) {
         error = nv_rs_pci_gp104_handoff(lease);
         if (error) goto fail_lease;
         if (gp104_pmu_observe) {
-            struct nv_rs_pmu_sample sample;
+            struct nv_rs_pmu_sample sample = {0};
 
             error = nv_rs_pmu_sample_once(lease, &sample);
             if (error) {
-                dev_info(&pdev->dev, "gp104 pmu observe rc=%d\n", error);
+                dev_info(&pdev->dev, "gp104 pmu refused offset=%08x rc=%d\n",
+                         sample.offset, error);
                 goto fail_lease;
             }
             dev_info(&pdev->dev, "gp104 pmu observe reset=%08x allowed=%08x cpuctl=%08x dmactl=%08x idle=%08x\n",
                      sample.reset, sample.allowed, sample.cpuctl, sample.dmactl, sample.idle);
+            dev_info(&pdev->dev, "gp104 wpr inputs boot0=%08x boot42=%08x hwcfg=%08x debug=%08x nvdec=%08x sec2=%08x capacity=%08x\n",
+                     info.boot0, info.boot42, sample.hwcfg, sample.debug,
+                     sample.nvdec, sample.sec2_hwcfg, sample.capacity);
+            dev_info(&pdev->dev, "gp104 pmu end cpuctl=%08x dmactl=%08x idle=%08x\n",
+                     sample.cpuctl_end, sample.dmactl_end, sample.idle_end);
         }
     }
     info.vendor = pdev->vendor; info.device = pdev->device;

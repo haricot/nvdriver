@@ -50,7 +50,10 @@ class Laboratory(unittest.TestCase):
         self.check_resources()
         line = ("gp104 pmu observe reset=00000000 allowed=00000010 cpuctl=00000032 "
                 "dmactl=00000080 idle=00000003")
-        probe = report.PROBE + [line]
+        config = ("gp104 wpr inputs boot0=134000a1 boot42=134a1000 hwcfg=400e0100 "
+                  "debug=00000000 nvdec=00000003 sec2=20420100 capacity=00000208")
+        end = "gp104 pmu end cpuctl=00000010 dmactl=00000080 idle=00000000"
+        probe = report.PROBE + [line, config, end]
         mode = "pmu-observe"
         self.assertFalse(self.run_report([], mode, probe)[1])
         (self.directory / "first-open.errno").unlink()
@@ -58,6 +61,12 @@ class Laboratory(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(values["PMU_OBSERVATION"], "PASS")
         self.assertEqual(values["PMU_RAW_IDLE"], "00000003")
+        self.assertEqual(values["PMU_DECISION"], "PMU_BUSY")
+        self.assertEqual(values["WPR_INPUTS"], "MATCH_PROFILE")
+        self.assertEqual(values["WPR_NVDEC_VARIANT"], 1)
+        self.assertEqual(values["PMU_ARGS_OFFSET"], 0xffd0)
+        self.assertEqual(values["SEC2_ARGS_OFFSET"], 0xff88)
+        self.assertEqual(values["WPR_RAW_NVDEC"], "00000003")
         self.assertNotIn("PCI_REFUSAL", values)
         for key in ("PMU_RESET", "PMU_START", "GPU_ENGINES_QUIESCED", "ACR_SEC2_BOOT"):
             self.assertEqual(values[key], "NON_ATTEINT")
@@ -68,7 +77,35 @@ class Laboratory(unittest.TestCase):
         for bad in ("gp104 pmu observe rc=-5", line[:-1], line + " x",
                     line.replace("00000000", "00000001"), line.replace("00000010", "00000000"),
                     line.replace("00000032", "ffffffff"), line.replace("00000080", "bad00000")):
-            self.assertFalse(self.run_report([], mode, report.PROBE + [bad])[1])
+            self.assertFalse(self.run_report([], mode, report.PROBE + [bad, config, end])[1])
+        for bad in (probe[:-1], probe + [end], probe[:4] + [end, config],
+                    probe[:4] + [config.replace("134000a1", "140000a1"), end],
+                    probe[:4] + [config.replace("20420100", "bad00000"), end],
+                    probe[:5] + [end.replace("00000080", "ffffffff")]):
+            self.assertFalse(self.run_report([], mode, bad)[1])
+        quiet = line.replace("00000003", "00000000")
+        for first, last, expected in (
+                (quiet, end, "HALTED_IDLE_SAMPLES"),
+                (quiet, end.replace("00000080", "00000086"), "SCRUB_BUSY"),
+                (quiet, end.replace("00000010", "00000000"), "HALT_CHANGED"),
+                (quiet.replace("00000032", "00000022"), end.replace("00000010", "00000000"),
+                 "HALT_NOT_OBSERVED")):
+            data, ok = self.run_report([], mode, report.PROBE + [first, config, last])
+            self.assertTrue(ok)
+            self.assertEqual(data["PMU_DECISION"], expected)
+        for original, new, expected in (("400e0100", "00000000", "INVALID"),
+                                        ("20420100", "20410100", "REPLAY_REQUIRED"),
+                                        ("00000000", "00100000", "REPLAY_REQUIRED")):
+            data, ok = self.run_report([], mode, probe[:4] + [config.replace(original, new), end])
+            self.assertTrue(ok)
+            self.assertEqual(data["WPR_INPUTS"], expected)
+            if expected == "INVALID":
+                self.assertNotIn("PMU_ARGS_OFFSET", data)
+        refused = "gp104 pmu refused offset=00087108 rc=-5"
+        data, ok = self.run_report([], mode, report.PROBE + [refused])
+        self.assertFalse(ok)
+        self.assertEqual(data["PMU_STOP_OFFSET"], "00087108")
+        self.assertEqual(data["PMU_STOP_RC"], "-5")
         (self.directory / "identity").unlink()
         self.assertFalse(self.run_report([], mode, probe)[1])
 

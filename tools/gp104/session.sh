@@ -95,7 +95,9 @@ confirm_local() {
     local answer confirmation=OUI
     if [[ $mode == pmu-observe ]]; then
         confirmation="OUI PMU"
-        echo "Lecture des registres PMU uniquement. Aucun demarrage ni reset du PMU."
+        echo "Lecture des etats PMU et des entrees WPR. Aucun demarrage ni reset du PMU."
+        echo "La reprise peut couper l'ecran et imposer un redemarrage manuel qui peut se bloquer."
+        echo "Entree seule pour annuler. Ne rien taper a l'aveugle."
     fi
     echo "Si les 2 clignotements sont visibles et que tu acceptes la reprise, tape $confirmation puis Entree."
     IFS= read -r answer || fail "Reprise annulee"
@@ -116,6 +118,10 @@ start_user() {
         [[ $(tty) =~ ^/dev/tty[0-9]+$ ]] || fail "Utiliser la console texte locale"
         read_receipt
         modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_pmu_observe:' >/dev/null || fail "Module sans observation PMU"
+        lab_boot
+        if [[ -s $state/last/boot && $(<"$state/last/boot") == "$boot" ]]; then
+            fail "Tentative deja enregistree pour ce demarrage. Consulter le rapport."
+        fi
     fi
     if [[ $mode != check ]]; then
         run=$(mktemp -d "$state/run-XXXXXXXX")

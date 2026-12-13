@@ -14,10 +14,47 @@ PROBE = ["gp104 handoff rc=0", "gp104 aperture BAR1 rc=0", "gp104 aperture BAR3 
 PMU_FIELDS = ("reset", "allowed", "cpuctl", "dmactl", "idle")
 SAMPLE = re.compile("gp104 pmu observe " + " ".join(
     field + "=([0-9a-f]{8})" for field in PMU_FIELDS))
+CONFIG_FIELDS = ("boot0", "boot42", "hwcfg", "debug", "nvdec", "sec2", "capacity")
+CONFIG = re.compile("gp104 wpr inputs " + " ".join(
+    field + "=([0-9a-f]{8})" for field in CONFIG_FIELDS))
+END = re.compile("gp104 pmu end " + " ".join(
+    field + "=([0-9a-f]{8})" for field in PMU_FIELDS[2:]))
+REFUSED = re.compile(r"gp104 pmu refused offset=([0-9a-f]{8}) rc=(-[1-9][0-9]*)")
 WPR = list(range(0x110, 0x118))
 VPR = list(range(0x120, 0x123))
 INVENTORY = [0x100, 0x305, 0x308, 0x309, 0x30a, 0x30b, 0x30c, 0x102,
              *WPR, *VPR, 0x101, 0x100, 0x304]
+
+
+def pmu_findings(first, config, end):
+    """Two samples only. No global quiescence or start inferred here."""
+    reset, allowed, cpu, dma, idle = first
+    boot0, _, pmu, debug, nvdec, sec2, capacity = config
+    if (any(v == 0xffffffff or v >> 20 == 0xbad for v in (*first, *config, *end))
+            or reset & 1 or not allowed & 0x10 or boot0 >> 20 != 0x134):
+        return None
+    if (dma | end[1]) & 6:
+        state = "SCRUB_BUSY"
+    elif (idle | end[2]) & 0xffff:
+        state = "PMU_BUSY"
+    elif (cpu ^ end[0]) & 0x10:
+        state = "HALT_CHANGED"
+    elif not cpu & 0x10:
+        state = "HALT_NOT_OBSERVED"
+    else:
+        state = "HALTED_IDLE_SAMPLES"
+    pmu_size, sec2_size = (pmu >> 1) & 0x1ff00, (sec2 >> 1) & 0x1ff00
+    data = dict(PMU_DECISION=state, PMU_DMEM_BYTES=pmu_size, SEC2_DMEM_BYTES=sec2_size,
+                WPR_NVDEC_VARIANT=nvdec & 1, WPR_DEBUG_MODE=(debug >> 20) & 1)
+    if pmu_size < 0x30 or sec2_size < 0x78:
+        data.update(WPR_INPUTS="INVALID")
+    else:
+        match = (capacity == 0x208 and not debug & 0x100000 and
+                 pmu_size == ((0x400e0100 >> 1) & 0x1ff00) and
+                 sec2_size == ((0x20420100 >> 1) & 0x1ff00))
+        data.update(WPR_INPUTS="MATCH_PROFILE" if match else "REPLAY_REQUIRED",
+                    PMU_ARGS_OFFSET=pmu_size - 0x30, SEC2_ARGS_OFFSET=sec2_size - 0x78)
+    return data
 
 
 def verdict(directory, mode):
@@ -53,18 +90,24 @@ def verdict(directory, mode):
         return result, claimed and not notes
     if pmu:
         result.update(PMU_OBSERVATION="FAIL", PMU_RESET="NON_ATTEINT", PMU_START="NON_ATTEINT")
-        if not claimed or notes or len(probe) != 4 or (directory / "first-open.errno").exists():
+        if ordered and not notes and probe[:3] == PROBE and len(probe) == 4:
+            if refusal := REFUSED.fullmatch(probe[3]):
+                result.update(PMU_STOP_OFFSET=refusal[1], PMU_STOP_RC=refusal[2])
+        if not claimed or notes or len(probe) != 6 or (directory / "first-open.errno").exists():
             return result, False
-        sample = SAMPLE.fullmatch(probe[-1])
-        if not sample:
+        parts = [(pattern.fullmatch(msg), fields, prefix) for msg, (pattern, fields, prefix)
+                 in zip(probe[3:], [(SAMPLE, PMU_FIELDS, "PMU_RAW_"),
+                                    (CONFIG, CONFIG_FIELDS, "WPR_RAW_"),
+                                    (END, PMU_FIELDS[2:], "PMU_END_")])]
+        if not all(m for m, _, _ in parts):
             return result, False
-        values = [int(word, 16) for word in sample.groups()]
-        if (any(word == 0xffffffff or word >> 20 == 0xbad for word in values)
-                or values[0] & 1 or not values[1] & 0x10):
+        findings = pmu_findings(*([int(v, 16) for v in m.groups()] for m, _, _ in parts))
+        if findings is None:
             return result, False
         result.pop("PCI_REFUSAL", None)
-        result.update(("PMU_RAW_" + field.upper(), word)
-                      for field, word in zip(PMU_FIELDS, sample.groups()))
+        for m, fields, prefix in parts:
+            result.update((prefix + field.upper(), word) for field, word in zip(fields, m.groups()))
+        result.update(findings)
         result["PMU_OBSERVATION"] = "PASS"
         return result, True
 
