@@ -8,11 +8,43 @@ démarrage**, y compris en cas d’échec ultérieur du probe. Le module ne
 reconstitue pas le framebuffer firmware. Il ne faut ni réinitialiser la
 carte ni la rattacher au pilote propriétaire pendant cette session.
 
-Le script propose deux essais distincts. `handoff` s’arrête après le probe.
-`inventory` inclut ce probe puis tente une seule ouverture de diagnostic.
-Il ne s’agit pas d’un démarrage CUDA. Les deux modes exigent une session
-Laboratory dédiée et un accès SSH indépendant. Ne pas les enchaîner sur un
-même démarrage.
+## Depuis le clavier du portable
+
+Démarrer sur l’entrée texte NVDRIVER Laboratory. Dans la copie préparée,
+lancer la commande suivante avec le compte habituel, sans préfixe sudo.
+
+```bash
+./tools/gp104/laboratory.sh local
+```
+
+Le script demande les droits sudo. Il vérifie les 35 résultats hors ligne
+du module puis exécute le contrôle `live` avec une cible PCI vide. Il vérifie
+entre autres le déchargement du module et la stabilité des liaisons PCI.
+Un contrôle déjà réussi sur ce démarrage est réutilisable uniquement avec
+le même reçu et le même rapport valide. Tout échec bloque la reprise.
+
+Après `LIVE=PASS`, le rétroéclairage du clavier ASUS clignote deux fois.
+**Taper OUI uniquement si les deux clignotements sont visibles** et si la
+perte possible de l’affichage est acceptée. Entrée seule annule la reprise.
+Un service systemd transitoire indépendant du terminal exécute alors le
+probe et la collecte. Il enregistre un rapport privé avant le chargement,
+contrôle les deux BAR et s’arrête sans ouvrir le GPU. Il n’installe aucun
+service permanent. Aucun accès SSH n’est nécessaire.
+
+**Quatre clignotements indiquent la sauvegarde du rapport**, y compris en
+cas d’échec. La luminosité initiale est rétablie. Le script ne redémarre
+jamais la machine. Si l’écran reste noir, laisser la collecte se terminer
+avant de décider du redémarrage manuel. Ne pas saisir de commandes à
+l’aveugle. En cas de blocage ou de délai dépassé, ne pas réessayer.
+
+Depuis le même dépôt après le retour à la session habituelle, consulter le
+résultat sans sudo avec `./tools/gp104/laboratory.sh status`. Les fichiers
+`target/gp104-laboratory/last/launch.log` et `result.log` conservent les
+étapes et le verdict. Le premier est ouvert avant les vérifications de
+session. `PROBE=PENDING` seul indique une collecte inachevée. Un succès
+requiert `LAB_EXIT=0`, `DISPLAY_HANDOFF=PASS` et `HOST_APERTURES=PASS`.
+Les étapes suivantes restent `NON_ATTEINT`. Conserver les rapports bruts
+en privé.
 
 ## Choix de la reprise au probe
 
@@ -38,14 +70,12 @@ référence PCI libère les deux plages.
 
 ## Traces disponibles avant ce changement
 
-- **Exécution physique du pilote de remplacement, 12 décembre 2026**, démarrage
-  `6965c56c-ef8c-4abf-89d4-98797ce7f1c5`. Le journal place le framebuffer
+- **Exécution physique du pilote de remplacement, 12 décembre 2026**. Le journal place le framebuffer
   à l’offset `0x01000000` dans BAR3 `0xc0000000–0xc1ffffff`. BAR1 couvre
   `0xb0000000–0xbfffffff`. Le refus global `-16` ne permet pas de désigner
   la première demande refusée. Le nouveau rapport conserve les propriétaires
   de chaque plage avant et après le probe.
-- **Exécution physique du pilote de remplacement, 2 décembre 2026**, démarrage
-  `d9919256-70a4-4f6a-ac72-a66453976818`. WPR1 présente des bornes inversées.
+- **Exécution physique du pilote de remplacement, 2 décembre 2026**. WPR1 présente des bornes inversées.
   WPR2 et VPR donnent la même plage candidate
   `[0x1d300000, 0x1f0000000)` de 7 469 Mio. Le mot VPR `0x3a` est refusé
   par `require_vpr_ready` avec `VprScrubRequired`. Aucune plage libre ne
@@ -70,18 +100,21 @@ et un Python avec Unicorn et pyelftools. Le reçu associe le commit, le noyau
 et le SHA-256 du module. Le fichier privé passé à insmod est vérifié puis
 son identifiant ELF est comparé à celui du module chargé.
 
-Avant **tout essai matériel**, satisfaire la validation et les conditions
-de sécurité de `AGENTS.md`. Une exécution hors ligne omet le contrôle
-`live`. Elle ne vaut pas autorisation matérielle. Prévoir un second shell
-root déjà ouvert sur une autre connexion SSH. Vérifier la persistance de
-`/var/log` et la disponibilité du journal noyau. Le script refuse la session
-graphique, les pilotes concurrents, le mauvais identifiant PCI, une absence
-de groupe IOMMU ou une deuxième tentative dans le même démarrage.
+Le mode `check` vérifie hors ligne le reçu, le module et les preuves de
+validation, puis compile la sonde 32 bits. Le module conserve son commit
+d’origine. Seules les modifications enregistrées dans Git sous `tools/gp104/`
+ou dans ce document sont permises depuis sa construction. Toute autre
+modification requiert une nouvelle préparation. Le mode `live` seul
+s’arrête après le contrôle isolé. Avant tout essai matériel, respecter
+les règles de sécurité applicables de `AGENTS.md`. Le script refuse la
+session graphique, les pilotes concurrents, le mauvais identifiant PCI,
+une absence de groupe IOMMU ou une deuxième tentative dans le même démarrage.
 
-Pour le seul transfert, le mode prévu est `tools/gp104/laboratory.sh handoff`
-depuis un autre ordinateur en SSH. Ne sélectionner `inventory` qu’une fois
-les préconditions d’accès aux sélecteurs WPR/VPR qualifiées. Ce mode écrit
-les sélecteurs et draine le DMA PCI. Le résultat attendu de l’ouverture est
+Le mode `handoff` accepte la console locale ou une connexion SSH externe.
+Le mode `inventory` reste distinct et nécessite une connexion SSH externe.
+Ne l’utiliser qu’une fois les préconditions d’accès aux sélecteurs WPR/VPR
+qualifiées, sur un démarrage dédié. Il écrit les sélecteurs et draine le
+DMA PCI. Le résultat attendu de l’ouverture est
 `EOPNOTSUPP` (95) après capture et restauration. Cet errno seul ne valide
 rien. En cas de blocage ou de délai dépassé, ne pas réessayer.
 
@@ -106,6 +139,16 @@ réservations firmware et d’affichage, l’état d’activation des protection
 la publication des tables et la récupération PMU. Ne pas fabriquer
 `Confirmed`, `DisabledVerified` ou des listes vides à partir des notes.
 Aucune activation RM, UVM ou modeset n’est autorisée par cet inventaire.
+
+Sur la branche [#545 du 13 décembre](https://github.com/nvdriver/nvdriver/blob/f02a6f4661e447c83ac38f7f5a2a280ca138a5b1/src/nvidia/src/gpu/legacy_hal.rs#L228-L266),
+le démarrage à froid de la GTX 1080 de bureau `1b80` entre dans le chemin
+signé. La Max-Q `1be0` reste à qualifier. Les essais hors ligne avec
+[l’extracteur GR de #1475](https://github.com/nvdriver/nvdriver/pull/1475)
+montrent que dix des douze fichiers GR extraits de 580.178.04 diffèrent du
+[manifeste Linux de #897](https://github.com/nvdriver/nvdriver/blob/bf401c8beb2688baf65e16455304e2748a245c25/tools/firmware/gp104-linux-firmware.sha256).
+L’image WPR à trois clients change de contenu tout en conservant sa taille.
+Le choix du firmware et la taille de contexte FECS doivent être vérifiés
+sur la carte. La procédure locale n’installe aucun firmware.
 
 Les pistes [#358](https://github.com/nvdriver/nvdriver/pull/358) et
 [#554](https://github.com/nvdriver/nvdriver/pull/554) concernent d’autres

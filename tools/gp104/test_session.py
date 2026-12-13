@@ -1,0 +1,93 @@
+"""No sudo, module insertion, PCI, LED or control-node access."""
+import copy
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import gates
+
+
+class Session(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        evidence = self.root / "evidence"
+        evidence.mkdir()
+        (self.root / "nvidia_rs.ko").write_bytes(b"fixture")
+        self.sha = hashlib.sha256(b"fixture").hexdigest()
+        self.gate = evidence / "kernel-module-codegen-validation.json"
+        self.audit = dict(passed=True, ibt_gate_enforced=True, module_checks_run=True, module_sha256=self.sha)
+        self.gate.write_text(json.dumps(self.audit))
+        self.validation = evidence / "validation.log"
+        self.lines = [f"PASS {name}" for name in gates.OFFLINE] + [
+            "SKIP live (--offline / NV_RS_SKIP_LIVE=1)", f"{self.sha}  kernel-open/nvidia_rs.ko"]
+        self.validation.write_text("\n".join(self.lines))
+        bindings = {gates.BDF: {"driver": None, "device": "0x1be0"}}
+        self.report = dict(passed=True, pci_target="", pci_before=bindings, pci_after=bindings,
+                           module_unloaded=True, module_sha256=self.sha, runs=[{"exit_code": 0}] * 6)
+
+    def test_exact_module(self):
+        self.assertEqual(len(gates.OFFLINE), 35)
+        gates.offline(self.root, self.sha)
+        gates.live(self.report, self.sha)
+        (self.root / "nvidia_rs.ko").write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            gates.offline(self.root, self.sha)
+
+    def test_incomplete_or_inconsistent_validation(self):
+        for changed in [self.lines[1:], self.lines + ["FAIL fmt"], self.lines[:-1],
+                        self.lines[:-2] + ["PASS live", self.lines[-1]],
+                        ["PASS test"] + self.lines[1:]]:
+            self.validation.write_text("\n".join(changed))
+            with self.assertRaises(ValueError):
+                gates.offline(self.root, self.sha)
+
+    def test_audit_and_ibt_required(self):
+        for key in self.audit:
+            self.gate.write_text(json.dumps({**self.audit, key: False}))
+            with self.assertRaises(ValueError):
+                gates.offline(self.root, self.sha)
+
+    def test_live_refuses_failed_stale_bound_or_incomplete_control(self):
+        for key, value in [("passed", False), ("module_unloaded", False), ("pci_target", "*"),
+                           ("module_sha256", "0" * 64), ("pci_after", {}), ("runs", []),
+                           ("runs", [{"exit_code": 1}] * 6)]:
+            with self.assertRaises(ValueError):
+                gates.live({**self.report, key: value}, self.sha)
+        for key, value in [("device", "0x1bb3"), ("driver", "nvidia")]:
+            report = copy.deepcopy(self.report)
+            report["pci_before"][gates.BDF][key] = value
+            with self.assertRaises(ValueError):
+                gates.live(report, self.sha)
+
+    def shell(self, command):
+        session = Path(__file__).with_name("session.sh").resolve()
+        return subprocess.run(
+            ["/usr/bin/bash", "-euc", 'source "$1"; ' + command, "test", str(session)],
+            text=True, capture_output=True, check=True, cwd=self.root)
+
+    def test_keyboard_restores_level_and_counts_pulses(self):
+        for flashes in [2, 4]:
+            (self.root / "brightness").write_text("1")
+            (self.root / "max_brightness").write_text("3")
+            result = self.shell('led=.; sleep() { cat brightness; }; signal_keyboard ' + str(flashes))
+            self.assertEqual(result.stdout.splitlines(), ["0", "3"] * flashes + ["0"])
+            self.assertEqual((self.root / "brightness").read_text().strip(), "1")
+
+    def test_status_uses_saved_boot_only_if_result_incomplete(self):
+        last = self.root / "last"
+        last.mkdir()
+        (last / "boot").write_text("01234567-aaaa-bbbb-cccc-123456789abc")
+        (last / "launch.log").write_text("MODE=local\n")
+        command = 'state=.; mode=status; journalctl() { echo "journal $*"; }; start_user'
+        for status in ["", "PROBE=PENDING\n", "LAB_EXIT=0 PHASE=after\n"]:
+            (last / "result.log").write_text(status)
+            text = self.shell(command).stdout
+            self.assertIn("MODE=local", text)
+            self.assertIn(status, text)
+            self.assertEqual("journal -b 01234567aaaabbbbcccc123456789abc" in text,
+                             "LAB_EXIT" not in status)

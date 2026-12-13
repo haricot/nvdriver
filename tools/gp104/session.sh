@@ -1,0 +1,187 @@
+# Sourced by laboratory.sh. Keep the system service independent of the VT.
+boot=$(</proc/sys/kernel/random/boot_id)
+dir="/var/log/nvdriver-gp104/$boot"
+unit=nvdriver-gp104-handoff.service
+led=/sys/class/leds/asus::kbd_backlight
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+health() {
+    local taint tasks
+    taint=$(cat /proc/sys/kernel/tainted)
+    (( (taint & 128) == 0 )) || fail "Kernel oops"
+    tasks=$(ps -eo stat=,comm=)
+    if awk '$1 ~ /^D/ && $2 ~ /^(nvidia|nv_open_q|nv_rs)/ {bad=1} END{exit !bad}' <<<"$tasks"; then
+        fail "Driver task in D state"
+    fi
+}
+
+lab_boot() {
+    local arg m pair args lab=false blacklists=,
+    health
+    read -ra args < /proc/cmdline
+    for arg in "${args[@]}"; do
+        case $arg in
+            systemd.unit=multi-user.target) lab=true ;;
+            module_blacklist=*) blacklists+=${arg#*=}, ;;
+        esac
+    done
+    "$lab" || fail "Boot the NVDRIVER Laboratory text entry"
+    systemctl is-active --quiet multi-user.target || fail "Text mode not ready"
+    if systemctl is-active --quiet graphical.target display-manager.service; then fail "Graphics active"; fi
+    for m in nvidia nvidia_drm nvidia_uvm nvidia_modeset nvidia_peermem nouveau; do
+        [[ $blacklists == *",$m,"* && ! -d /sys/module/$m ]] || fail "Driver loaded or not blacklisted $m"
+    done
+    for pair in vendor:0x10de device:0x1be0 subsystem_vendor:0x1043 subsystem_device:0x1bf0; do
+        [[ $(<"$pci/${pair%:*}") == "${pair#*:}" ]] || fail "PCI identity mismatch"
+    done
+    [[ ! -L $pci/driver && ! -d /sys/module/nvidia_rs && -L $pci/iommu_group ]] || fail "Binding or IOMMU"
+    [[ $(</proc/sys/kernel/modules_disabled) == 0 ]] || fail "Modules disabled"
+}
+
+read_receipt() {
+    read -r head release digest < "$state/receipt"
+    [[ $head =~ ^[0-9a-f]{40}$ && $release == "$(uname -r)" &&
+       $digest =~ ^[0-9a-f]{64}$ ]] || fail "Stale receipt. Run prepare."
+    python3 -IB tools/gp104/gates.py offline "$state" "$digest"
+}
+
+# The laptop's keyboard light is independent of the GPU. Test it while
+# the user can still decline. Always restore the previous brightness.
+signal_keyboard() (
+    local old maximum i
+    old=$(<"$led/brightness")
+    maximum=$(<"$led/max_brightness")
+    [[ $old =~ ^[0-9]+$ && $maximum =~ ^[1-9][0-9]*$ ]] || exit 1
+    trap 'printf "%s\n" "$old" > "$led/brightness"' EXIT
+    for ((i=0; i<$1; i++)); do
+        echo 0 > "$led/brightness" || exit 1
+        sleep 0.45
+        echo "$maximum" > "$led/brightness" || exit 1
+        sleep 0.65
+    done
+    echo 0 > "$led/brightness" || exit 1
+    sleep 0.45
+)
+
+last_status() {
+    local path="$state/last" previous
+    [[ -s $path/launch.log ]] || fail "Aucune tentative locale enregistree"
+    cat "$path/launch.log"
+    if [[ -s $path/result.log ]]; then
+        cat "$path/result.log"
+        if grep -q '^LAB_EXIT=' "$path/result.log"; then return 0; fi
+    fi
+    # Include the partial kernel evidence if the worker never returned a
+    # final verdict. Select the recorded boot even after several restarts.
+    previous=$(tr -d '-' < "$path/boot")
+    [[ $previous =~ ^[0-9a-f]{32}$ ]] || fail "Invalid boot identifier"
+    journalctl -b "$previous" -u "$unit" --no-pager -o cat || true
+    journalctl -k -b "$previous" -g 'nvidia_rs 0000:01:00.0: (gp104 |bringup note )' --no-pager -o cat || true
+}
+
+start_user() {
+    local run peer rc=0
+    if [[ $mode == status ]]; then
+        last_status | sed -E 's/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/<boot>/g; s@/home/[^/]+/@~/@g'
+        return
+    fi
+    mkdir -p "$state"
+    exec 8>"$state/prepare.lock"
+    flock -n 8 || fail "Concurrent preparation or attempt"
+    if [[ $mode != check ]]; then
+        run=$(mktemp -d "$state/run-XXXXXXXX")
+        echo "$boot" > "$run/boot"
+        ln -sfnT "${run##*/}" "$state/last"
+        exec > >(tee -a "$run/launch.log") 2>&1
+        trap 'echo "LAUNCH_EXIT=$?"' EXIT
+        printf 'RAPPORT=%s/%s\nMODE=%s\n' "$PWD" "$run" "$mode"
+        lab_boot
+    fi
+    read_receipt
+    # Collector and documentation updates do not rebuild or relabel the module.
+    [[ -z $(git status --porcelain) ]] || fail "Working tree changed"
+    git merge-base --is-ancestor "$head" HEAD || fail "Unknown build"
+    git diff --quiet "$head" HEAD -- . ':(exclude)tools/gp104/' ':(exclude)docs/GP104_MAXQ_LAB.md' ||
+        fail "Driver or validation inputs changed. Run prepare."
+    echo "HORS_LIGNE=35/35 BUILD=$head"
+    if [[ $mode == check ]]; then
+        python3 -IB tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out "$state/compat32-check"
+        return
+    fi
+    [[ $mode == live || $mode == local || $mode == handoff || $mode == inventory ]] || fail "Unknown mode"
+    if [[ $mode == local || ( $mode == handoff && -z ${SSH_CONNECTION:-} ) ]]; then
+        [[ $(tty) =~ ^/dev/tty[0-9]+$ ]] || fail "Utiliser la console texte locale"
+        mode=local
+    elif [[ $mode != live ]]; then
+        read -r peer _ _ _ <<< "${SSH_CONNECTION:-}"
+        [[ -n $peer && $peer != 127.* && $peer != ::1 && $peer != ::ffff:127.* ]] || fail "External SSH required"
+    fi
+    python3 -IB tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out "$run/compat32-rust-driver"
+    sync -f "$run"
+    sudo /usr/bin/bash "$script" control "$mode" "${run##*/}" "$head" "$digest" || rc=$?
+    if [[ -s $run/result.log ]]; then tail -n 3 "$run/result.log"; fi
+    return "$rc"
+}
+
+verified_live() {
+    cmp "$state/receipt" "$dir/control/passed" &&
+        python3 -IB tools/gp104/gates.py live "$dir/control/live.json" "$digest"
+}
+
+start_control() {
+    local control="$dir/control" parent file answer
+    [[ ${SUDO_UID:-} =~ ^[1-9][0-9]*$ && ${SUDO_GID:-} =~ ^[0-9]+$ ]] || fail "Start without sudo"
+    if [[ $mode == inventory || $mode == handoff ]]; then
+        parent=$PPID
+        while (( parent > 1 )); do
+            case $(<"/proc/$parent/comm") in sshd|sshd-session|sshd-auth) break;; esac
+            parent=$(awk '/^PPid:/{print $2}' "/proc/$parent/status")
+        done
+        (( parent > 1 )) || fail "No independent SSH session"
+    fi
+    if [[ ! -d $control ]]; then
+        mkdir -p "$control"/{tools,kernel-open,target}
+        install -m 0600 "$state/nvidia_rs.ko" "$control/kernel-open/nvidia_rs.ko"
+        for file in run_live_control live_control_test probe_original_clients probe_original_software_controls_replay; do
+            install -m 0600 "tools/$file.py" "$control/tools/"
+        done
+        install -m 0700 "$run/compat32-rust-driver" "$control/target/"
+        printf '%s  %s\n' "$digest" "$control/kernel-open/nvidia_rs.ko" | sha256sum -c -
+        echo "LIVE_REPORT=$control/live.json"
+        sync -f "$dir"
+        health
+        if ! python3 -IB "$control/tools/run_live_control.py" > "$control/live.json"; then
+            python3 -IB tools/gp104/gates.py failure "$control/live.json" "$digest" || true
+            fail "Echec live. Ne pas reessayer."
+        fi
+        lab_boot
+        python3 -IB tools/gp104/gates.py live "$control/live.json" "$digest"
+        cp "$state/receipt" "$control/passed"
+        sync -f "$dir"
+    fi
+    verified_live || fail "Controle incomplet. Ne pas reessayer."
+    echo "LIVE=PASS VALIDATION=36/36"
+    [[ $mode != live ]] || return 0
+    if [[ $mode == local ]]; then
+        echo "Test du retroeclairage du clavier ASUS"
+        signal_keyboard 2
+        echo "La console peut rester noire jusqu'au redemarrage manuel. Aucun redemarrage automatique."
+        echo "Attendre les 4 clignotements de fin de collecte. Ne pas relancer en cas de blocage."
+        echo "Si les 2 clignotements sont visibles et que tu acceptes la reprise, tape OUI puis Entree."
+        read -r answer
+        [[ $answer == OUI ]] || fail "Reprise annulee"
+    fi
+    # No PTY, pipes or user-session lifetime dependency for the service.
+    flock -u 9
+    systemd-run --quiet --collect --wait --service-type=exec --unit="$unit" \
+        --property=StandardOutput=journal --property=StandardError=journal \
+        /usr/bin/bash "$script" worker "$mode" "${run##*/}" "$head" "$digest" "$SUDO_UID" "$SUDO_GID"
+}
+
+# Only copy text as the requesting user. Never redirect root output directly
+# into a user-controlled file or export the raw kernel log or kernel cmdline.
+publish_result() {
+    setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
+        /usr/bin/bash -c 'umask 077; cat > "$1/result.tmp" && mv -T "$1/result.tmp" "$1/result.log" && sync -f "$1"' \
+        bash "$run" < "$out/summary"
+}

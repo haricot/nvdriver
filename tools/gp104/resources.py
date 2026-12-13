@@ -4,7 +4,12 @@ import sys
 from pathlib import Path
 
 BDF = "0000:01:00.0"
+CLAIM = "nvidia_rs_gp104_fb"
 RESOURCE = re.compile(r"\s*([0-9a-f]+)-([0-9a-f]+) : (.+)")
+FRAMEBUFFER = re.compile(
+    r"/sys/class/graphics/fb\d+ simpledrmdrmfb "
+    r"(?P<device>/sys/devices/.+/" + re.escape(BDF) + r"/(?P<name>simple-framebuffer\.\d+))"
+)
 
 
 def snapshot(directory, phase):
@@ -15,27 +20,53 @@ def snapshot(directory, phase):
         if not (0 < start <= end and flags & 0x200):
             raise ValueError(f"Unusable BAR{bar}")
         bars[bar] = (start, end)
+    if max(bars[1][0], bars[3][0]) <= min(bars[1][1], bars[3][1]):
+        raise ValueError("Overlapping BAR1 and BAR3")
     owners = []
     for line in (directory / f"{phase}.iomem").read_text().splitlines():
         if match := RESOURCE.fullmatch(line):
             lo, hi = int(match[1], 16), int(match[2], 16)
+            name = match[3]
             for bar, (start, end) in bars.items():
-                if start <= lo <= hi <= end:
-                    owners.append((bar, lo, hi, match[3]))
+                if hi < start or lo > end:
+                    continue
+                # The PCI bridge window and the device's BAR are containers.
+                if lo <= start and hi >= end and re.fullmatch(r"PCI Bus [0-9a-f]{4}:[0-9a-f]{2}", name):
+                    continue
+                if name == BDF and (lo, hi) == (start, end):
+                    continue
+                if not start <= lo <= hi <= end:
+                    raise ValueError(f"Resource crosses BAR{bar}: {line}")
+                owners.append((bar, lo, hi, name))
     return bars, owners
 
 
 def check(directory, phase):
+    if phase not in ("before", "after"):
+        raise ValueError("Expected before or after")
+    # A failed recheck must not leave the previous derived verdict in force.
+    for marker in ("claims", "detached"):
+        (directory / marker).unlink(missing_ok=True)
     before, initial = snapshot(directory, "before")
     fb = (directory / "before.fb").read_text().splitlines()
-    if len(fb) != 1 or not re.fullmatch(
-            r"/sys/class/graphics/fb\d+ simpledrmdrmfb /sys/devices/.+/"
-            + re.escape(BDF) + r"/simple-framebuffer\.\d+", fb[0]):
+    if len(fb) != 1 or not (match := FRAMEBUFFER.fullmatch(fb[0])):
         raise ValueError("Expected the target's simpledrm console only")
+    platform = (directory / "before.platform").read_text().splitlines()
+    link = f"/sys/bus/pci/devices/{BDF}/{match['name']}"
+    if len(platform) != 1 or platform[0] not in (match["device"], link):
+        raise ValueError("Expected only the framebuffer's platform device")
     for bar, lo, hi, name in initial:
         print(f"BEFORE_BAR{bar}={lo:#x}-{hi:#x} {name}")
-    if not any(name in ("simpledrm", "simple-framebuffer") for _, _, _, name in initial):
+    # sysfb_simplefb.c names the platform range BOOTFB. simpledrm.c can
+    # also request that exact range as a child, or use the platform range
+    # directly. Neither form authorizes a second range or another owner.
+    ranges = {(bar, lo, hi) for bar, lo, hi, _ in initial}
+    names = {name for _, _, _, name in initial}
+    if not initial:
         raise ValueError("No matching firmware resource in /proc/iomem")
+    if (len(ranges) != 1 or len(names) != len(initial)
+            or not names <= {"BOOTFB", "simpledrm", "simple-framebuffer", match["name"]}):
+        raise ValueError("Ambiguous firmware range or competing BAR owner")
     if phase == "before":
         return
     after, owners = snapshot(directory, "after")
@@ -45,8 +76,10 @@ def check(directory, phase):
         raise ValueError("BAR addresses changed")
     if (directory / "after.fb").read_text().strip() or (directory / "after.platform").read_text().strip():
         raise ValueError("Linux framebuffer or platform device remains")
+    if any(name != CLAIM for _, _, _, name in owners):
+        raise ValueError("Residual framebuffer resource or competing BAR owner")
     (directory / "detached").write_text(BDF)
-    claims = [(bar, lo, hi) for bar, lo, hi, name in owners if name == "nvidia_rs_gp104_fb"]
+    claims = [(bar, lo, hi) for bar, lo, hi, _ in owners]
     if sorted(claims) != [(bar, *after[bar]) for bar in (1, 3)]:
         raise ValueError("Both complete exclusive resource claims required")
     (directory / "claims").write_text("1 3")

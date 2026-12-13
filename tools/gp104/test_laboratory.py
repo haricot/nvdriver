@@ -17,6 +17,7 @@ class Laboratory(unittest.TestCase):
         self.write("identity", "verified")
         self.write("before.fb", "/sys/class/graphics/fb0 simpledrmdrmfb "
                    "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/simple-framebuffer.0")
+        self.write("before.platform", "/sys/bus/pci/devices/0000:01:00.0/simple-framebuffer.0\n")
         self.write("before.iomem", "    c1000000-c17fffff : simpledrm\n")
         for stage in ("before", "after"):
             self.write(stage + ".resource", "0 0 0\n0xb0000000 0xbfffffff 0x14220c\n"
@@ -72,6 +73,68 @@ class Laboratory(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.check_resources()
                 self.write(file, old)
+
+    def test_platform_resource_and_optional_simpledrm_child(self):
+        windows = ("a0000000-dfffffff : PCI Bus 0000:00\n"
+                   "  b0000000-c1ffffff : PCI Bus 0000:01\n"
+                   "    b0000000-bfffffff : 0000:01:00.0\n"
+                   "    c0000000-c1ffffff : 0000:01:00.0\n")
+        self.write("after.iomem", windows + (self.directory / "after.iomem").read_text())
+        for labels in [("BOOTFB",), ("simple-framebuffer",), ("simple-framebuffer.0",),
+                       ("BOOTFB", "simpledrm"), ("simple-framebuffer.0", "simpledrm")]:
+            with self.subTest(labels=labels):
+                self.write("before.iomem", windows + "".join(
+                    f"      c1000000-c17fffff : {name}\n" for name in labels))
+                self.check_resources()
+                self.assertTrue(self.run_report([], "handoff")[1])
+
+    def test_firmware_resource_must_match_one_target_and_one_extent(self):
+        platform = (self.directory / "before.platform").read_text()
+        for bad in ["", platform * 2, platform.replace("01:00.0", "02:00.0"),
+                    platform.replace("framebuffer.0", "framebuffer.1")]:
+            with self.subTest(platform=bad):
+                self.write("before.platform", bad)
+                with self.assertRaises(ValueError):
+                    self.check_resources()
+        self.write("before.platform", platform)
+        for extra in ["c1000000-c17fffff : simple-framebuffer.1",
+                      "c1000000-c17fffff : simpledrm",
+                      "c1000000-c16fffff : BOOTFB",
+                      "b1000000-b17fffff : BOOTFB",
+                      "b1000000-b17fffff : other",
+                      "c1ffff00-c200ffff : simpledrm"]:
+            with self.subTest(extra=extra):
+                self.write("before.iomem", "c1000000-c17fffff : simpledrm\n" + extra)
+                with self.assertRaises(ValueError):
+                    self.check_resources()
+
+    def test_both_claims_do_not_hide_residual_or_duplicate_owners(self):
+        claims = (self.directory / "after.iomem").read_text()
+        for extra in ["c1000000-c17fffff : BOOTFB", "c1000000-c17fffff : simpledrm",
+                      "c1000000-c17fffff : simple-framebuffer.0",
+                      "c1000000-c17fffff : other", "c0000000-c1ffffff : nvidia_rs_gp104_fb"]:
+            with self.subTest(extra=extra):
+                self.write("after.iomem", claims + extra)
+                with self.assertRaises(ValueError):
+                    self.check_resources()
+                self.assertFalse(self.run_report([], "handoff")[1])
+
+    def test_failed_recheck_cannot_reuse_proof(self):
+        self.check_resources()
+        self.assertTrue(self.run_report([], "handoff")[1])
+        self.write("after.platform", "simple-framebuffer.0")
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+            resources.check(self.directory, "after")
+        values, ok = self.run_report([], "handoff")
+        self.assertFalse(ok)
+        self.assertEqual(values["DISPLAY_HANDOFF"], "FAIL")
+        self.assertEqual(values["HOST_APERTURES"], "FAIL")
+
+    def test_overlapping_bars_refused_even_before_probe(self):
+        self.write("before.resource", "0 0 0\n0xb0000000 0xc07fffff 0x200\n"
+                   "0 0 0\n0xc0000000 0xc1ffffff 0x200\n")
+        with self.assertRaisesRegex(ValueError, "Overlapping"):
+            resources.check(self.directory, "before")
 
     def test_reject_partial_duplicate_bad_selector_or_pri_fault(self):
         self.check_resources()
