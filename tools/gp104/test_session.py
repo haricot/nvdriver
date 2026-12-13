@@ -123,6 +123,20 @@ class Session(unittest.TestCase):
         self.assertTrue(last.is_dir())
         self.assertEqual(list(self.root.glob("run-*")), [])
 
+    def test_pmu_wrong_boot_or_repeat_preserves_last(self):
+        last = self.root / "last"
+        last.mkdir()
+        (last / "boot").write_text("previous\n")
+        for boot, status in (("current", "exit 1"), ("previous", "true")):
+            command = ('mode=pmu-observe; state=.; fail() { exit 1; }; '
+                       'tty() { echo /dev/tty1; }; read_receipt() { true; }; '
+                       'modinfo() { echo "gp104_pmu_observe:present"; }; '
+                       f'boot={boot}; lab_boot() {{ {status}; }}; start_user')
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.shell(command)
+            self.assertEqual((last / "boot").read_text(), "previous\n")
+            self.assertEqual(list(self.root.glob("run-*")), [])
+
     def test_pmu_read_sequence(self):
         source = Path(__file__).with_name("test_pmu_observe.c")
         binary = self.root / "sample"

@@ -10,6 +10,14 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
+**Essai en cours sur le GX501VIK de np** — utiliser uniquement
+`~/tmp/gp104-pmu essai` dans le démarrage texte NVDRIVER Laboratory.
+Le [mode PMU](#essai-pmu-à-la-console-locale) inclut la reprise des deux
+BAR et demande `OUI PMU`. Ne pas enchaîner les deux commandes. Chaque
+copie du laboratoire conserve son propre reçu et ses propres journaux.
+
+### Ancien essai limité aux BAR
+
 Démarrer sur l’entrée texte NVDRIVER Laboratory. Dans la copie préparée,
 lancer la commande suivante avec le compte habituel, sans préfixe sudo.
 
@@ -463,30 +471,62 @@ utilisé pour le relevé doit provenir d’un commit intégrant la sonde,
 avec son propre reçu, 35 validations hors ligne et le contrôle isolé
 du même module. Ne pas réutiliser le reçu d’un ancien module.
 
-Attendre la confirmation du transfert d’affichage et des deux BAR dans
-le rapport du laboratoire. Le test appartient à l’utilisateur, sur
-une console texte locale du démarrage Laboratory. Une fois les deux
+La relecture du précédent essai retrouve les revendications complètes
+des deux BAR malgré l'erreur du collecteur sur les deux-points du BDF.
+Le nouveau module exige que la reprise et les deux réservations
+aboutissent avant sa première lecture PMU. Le collecteur contrôle aussi
+les ressources Linux après la sonde. Le test appartient à l’utilisateur,
+sur une console texte locale du démarrage Laboratory, avec son compte
+habituel et sans préfixe sudo. Sauvegarder son travail avant tout
+redémarrage. Après `LIVE=PASS VALIDATION=36/36`, une fois les deux
 clignotements observés, le mode dédié exige la confirmation explicite
 `OUI PMU`. La reprise peut laisser l’écran noir. Les quatre
 clignotements de fin indiquent la sauvegarde du rapport, y compris si
-l’essai échoue. En cas de blocage, ne pas réessayer ni réinitialiser
-le bus PCI.
+l’essai échoue. Entrée seule annule à la demande de confirmation.
+Ne rien taper à l’aveugle. Si l’écran reste noir, le retour peut
+exiger un redémarrage manuel qui peut lui-même se bloquer. En cas
+d’échec ou d’expiration, ne pas réessayer ni réinitialiser le bus PCI.
 
 Après la reprise des BAR, la sonde lit `0x10a3c0`, `0x10a3c4`,
-`0x10a100`, `0x10a10c`, `0x10a04c` et de nouveau `0x10a3c0`.
+puis CPUCTL, DMACTL et IDLESTATE aux adresses `0x10a100`, `0x10a10c`,
+`0x10a04c`. Elle relève ensuite HWCFG PMU, mode de signature, choix
+NVDEC, HWCFG SEC2 et capacité aux adresses `0x10a108`, `0x10ac08`,
+`0x21644`, `0x87108` et `0x100ce0`. Elle relit les trois états et
+`0x10a3c0`. BOOT0 et BOOT42 viennent de l’identification initiale.
 Arrêt au premier refus d’accès, mot invalide, reset maintenu, bit
 d’autorisation absent ou changement du premier mot. Aucune écriture
 PMU, ouverture du nœud GPU, réinitialisation ou commande de démarrage
 dans cette sonde. Le transfert d’affichage lui-même modifie l’état
 de la machine.
 
-Exiger ensemble `LAB_EXIT=0`, `DISPLAY_HANDOFF=PASS`,
+Après retour au démarrage habituel, lancer `~/tmp/gp104-pmu status`.
+Exiger ensemble `LAB_EXIT=0 PHASE=after`, `DISPLAY_HANDOFF=PASS`,
 `HOST_APERTURES=PASS` et `PMU_OBSERVATION=PASS`. Les valeurs brutes
 restent à analyser. `PMU_RESET` et `PMU_START` restent à
 `NON_ATTEINT`, de même que la quiescence des moteurs. Aucun enchaînement
 automatique vers un essai actif. Qualifier d’abord la quiescence, la
 propriété de la VRAM, les protections WPR/VPR et une procédure de
 récupération. Aucun retour nul du lanceur ne remplace ces preuves.
+
+| Champ du rapport | Interprétation et suite hors ligne |
+|---|---|
+| `PMU_STOP_OFFSET` et `PMU_STOP_RC` | La sonde a refusé la lecture ou la condition de poursuite. Examiner l’adresse et le retour avant toute autre tentative. |
+| `PMU_DECISION=SCRUB_BUSY` ou `PMU_BUSY` | Au moins un relevé indique un effacement de mémoire ou une occupation. Aucun arrêt établi. |
+| `HALT_CHANGED` ou `HALT_NOT_OBSERVED` | Le bit d’arrêt varie ou manque. Ces relevés ne démontrent ni exécution du firmware ni disponibilité. |
+| `HALTED_IDLE_SAMPLES` | Bit d’arrêt présent et absence d’occupation aux deux instants observés. Cela ne couvre ni l’intervalle ni les autres moteurs. |
+| `WPR_INPUTS=INVALID` | Mémoire insuffisante pour au moins un bloc d’arguments. Rejeu refusé. |
+| `MATCH_PROFILE` ou `REPLAY_REQUIRED` | Comparaison des tailles DMEM, du mode de signature et de la capacité au profil simulé. Les deux sélections NVDEC sont couvertes. Rejouer les valeurs brutes dans les deux cas. |
+
+`~/tmp/gp104-pmu rejouer` est une analyse facultative sans sudo, après
+retour à la session normale. Le lecteur refuse tout rapport incomplet,
+incohérent ou associé à un autre module. Le binaire NVIDIA 580.178.04
+sous Unicorn et le compositeur Rust utilisent les entrées enregistrées.
+La base `0x1ffea0000`, les propriétés des objets et les allocations sont
+simulées. La capacité est décodée séparément. La comparaison porte sur
+la demande de région, l’image à cinq clients octet par octet, les deux
+descripteurs d’arguments et le contenu du PMU extrait séparément. Les
+conteneurs temporaires sont supprimés à la fin du rejeu. Ne pas déduire
+de leur accord une authentification, un droit d’accès VRAM ou un signal INIT.
 
 ## Préparation et contrôle
 

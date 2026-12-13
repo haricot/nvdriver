@@ -7,6 +7,7 @@ import unittest
 
 import report
 import resources
+import replay_wpr
 
 
 class Laboratory(unittest.TestCase):
@@ -108,6 +109,40 @@ class Laboratory(unittest.TestCase):
         self.assertEqual(data["PMU_STOP_RC"], "-5")
         (self.directory / "identity").unlink()
         self.assertFalse(self.run_report([], mode, probe)[1])
+
+    def test_replay_requires_correlated_measurements(self):
+        self.write("before.iomem", " c1000000-c17e8fff : BOOTFB\n"
+                   " c1000000-c17e8fff : simpledrm\n")
+        self.check_resources()
+        (self.directory / "first-open.errno").unlink()
+        probe = report.PROBE + [
+            "gp104 pmu observe reset=00000000 allowed=00000010 cpuctl=00000010 "
+            "dmactl=00000000 idle=00000000",
+            "gp104 wpr inputs boot0=134000a1 boot42=134a1000 hwcfg=400e0100 "
+            "debug=00000000 nvdec=00000002 sec2=20420100 capacity=00000208",
+            "gp104 pmu end cpuctl=00000010 dmactl=00000000 idle=00000000"]
+        values, ok = self.run_report([], "pmu-observe", probe)
+        self.assertTrue(ok)
+        head, sha = "a" * 40, "b" * 64
+        receipt = f"{head} 7.3.8-1-MANJARO {sha}\n"
+        boot = "01234567-aaaa-bbbb-cccc-123456789abc"
+        lines = [f"REPORT=/var/log/nvdriver-gp104/{boot}/handoff-QwertY",
+                 "LIVE=PASS VALIDATION=36/36", f"PMU_BUILD={head}", f"PMU_MODULE_SHA256={sha}",
+                 "PMU_KERNEL=7.3.8-1-MANJARO", "BEFORE_INSMOD"]
+        lines.extend(f"{k}={v}" for k, v in values.items())
+        text = "\n".join([*lines, "LAB_EXIT=0 PHASE=after", ""])
+        self.assertEqual(replay_wpr.parse(text, receipt, boot),
+                         (0x134000a1, 0x134a1000, 0x400e0100, 0, 2, 0x20420100, 0x208))
+        for bad in (text.replace(boot, "0" * 36), text.replace(sha, "0" * 64),
+                    text.replace("LAB_EXIT=0", "LAB_EXIT=1"), text.replace("36/36", "35/36"),
+                    text.replace("HOST_APERTURES=PASS", "HOST_APERTURES=FAIL"),
+                    text.replace("00000002", "00000001"), text.replace("00000002", "bad00000"),
+                    text.replace("400e0100", "00000000"), text.replace("400e0100", "400e010"),
+                    text.replace("PMU_OBSERVATION=PASS", "PMU_OBSERVATION=FAIL"),
+                    text.replace("BEFORE_INSMOD", "WPR_RAW_NVDEC=00000002"),
+                    text + "LAB_EXIT=0 PHASE=after\n"):
+            with self.assertRaises(ValueError):
+                replay_wpr.parse(bad, receipt, boot)
 
     def test_primary_handoff_does_not_certify_scanout_or_idle(self):
         self.check_resources()
