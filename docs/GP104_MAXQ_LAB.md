@@ -10,11 +10,10 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-**Prochain essai sur la Max-Q, vidange PCI et états FIFO.** La lecture
-PMU du 14 décembre 2026 a confirmé la reprise des deux BAR. Elle n’a
-mesuré ni la vidange PCI ni les états des moteurs. Garder son rapport et
-son reçu dans leur copie d’origine. Ne pas répéter le mode PMU ni lancer
-`inventory`.
+**Essai de vidange PCI et observation FIFO terminé le 14 décembre 2026.**
+Les deux relevés sont disponibles pour le rejeu hors ligne. Garder les
+rapports DMA et PMU dans leurs copies d’origine. Ne pas répéter ces essais
+ni lancer `inventory`. La procédure de console ci-dessous décrit l’essai passé.
 
 ### Vidange PCI et observation des moteurs
 
@@ -77,8 +76,24 @@ dans Unicorn avec des lectures simulées. Il vérifie les refus, les
 adresses et l’ordre du journal. Après un essai complet, le script
 `tools/gp104/replay_dma.py` contrôle le reçu, le démarrage, l’empreinte
 des mesures puis rejoue ces valeurs sur le même module et le pilote de
-référence. Ce dernier utilise un enregistrement de moteur simulé par
-couple moteur et canal. Il ne reconstitue pas le propriétaire réel.
+référence. Le premier passage vérifie chaque couple moteur et voie
+sur une ligne simulée. Ensuite, `replay_engine_cache.py` soumet les
+registres de topologie à toute la chaîne de construction GP104
+`_nv040242rm` et `_nv027760rm`, avec des allocations simulées initialisées
+à zéro. `replay_dma.rs` construit indépendamment la table Rust et vérifie
+sa cohérence avec NVDEC. Chaque ligne de 100 octets est comparée, y compris
+la dernière ligne logicielle. Seuls les octets de la seconde voie et de
+son identifiant de faute sont comptés séparément si le nombre de voies
+vaut un. Une différence sur un champ actif interrompt le rejeu.
+
+Les appels émulés à `_nv027871rm` et au prédicat moteur `_nv028037rm`
+utilisent successivement les deux tables, avec un témoin positif pour
+chaque moteur. Sur le GP104, le créneau OBJFIFO +0x410 sélectionne
+`_nv028057rm`, qui émet le diagnostic 0x120c puis renvoie zéro sans
+lire de registre. Cette sortie ne démontre aucune absence de référence
+PBDMA. La lecture distincte de l’état brut au créneau +0x3e8 reste valide.
+Une liste reconstituée sur hôte ne fournit aucun titre de propriété sur
+les files et canaux qui ont pu être actifs avant la reprise.
 
 ### Ancien essai limité aux BAR
 
@@ -142,6 +157,22 @@ consomme le droit d’utiliser les réservations une seule fois. La dernière
 référence PCI libère les deux plages.
 
 ## Observations sur la Max-Q
+
+- **Exécution physique du pilote de remplacement, essai DMA du 14 décembre 2026.**
+  La commande PCI passe de 0x0007 à 0x0003 et conserve cette valeur en fin
+  de mesure. DEVSTA reste à 0x0009, sans transaction signalée en attente.
+  Les indicateurs d’erreur corrigible et de requête non prise en charge
+  sont présents dès la première lecture, avant la vidange. Leur origine
+  et leur ancienneté restent inconnues. Deux relevés FIFO identiques
+  couvrent neuf moteurs et quatre voies. Aucun arrêt n’a été commandé.
+- **[E] Rejeu de la capture DMA.** Sept listes sont déclarées. Sur la liste 0,
+  les moteurs graphique, CE0 et CE1 partagent les mêmes voies possibles.
+  Après normalisation, le cache conserve les deux voies pour le moteur
+  graphique, la voie 0 pour CE0 et la voie 1 pour CE1. Les 13 octets
+  différents concernent uniquement des secondes voies inactives. Les
+  champs d’état 15 à 13 sont nuls sur les 18 lectures moteur. La continuité
+  de l’arrêt, le scanout, les anciens mappages et les exclusions VRAM
+  restent à établir avant admission du firmware.
 
 - **Exécution physique du pilote de remplacement, 14 décembre 2026**.
   Après le contrôle isolé 36/36, la reprise des deux BAR et la lecture PMU

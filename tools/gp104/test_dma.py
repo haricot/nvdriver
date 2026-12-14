@@ -1,10 +1,47 @@
 """Private GP104 probe transcripts. No drivers, devices or privileges."""
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 
 import report
 import replay_dma
+import replay_engine_cache
+
+
+class EngineCache(unittest.TestCase):
+    @staticmethod
+    def records(count=1):
+        data = bytearray(200)
+        struct.pack_into("<4I", data, 0, 0x793ceb00, 7, 9, 0)
+        struct.pack_into("<5I", data, 64, 0, 1, 0, 1, count)
+        struct.pack_into("<2I", data, 100, 0x95a6f500, 0xffffffff)
+        struct.pack_into("<I", data, 180, 1)
+        return data
+
+    def test_compare_every_byte_including_software_and_normalized_lanes(self):
+        for count in (1, 2):
+            expected = self.records(count)
+            routes = {7: (0, [0, 1])}
+            for offset in range(200):
+                actual = expected.copy()
+                actual[offset] ^= 1
+                inactive = (offset % 100 in (*range(68, 72), *range(76, 80))
+                            and (offset >= 100 or count == 1))
+                if inactive:
+                    rows, differences = replay_engine_cache.compare(actual, expected, routes)
+                    self.assertEqual(differences, 1)
+                    self.assertEqual(rows[7][3], tuple(range(count)))
+                else:
+                    with self.assertRaises(ValueError):
+                        replay_engine_cache.compare(actual, expected, routes)
+
+    def test_cache_refuses_invalid_or_unrouted_rows(self):
+        for count, routes in ((0, {7: (0, [0])}), (3, {7: (0, [0])}), (1, {7: (0, [1])}),
+                              (1, {7: (1, [0])}), (1, {8: (0, [0])})):
+            data = self.records(count)
+            with self.assertRaises(ValueError):
+                replay_engine_cache.compare(data, data, routes)
 
 
 def fixture():

@@ -1,8 +1,9 @@
 """Recheck one GP104 DMA report against its own kernel sampler and NVIDIA 580.
 
 Offline only. Reconstruct the stable PTOP reads. For each captured tag/lane
-pair, use the reference driver's GP104 binders and a synthetic single-engine
-record. The reference replay checks addressing and bit extraction only.
+pair, check addressing and bits on a synthetic single-engine record. Then
+reconstruct the full table from the captured PTOP and check the consumers
+against the original records and the Rust records.
 """
 from pathlib import Path
 import re
@@ -121,6 +122,8 @@ def saved():
     trace = verify(Sampler(state / "nvidia_rs.ko"), notes)
     pairs = original(notes, routes)
     print(f"REJEU_MODULE=PASS LECTURES={len(trace)} SORTIES_FIFO_580=PASS PAIRES={pairs}")
+    from replay_engine_cache import replay
+    replay(notes, routes)
     print("Rejeu hors ligne. Propriété des listes, arrêt physique et propriété VRAM non établis.")
 
 
