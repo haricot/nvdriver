@@ -23,7 +23,9 @@ def require(condition, reason):
 
 
 class Sampler:
-    def __init__(self, path, *, scan=False):
+    def __init__(self, path, *, scan=False, surface=False):
+        require(not surface or scan, "Les surfaces nécessitent les deux passages des canaux")
+        surface_entry = "nv_rs_gp104_surface_observe"
         entry = "nv_rs_gp104_scan_observe" if scan else ENTRY
         self.size = 4098 * 8 if scan else 320
         self.limit = 2000000 if scan else 100000
@@ -38,7 +40,8 @@ class Sampler:
             funcs = {s.name: (s["st_value"], s["st_size"]) for s in symbols.iter_symbols()
                      if s["st_shndx"] == index and s["st_info"]["type"] == "STT_FUNC"
                      and not s.name.startswith("__pfx_") and
-                     (entry in s.name or (not scan and "gp104_nvdec_ownership" in s.name
+                     (entry in s.name or (surface and surface_entry in s.name)
+                      or (not scan and "gp104_nvdec_ownership" in s.name
                                           and s.name.endswith("8Topology6decode")) or
                       (scan and s.name.endswith("20channel_status_flags")) or
                       # rustc may outline .enumerate().next() for the bounded
@@ -47,6 +50,7 @@ class Sampler:
                        "9Enumerate" in s.name and "4take4Take" in s.name and
                        "5slice4iter7IterMuty" in s.name and "8Iterator4next" in s.name))}
             self.entry = BASE + funcs[entry][0]
+            self.surfaces = BASE + funcs[surface_entry][0] if surface else None
             raw = text.data()
             image = bytearray(b"\xcc" * ((len(raw) + 4095) & ~4095))
             for start, size in funcs.values():
@@ -89,19 +93,21 @@ class Sampler:
             require(pc == NOTE and arg >> 16 == 0x4c47, "journal")
             self.notes.append((arg & 65535, dest & 0xffffffff))
 
-    def run(self, trace, fault=None, *, phase=0):
+    def run(self, trace, fault=None, *, phase=0, surface=False):
         self.trace, self.fault, self.n, self.notes = trace, fault, 0, []
         cpu = self.cpu
         # Scratch ends exactly at the unmapped page boundary. Only phase
         # zero gets fresh memory. The second pass must compare the first.
         ptr, sp = BUF + self.pages - self.size, STACK + 16384 - 8
-        if phase == 0:
+        if phase == 0 and not surface:
             cpu.mem_write(ptr, bytes(self.size))
         cpu.reg_write(UC_X86_REG_RDX, phase)
         cpu.mem_write(sp, struct.pack("<Q", END))
         for reg, value in ((UC_X86_REG_RDI, LEASE), (UC_X86_REG_RSI, ptr), (UC_X86_REG_RSP, sp)):
             cpu.reg_write(reg, value)
-        cpu.emu_start(self.entry, END, timeout=3000000, count=self.limit)
+        entry = self.surfaces if surface else self.entry
+        require(entry is not None, "Point d’entrée absent")
+        cpu.emu_start(entry, END, timeout=3000000, count=self.limit)
         require(cpu.reg_read(UC_X86_REG_RIP) == END, "limite d'émulation")
         rc = cpu.reg_read(UC_X86_REG_RAX) & 0xffffffff
         return rc - (1 << 32) if rc >> 31 else rc, self.n, self.notes

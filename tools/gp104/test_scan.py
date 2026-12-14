@@ -23,6 +23,25 @@ def fifo():
     return rows + [(0x482, 0x208), (0x481, 0), (0x404, 0x90003), (0x405, 0)]
 
 
+def surfaces(count=32, heads=9, moving=True, version=0x209):
+    rows = []
+    for phase, base in enumerate((0x700, 0x800)):
+        rows.append((base + 0xf0, 0x90003))
+        pre = [0x134000a1, 0x208, 0x40002121, count, heads, version << 16 | 0x10,
+               0xabc, 0x54, 0x50000]
+        rows.extend(enumerate(pre, base))
+        for h in range(4):
+            if heads & (1 << h):
+                line = 33*phase if h == 0 and moving else 0
+                data = [line, 0x04650898, 0x001e0080, 0x04560800,
+                        0x40000, 0xcafe, 0, 0x10000, 0, 0x04380780, 0x01001e00, 0xcf00,
+                        0x30000, 0xbabe, 0x20000, 0x00f00140, 0x01000500, 0xcf00, line]
+                rows.extend(enumerate(data, base + 0x20 + h*32))
+        rows.extend(enumerate(reversed(pre[:8]), base + 0xa0))
+        rows.extend([(base + 0xf1, 0x90003), (base + 0xff, 0)])
+    return rows
+
+
 def scan(count=32, heads=9, active=True):
     rows = []
     for phase, base in enumerate((0x500, 0x600)):
@@ -101,6 +120,9 @@ class Scan(unittest.TestCase):
                 f"nvidia_rs {report.BDF}: {line}\n" for line in lines))
             for key, value in dict(detached=report.BDF, identity="verified", claims="1 3").items():
                 (path / key).write_text(value)
+            if mode == "surface-observe":
+                (path / "fb.aperture").write_text(f"3 {0xc1000000} {0xc17e8fff}\n")
+                (path / "fb.geometry").write_text("1920,1080\n32\n7680\n")
             if opened:
                 (path / "first-open.errno").write_text("0")
             data, passed = report.verdict(path, mode)
@@ -111,6 +133,90 @@ class Scan(unittest.TestCase):
                     "VRAM_RESERVATION_START", "VRAM_RESERVATION_END", "FIRMWARE_AUTH"):
             self.assertEqual(data[key], "NON_ATTEINT")
         return data
+
+    def test_surface_motion_is_distinct_from_channels_and_vram(self):
+        prefix = fifo() + scan(active=False)
+        details = self.decode(prefix + surfaces(), True, "surface-observe")
+        self.assertEqual(details["FB_FOOTPRINT"], "COMPATIBLE")
+        self.assertEqual(details["SURFACE_0_ZONE_1"], "1920x1080 DIM_FB_IDENTIQUES=OUI")
+        self.assertIn("EMPREINTE_RELATIVE=8294400", details["SURFACE_0_BASE_1"])
+        self.assertIn("EMPREINTE_RELATIVE=307200", details["SURFACE_0_OVERLAY_1"])
+        self.assertNotIn("SURFACE_1_BASE_1", details)
+        self.assertEqual(details["SURFACE_CONFIG"], "STABLE")
+        self.assertEqual(details["EVO_CORE_1"], "VERSION=0209 ETAT=5")
+        self.assertIn("ETAT=4 ", details["SURFACE_0_BASE_1"])
+        self.assertIn("ETAT=3 ", details["SURFACE_0_OVERLAY_1"])
+        self.assertEqual(details["RASTER_MOVING_MASK"], "0")
+        self.assertEqual(details["SURFACE_MOVING_MASK"], "1")
+        self.assertEqual(details["DISPLAY_STOP_DECISION"], "BALAYAGE_ACTIF")
+        self.assertEqual(details["VRAM_REUSE"], "REFUSEE")
+        quiet = self.decode(prefix + surfaces(moving=False), True, "surface-observe")
+        self.assertEqual(quiet["DISPLAY_STOP_DECISION"], "ARRET_NON_PROUVE")
+        self.assertEqual(quiet["VRAM_REUSE"], "REFUSEE")
+        self.decode(prefix, mode="surface-observe")
+        self.decode(prefix + surfaces())
+        self.decode(prefix + surfaces(), mode="surface-observe", opened=True)
+
+    def test_unresolved_plane_and_no_fbdev_metadata(self):
+        data = dict(surfaces())
+        data.update({0x725: 0, 0x729: 0, 0x730: 0x500, 0x822: 0x80000000})
+        details = report.surface_details(list(data.items()), dict(scan()), 0x90003, "1 100 200", "- - -")
+        self.assertEqual(details["SURFACE_CONFIG"], "VARIABLE")
+        self.assertEqual(details["FB_FOOTPRINT"], "INDETERMINEE")
+        self.assertIn("INCONNUE", details["SURFACE_0_ZONE_1"])
+        self.assertIn("INCONNUE", details["SURFACE_0_BASE_1"])
+        self.assertIn("INCONNUE", details["SURFACE_0_OVERLAY_1"])
+        self.assertEqual(details["SURFACE_0_ZONE_2"], "INDETERMINEE")
+        self.assertEqual(details["SURFACE_MOVING_MASK"], "9")
+
+    def test_surface_all_truncations_sentinels_and_duplicates_fail(self):
+        rows = surfaces(heads=15)
+        earlier = dict(scan(heads=15))
+        def refuse(bad):
+            with self.assertRaises(ValueError):
+                report.surface_details(bad, earlier, 0x90003, "3 100 200", "- - -")
+        for i, (k, _) in enumerate(rows):
+            refuse(rows[:i])
+            refuse(rows[:i] + rows[i+1:])
+            refuse(rows[:i+1] + rows[i:])
+            for value in (0xbad00001, 0xffffffff):
+                refuse(rows[:i] + [(k, value)] + rows[i+1:])
+        for k, v in [(0x703, 17), (0x704, 1), (0x705, 0x3000000), (0x7f0, 0x90007),
+                     (0x8f1, 0x290003), (0x8a6, 0x108), (0x8ff, 1), (0x8a0, 0)]:
+            changed = dict(rows)
+            changed[k] = v
+            refuse(list(changed.items()))
+
+    def test_surface_refusal_reports_offset_and_version(self):
+        rows = [(k, v) for k, v in surfaces() if k < 0x800 or k == 0x8f0 or 0x800 <= k < 0x825]
+        rows.extend([(0x8fe, 0x6410c0), (0x8f1, 0x90003), (0x8ff, 0xfffffffb)])
+        data = self.decode(fifo() + scan() + rows, mode="surface-observe")
+        self.assertEqual(data["SCAN_OBSERVATION"], "PASS")
+        self.assertEqual(data["SURFACE_OBSERVATION"], "FAIL")
+        self.assertEqual(data["SURFACE_CAPS_2"], "02090010")
+        self.assertEqual(data["SURFACE_STOP_OFFSET"], "006410c0")
+        self.assertEqual((data["SURFACE_STOP_RC"], data["SURFACE_STOP_PASS"]), (-5, 2))
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+
+    def test_surface_replay_requires_original_geometry_and_mode(self):
+        data = self.decode(fifo() + scan() + surfaces(), True, "surface-observe")
+        boot = "01234567-aaaa-bbbb-cccc-123456789abc"
+        head, kernel, digest = "2"*40, "7.3.8-test", "1"*64
+        receipt = f"{head} {kernel} {digest}"
+        log = "\n".join([f"REPORT=/var/log/nvdriver-gp104/{boot}/handoff-abcdef",
+                         "LIVE=PASS VALIDATION=36/36", f"DMA_BUILD={head}", f"DMA_KERNEL={kernel}",
+                         f"DMA_MODULE_SHA256={digest}", *(f"{k}={v}" for k, v in data.items()),
+                         "LAB_EXIT=0 PHASE=after"])
+        extra = {}
+        replay_dma.parse(log, receipt, boot, scan=extra, surface=True)
+        self.assertEqual(extra["surface"], surfaces())
+        with self.assertRaises(ValueError):
+            replay_dma.parse(log, receipt, boot, scan={})
+        for bad in (log.replace("705=02090010", "705=020a0010"), log.replace("1920,1080", "800,600"),
+                    log.replace("BALAYAGE_ACTIF", "PASS"), log.replace("SURFACE_RAW=", "LOST="),
+                    log.replace("SURFACE_TRACE_SHA256=", "SURFACE_TRACE_SHA256=0")):
+            with self.assertRaises(ValueError):
+                replay_dma.parse(bad, receipt, boot, scan={}, surface=True)
 
     def test_motion_pending_last_channel_and_unknown_ownership(self):
         data = self.decode(fifo() + scan(4096, 15), True)

@@ -201,6 +201,28 @@ class Laboratory(unittest.TestCase):
                     self.check_resources()
                 self.write(file, old)
 
+    def test_surface_resource_matches_both_snapshots(self):
+        from test_scan import fifo, scan, surfaces
+        self.write("before.iomem", " c1000000-c17e8fff : BOOTFB\n"
+                   " c1000000-c17e8fff : simpledrm\n")
+        self.write("fb.geometry", "1920,1080\n32\n7680\n")
+        (self.directory / "first-open.errno").unlink()
+        self.check_resources()
+        rows = fifo() + scan() + surfaces()
+        data, passed = self.run_report(rows, "surface-observe")
+        self.assertTrue(passed)
+        self.assertEqual(data["FB_HOST_RANGE"], "BAR3 0xc1000000-0xc17e8fff OCTETS=8294400")
+        self.assertEqual(data["FB_FOOTPRINT"], "COMPATIBLE")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+        self.write("fb.aperture", "3 100 200\n")
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+            resources.check(self.directory, "after")
+        self.assertFalse(self.run_report(rows, "surface-observe")[1])
+        self.write("before.iomem", "")
+        with self.assertRaises(ValueError):
+            self.check_resources()
+        self.assertFalse((self.directory / "fb.aperture").exists())
+
     def test_platform_resource_and_optional_simpledrm_child(self):
         windows = ("a0000000-dfffffff : PCI Bus 0000:00\n"
                    "  b0000000-c1ffffff : PCI Bus 0000:01\n"

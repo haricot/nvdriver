@@ -10,6 +10,97 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
+### Prochain essai unique · surfaces d’affichage
+
+L’essai précédent montre un balayage actif sur la tête 0 après la
+disparition du framebuffer Linux. Il manque la taille de la zone
+visible et les descripteurs des couches Base et Overlay. Ce nouvel
+essai vise à identifier quelle couche pourrait encore alimenter
+l’écran et à vérifier la version du contrôleur d’affichage.
+
+**Risque de console noire et de carte indisponible jusqu’au redémarrage
+manuel, qui peut lui-même se bloquer.** Enregistrer le travail en cours.
+Si ce risque est accepté, démarrer manuellement sur l’entrée texte
+NVDRIVER Laboratory du même noyau. Sur la console locale du portable,
+avec le compte habituel et sans ajouter sudo, lancer une seule fois
+
+```sh
+~/tmp/gp104-surfaces essai
+```
+
+Le contrôle 36 charge et retire le module avec une cible PCI vide.
+Attendre `LIVE=PASS VALIDATION=36/36` puis deux allumages distincts de
+Verr. Maj sur le même voyant. À la question visible et uniquement en
+cas d’accord, taper **OUI SURFACES** puis Entrée. Dans le doute, Entrée
+seule à la question annule. Ne rien taper à l’aveugle.
+
+Le service enregistre le rapport avant les deux paires d’allumages
+séparées par quatre secondes. Ce signal indique la sauvegarde, y compris
+en cas d’échec. Attendre la fin avant tout redémarrage manuel. Aucune
+relance si le signal est incertain, si une erreur survient ou si la
+machine se bloque. De retour en session ordinaire, lire le résultat avec
+
+```sh
+~/tmp/gp104-surfaces status
+```
+
+L’analyse complémentaire `~/tmp/gp104-surfaces rejouer` travaille hors
+ligne sur le rapport enregistré et le module correspondant.
+
+#### Interpréter le relevé
+
+Le paramètre `gp104_surface_observe` exige les deux passages des canaux
+dans la même sonde privée, après retrait de la console et vidange PCI.
+Le mode `surface-observe` ajoute deux passages bornés par les contrôles
+PCI. Une erreur de lecture invalide la suite. Aucun changement de canal
+d’affichage, écriture VRAM, reset ou chargement du PMU n’est demandé.
+
+| Champ | Sens et limites |
+|---|---|
+| `FB_HOST_RANGE`, `FB_GEOMETRY` | Ressource de démarrage et, quand disponibles, taille virtuelle, profondeur et pas de fbdev avant le retrait de simpledrm. Une copie intermédiaire est possible. |
+| `EVO_RAW_1/2` | Capacités, configuration et adresse PBCLIENT, contrôle Core. Une version hors de l’intervalle EVO vérifié interrompt la lecture des couches. |
+| `SURFACE_0_ZONE_1/2` | Écart entre début et fin de suppression, par axe. Une égalité avec fbdev ne prouve aucune identité de mémoire. |
+| `SURFACE_0_BASE_1/2`, `SURFACE_0_OVERLAY_1/2` | Premier descripteur, contextes DMA et origines relatives. Le pas multiplié par la hauteur décrit une empreinte possible pour les formats linéaires reconnus. |
+| `SURFACE_MOVING_MASK`, `DISPLAY_STOP_DECISION` | Une ligne qui change exclut l’arrêt sur la période observée. Des lignes constantes ne suffisent pas à le prouver. |
+
+**[D]** Le sélecteur issu de `0x610018` passe par `_nv024198rm`,
+`_nv030825rm` et `_nv006053rm`. Les fenêtres et méthodes sont recoupées
+avec `_nv024397rm`, `_nv024568rm`, le [calcul des intervalles de
+balayage](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/dispnv50/head.c),
+les [canaux GP102](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/nvkm/engine/disp/gp102.c)
+et les méthodes [Base](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/dispnv50/base907c.c)
+et [Overlay](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/dispnv50/ovly907e.c).
+Une surface à zéro peut aussi laisser une autre voie d’affichage
+héritée sans explication. Une adresse PCI, une origine relative ou un
+identifiant DMA ne doit jamais alimenter la liste des plages physiques.
+
+**[E]** `tools/gp104/emulate_display_stop.py` compare le modèle Rust
+hors ligne de `replay_surface.rs` aux instructions de `_nv023176rm` sur
+des canaux synthétiques. Le modèle fixe l’option finale fausse,
+aucun enfant optionnel, aucun événement superviseur en attente,
+aucun GPU pair et aucune entrée à libérer. Les appels +298, +2e8,
++1e8, +d68 et `_nv031400rm` ainsi que les délais sont simulés.
+Les contrôles +4b8, +1308, +12a0, +12c8 et +12c0 exécutent le code
+original sur six versions EVO.
+
+| Canal | Instances | Cas comparés | Expirations finales | Récupérations après une première expiration finale |
+|---|---|---|---|---|
+| Core | 0 | 1 536 | 372 | 384 |
+| Base | 0 à 3 | 6 144 | 1 440 | 1 536 |
+| Overlay | 0 à 3 | 6 144 | 1 440 | 1 536 |
+
+Core consulte le délai pour chaque lecture et utilise cinq bits
+d’état. Base et Overlay utilisent quatre bits et quittent l’attente
+dès qu’ils reconnaissent l’état demandé. Même
+après deux expirations préalables, la dernière attente peut réussir.
+Un succès de ce chemin ne garantit donc ni l’arrêt du balayage ni
+la récupération physique de l’écran.
+
+**VRAM toujours interdite à la réutilisation.** Dans le rejeu, même en
+supposant les prérequis antérieurs satisfaits, le planificateur Rust
+refuse l’étape `DisplayDetached`. L’inventaire physique, les protections
+WPR/VPR et les propriétaires restent à établir avant le PMU.
+
 ### Essai terminé le 14 décembre 2026 · listes, canaux et affichage
 
 **Ne pas relancer cet essai.** La collecte a réussi après le contrôle

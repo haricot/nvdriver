@@ -39,12 +39,16 @@ lab_boot() {
 }
 
 verify_module_parameters() {
-    local directory=$1 pair expected=N runtime=Y dma=N scan=N
-    if [[ ${2:-} == scan-observe ]]; then scan=Y; fi
+    local directory=$1 pair expected=N runtime=Y dma=N scan=N surface=N
+    if [[ ${2:-} == surface-observe ]]; then surface=Y; fi
+    if [[ $surface == Y || -e $directory/gp104_surface_observe ]]; then
+        [[ $(<"$directory/gp104_surface_observe") == "$surface" ]] || fail "Parameter gp104_surface_observe"
+    fi
+    if [[ ${2:-} == @(scan|surface)-observe ]]; then scan=Y; fi
     if [[ $scan == Y || -e $directory/gp104_scan_observe ]]; then
         [[ $(<"$directory/gp104_scan_observe") == "$scan" ]] || fail "Parameter gp104_scan_observe"
     fi
-    if [[ ${2:-} == dma-observe || ${2:-} == scan-observe ]]; then
+    if [[ ${2:-} == @(dma|scan|surface)-observe ]]; then
         runtime=N
         dma=Y
         [[ $(<"$directory/hardware_inventory") == N && $(<"$directory/gp104_pmu_observe") == N ]] ||
@@ -73,7 +77,7 @@ read_receipt() {
 # The laptop's keyboard light is independent of the GPU. Test it while
 # the user can still decline. Always restore the previous brightness.
 signal_keyboard() (
-    if [[ ${mode:-} == pmu-observe || ${mode:-} == dma-observe || ${mode:-} == scan-observe ]]; then
+    if [[ ${mode:-} == pmu-observe || ${mode:-} == @(dma|scan|surface)-observe ]]; then
         exec /usr/bin/python3 -IB tools/gp104/keyboard_signal.py "$1"
     fi
     local old maximum i
@@ -98,6 +102,8 @@ last_status() {
     if [[ -s $path/result.log ]]; then
         cat "$path/result.log"
         if grep -q '^LAB_EXIT=' "$path/result.log"; then return 0; fi
+    elif grep -qx 'MODE=surface-observe' "$path/launch.log"; then
+        echo "Rapport des surfaces absent. Le contrôle 36/36 seul ne mesure pas l’affichage."
     elif grep -qx 'MODE=scan-observe' "$path/launch.log"; then
         echo "Rapport écran et canaux absent. Le contrôle 36/36 seul ne prouve aucune observation."
     elif grep -qx 'MODE=dma-observe' "$path/launch.log"; then
@@ -118,7 +124,14 @@ last_status() {
 
 confirm_local() {
     local answer confirmation=OUI
-    if [[ $mode == scan-observe ]]; then
+    if [[ $mode == surface-observe ]]; then
+        confirmation="OUI SURFACES"
+        echo "Retrait de la console, désactivation du bus master PCI et contrôle des transactions en cours."
+        echo "Relevé des canaux et des surfaces Base et Overlay. Aucun arrêt forcé, reset, chargement de firmware ou écriture VRAM."
+        echo "La carte peut rester indisponible jusqu’au redémarrage manuel, qui peut se bloquer."
+        echo "Entrée seule pour annuler. Ne rien taper à l’aveugle."
+        echo "CONFIRMATION_SURFACES=EN_ATTENTE"
+    elif [[ $mode == scan-observe ]]; then
         confirmation="OUI ECRAN"
         echo "Retrait de la console, désactivation du bus master PCI et contrôle des transactions en cours."
         echo "Deux relevés des listes, canaux et têtes d’affichage. Aucun arrêt forcé, reset, chargement de firmware ou écriture VRAM."
@@ -145,6 +158,7 @@ confirm_local() {
     if [[ $mode == pmu-observe ]]; then echo "CONFIRMATION_PMU=ACCEPTEE"; fi
     if [[ $mode == dma-observe ]]; then echo "CONFIRMATION_DMA=ACCEPTEE"; fi
     if [[ $mode == scan-observe ]]; then echo "CONFIRMATION_ECRAN=ACCEPTEE"; fi
+    if [[ $mode == surface-observe ]]; then echo "CONFIRMATION_SURFACES=ACCEPTEE"; fi
 }
 
 start_user() {
@@ -156,15 +170,18 @@ start_user() {
     mkdir -p "$state"
     exec 8>"$state/prepare.lock"
     flock -n 8 || fail "Concurrent preparation or attempt"
-    if [[ $mode == pmu-observe || $mode == dma-observe || $mode == scan-observe ]]; then
+    if [[ $mode == pmu-observe || $mode == @(dma|scan|surface)-observe ]]; then
         # Preserve the last report if the module predates the sampler.
         [[ $(tty) =~ ^/dev/tty[0-9]+$ ]] || fail "Utiliser la console texte locale"
         read_receipt
-        if [[ $mode == dma-observe || $mode == scan-observe ]]; then
+        if [[ $mode == @(dma|scan|surface)-observe ]]; then
             [[ -z ${SSH_CONNECTION:-} && -t 0 && -t 1 && -t 2 ]] || fail "Console locale requise"
             modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_dma_observe:' >/dev/null || fail "Module sans observation DMA"
-            if [[ $mode == scan-observe ]]; then
+            if [[ $mode == @(scan|surface)-observe ]]; then
                 modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_scan_observe:' >/dev/null || fail "Module sans observation écran"
+                if [[ $mode == surface-observe ]]; then
+                    modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_surface_observe:' >/dev/null || fail "Module sans observation des surfaces"
+                fi
                 [[ ! -e $state/last ]] || fail "Essai déjà enregistré. Consulter le rapport."
             fi
         else
@@ -184,7 +201,7 @@ start_user() {
         printf 'RAPPORT=%s/%s\nMODE=%s\n' "$PWD" "$run" "$mode"
         lab_boot
     fi
-    if [[ $mode != pmu-observe && $mode != dma-observe && $mode != scan-observe ]]; then read_receipt; fi
+    if [[ $mode != pmu-observe && $mode != @(dma|scan|surface)-observe ]]; then read_receipt; fi
     # Collector and documentation updates do not rebuild or relabel the module.
     [[ -z $(git status --porcelain) ]] || fail "Working tree changed"
     git merge-base --is-ancestor "$head" HEAD || fail "Unknown build"
@@ -195,11 +212,11 @@ start_user() {
         python3 -IB tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out "$state/compat32-check"
         return
     fi
-    [[ $mode == live || $mode == local || $mode == handoff || $mode == inventory || $mode == pmu-observe || $mode == dma-observe || $mode == scan-observe ]] || fail "Unknown mode"
+    [[ $mode == live || $mode == local || $mode == handoff || $mode == inventory || $mode == pmu-observe || $mode == @(dma|scan|surface)-observe ]] || fail "Unknown mode"
     if [[ $mode == local || ( $mode == handoff && -z ${SSH_CONNECTION:-} ) ]]; then
         [[ $(tty) =~ ^/dev/tty[0-9]+$ ]] || fail "Utiliser la console texte locale"
         mode=local
-    elif [[ $mode != live && $mode != pmu-observe && $mode != dma-observe && $mode != scan-observe ]]; then
+    elif [[ $mode != live && $mode != pmu-observe && $mode != @(dma|scan|surface)-observe ]]; then
         read -r peer _ _ _ <<< "${SSH_CONNECTION:-}"
         [[ -n $peer && $peer != 127.* && $peer != ::1 && $peer != ::ffff:127.* ]] || fail "External SSH required"
     fi
@@ -218,7 +235,7 @@ verified_live() {
 start_control() {
     local control="$dir/control" parent file
     [[ ${SUDO_UID:-} =~ ^[1-9][0-9]*$ && ${SUDO_GID:-} =~ ^[0-9]+$ ]] || fail "Start without sudo"
-    if [[ $mode == pmu-observe || $mode == dma-observe || $mode == scan-observe ]]; then
+    if [[ $mode == pmu-observe || $mode == @(dma|scan|surface)-observe ]]; then
         [[ -t 0 ]] || fail "Confirmation locale requise"
     fi
     if [[ $mode == inventory || $mode == handoff ]]; then
@@ -252,8 +269,8 @@ start_control() {
     verified_live || fail "Controle incomplet. Ne pas reessayer."
     echo "LIVE=PASS VALIDATION=36/36"
     [[ $mode != live ]] || return 0
-    if [[ $mode == local || $mode == pmu-observe || $mode == dma-observe || $mode == scan-observe ]]; then
-        if [[ $mode == pmu-observe || $mode == dma-observe || $mode == scan-observe ]]; then
+    if [[ $mode == local || $mode == pmu-observe || $mode == @(dma|scan|surface)-observe ]]; then
+        if [[ $mode == pmu-observe || $mode == @(dma|scan|surface)-observe ]]; then
             echo "Regardez le voyant Verr. Maj et le retroeclairage ASUS. Deux allumages de deux secondes."
             echo "Seul un signal vu sur le clavier compte. Les lignes de relecture ne suffisent pas."
             sleep 2
@@ -263,7 +280,7 @@ start_control() {
         signal_keyboard 2 || fail "Signal clavier non verifie. Reprise annulee."
         echo "La console peut rester noire jusqu'au redemarrage manuel. Aucun redemarrage automatique."
         echo "Attendre les 4 clignotements de fin de collecte. Ne pas relancer en cas de blocage."
-        if [[ $mode == dma-observe || $mode == scan-observe || $mode == pmu-observe ]]; then
+        if [[ $mode == @(dma|scan|surface)-observe || $mode == pmu-observe ]]; then
             echo "Signal de fin sur Verr. Maj. Deux allumages, quatre secondes de pause, deux allumages."
         fi
         confirm_local

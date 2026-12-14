@@ -24,8 +24,9 @@ def trace(words, base, sample):
     return reads
 
 
-def verify(module, rows, samples):
-    cpu = Sampler(module, scan=True)
+def verify(module, rows, samples, *, cpu=None):
+    if cpu is None:
+        cpu = Sampler(module, scan=True)
     words = dict(rows)
     total = 0
     for phase, base in enumerate((0x500, 0x600)):

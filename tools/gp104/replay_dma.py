@@ -22,7 +22,7 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def parse(text, receipt, boot, *, scan=None):
+def parse(text, receipt, boot, *, scan=None, surface=False):
     head, kernel, digest = receipt.split()
     require(re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{64}", digest),
             "Reçu incorrect")
@@ -84,6 +84,18 @@ def parse(text, receipt, boot, *, scan=None):
         scan.update(rows=rows_scan, samples=samples, missing=details["CHANNEL_UNPRINTED"])
     else:
         require(not any(s.startswith("SCAN_") for s in rows), "Rapport d'un autre mode")
+    if surface:
+        require(scan is not None, "Relevé de canaux absent")
+        items = get("SURFACE_RAW").split()
+        require(0 < len(items) <= 192 and all(re.fullmatch("[78][0-9a-f]{2}=[0-9a-f]{8}", s)
+                                              for s in items), "Notes des surfaces invalides")
+        extra = [(int(s[:3], 16), int(s[4:], 16)) for s in items]
+        findings.update(report.surface_details(extra, dict(rows_scan), dict(notes)[0x404],
+                                                get("FB_APERTURE"), get("FB_GEOMETRY")))
+        scan.update(surface=extra, moving=findings["SURFACE_MOVING_MASK"])
+    else:
+        require(not any(s.startswith(("SURFACE_", "EVO_RAW_", "EVO_CORE_", "FB_APERTURE=", "FB_GEOMETRY=",
+                                      "DISPLAY_STOP_DECISION=")) for s in rows), "Surfaces inattendues")
     for key, value in findings.items():
         require(get(key) == str(value), f"Divergence {key}")
     return notes[4:-3], routes
@@ -121,14 +133,18 @@ def saved():
     head, _, digest = receipt.split()
     gates.offline(state, digest)
     launch = (path / "launch.log").read_text().splitlines()
-    scan = {} if "MODE=scan-observe" in launch else None
-    mode, token = ("scan-observe", "ECRAN") if scan is not None else ("dma-observe", "DMA")
+    surface = "MODE=surface-observe" in launch
+    scan = {} if surface or "MODE=scan-observe" in launch else None
+    if surface:
+        mode, token = "surface-observe", "SURFACES"
+    else:
+        mode, token = ("scan-observe", "ECRAN") if scan is not None else ("dma-observe", "DMA")
     require([line for line in launch if line.startswith("MODE=")] == [f"MODE={mode}"],
             "Mode ambigu")
     for line in (f"CONFIRMATION_{token}=ACCEPTEE", f"HORS_LIGNE=35/35 BUILD={head}"):
         require(launch.count(line) == 1, "Confirmation locale ou reçu absent")
     notes, routes = parse((path / "result.log").read_text(), receipt,
-                          (path / "boot").read_text().strip(), scan=scan)
+                          (path / "boot").read_text().strip(), scan=scan, surface=surface)
     require(not subprocess.check_output(["git", "status", "--porcelain"]), "Sources locales modifiées")
     subprocess.run(["git", "merge-base", "--is-ancestor", head, "HEAD"], check=True)
     subprocess.run(["git", "diff", "--quiet", head, "HEAD", "--", ".", ":(exclude)tools/gp104/",
@@ -147,11 +163,16 @@ def saved():
         print(rust_check("replay_exclusions.rs", (dict(notes)[0x407], *bindings)).decode().strip())
         import replay_scan
         from nvi3_gp104_fifo_stop_oracle import f
-        reads = replay_scan.verify(state / "nvidia_rs.ko", scan["rows"], scan["samples"])
+        cpu = Sampler(state / "nvidia_rs.ko", scan=True, surface=surface)
+        reads = replay_scan.verify(state / "nvidia_rs.ko", scan["rows"], scan["samples"], cpu=cpu)
         checked = replay_scan.original(f, scan["rows"], scan["samples"])
         print(f"REJEU_ECRAN_CANAL=PASS LECTURES={reads} CONTROLES_CANAL_580={checked}")
         import replay_display
-        replay_display.replay(f, scan["rows"], scan["samples"])
+        if surface:
+            import replay_surface
+            replay_surface.replay(f, cpu, scan)
+        else:
+            replay_display.replay(f, scan["rows"], scan["samples"])
     print("Rejeu hors ligne. Propriété des listes, arrêt physique et propriété VRAM non établis.")
 
 

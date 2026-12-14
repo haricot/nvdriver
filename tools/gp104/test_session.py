@@ -116,6 +116,21 @@ class Session(unittest.TestCase):
         scan = self.root / "gp104_scan_observe"
         scan.write_text("Y")
         self.shell(cmd + "scan-observe")
+        surface = self.root / "gp104_surface_observe"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "surface-observe")
+        surface.write_text("Y")
+        self.shell(cmd + "surface-observe")
+        for mode in ("dma-observe", "scan-observe", "handoff"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.shell(cmd + mode)
+        scan.write_text("N")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "surface-observe")
+        scan.write_text("Y")
+        surface.write_text("N")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "surface-observe")
         with self.assertRaises(subprocess.CalledProcessError):
             self.shell(cmd + "dma-observe")
         scan.write_text("N")
@@ -133,11 +148,12 @@ class Session(unittest.TestCase):
 
     def test_local_confirmations_are_distinct(self):
         for mode, word in (("local", "OUI"), ("pmu-observe", "OUI PMU"),
-                           ("dma-observe", "OUI DMA"), ("scan-observe", "OUI ECRAN")):
+                           ("dma-observe", "OUI DMA"), ("scan-observe", "OUI ECRAN"),
+                           ("surface-observe", "OUI SURFACES")):
             command = f'mode={mode}; fail() {{ exit 1; }}; confirm_local'
             self.shell(command + f' <<< "{word}"')
             for other in ("", "OUI", "OUI PMU", "OUI PMU ", "OUI DMA", "OUI DMA ",
-                          "OUI ECRAN", "OUI ECRAN "):
+                          "OUI ECRAN", "OUI ECRAN ", "OUI SURFACES", "OUI SURFACES "):
                 if other != word:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.shell(command + f' <<< "{other}"')
@@ -179,12 +195,15 @@ class Session(unittest.TestCase):
                 ("DMA", 1, "OUI DMA", False), ("DMA", 0, "", False),
                 ("DMA", 0, "OUI PMU", False), ("DMA", 0, "OUI DMA", True),
                 ("ECRAN", 1, "OUI ECRAN", False), ("ECRAN", 0, "", False),
-                ("ECRAN", 0, "OUI DMA", False), ("ECRAN", 0, "OUI ECRAN", True)):
+                ("ECRAN", 0, "OUI DMA", False), ("ECRAN", 0, "OUI ECRAN", True),
+                ("SURFACES", 1, "OUI SURFACES", False), ("SURFACES", 0, "", False),
+                ("SURFACES", 0, "OUI ECRAN", False), ("SURFACES", 0, "OUI SURFACES", True)):
             master, slave = pty.openpty()
             try:
                 os.write(master, (word + "\n").encode())
                 p = subprocess.run(["bash", "-euc", script, "mock", str(session), str(signal_rc),
-                                    "scan-observe" if name == "ECRAN" else name.lower() + "-observe"],
+                                    {"ECRAN": "scan-observe", "SURFACES": "surface-observe"}
+                                    .get(name, name.lower() + "-observe")],
                                    cwd=self.root, stdin=slave, capture_output=True, timeout=4, text=True)
             finally:
                 os.close(master)
@@ -233,7 +252,7 @@ class Session(unittest.TestCase):
             signal_rc=$1
             finish
         """
-        for mode in ("dma-observe", "scan-observe"):
+        for mode in ("dma-observe", "scan-observe", "surface-observe"):
             for status, value in ((0, "OUI"), (1, "NON_CONFIRMEE")):
                 p = subprocess.run(["bash", "-euc", script, "mock", str(status), mode],
                                    text=True, capture_output=True, cwd=self.root, timeout=4)

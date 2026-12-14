@@ -47,6 +47,8 @@ def check(directory, phase):
     # A failed recheck must not leave the previous derived verdict in force.
     for marker in ("claims", "detached"):
         (directory / marker).unlink(missing_ok=True)
+    if phase == "before":
+        (directory / "fb.aperture").unlink(missing_ok=True)
     before, initial = snapshot(directory, "before")
     fb = (directory / "before.fb").read_text().splitlines()
     if len(fb) != 1 or not (match := FRAMEBUFFER.fullmatch(fb[0])):
@@ -67,8 +69,14 @@ def check(directory, phase):
     if (len(ranges) != 1 or len(names) != len(initial)
             or not names <= {"BOOTFB", "simpledrm", "simple-framebuffer", match["name"]}):
         raise ValueError("Ambiguous firmware range or competing BAR owner")
+    bar, lo, hi = ranges.pop()
+    extent = f"{bar} {lo} {hi}\n"
+    aperture = directory / "fb.aperture"
     if phase == "before":
+        aperture.write_text(extent)
         return
+    if aperture.exists() and aperture.read_text() != extent:
+        raise ValueError("Inconsistent firmware extent")
     after, owners = snapshot(directory, "after")
     for bar, lo, hi, name in owners:
         print(f"AFTER_BAR{bar}={lo:#x}-{hi:#x} {name}")

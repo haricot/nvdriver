@@ -363,6 +363,128 @@ def scan_findings(notes, result):
     return True
 
 
+def plane_description(data, overlay):
+    """First picture only. Never return a physical address or a safe extent."""
+    if overlay:
+        ctrl, handle, origin, size, storage, params = data[12:18]
+        second = ""
+    else:
+        ctrl, handle, handle2, origin, origin2, size, storage, params = data[4:12]
+        second = f" DMA1={handle2:08x} OFFSET1={origin2 << 8:#x}"
+    width, height = size & 65535, size >> 16
+    fmt, pitch = (params >> 8) & 255, storage & 0x1fff00
+    kind = "LINEAIRE" if storage & (1 << 24) else "BLOCS"
+    span = "INCONNUE"
+    if (handle and width and height and kind == "LINEAIRE" and pitch >= width * 4
+            and (fmt == 0xcf if overlay else fmt in (0xcf, 0xd5) and not params & 3)):
+        span = str(pitch * height)
+    return (f"CTRL={ctrl:08x} ETAT={(ctrl >> 16) & 15} DMA={handle:08x} OFFSET={origin << 8:#x}{second} "
+            f"DIM={width}x{height} FORMAT={fmt:02x} {kind} CHAMP_PAS={pitch} "
+            f"EMPREINTE_RELATIVE={span}")
+
+
+def surface_details(notes, scan, pci, aperture, geometry):
+    """Ordered descriptors, correlated only with this lease and fbdev snapshot."""
+    def check(ok, why):
+        if not ok:
+            raise ValueError(why)
+
+    def word(code):
+        k, v = next(stream, (None, None))
+        check(k == base + code and 0 <= v < 0xffffffff and v >> 20 != 0xbad,
+              f"SURFACE_WORD_{base + code:03x}")
+        return v
+
+    check(re.fullmatch(r"[13] [0-9]{1,20} [0-9]{1,20}", aperture), "FB_APERTURE")
+    bar, lo, hi = map(int, aperture.split())
+    check(0 < lo <= hi < 2**64, "FB_RANGE")
+    check(re.fullmatch(r"(?:-|[0-9]{1,6},[0-9]{1,6}) (?:-|[0-9]{1,3}) (?:-|[0-9]{1,10})",
+                       geometry), "FB_GEOMETRY")
+    size, bpp, stride = geometry.split()
+    fb = tuple(map(int, size.split(","))) if size != "-" else ()
+    length = hi - lo + 1
+    result = dict(FB_APERTURE=aperture, FB_GEOMETRY=geometry,
+                  FB_HOST_RANGE=f"BAR{bar} {lo:#x}-{hi:#x} OCTETS={length}",
+                  FB_FOOTPRINT="INDETERMINEE")
+    if fb and all(fb) and "-" not in (bpp, stride) and int(bpp) and int(stride):
+        same = int(stride)*fb[1] == length and int(stride)*8 >= fb[0]*int(bpp)
+        result["FB_FOOTPRINT"] = "COMPATIBLE" if same else "DIFFERENTE"
+    stream = iter(notes)
+    profile = [scan[k] for k in (0x600, 0x601, 0x607, 0x608, 0x609)]
+    check(pci & 6 == 2 and not pci & 0x200000, "SURFACE_PCI")
+    masks = profile[-1] & 15
+    snapshots = []
+    positions = {}
+    for index, base in enumerate((0x700, 0x800), 1):
+        check(word(0xf0) == pci, "SURFACE_PCI_BEFORE")
+        check([word(i) for i in range(5)] == profile, "SURFACE_PROFILE")
+        caps, cfg, addr, ctrl = (word(i) for i in range(5, 9))
+        check(0x204 <= caps >> 16 <= 0x209, "SURFACE_VERSION")
+        result[f"EVO_RAW_{index}"] = f"{caps:08x} {cfg:08x} {addr:08x} {ctrl:08x}"
+        result[f"EVO_CORE_{index}"] = f"VERSION={caps >> 16:04x} ETAT={(ctrl >> 16) & 31}"
+        state = [caps, cfg, addr, ctrl]
+        for h in range(4):
+            if not masks & (1 << h):
+                continue
+            data = [word(0x20 + 32*h + i) for i in range(19)]
+            state.extend(data[1:-1])
+            if h not in positions:
+                positions[h] = [scan[b + 16*h + j] & 65535 for b in (0x520, 0x620) for j in (0, 12)]
+            positions[h].extend([data[0] & 65535, data[-1] & 65535])
+            key = f"SURFACE_{h}"
+            total, end, start = data[1:4]
+            dims = []
+            for shift in (0, 16):
+                t, e, s = (v >> shift & 65535 for v in (total, end, start))
+                if e < s < t <= 0x7fff:
+                    dims.append(s - e)
+            area = "INDETERMINEE"
+            if len(dims) == 2:
+                match = "INCONNUE" if not fb else "OUI" if tuple(dims) == fb else "NON"
+                area = f"{dims[0]}x{dims[1]} DIM_FB_IDENTIQUES={match}"
+            result[f"{key}_ZONE_{index}"] = area
+            for overlay, plane in enumerate(("BASE", "OVERLAY")):
+                result[f"{key}_{plane}_{index}"] = plane_description(data, overlay)
+        snapshots.append(state)
+        check([word(i) for i in range(0xa0, 0xa8)] == [addr, cfg, caps, *reversed(profile)],
+              "SURFACE_TAIL")
+        check(word(0xf1) == pci and word(0xff) == 0, "SURFACE_END")
+    check(next(stream, None) is None, "SURFACE_EXTRA")
+    moving = sum(1 << h for h, lines in positions.items() if len(set(lines)) > 1)
+    for h, lines in positions.items():
+        result[f"SURFACE_{h}_LINES"] = " ".join(map(str, lines))
+    result.update(SURFACE_OBSERVATION="PASS", SURFACE_MOVING_MASK=f"{moving:x}",
+                  SURFACE_CONFIG="STABLE" if snapshots[0] == snapshots[1] else "VARIABLE",
+                  DISPLAY_STOP_DECISION="BALAYAGE_ACTIF" if moving else "ARRET_NON_PROUVE",
+                  SURFACE_RAW=" ".join(f"{k:03x}={v:08x}" for k, v in notes))
+    payload = "\n".join((aperture, geometry, result["SURFACE_RAW"]))
+    result["SURFACE_TRACE_SHA256"] = hashlib.sha256(payload.encode("ascii")).hexdigest()
+    return result
+
+
+def surface_findings(notes, result, read):
+    split = next((i for i, (k, _) in enumerate(notes) if k >= 0x700), len(notes))
+    if not scan_findings(notes[:split], result):
+        return False
+    earlier = dict(notes[:split])
+    tail = notes[split:]
+    try:
+        result.update(surface_details(tail, earlier, earlier[0x404], read("fb.aperture"),
+                                      " ".join(read("fb.geometry").splitlines())))
+    except ValueError as error:
+        result["SURFACE_ERROR"] = str(error)
+        for k, v in tail:
+            if k in (0x705, 0x805):
+                result[f"SURFACE_CAPS_{(k >> 8) - 6}"] = f"{v:08x}"
+            if k in (0x7fe, 0x8fe):
+                result["SURFACE_STOP_OFFSET"] = f"{v:08x}"
+            if k in (0x7ff, 0x8ff) and v >> 31:
+                result["SURFACE_STOP_PASS"] = (k >> 8) - 6
+                result["SURFACE_STOP_RC"] = v - 2**32
+        return False
+    return True
+
+
 def verdict(directory, mode):
     def read(name):
         path = directory / name
@@ -392,8 +514,10 @@ def verdict(directory, mode):
                and read("claims") == "1 3")
     if claimed:
         result["HOST_APERTURES"] = "PASS"
-    if mode in ("dma-observe", "scan-observe"):
-        if mode == "scan-observe":
+    if mode in ("dma-observe", "scan-observe", "surface-observe"):
+        if mode == "surface-observe":
+            result.update(SURFACE_OBSERVATION="FAIL", DISPLAY_STOP_DECISION="DONNEES_INCOMPLETES")
+        if mode != "dma-observe":
             result.update(SCAN_OBSERVATION="FAIL", VRAM_REUSE="REFUSEE")
         result.update(PCI_DMA_DRAIN="UNVERIFIED", FIFO_OBSERVATION="FAIL",
                       RUNLIST_OWNERSHIP="NON_ETABLIE", DISPLAY_ENGINE_STOP="NON_ATTEINT",
@@ -402,9 +526,12 @@ def verdict(directory, mode):
         if (not claimed or (directory / "first-open.errno").exists() or
                 any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
             return result, False
-        ok = (scan_findings if mode == "scan-observe" else dma_findings)(notes, result)
+        if mode == "surface-observe":
+            ok = surface_findings(notes, result, read)
+        else:
+            ok = (scan_findings if mode == "scan-observe" else dma_findings)(notes, result)
         if not ok:
-            result["DMA_PARTIAL"] = " ".join(f"{k:03x}={v:08x}" for k, v in notes[:420])
+            result["DMA_PARTIAL"] = " ".join(f"{k:03x}={v:08x}" for k, v in notes[:640])
         return result, ok
     if mode == "handoff":
         return result, claimed and not notes
