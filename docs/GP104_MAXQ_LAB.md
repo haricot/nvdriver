@@ -10,10 +10,12 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-**Essai en cours sur le GX501VIK de np** — utiliser uniquement
-`~/tmp/gp104-pmu essai` dans le démarrage texte NVDRIVER Laboratory.
+**Essai en cours sur le GX501VIK de np** — vérifier d’abord les voyants
+avec `~/tmp/gp104-pmu signal` dans un terminal local de la session habituelle.
+Si deux clignotements sont visibles, la commande de l’essai sur la carte
+est `~/tmp/gp104-pmu essai` dans le démarrage texte NVDRIVER Laboratory.
 Le [mode PMU](#essai-pmu-à-la-console-locale) inclut la reprise des deux
-BAR et demande `OUI PMU`. Ne pas enchaîner les deux commandes. Chaque
+BAR et demande `OUI PMU`. Ne pas lancer l’ancien essai BAR. Chaque
 copie du laboratoire conserve son propre reçu et ses propres journaux.
 
 ### Ancien essai limité aux BAR
@@ -464,6 +466,34 @@ le signal INIT du PMU et la récupération restent à démontrer.
 
 ## Essai PMU à la console locale
 
+### Avant de redémarrer
+
+Le 14 décembre, le contrôle isolé a atteint 36/36. Le lancement s’est
+interrompu pendant la confirmation, sans rapport PMU. L’absence de
+clignotements visibles ne donne aucune information sur l’état du PMU.
+
+Sur ce portable, lancer `~/tmp/gp104-pmu signal` dans un terminal local
+avec le compte habituel. Le mot de passe sudo éventuel reste sur cette
+console. Cette commande appelle uniquement le programme des voyants.
+Elle peut être utilisée sous le bureau habituel sans charger de module.
+Elle ne crée aucune tentative PMU et ne remplace pas le dernier rapport.
+
+Regarder le rétroéclairage et le voyant Verr. Maj sans appuyer sur les
+touches. Compter les clignotements sur **un seul** indicateur. Saisir le
+nombre réellement observé. Sans visibilité certaine, Entrée seule puis
+arrêt. Conserver le fichier `target/gp104-laboratory/signal-*.log`. Les
+relectures logicielles seules ne prouvent pas que la lumière est visible.
+
+Le programme cible le rétroéclairage ASUS et les voyants Verr. Maj des
+deux interfaces internes identifiées sur le GX501VIK. Il mémorise les
+niveaux et les déclencheurs, demande une seconde éteinte puis une seconde
+et demie allumée par cycle et relit chaque niveau. Un voyant muet est
+écarté. Le programme tente de restaurer les réglages même en cas
+d’interruption. Si la restauration échoue ou si aucune séquence ne
+peut être vérifiée, la confirmation est bloquée.
+
+### Dans le démarrage texte NVDRIVER Laboratory
+
 Le mode distinct `pmu-observe` prépare un premier relevé. L’option
 `gp104_pmu_observe` est désactivée par défaut. Le mode `local` demeure
 limité à la reprise de l’affichage et au contrôle des BAR. Le module
@@ -479,7 +509,8 @@ les ressources Linux après la sonde. Le test appartient à l’utilisateur,
 sur une console texte locale du démarrage Laboratory, avec son compte
 habituel et sans préfixe sudo. Sauvegarder son travail avant tout
 redémarrage. Après `LIVE=PASS VALIDATION=36/36`, une fois les deux
-clignotements observés, le mode dédié exige la confirmation explicite
+clignotements à nouveau observés sur un même indicateur physique, le
+mode dédié exige la confirmation explicite
 `OUI PMU`. La reprise peut laisser l’écran noir. Les quatre
 clignotements de fin indiquent la sauvegarde du rapport, y compris si
 l’essai échoue. Entrée seule annule à la demande de confirmation.

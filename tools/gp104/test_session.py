@@ -2,7 +2,9 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
+import pty
 import subprocess
 import tempfile
 import unittest
@@ -123,6 +125,39 @@ class Session(unittest.TestCase):
         self.assertTrue(last.is_dir())
         self.assertEqual(list(self.root.glob("run-*")), [])
 
+    def test_pmu_signal_and_confirmation_both_required_before_dispatch(self):
+        (self.root / "control").mkdir()
+        # Isolate all side effects. Provide only a PTY for the tty check.
+        session = Path(__file__).with_name("session.sh").resolve()
+        script = """
+            source "$1"
+            dir=. mode=pmu-observe SUDO_UID=1000 SUDO_GID=1000 run=test
+            script=unused head=unused digest=unused
+            fail() { echo "STOP $*"; exit 1; }
+            verified_live() { return 0; }
+            sleep() { :; }
+            signal_keyboard() { echo "MOCK_SIGNAL=$1"; return "$signal_rc"; }
+            flock() { :; }
+            systemd-run() { echo MOCK_DISPATCH; }
+            signal_rc=$2
+            start_control
+        """
+        for signal_rc, word, success in ((1, "OUI PMU", False), (0, "", False),
+                                         (0, "OUI", False), (0, "OUI PMU", True)):
+            master, slave = pty.openpty()
+            try:
+                os.write(master, (word + "\n").encode())
+                p = subprocess.run(["bash", "-euc", script, "mock", str(session), str(signal_rc)],
+                                   cwd=self.root, stdin=slave, capture_output=True, timeout=4, text=True)
+            finally:
+                os.close(master)
+                os.close(slave)
+            self.assertIn("MOCK_SIGNAL=2", p.stdout)
+            self.assertEqual("CONFIRMATION_PMU=EN_ATTENTE" in p.stdout, signal_rc == 0)
+            self.assertEqual("CONFIRMATION_PMU=ACCEPTEE" in p.stdout, success)
+            self.assertEqual("MOCK_DISPATCH" in p.stdout, success)
+            self.assertEqual(p.returncode == 0, success)
+
     def test_pmu_wrong_boot_or_repeat_preserves_last(self):
         last = self.root / "last"
         last.mkdir()
@@ -165,3 +200,9 @@ class Session(unittest.TestCase):
             self.assertIn(status, text)
             self.assertEqual("journal -b 01234567aaaabbbbcccc123456789abc" in text,
                              "LAB_EXIT" not in status)
+        (last / "result.log").unlink()
+        (last / "launch.log").write_text("MODE=pmu-observe\nLIVE=PASS VALIDATION=36/36\nLAUNCH_EXIT=130\n")
+        text = self.shell(command).stdout
+        self.assertIn("Lancement interrompu", text)
+        self.assertIn("Aucun rapport de sonde PMU", text)
+        self.assertNotIn("LAB_EXIT=", text)

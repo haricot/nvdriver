@@ -60,6 +60,9 @@ read_receipt() {
 # The laptop's keyboard light is independent of the GPU. Test it while
 # the user can still decline. Always restore the previous brightness.
 signal_keyboard() (
+    if [[ ${mode:-} == pmu-observe ]]; then
+        exec /usr/bin/python3 -IB tools/gp104/keyboard_signal.py "$1"
+    fi
     local old maximum i
     old=$(<"$led/brightness")
     maximum=$(<"$led/max_brightness")
@@ -82,6 +85,11 @@ last_status() {
     if [[ -s $path/result.log ]]; then
         cat "$path/result.log"
         if grep -q '^LAB_EXIT=' "$path/result.log"; then return 0; fi
+    elif grep -qx 'MODE=pmu-observe' "$path/launch.log"; then
+        echo "Aucun rapport de sonde PMU enregistre pour ce lancement."
+        if grep -qx 'LAUNCH_EXIT=130' "$path/launch.log"; then
+            echo "Lancement interrompu. Le controle 36/36 seul ne mesure pas le PMU."
+        fi
     fi
     # Include the partial kernel evidence if the worker never returned a
     # final verdict. Select the recorded boot even after several restarts.
@@ -98,10 +106,12 @@ confirm_local() {
         echo "Lecture des etats PMU et des entrees WPR. Aucun demarrage ni reset du PMU."
         echo "La reprise peut couper l'ecran et imposer un redemarrage manuel qui peut se bloquer."
         echo "Entree seule pour annuler. Ne rien taper a l'aveugle."
+        echo "CONFIRMATION_PMU=EN_ATTENTE"
     fi
     echo "Si les 2 clignotements sont visibles et que tu acceptes la reprise, tape $confirmation puis Entree."
     IFS= read -r answer || fail "Reprise annulee"
     [[ $answer == "$confirmation" ]] || fail "Reprise annulee"
+    if [[ $mode == pmu-observe ]]; then echo "CONFIRMATION_PMU=ACCEPTEE"; fi
 }
 
 start_user() {
@@ -201,8 +211,14 @@ start_control() {
     echo "LIVE=PASS VALIDATION=36/36"
     [[ $mode != live ]] || return 0
     if [[ $mode == local || $mode == pmu-observe ]]; then
-        echo "Test du retroeclairage du clavier ASUS"
-        signal_keyboard 2
+        if [[ $mode == pmu-observe ]]; then
+            echo "Regardez le voyant Verr. Maj et le retroeclairage ASUS. Deux clignotements longs."
+            echo "Seul un signal vu sur le clavier compte. Les lignes de relecture ne suffisent pas."
+            sleep 2
+        else
+            echo "Test du retroeclairage du clavier ASUS"
+        fi
+        signal_keyboard 2 || fail "Signal clavier non verifie. Reprise annulee."
         echo "La console peut rester noire jusqu'au redemarrage manuel. Aucun redemarrage automatique."
         echo "Attendre les 4 clignotements de fin de collecte. Ne pas relancer en cas de blocage."
         confirm_local
