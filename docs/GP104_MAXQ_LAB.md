@@ -10,39 +10,51 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Prochain essai · listes, canaux et affichage
+### Essai terminé le 14 décembre 2026 · listes, canaux et affichage
 
-Utiliser la copie dédiée à `scan-observe`. L’essai précédent a confirmé
-la vidange PCIe et le routage de neuf moteurs sur sept listes et quatre
-PBDMA. Il ne contient ni le registre des demandes de chaque liste, ni
-les canaux hérités, ni les paramètres de l’image après retrait de simpledrm.
-La perte de la console peut durer jusqu’au redémarrage manuel, qui peut
-se bloquer. Sauvegarder son travail avant de choisir l’entrée texte
-NVDRIVER Laboratory. Seul l’utilisateur lance cet essai depuis le clavier
-du portable, sous son compte habituel.
-
-```sh
-~/tmp/gp104-scan essai
-```
-
-Le contrôle 36 charge et retire le module à cible PCI vide. Si le contrôle
-36/36 réussit, regarder le voyant Verr. Maj. Confirmer avec `OUI ECRAN`
-uniquement après deux allumages physiques sur le même voyant et si le
-risque est accepté. Entrée seule annule. Après confirmation, ne rien
-taper à l’aveugle. Attendre la fin de la collecte, signalée par deux
-allumages, quatre secondes de pause et deux autres allumages. Le rapport
-est enregistré avant ce signal. Ne pas relancer en cas de doute. Une
-fois revenu manuellement au démarrage habituel, lire le résultat.
+**Ne pas relancer cet essai.** La collecte a réussi après le contrôle
+36/36. La lecture et le rejeu hors ligne restent disponibles dans la
+copie dédiée à `scan-observe`.
 
 ```sh
 ~/tmp/gp104-scan status
+~/tmp/gp104-scan rejouer
 ```
 
 La commande facultative `~/tmp/gp104-scan rejouer` travaille hors ligne
 sur ce seul rapport. Elle refuse les captures incomplètes, les mélanges
 de modes et les données provenant d’un autre démarrage ou module.
 
-### Ce que mesure le nouveau mode
+**Sur la carte avec le pilote de remplacement**, les sept statuts de
+liste sont nuls et chacun des deux parcours de 4 096 canaux renvoie des
+couples instance et contrôle nuls. Aucun échantillon n’a été omis. Les
+canaux d’affichage EVO sont distincts de ces canaux FIFO. Après retrait
+de simpledrm et vidange PCIe, la tête 0 passe par les lignes 358, 366,
+683 et 692. Le balayage se poursuit. Les trois autres têtes renvoient
+des lignes nulles, sans preuve de leur arrêt.
+
+**[D]** Le code de `_nv024397rm` décompose les totaux de balayage en
+deux champs de 15 bits et sépare le bit d’ajustement de l’horloge.
+L’horloge non ajustée de 285 050 000 Hz divisée par 2 080 × 1 142
+donne un rapport nominal de 120,003 Hz. Les totaux incluent les
+intervalles de suppression. La taille visible n’en découle pas.
+
+**[E]** Le rejeu compare les fonctions Rust de `display_channels.rs`
+aux instructions NVIDIA pour les six entrées EVO de `_nv006053rm`
+de 0x02040000 à 0x02090000. Le chemin `_nv030825rm` passe les
+propriétaires RM puis GPU à `_nv005909rm` qui rejoint `_nv005910rm`.
+Les classes Core, Base et Overlay donnent les mêmes fenêtres pour les
+instances valides sur les six entrées. Les codes de refus divergent
+entre les deux familles pour l’instance 4 de Base et Overlay. Le rejeu
+contrôle ces différences et la conservation des sorties en cas de refus.
+
+Le parcours matériel n’a pas lu la version du contrôleur à `0x610018`
+ni les fenêtres Base et Overlay. Les champs nuls du canal Core ne
+permettent donc pas de localiser l’image en VRAM. Il faut relier les
+couches et leurs contextes DMA à leurs plages physiques puis vérifier
+l’arrêt et la récupération avant de rendre ces plages réutilisables.
+
+### Ce que mesure le mode écran et canaux
 
 Le paramètre `gp104_scan_observe` dépend du mode DMA privé. Le pilote
 alloue les deux zones de travail CPU avant le retrait de la console.

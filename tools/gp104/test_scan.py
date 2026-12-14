@@ -5,6 +5,7 @@ import unittest
 
 import report
 import replay_dma
+import replay_display
 
 
 def fifo():
@@ -42,6 +43,41 @@ def scan(count=32, heads=9, active=True):
                                + [count, heads, 0x40002121, 0x134000a1, 0x208], base+0xa0))
         rows.extend([(base + 0xf1, 0x90003), (base + 0xff, 0)])
     return rows
+
+
+class DisplayReplay(unittest.TestCase):
+    def test_timing_uses_totals_and_clock_instead_of_surface_size(self):
+        data = [0] * 13
+        data[2:4] = [0x04760820, 285050000]
+        self.assertEqual(replay_display.timing(data, data),
+                         "TOTAL=2080x1142 HORLOGE_HZ=285050000 RAPPORT_HZ=120.003")
+        for field, value in [(2, 0), (2, 0x80010002), (2, 0x00018002),
+                             (3, 0), (3, 0x80012345), (0, 1142), (12, 1143)]:
+            changed = data.copy()
+            changed[field] = value
+            self.assertEqual(replay_display.timing(changed, changed), "INDETERMINE")
+            if field in (2, 3):
+                self.assertEqual(replay_display.timing(data, changed), "VARIABLE")
+
+    def test_sparse_heads_and_only_collected_windows(self):
+        windows, regs = {}, set()
+        for h in (0, 3):
+            windows.update({(0x987d, h): 0x640000, (0x927c, h): 0x641000 + 4096*h,
+                            (0x917e, h): 0x645000 + 4096*h})
+            regs.update(0x640000 + 0x300*h + m
+                        for m in (0x414, 0x450, 0x460, 0x468, 0x46c, 0x470, 0x474))
+        def replay(reads, active=True):
+            return replay_display.coverage(dict(scan(active=active)), 9, windows, reads)
+        self.assertEqual(replay([regs, regs], False), [])
+        self.assertEqual(len(replay([regs, regs])), 1)
+        self.assertIn("TETE=3 ", replay([regs, regs])[0])
+        self.assertIn("BASE=NON_LUE OVERLAY=NON_LUE", replay([regs, regs])[0])
+        self.assertIn("BASE=A_EXAMINER OVERLAY=NON_LUE",
+                      replay([regs, regs | {0x644400}])[0])
+        self.assertIn("BASE=NON_LUE OVERLAY=A_EXAMINER",
+                      replay([regs | {0x648400}, regs])[0])
+        with self.assertRaises(ValueError):
+            replay([regs, regs - {0x640450}])
 
 
 class Scan(unittest.TestCase):

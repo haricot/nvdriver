@@ -150,6 +150,8 @@ def saved():
         reads = replay_scan.verify(state / "nvidia_rs.ko", scan["rows"], scan["samples"])
         checked = replay_scan.original(f, scan["rows"], scan["samples"])
         print(f"REJEU_ECRAN_CANAL=PASS LECTURES={reads} CONTROLES_CANAL_580={checked}")
+        import replay_display
+        replay_display.replay(f, scan["rows"], scan["samples"])
     print("Rejeu hors ligne. Propriété des listes, arrêt physique et propriété VRAM non établis.")
 
 
