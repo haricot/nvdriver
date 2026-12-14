@@ -16,6 +16,7 @@
 #include "hwmon_adapter.h"
 extern int nv_rs_gp104_fifo_observe(struct nv_rs_pci *lease, void *scratch);
 extern int nv_rs_gp104_scan_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
+extern int nv_rs_gp104_surface_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
 #include "gp104_dma_observe.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
                                u16 subvendor, u16 subdevice);
@@ -57,6 +58,9 @@ MODULE_PARM_DESC(gp104_dma_observe, "Laboratory only: drain GP104 PCI DMA and sa
 static bool gp104_scan_observe;
 module_param(gp104_scan_observe, bool, 0400);
 MODULE_PARM_DESC(gp104_scan_observe, "Laboratory only: sample inherited GP104 display and channel state after DMA drain");
+static bool gp104_surface_observe;
+module_param(gp104_surface_observe, bool, 0400);
+MODULE_PARM_DESC(gp104_surface_observe, "Laboratory only: read GP104 EVO surface descriptors after both channel scans");
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {
@@ -119,7 +123,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
         return -EINVAL;
     if ((gp104_dma_observe && gp104_pmu_observe) ||
-        (gp104_scan_observe && !gp104_dma_observe))
+        (gp104_scan_observe && !gp104_dma_observe) ||
+        (gp104_surface_observe && !gp104_scan_observe))
         return -EINVAL;
     if (gp104_display_handoff &&
         (strcmp(pci_target, "0000:01:00.0") ||
@@ -172,7 +177,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         if (error) return error;
         error = nv_rs_dma_observe_once(pdev, lease, scratch);
         nv_rs_bringup_note(lease, 0x4c470405, error);
-        for (pass = 0; scan && !error && pass < 2; pass++) {
+        for (pass = 0; scan && !error && pass < (gp104_surface_observe ? 4 : 2); pass++) {
             u32 base = 0x4c470500 + pass * 0x100;
             int end;
 
@@ -180,7 +185,10 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                 usleep_range(2300, 2800);
             error = nv_rs_dma_checkpoint(pdev, lease, base + 0xf0);
             if (!error) {
-                error = nv_rs_gp104_scan_observe(lease, scan, pass);
+                if (pass < 2)
+                    error = nv_rs_gp104_scan_observe(lease, scan, pass);
+                else
+                    error = nv_rs_gp104_surface_observe(lease, scan, pass - 2);
                 end = nv_rs_dma_checkpoint(pdev, lease, base + 0xf1);
                 if (end)
                     error = end;

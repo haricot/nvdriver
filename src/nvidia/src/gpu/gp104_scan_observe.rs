@@ -143,9 +143,98 @@ pub fn capture(
     {
         return Err(-116);
     }
-    if pass == 0 {
-        scratch.ready = 1;
+    scratch.ready = if pass == 0 { 1 } else { 3 };
+    Ok(())
+}
+
+/// Two additional, separately opted-in snapshots. Never follow a DMA
+/// handle, touch a selector, or use a display offset as a VRAM address.
+#[inline(never)]
+pub fn surfaces(
+    scratch: &mut Scratch,
+    pass: u32,
+    mut read: impl FnMut(u32) -> Result<u32, i32>,
+    mut note: impl FnMut(u32, u32),
+) -> Result<(), i32> {
+    if pass > 1 || scratch.ready != 3 + pass {
+        return Err(-22);
     }
+    scratch.ready = 2;
+    let base = 0x700 + pass * 0x100;
+    let mut sample = |reg, code| match read(reg) {
+        Ok(v) if v != u32::MAX && v >> 20 != 0xbad => {
+            note(base + code, v);
+            Ok(v)
+        }
+        rc => {
+            note(base + 0xfe, reg);
+            Err(rc.err().unwrap_or(-5))
+        }
+    };
+    if sample(0, 0)? != 0x1340_00a1
+        || sample(0x100ce0, 1)? != 0x208
+        || sample(0x200, 2)? != scratch.pmc
+        || sample(0x2008, 3)? != scratch.count
+        || sample(0x612004, 4)? != scratch.heads
+        || scratch.heads & 15 == 0
+    {
+        return Err(-116);
+    }
+    // _nv024198rm -> _nv030825rm -> _nv006053rm. Only the six EVO
+    // versions with matching Core, Base and Overlay windows in both HALs.
+    let caps = sample(0x610018, 5)?;
+    if !(0x204..=0x209).contains(&(caps >> 16)) {
+        return Err(-19);
+    }
+    // _nv022758rm (PBCLIENT) and _nv023280rm / _nv024177rm (control).
+    let config = sample(0x610010, 6)?;
+    let addr = sample(0x610014, 7)?;
+    sample(0x610490, 8)?;
+    for head in 0..4 {
+        if scratch.heads & (1 << head) == 0 {
+            continue;
+        }
+        let code = 0x20 + head * 0x20;
+        let raster = 0x616340 + head * 0x800;
+        let core = 0x640000 + head * 0x300;
+        sample(raster, code)?;
+        sample(core + 0x414, code + 1)?;
+        sample(core + 0x41c, code + 2)?;
+        sample(core + 0x420, code + 3)?;
+        // _nv040092/93rm, _nv040098/99rm, _nv024568rm. First
+        // picture only. Overlay has no second ISO handle or origin.
+        let primary = 1 + head;
+        let overlay = 5 + head;
+        let b = 0x640000 + primary * 0x1000;
+        let o = 0x640000 + overlay * 0x1000;
+        sample(0x610490 + primary * 16, code + 4)?;
+        sample(b + 0xc0, code + 5)?;
+        sample(b + 0xc4, code + 6)?;
+        sample(b + 0x400, code + 7)?;
+        sample(b + 0x404, code + 8)?;
+        sample(b + 0x408, code + 9)?;
+        sample(b + 0x40c, code + 10)?;
+        sample(b + 0x410, code + 11)?;
+        sample(0x610490 + overlay * 16, code + 12)?;
+        sample(o + 0xc0, code + 13)?;
+        sample(o + 0x400, code + 14)?;
+        sample(o + 0x408, code + 15)?;
+        sample(o + 0x40c, code + 16)?;
+        sample(o + 0x410, code + 17)?;
+        sample(raster, code + 18)?;
+    }
+    if sample(0x610014, 0xa0)? != addr
+        || sample(0x610010, 0xa1)? != config
+        || sample(0x610018, 0xa2)? != caps
+        || sample(0x612004, 0xa3)? != scratch.heads
+        || sample(0x2008, 0xa4)? != scratch.count
+        || sample(0x200, 0xa5)? != scratch.pmc
+        || sample(0x100ce0, 0xa6)? != 0x208
+        || sample(0, 0xa7)? != 0x1340_00a1
+    {
+        return Err(-116);
+    }
+    scratch.ready = 4 + pass;
     Ok(())
 }
 
@@ -173,6 +262,7 @@ mod tests {
             0x239c => 0x58,
             0x2008 => 12,
             0x612004 => 9,
+            0x610018 => 0x0209_0010,
             0x800000..=0x80005c if reg & 4 == 0 => 0x80000000,
             _ => 0,
         }
@@ -196,6 +286,58 @@ mod tests {
         .unwrap();
         assert_eq!(totals, [12, 0, 1, 1]);
         assert_eq!(capture(s, 1, |_| panic!(), |_, _| panic!()), Err(-22));
+    }
+
+    #[test]
+    fn surface_order_and_sparse_windows() {
+        let s = &mut blank();
+        assert_eq!(surfaces(s, 0, |_| panic!(), |_, _| panic!()), Err(-22));
+        for i in 0..2 {
+            capture(s, i, |r| Ok(word(r)), |_, _| {}).unwrap();
+        }
+        assert_eq!(surfaces(s, 1, |_| panic!(), |_, _| panic!()), Err(-22));
+        for i in 0..2 {
+            let mut n = 0;
+            surfaces(
+                s,
+                i,
+                |r| {
+                    if (0x641000..0x649000).contains(&r) {
+                        assert!(matches!(r >> 12, 0x641 | 0x644 | 0x645 | 0x648));
+                        n += 1;
+                    }
+                    Ok(word(r))
+                },
+                |_, _| {},
+            )
+            .unwrap();
+            assert_eq!(n, 24);
+        }
+        assert_eq!(surfaces(s, 1, |_| panic!(), |_, _| panic!()), Err(-22));
+    }
+
+    #[test]
+    fn surface_faults_poison_lease() {
+        for fail in 1..=55 {
+            let s = &mut blank();
+            for i in 0..2 {
+                capture(s, i, |r| Ok(word(r)), |_, _| {}).unwrap();
+            }
+            let mut n = 0;
+            let rc = surfaces(
+                s,
+                0,
+                |reg| {
+                    n += 1;
+                    Ok(if n == fail { u32::MAX } else { word(reg) })
+                },
+                |_, _| {},
+            );
+            assert_eq!((rc, n), (Err(-5), fail));
+            for pass in 0..2 {
+                assert_eq!(surfaces(s, pass, |_| panic!(), |_, _| panic!()), Err(-22));
+            }
+        }
     }
 
     #[test]

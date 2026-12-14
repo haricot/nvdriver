@@ -38,6 +38,41 @@ pub unsafe extern "C" fn nv_rs_gp104_scan_observe(
 }
 
 /// # Safety
+/// Same private lease after both channel scans. The caller retains the same
+/// exclusive, initially zeroed 4098-u64 allocation across both passes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp104_surface_observe(
+    pci: *mut c_void,
+    buf: *mut c_void,
+    pass: u32,
+) -> i32 {
+    use nv_rs_core::gpu::gp104_scan_observe::{self, Scratch};
+    unsafe extern "C" {
+        fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    }
+    const _: () = assert!(core::mem::size_of::<Scratch>() == 4098 * 8);
+    if pci.is_null() || buf.is_null() || !buf.cast::<Scratch>().is_aligned() {
+        return -22;
+    }
+    gp104_scan_observe::surfaces(
+        unsafe { &mut *buf.cast::<Scratch>() },
+        pass,
+        |reg| {
+            let mut word = 0;
+            let rc = unsafe { nv_rs_pci_read32(pci, u64::from(reg), &mut word) };
+            if rc == 0 {
+                Ok(word)
+            } else {
+                Err(rc)
+            }
+        },
+        |code, word| unsafe { nv_rs_bringup_note(pci, 0x4c47_0000 | code, word) },
+    )
+    .err()
+    .unwrap_or(0)
+}
+
+/// # Safety
 /// The probe owns an unpublished PCI lease and exclusive zeroed, aligned
 /// storage for 80 u32 words until this synchronous call returns.
 #[unsafe(no_mangle)]
