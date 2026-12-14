@@ -7,6 +7,7 @@ use std::{format, string::String, vec::Vec};
 #[derive(Default)]
 struct Trace {
     events: Vec<String>,
+    native: Vec<String>,
     serviced: u32,
     clocks: u64,
 }
@@ -80,6 +81,7 @@ impl timeout::Io for Clock<'_> {
 
     fn tick_resolution_ns(&mut self) -> Result<u64, NvStatus> {
         self.trace.borrow_mut().events.push("begin".into());
+        self.trace.borrow_mut().native.push("ts:0:0".into());
         self.beginning = true;
         Ok(1_000)
     }
@@ -114,11 +116,15 @@ impl timeout::Io for Clock<'_> {
     fn thread_timeout(&mut self, _: Option<timeout::GpuId>) -> Result<NvStatus, NvStatus> {
         let mut trace = self.trace.borrow_mut();
         trace.events.push("check".into());
-        Ok(if trace.serviced == self.expires_on {
+        let status = if trace.serviced == self.expires_on {
             timeout::EXPIRED
         } else {
             NvStatus::OK
-        })
+        };
+        trace
+            .native
+            .push(format!("tc:{:x}:{:x}", self.source_line, status.0));
+        Ok(status)
     }
 
     fn journal_timeout(&mut self, _: Option<timeout::GpuId>, line: u32) -> Result<(), NvStatus> {
@@ -129,6 +135,164 @@ impl timeout::Io for Clock<'_> {
     fn log_gpu_deadline(&mut self, _: u64, _: u64) -> Result<(), NvStatus> {
         panic!("fixture selects the OS timer");
     }
+}
+
+use crate::gpu::{
+    pmu_fbq::{Transport, MESSAGE_ELEMENT, MSGQ_OFFSET},
+    pmu_irq_service::{
+        self as irq,
+        tests::{field, number, Model},
+    },
+    wpr_blob::tests::sha256,
+};
+
+/// Keep the same transport across the deadline and IRQ paths. No action
+/// directly sets readiness. Only the original queue format is supplied.
+struct Host<'a> {
+    trace: &'a RefCell<Trace>,
+    transport: Transport,
+    io: Model,
+    delivery: u32,
+}
+
+impl Host<'_> {
+    fn publish(&mut self, label: &str, tail: u32) {
+        let mut message = [0; MESSAGE_ELEMENT as usize];
+        message[0] = field(label, "unit").map_or(0xf, number) as u8;
+        message[1] = 0x3c;
+        message[6] = field(label, "kind").map_or(0, number) as u8;
+        message[0x20..0x26].copy_from_slice(&[0, 1, 0, 2, 0x34, 0x12]);
+        message[0x26] = field(label, "status").map_or(0, number) as u8;
+        let offset = MSGQ_OFFSET + tail * MESSAGE_ELEMENT;
+        self.io.put(&[(offset as usize, message.to_vec())]);
+    }
+
+    fn state(&self) -> u32 {
+        if self.transport.is_ready() {
+            irq::STATE_INIT_DONE
+        } else if self.transport.has_failed() {
+            irq::STATE_INIT_FAILED
+        } else {
+            irq::STATE_STARTED
+        }
+    }
+}
+
+impl Services for Host<'_> {
+    fn lifecycle(&mut self) -> Result<Option<Lifecycle>, NvStatus> {
+        Ok(Some(Lifecycle {
+            falcon_initialized: self.transport.is_ready(),
+            command_provider_faulted: self.transport.has_failed(),
+        }))
+    }
+
+    fn emulation_wait_allowed(&mut self) -> Result<bool, NvStatus> {
+        panic!("only the bounded path is under test")
+    }
+
+    fn service_interrupts(&mut self, sources: &[u8; 4]) -> Result<(), NvStatus> {
+        assert_eq!(*sources, [0xe, 2, 1, 7]);
+        let mut trace = self.trace.borrow_mut();
+        trace.serviced += 1;
+        trace.native.push("irq".into());
+        if trace.serviced == self.delivery {
+            self.publish("", 0);
+            let pass = irq::service(
+                &mut self.io,
+                &mut self.transport,
+                &irq::Gate::running(irq::STATE_STARTED),
+                &mut [],
+            )?;
+            assert_eq!(pass.init, Some(NvStatus::OK));
+            assert_eq!(pass.after, 0);
+            trace.native.append(&mut self.io.trace);
+        }
+        Ok(())
+    }
+
+    fn report_poll_expiry(&mut self, _: Option<u64>) {}
+    fn report_wait_expiry(&mut self, _: u64) {}
+}
+
+#[test]
+#[ignore = "requires nvi3_gp104_pmu_init_oracle.py"]
+fn gp104_host_init_matches_original() {
+    let path = std::env::var_os("NV_RS_GP104_INIT_ORACLE").unwrap();
+    let data = std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        sha256(data.as_bytes()),
+        "7c8f55cba2f7748c5f5a26ce1e8f7ebad09bfd1e59f830091811cd5549a00627"
+    );
+    let mut counts = [0; 2];
+    for line in data.lines() {
+        let fields: Vec<_> = line.split('|').collect();
+        let [kind, label, status, extra, events] = fields.as_slice() else {
+            panic!("bad INIT vector")
+        };
+        let trace = RefCell::new(Trace::default());
+        let tail = field(label, "tail").map_or(0, number);
+        let mut host = Host {
+            trace: &trace,
+            transport: Transport::default(),
+            io: Model::new(tail, 1),
+            delivery: 0,
+        };
+        host.io.surface_base = 0x1_ffb1_1000;
+        match *kind {
+            "I" => {
+                host.publish(label, tail);
+                let result = host.transport.receive_init(&mut host.io).unwrap();
+                assert_eq!(result.0, number(status));
+                assert_eq!(host.io.joined(), *events);
+                assert_eq!(
+                    host.transport.is_ready(),
+                    field(extra, "ready") == Some("1")
+                );
+                assert_eq!(
+                    u32::from(host.transport.falcon_value()),
+                    number(field(extra, "value").unwrap())
+                );
+                let (state, _) = field(extra, "state").unwrap().split_once(':').unwrap();
+                assert_eq!(host.state(), number(state));
+                counts[0] += 1;
+            }
+            "W" => {
+                host.delivery = number(label);
+                host.io.reads.insert(irq::IRQSTAT, std::vec![0x40, 0]);
+                let mut clock = Clock {
+                    trace: &trace,
+                    expires_on: 2,
+                    beginning: false,
+                    source_line: TIMEOUT_LINE,
+                };
+                let result = wait(
+                    &mut host,
+                    &mut clock,
+                    &timeout::Data {
+                        gpu: None,
+                        default_us: 100,
+                        default_flags: timeout::OS_TIMER | timeout::BYPASS_CPU_YIELD,
+                    },
+                    Mode::Deadline,
+                )
+                .unwrap();
+                assert_eq!(result.status().0, number(status));
+                assert_eq!(trace.borrow().native.join(" "), *events);
+                assert_eq!(
+                    format!(
+                        "{} {:x} {}",
+                        u32::from(host.transport.is_ready()),
+                        host.transport.falcon_value(),
+                        host.state()
+                    ),
+                    *extra
+                );
+                counts[1] += 1;
+            }
+            _ => panic!("unexpected case"),
+        }
+    }
+    assert_eq!(counts, [5, 5]);
 }
 
 #[test]

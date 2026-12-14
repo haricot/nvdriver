@@ -2,11 +2,12 @@ extern crate std;
 use super::*;
 use crate::gpu::pmu_bar2::{
     self,
-    tests::{gp104_dma_vectors, gp104_plan, Replay},
+    tests::{gp104_dma_vectors, gp104_logger_vectors, gp104_plan, Replay},
 };
 use std::{collections::BTreeMap, format, string::String, string::ToString, vec::Vec};
 
 const BUFFER_ADDRESS: u64 = 0x7_fdf7_d000;
+const GP104_LOGGER: u64 = 0x4_0000_0000;
 const BUFFER_BYTES: u32 = 0x19d0;
 const SECOND_ADDRESS: u64 = 0x1_2340_0000;
 const SECOND_BYTES: u32 = 0x1_f5b0;
@@ -23,12 +24,21 @@ struct Dma<'a> {
     io: Replay<'a>,
     space: pmu_bar2::Space,
     va: Option<u64>,
+    logger_va: Option<u64>,
 }
 
 impl<'a> Dma<'a> {
     fn new(vectors: &'a str, plan: &'a crate::mmu::bar2_setup::Plan, inputs: &Inputs) -> Self {
-        let fields: Vec<_> = vectors.lines().next().unwrap().split(';').collect();
-        assert_eq!(fields[0], "nominal");
+        let name = if inputs.buffer {
+            "logger_400000000"
+        } else {
+            "nominal"
+        };
+        let row = vectors
+            .lines()
+            .find(|line| line.split(';').next() == Some(name))
+            .unwrap();
+        let fields: Vec<_> = row.split(';').collect();
         let mut words = fields[1]
             .split_whitespace()
             .map(|s| u64::from_str_radix(s, 16).unwrap());
@@ -55,6 +65,7 @@ impl<'a> Dma<'a> {
             io,
             space,
             va: None,
+            logger_va: None,
         }
     }
 
@@ -66,6 +77,12 @@ impl<'a> Dma<'a> {
             self.space.unmap(&mut self.io, plan, self.va.unwrap()),
             Ok(NvStatus::OK)
         );
+        if inputs.buffer {
+            let va = self.logger_va.unwrap();
+            assert_eq!(va, 0x420_8000);
+            assert_eq!(self.space.unmap(&mut self.io, plan, va), Ok(NvStatus::OK));
+            self.io.expect(&format!("x:{GP104_LOGGER:x}"));
+        }
         self.io.expect(&format!("x:{:x}", inputs.surface_address));
         self.io.expect(&format!("x:{:x}", inputs.instance_address));
         self.space.release().unwrap();
@@ -77,6 +94,7 @@ impl<'a> Dma<'a> {
 #[derive(Default)]
 struct Model<'a> {
     dma: Option<Dma<'a>>,
+    logger: Option<u64>,
     reads: BTreeMap<u32, Vec<u32>>,
     checks: Vec<u32>,
     used_checks: Vec<u32>,
@@ -106,7 +124,7 @@ impl Model<'_> {
         let inputs = self.inputs.unwrap();
         match memory {
             Memory::Surface => (inputs.surface_address, inputs.surface_bytes),
-            Memory::Buffer => (BUFFER_ADDRESS, BUFFER_BYTES),
+            Memory::Buffer => (self.logger.unwrap_or(BUFFER_ADDRESS), BUFFER_BYTES),
             Memory::Second => (SECOND_ADDRESS, SECOND_BYTES),
         }
     }
@@ -215,6 +233,16 @@ impl Io for Model<'_> {
                 return Ok(Ok(u64::from_str_radix(va, 16).unwrap()));
             }
             return Ok(Ok(SURFACE_VA));
+        }
+        if let Some(dma) = &mut self.dma {
+            assert_eq!(address, GP104_LOGGER);
+            dma.io.expect(&format!("a:e:{address:x}"));
+            let plan = dma.io.plan;
+            let result = dma
+                .space
+                .map_system(&mut dma.io, plan, address, bytes.into())?;
+            dma.logger_va = result.ok();
+            return Ok(result);
         }
         Ok(Ok(BUFFER_VA))
     }
@@ -383,6 +411,85 @@ fn model_for_row<'a>(fields: &[&str]) -> Model<'a> {
         .map(|value| u32::from_str_radix(value, 16).unwrap())
         .collect();
     model
+}
+
+#[test]
+#[ignore = "requires GP104 firmware pack, logger DMA and host Load vectors"]
+fn gp104_pmu_logger_load_matches_original() {
+    use crate::gpu::{
+        firmware_pack::Pack, firmware_unpack::Workspace, gp104_pmu, wpr_blob::tests::sha256,
+    };
+    let bytes = std::fs::read(std::env::var_os("NV_RS_GP104_PMU_PACK").unwrap()).unwrap();
+    assert_eq!(
+        sha256(&bytes),
+        "945041b8522af2bf709d1d4e9e18841327a00d686a14172caf9fa48ecc25d9d2"
+    );
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut scratch = std::vec![0; gp104_pmu::SCRATCH_BYTES];
+    let resident = gp104_pmu::prepare(&pack, &mut scratch, &mut Workspace::new()).unwrap();
+    let mut mode = gp104_pmu::tests::Mode {
+        debug: false,
+        reads: 0,
+    };
+    let review = resident.review(&mut mode, false, 0, 2).unwrap();
+    let words = review.candidate_words().unwrap();
+    let load =
+        std::fs::read_to_string(std::env::var_os("NV_RS_GP104_LOAD_ORACLE").unwrap()).unwrap();
+    assert_eq!(
+        sha256(load.as_bytes()),
+        "7024036fc2dbba957ff20ecd822233ff8b018afbe8ff231d254a4fc40c93022e"
+    );
+    let dma = gp104_logger_vectors();
+    let plan = gp104_plan();
+    let inputs = Inputs {
+        instance_address: 0x1_ffd1_f000,
+        surface_address: 0x1_ffb1_1000,
+        surface_bytes: gp104_pmu::layout::SURFACE_BYTES as u32,
+        buffer: true,
+        boot_vector: words.boot_vector,
+        os_version: words.os_version,
+        gpu_90c: false,
+        gpu_916: false,
+        gpu_6d59: false,
+        argument_cb0: 0,
+        gcx: false,
+        lpwr_gating: false,
+        second_surface: false,
+    };
+    let wrong = Inputs {
+        surface_bytes: inputs.surface_bytes - 1,
+        ..inputs
+    };
+    assert_eq!(
+        load_gp104_resident(&mut Model::default(), &wrong, &review),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(load.lines().count(), 3);
+    for line in load.lines() {
+        let parts: Vec<_> = line.split('|').collect();
+        let [name, reads, args, expected] = parts.as_slice() else {
+            panic!("bad load row")
+        };
+        let settings = "cache=1 fs13=0 fs7=0 clk=0 freq=83d60 fuse=56 fusev=0";
+        let mut model = model_for_row(&[name, settings, reads, ""]);
+        model.inputs = Some(inputs);
+        model.strict_checks = true;
+        model.logger = Some(GP104_LOGGER);
+        match *name {
+            "nominal" => model.dma = Some(Dma::new(&dma, &plan, &inputs)),
+            "pagesize" | "vmap" => {
+                model.fail.insert(name.to_string(), (2, 0x56));
+            }
+            _ => panic!("unexpected case"),
+        }
+        let run = load_gp104_resident(&mut model, &inputs, &review).unwrap();
+        assert_eq!((run.status, run.state), (NvStatus::OK, 2));
+        assert_eq!(hex(&run.arguments), *args);
+        assert_eq!(model.trace.join(" "), *expected, "{name}");
+        if let Some(mapped) = model.dma.take() {
+            mapped.retire(&inputs);
+        }
+    }
 }
 
 #[test]

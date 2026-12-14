@@ -19,6 +19,7 @@ type Delivery = (u32, u32, Vec<(usize, Vec<u8>)>);
 /// The harness's register and surface model, driven by an oracle row.
 pub(crate) struct Model {
     pub reads: BTreeMap<u32, Vec<u32>>,
+    pub surface_base: u64,
     pub surface: Vec<u8>,
     pub trace: Vec<String>,
     pub checks: Vec<u32>,
@@ -99,6 +100,7 @@ impl Model {
             ]
             .into(),
             surface: vec![0; SURFACE_MODEL_BYTES],
+            surface_base: SURFACE,
             trace: Vec::new(),
             checks: Vec::new(),
             deliveries: Vec::new(),
@@ -169,7 +171,7 @@ impl Io for Model {
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
         self.trace.push(format!(
             "l:{:x}+{:x}",
-            SURFACE + u64::from(offset),
+            self.surface_base + u64::from(offset),
             out.len()
         ));
         out.copy_from_slice(&self.surface[offset as usize..offset as usize + out.len()]);
@@ -179,7 +181,7 @@ impl Io for Model {
     fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
         self.trace.push(format!(
             "c:{:x}+{:x}:{}",
-            SURFACE + u64::from(offset),
+            self.surface_base + u64::from(offset),
             bytes.len(),
             &sha256(bytes)[..16]
         ));
@@ -291,12 +293,13 @@ impl pmu_unload::Io for Model {
     }
 
     fn surface_cpu_unmap(&mut self) -> Result<(), NvStatus> {
-        self.trace.push(format!("u:{SURFACE:x}:1"));
+        self.trace.push(format!("u:{:x}:1", self.surface_base));
         Ok(())
     }
 
     fn surface_unmap(&mut self) -> Result<(), NvStatus> {
-        self.trace.push(format!("vu:4000000:{SURFACE:x}:0"));
+        self.trace
+            .push(format!("vu:4000000:{:x}:0", self.surface_base));
         Ok(())
     }
 

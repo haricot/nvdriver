@@ -543,8 +543,9 @@ pub trait Gp104ResidentIo: Io {
 
 /// Offline GP104 LS profile of _nv051860rm. Requires a managed Falcon in
 /// mode 1, cold load, one virtual framebuffer surface in a fresh PMU
-/// address space, no GCX, no auxiliary buffer, no Lpwr child and no
-/// second surface. Admission and WPR placement are external prerequisites.
+/// address space, no GCX, no Lpwr child and no second surface. Only the
+/// full InitLocked surface has a verified optional logger mapping.
+/// Admission and WPR placement are external prerequisites.
 /// State 2 means the host requested start. It says nothing about readiness.
 pub fn load_gp104_resident<S: Gp104ResidentIo>(
     io: &mut S,
@@ -552,7 +553,12 @@ pub fn load_gp104_resident<S: Gp104ResidentIo>(
     review: &super::gp104_pmu::LsReview,
 ) -> Result<Outcome, NvStatus> {
     let words = review.candidate_words().ok_or(NOT_SUPPORTED)?;
-    if inputs.gcx || inputs.lpwr_gating || inputs.buffer || inputs.second_surface {
+    if inputs.gcx
+        || inputs.lpwr_gating
+        || inputs.second_surface
+        || (inputs.buffer
+            && u64::from(inputs.surface_bytes) != super::gp104_pmu::layout::SURFACE_BYTES)
+    {
         return Err(NOT_SUPPORTED);
     }
     if inputs.surface_bytes == 0
@@ -579,6 +585,7 @@ pub fn load_gp104_resident<S: Gp104ResidentIo>(
             map_first_surface(io, inputs, &mut run)?
         };
         if status == NvStatus::OK {
+            map_logger(io, inputs)?;
             transfer_indices(io)?;
             status = boot(io, inputs, &mut run)?;
         }
@@ -588,6 +595,15 @@ pub fn load_gp104_resident<S: Gp104ResidentIo>(
         arguments: run.arguments,
         state: run.state,
     })
+}
+
+// _nv052321rm reports the inner error but returns zero. Keep provider
+// failures (outer Err) distinct from executed NVIDIA statuses (inner Err).
+fn map_logger<S: Io>(io: &mut S, inputs: &Inputs) -> Result<(), NvStatus> {
+    if inputs.buffer && io.page_size(Memory::Buffer)? == NvStatus::OK {
+        let _ = io.address_space_map(Memory::Buffer)?;
+    }
+    Ok(())
 }
 
 fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, NvStatus> {
@@ -622,10 +638,7 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
     if status != NvStatus::OK {
         return Ok(status);
     }
-    // _nv052321rm: neither result changes the Load status.
-    if inputs.buffer && io.page_size(Memory::Buffer)? == NvStatus::OK {
-        let _ = io.address_space_map(Memory::Buffer)?;
-    }
+    map_logger(io, inputs)?;
     transfer_indices(io)?;
     if inputs.second_surface {
         // _nv052625rm(gpu, PMU+e88, …, true) -> _nv052610rm.
