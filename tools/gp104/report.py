@@ -2,6 +2,7 @@
 import hashlib
 from pathlib import Path
 import re
+import struct
 import sys
 
 BDF = "0000:01:00.0"
@@ -383,6 +384,80 @@ def plane_description(data, overlay):
             f"EMPREINTE_RELATIVE={span}")
 
 
+def boot_info(data):
+    """x86 screen_info, separate from the current fbdev shadow."""
+    if len(data) != 64:
+        return "-"
+    width, height, depth, addr = struct.unpack_from("<HHHI", data, 0x12)
+    pitch, = struct.unpack_from("<H", data, 0x24)
+    caps, high = struct.unpack_from("<II", data, 0x36)
+    if caps & 2:
+        addr |= high << 32
+    return f"{data[15]:02x} {width} {height} {depth} {pitch} {addr:016x}"
+
+
+def rom_flags(resources):
+    # PCI_ROM_RESOURCE is resource 6. Only the cached flags, no ROM access.
+    rows = resources.splitlines()
+    if len(rows) > 6 and re.fullmatch(r"(?:\s*0x[0-9a-f]{1,16}\s+){2}0x[0-9a-f]{1,16}", rows[6]):
+        return f"{int(rows[6].split()[2], 16):016x}"
+    return "-"
+
+
+def console_bytes(length):
+    # Nonzero nv_get_screen_info size in the Linux path of _nv000790rm.
+    # The result is a model input only. Reject the wraparound case.
+    if not 0 < length <= (1 << 64) - 0x10000:
+        raise ValueError("Taille de console non représentable")
+    return (length + 0xffff) & ~0xffff
+
+
+def console_platform(info, flags, command, aperture, geometry):
+    result = dict(FB_BOOT_INFO=info, VGA_ROM_FLAGS=flags, VGA_PRIMARY_580="INDETERMINE",
+                  FB_BOOT_TYPE="INDETERMINE", FB_BOOT_MATCH="INDETERMINE")
+    if flags != "-":
+        if not re.fullmatch("[0-9a-f]{16}", flags):
+            raise ValueError("VGA_ROM_FLAGS")
+        # nv_set_primary_vga_status (Linux) and _nv000774rm. This is
+        # the primary+I/O predicate only, never proof of a VBIOS call.
+        primary = bool(int(flags, 16) & 2)
+        result["VGA_PRIMARY_580"] = "OUI" if primary else "NON"
+    result["VGA_IO_580"] = "OUI" if command & 1 else "NON"
+    _, start, end = map(int, aperture.split())
+    result["FB_MODELE_580_OCTETS"] = console_bytes(end-start+1)
+    if info != "-":
+        if not re.fullmatch(r"[0-9a-f]{2} (?:[0-9]{1,5} ){4}[0-9a-f]{16}", info):
+            raise ValueError("FB_BOOT_INFO")
+        kind, width, height, depth, pitch, addr = info.split()
+        result["FB_BOOT_TYPE"] = {"23": "VESA", "70": "EFI"}.get(kind, "AUTRE")
+        if kind in ("23", "70") and "-" not in geometry:
+            match = (int(addr, 16) == start and int(pitch)*int(height) == end-start+1
+                     and geometry == f"{width},{height} {depth} {pitch}")
+            result["FB_BOOT_MATCH"] = "OUI" if match else "NON"
+    return result
+
+
+def vga_pointer(raw, workspace):
+    """580.178.04 VGA +b0/+c0 with all three outputs requested.
+
+    The address is in the returned target's address space. A valid bit
+    doesn't give us a length, a translation from BAR3 or an owner.
+    """
+    target = raw & 3
+    if not target:
+        return "RC=ffff"
+    shift = 8 if workspace else 10
+    address = (raw >> shift) << (shift + 8)
+    return f"RC=0 CIBLE_RM={target-1} VALIDE={raw >> 3 & 1} ADRESSE={address:#x}"
+
+
+def vga_snapshot(words):
+    pending, control, screen, workspace = words
+    event = next((i for i in range(3) if pending & 1 << i), 3)
+    return (f"EVT={event} MASQUE={pending >> 8 & 3} CONTROLE={control:08x}",
+            vga_pointer(screen, False), vga_pointer(workspace, True))
+
+
 def surface_details(notes, scan, pci, aperture, geometry):
     """Ordered descriptors, correlated only with this lease and fbdev snapshot."""
     def check(ok, why):
@@ -414,6 +489,7 @@ def surface_details(notes, scan, pci, aperture, geometry):
     check(pci & 6 == 2 and not pci & 0x200000, "SURFACE_PCI")
     masks = profile[-1] & 15
     snapshots = []
+    legacy = []
     positions = {}
     for index, base in enumerate((0x700, 0x800), 1):
         check(word(0xf0) == pci, "SURFACE_PCI_BEFORE")
@@ -423,6 +499,8 @@ def surface_details(notes, scan, pci, aperture, geometry):
         result[f"EVO_RAW_{index}"] = f"{caps:08x} {cfg:08x} {addr:08x} {ctrl:08x}"
         result[f"EVO_CORE_{index}"] = f"VERSION={caps >> 16:04x} ETAT={(ctrl >> 16) & 31}"
         state = [caps, cfg, addr, ctrl]
+        if caps >> 16 == 0x208:
+            legacy.append(tuple(word(i) for i in range(9, 13)))
         for h in range(4):
             if not masks & (1 << h):
                 continue
@@ -446,10 +524,23 @@ def surface_details(notes, scan, pci, aperture, geometry):
             for overlay, plane in enumerate(("BASE", "OVERLAY")):
                 result[f"{key}_{plane}_{index}"] = plane_description(data, overlay)
         snapshots.append(state)
+        if caps >> 16 == 0x208:
+            legacy.append(tuple(word(i) for i in range(0x10, 0x14)))
         check([word(i) for i in range(0xa0, 0xa8)] == [addr, cfg, caps, *reversed(profile)],
               "SURFACE_TAIL")
         check(word(0xf1) == pci and word(0xff) == 0, "SURFACE_END")
     check(next(stream, None) is None, "SURFACE_EXTRA")
+    if legacy:
+        check(len(legacy) == 4, "VGA_VERSION_VARIABLE")
+        for i, sample in enumerate(legacy, 1):
+            event, screen, workspace = vga_snapshot(sample)
+            result[f"VGA_ETAT_{i}"] = event
+            result[f"VGA_BASE_{i}"] = screen
+            result[f"VGA_TRAVAIL_{i}"] = workspace
+        result["VGA_CONFIG"] = "STABLE" if len(set(legacy)) == 1 else "VARIABLE"
+        result["VGA_VRAM_OWNERSHIP"] = "NON_ETABLIE"
+    else:
+        result["VGA_CONFIG"] = "HORS_PROFIL"
     moving = sum(1 << h for h, lines in positions.items() if len(set(lines)) > 1)
     for h, lines in positions.items():
         result[f"SURFACE_{h}_LINES"] = " ".join(map(str, lines))
@@ -528,6 +619,12 @@ def verdict(directory, mode):
             return result, False
         if mode == "surface-observe":
             ok = surface_findings(notes, result, read)
+            if ok:
+                cached = directory / "screen.info"
+                info = boot_info(cached.read_bytes() if cached.is_file() else b"")
+                result.update(console_platform(info, rom_flags(read("before.resource")),
+                                               int(result["PCI_COMMAND_AFTER"], 16),
+                                               result["FB_APERTURE"], result["FB_GEOMETRY"]))
         else:
             ok = (scan_findings if mode == "scan-observe" else dma_findings)(notes, result)
         if not ok:

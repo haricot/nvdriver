@@ -87,14 +87,19 @@ def parse(text, receipt, boot, *, scan=None, surface=False):
     if surface:
         require(scan is not None, "Relevé de canaux absent")
         items = get("SURFACE_RAW").split()
-        require(0 < len(items) <= 192 and all(re.fullmatch("[78][0-9a-f]{2}=[0-9a-f]{8}", s)
+        require(0 < len(items) <= 208 and all(re.fullmatch("[78][0-9a-f]{2}=[0-9a-f]{8}", s)
                                               for s in items), "Notes des surfaces invalides")
         extra = [(int(s[:3], 16), int(s[4:], 16)) for s in items]
         findings.update(report.surface_details(extra, dict(rows_scan), dict(notes)[0x404],
                                                 get("FB_APERTURE"), get("FB_GEOMETRY")))
+        findings.update(report.console_platform(get("FB_BOOT_INFO"), get("VGA_ROM_FLAGS"), pci("AFTER"),
+                                                get("FB_APERTURE"), get("FB_GEOMETRY")))
+        require(all(line.partition("=")[0] in findings for line in rows
+                    if line.startswith(("VGA_", "FB_BOOT_", "FB_MODELE_"))), "Champ VGA inattendu")
         scan.update(surface=extra, moving=findings["SURFACE_MOVING_MASK"])
     else:
         require(not any(s.startswith(("SURFACE_", "EVO_RAW_", "EVO_CORE_", "FB_APERTURE=", "FB_GEOMETRY=",
+                                      "VGA_", "FB_BOOT_", "FB_MODELE_",
                                       "DISPLAY_STOP_DECISION=")) for s in rows), "Surfaces inattendues")
     for key, value in findings.items():
         require(get(key) == str(value), f"Divergence {key}")
@@ -136,14 +141,15 @@ def saved():
     surface = "MODE=surface-observe" in launch
     scan = {} if surface or "MODE=scan-observe" in launch else None
     if surface:
-        mode, token = "surface-observe", "SURFACES"
+        mode, token = "surface-observe", "VGA"
     else:
         mode, token = ("scan-observe", "ECRAN") if scan is not None else ("dma-observe", "DMA")
     require([line for line in launch if line.startswith("MODE=")] == [f"MODE={mode}"],
             "Mode ambigu")
     for line in (f"CONFIRMATION_{token}=ACCEPTEE", f"HORS_LIGNE=35/35 BUILD={head}"):
         require(launch.count(line) == 1, "Confirmation locale ou reçu absent")
-    notes, routes = parse((path / "result.log").read_text(), receipt,
+    text = (path / "result.log").read_text()
+    notes, routes = parse(text, receipt,
                           (path / "boot").read_text().strip(), scan=scan, surface=surface)
     require(not subprocess.check_output(["git", "status", "--porcelain"]), "Sources locales modifiées")
     subprocess.run(["git", "merge-base", "--is-ancestor", head, "HEAD"], check=True)
@@ -170,7 +176,10 @@ def saved():
         import replay_display
         if surface:
             import replay_surface
+            import replay_vga
+            print(replay_vga.origin(text))
             replay_surface.replay(f, cpu, scan)
+            replay_vga.replay(f, scan["surface"])
         else:
             replay_display.replay(f, scan["rows"], scan["samples"])
     print("Rejeu hors ligne. Propriété des listes, arrêt physique et propriété VRAM non établis.")

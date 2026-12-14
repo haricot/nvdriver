@@ -8,6 +8,7 @@ from emulate_dma import Sampler, require
 import replay_scan
 import replay_display
 import replay_surface
+import replay_vga
 import report
 from test_scan import fifo, scan, surfaces
 
@@ -24,10 +25,12 @@ def check(path):
     construct(0, 0, 0)
     cpu = Sampler(path, scan=True, surface=True)
     windows, _ = replay_display.evo_windows(f)
-    for count, mask, version, active in ((1, 1, 0x204, False), (4096, 15, 0x209, True)):
+    for count, mask, version, active in ((1, 1, 0x204, False), (4096, 15, 0x209, True),
+                                         (4096, 15, 0x208, True)):
         data, result = fixture(count, mask, version, active)
         require(replay_scan.verify(path, data["rows"], data["samples"], cpu=cpu), "Canaux")
         replay_surface.replay(f, cpu, data)
+        replay_vga.replay(f, data["surface"])
         require(result["SURFACE_MOVING_MASK"] == ("9" if active else "0"), "Masque")
     data, _ = fixture(4, 15, 0x208, True)
     with replay_surface.Display(f) as display:

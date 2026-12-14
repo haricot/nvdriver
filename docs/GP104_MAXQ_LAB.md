@@ -10,6 +10,93 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
+### Console vidéo héritée · collecte VGA du 15 décembre 2026
+
+**Conserver l’entrée NVDRIVER Laboratory sans modifier GRUB.** Elle garde
+le mode graphique du firmware avec `gfxpayload=keep`. Le collecteur exige
+au départ un seul périphérique `simpledrm` sur la carte cible. Le retrait
+de ce périphérique a réussi lors de l’essai du 14 décembre. Passer en
+mode texte dans GRUB changerait les conditions de l’essai sans prouver
+l’arrêt du balayage. Voir le [manuel de GRUB](https://www.gnu.org/software/grub/manual/grub/html_node/gfxpayload.html).
+
+**[D] Origine de la console.** Dans le [code NVIDIA 580.178.04](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/580.178.04/kernel-open/common/inc/nv.h),
+`NV_IS_CONSOLE_MAPPED` compare l’adresse de départ avec la base de la
+fenêtre FB ou avec la base IMEM augmentée de 16 Mio. Les indices NVIDIA
+comptent les fenêtres mémoire. Sous Linux, la BAR1 sur 64 bits utilise
+aussi l’index PCI 2, donc IMEM est ici BAR3. Sur la collecte du 14,
+`0xc0000000 + 0x01000000 = 0xc1000000`, exactement le début de
+`BOOTFB`. C’est la disposition VBIOS. Le journal de ce démarrage situe
+lui aussi le framebuffer à ce décalage. Séparément, le démarrage normal
+indique un framebuffer VESA de même géométrie. Le décalage PCI ne
+localise pas les pixels en VRAM.
+
+**But de la nouvelle collecte.** Déterminer ce que le pilote NVIDIA
+trouverait au moment de sauvegarder les bases VGA et distinguer un
+événement en attente d’un écran arrêté. Sur EVO `0x0208` uniquement,
+quatre lectures encadrent chaque passage sur les surfaces. Elles ont lieu
+après la vidange PCIe dans la même sonde privée. Aucune adresse lue ne
+sert de pointeur. Aucune commande ne demande l’arrêt d’un moteur,
+l’acquittement d’un événement, l’écriture de la VRAM ou le départ du PMU.
+
+| Champ du nouveau rapport | Interprétation |
+|---|---|
+| `FB_BOOT_TYPE`, `FB_BOOT_MATCH` | L’enregistrement x86 de ce démarrage décrit-il la même adresse, la même taille et la même géométrie que le framebuffer initial ? Une absence reste indéterminée. |
+| `FB_MODELE_580_OCTETS` | Taille arrondie si le système fournit la longueur de la plage de démarrage à NVIDIA. Aucune plage n’est attribuée. |
+| `VGA_PRIMARY_580`, `VGA_IO_580` | Indicateur de copie de la ROM dans la ressource PCI 6 et bit d’autorisation des entrées-sorties après vidange. Le collecteur ne lit pas la ROM. |
+| `VGA_ETAT_1` à `VGA_ETAT_4` | Événement prioritaire et masque selon les deux fonctions NVIDIA de lecture de `0x6100ac`, puis valeur brute de `0x6194e8`. L’indice 3 indique qu’aucun des trois bits bas n’est positionné. |
+| `VGA_BASE_*`, `VGA_TRAVAIL_*` | Valeurs issues de `0x619f00` et `0x619f04`. Le code `ffff` signale une cible non décodable. Le bit de validité est séparé du succès du décodage. |
+| `VGA_CONFIG` | Comparaison des quatre relevés bruts. Une variation exclut une interprétation stable. Hors profil, aucune de ces lectures n’a lieu. |
+
+**[D/E] Chemin vérifié.** La [sauvegarde de la console UNIX](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/580.178.04/src/nvidia/arch/nvalloc/unix/src/unix_console.c)
+passe par le contrôle interne `0x20800a76` (`_nv057599rm`).
+`_nv006699rm` et `_nv006019rm` déterminent les fonctions VGA. Les
+méthodes +b0 et +c0 lisent les deux bases. `_nv025715rm` vérifie la
+carte principale et le décodage PCI des entrées-sorties avant de les
+mémoriser. Le rejeu de ces branches utilise des objets simulés. Il ne
+démontre aucune exécution du pilote propriétaire sur le portable.
+
+`tools/gp104/emulate_vga.py` compare le décodeur à 1 024 scénarios sur
+le binaire NVIDIA et vérifie 32 scénarios de sauvegarde. Pour les
+64 cas de distribution des événements, les services de diffusion et
+d’affichage sont simulés. Si un bit disparaît, `_nv024494rm` signale une
+assertion et rejoint l’acquittement quand le gestionnaire revient.
+Pour les 104 cas Core, le rejeu de `_nv024537rm` s’arrête au début de la
+reconfiguration ou à la sortie sur expiration du délai (24 cas).
+Les champs CRTC, les services préparatoires et le temps sont simulés.
+Avec la valeur observée `0x48070088`, le bit 0 est nul. Ce chemin saute
+les deux attentes du Core. La restauration matérielle reste à établir.
+
+Le même outil vérifie 96 paires sauvegarde/restauration dans le
+gestionnaire `VT_SWITCH` (`_nv022255rm`). Les verrous, le transport des
+deux contrôles internes et les réponses VBE sont simulés. Un échec de la
+lecture VBE du mode donne le repli 3. Un verrou refusé ou un échec du
+contrôle préalable peut laisser le mode inchangé avec un statut final
+nul. Le succès de la commande seule ne prouve donc aucune récupération.
+
+**[D/E] Taille de la console.** Dans la branche Linux non vide de
+`_nv000790rm`, la taille obtenue via `_nv054157rm` est arrondie aux
+64 Kio supérieurs dans MemoryManager +b30. Pour 8 294 400 octets,
+le résultat est `0x7f0000` (8 323 072 octets). Sur le GP104, le
+constructeur `_nv005935rm` lie +130 à `_nv044077rm`, puis +138 à
+`_nv043809rm`. Le premier découpe la région initiale, le second
+construit le descripteur +b50 à partir de cette région. Le rejeu de
+14 cas part après les prédicats de plateforme et fournit une première
+région synthétique à partir de zéro. Ni cette origine ni la taille
+arrondie ne permettent d’identifier la plage physique sur le portable.
+Les tests GP106 de `insert_console_region` utilisent un autre chemin
+avec une réponse simulée de `_nv049691rm`.
+
+**Un seul essai manuel sur la console locale**, après contrôle hors ligne
+et accord de l’utilisateur. Le raccourci local `~/tmp/gp104-vga essai`
+lance le contrôle 36 sur cible PCI vide puis le test des voyants.
+La reprise peut couper la console et rendre la carte indisponible
+jusqu’au redémarrage manuel, qui peut lui-même se bloquer. Taper
+`OUI VGA` uniquement à la question visible après deux allumages physiques
+sur le même voyant. Entrée seule annule. Attendre les deux paires
+d’allumages de fin, séparées de quatre secondes. Ne rien saisir à
+l’aveugle et ne pas relancer. Après retour normal, lire
+`~/tmp/gp104-vga status` et, si complet, `~/tmp/gp104-vga rejouer`.
+
 ### Essai terminé le 14 décembre 2026 · surfaces d’affichage
 
 **Ne pas relancer cet essai.** La tête 0 continue de balayer une zone
@@ -37,11 +124,11 @@ surfaces. Les 18 contrôles EVO concordent avec les fonctions NVIDIA
 580.178.04 exécutées hors ligne. Le modèle Rust refuse la réutilisation
 de la VRAM malgré les identifiants DMA nuls.
 
-**Suite hors ligne.** Vérifier quelle banque de méthodes et quelle voie
-d’affichage héritée alimentent la tête 0. Établir la traduction des
-adresses et la propriété des plages, puis vérifier l’arrêt et la
-récupération avant d’autoriser une réservation VRAM. Aucun arrêt physique
-ni démarrage du PMU n’a été commandé pendant cet essai.
+**Limite de cet essai.** Les registres VGA hérités manquent dans les
+186 lectures. Une origine VBIOS ne prouve pas quelle surface alimente
+la tête 0 après le retrait. Il reste à établir la traduction des adresses
+et la propriété des plages, puis l’arrêt et la récupération avant toute
+réservation VRAM. Aucun arrêt physique ni démarrage du PMU n’a été commandé.
 
 Dans la copie locale de cette collecte, les deux commandes de lecture
 restent disponibles sans accès au GPU.

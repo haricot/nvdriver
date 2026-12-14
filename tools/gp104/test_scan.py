@@ -30,6 +30,9 @@ def surfaces(count=32, heads=9, moving=True, version=0x209):
         pre = [0x134000a1, 0x208, 0x40002121, count, heads, version << 16 | 0x10,
                0xabc, 0x54, 0x50000]
         rows.extend(enumerate(pre, base))
+        if version == 0x208:
+            legacy = [0x105, 2, 0x01ff0409, 0x01fffb09]
+            rows.extend(enumerate(legacy, base+9))
         for h in range(4):
             if heads & (1 << h):
                 line = 33*phase if h == 0 and moving else 0
@@ -37,6 +40,8 @@ def surfaces(count=32, heads=9, moving=True, version=0x209):
                         0x40000, 0xcafe, 0, 0x10000, 0, 0x04380780, 0x01001e00, 0xcf00,
                         0x30000, 0xbabe, 0x20000, 0x00f00140, 0x01000500, 0xcf00, line]
                 rows.extend(enumerate(data, base + 0x20 + h*32))
+        if version == 0x208:
+            rows.extend(enumerate(legacy, base+0x10))
         rows.extend(enumerate(reversed(pre[:8]), base + 0xa0))
         rows.extend([(base + 0xf1, 0x90003), (base + 0xff, 0)])
     return rows
@@ -134,6 +139,38 @@ class Scan(unittest.TestCase):
             self.assertEqual(data[key], "NON_ATTEINT")
         return data
 
+    def test_legacy_sample_is_not_a_reservation_or_an_acknowledgement(self):
+        prefix = fifo() + scan(active=False)
+        rows = surfaces(version=0x208, moving=False)
+        d = self.decode(prefix + rows, True, "surface-observe")
+        self.assertEqual(d["VGA_CONFIG"], "STABLE")
+        self.assertEqual(d["VGA_ETAT_1"], "EVT=0 MASQUE=1 CONTROLE=00000002")
+        self.assertEqual(d["VGA_BASE_2"], "RC=0 CIBLE_RM=0 VALIDE=1 ADRESSE=0x1ff040000")
+        self.assertEqual(d["VGA_TRAVAIL_4"], "RC=0 CIBLE_RM=0 VALIDE=1 ADRESSE=0x1fffb0000")
+        self.assertEqual(d["VGA_VRAM_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(d["DISPLAY_STOP_DECISION"], "ARRET_NON_PROUVE")
+        self.assertEqual(d["VRAM_REUSE"], "REFUSEE")
+        data = dict(rows)
+        data.update({0x809: 0x300, 0x80b: 8, 0x813: 0x01000002})
+        d = self.decode(prefix + list(data.items()), True, "surface-observe")
+        self.assertEqual(d["VGA_CONFIG"], "VARIABLE")
+        self.assertEqual(d["VGA_ETAT_3"], "EVT=3 MASQUE=3 CONTROLE=00000002")
+        self.assertEqual(d["VGA_BASE_3"], "RC=ffff")
+        self.assertIn("CIBLE_RM=1 VALIDE=0", d["VGA_TRAVAIL_4"])
+        self.assertEqual(d["VRAM_REUSE"], "REFUSEE")
+
+    def test_legacy_requires_all_four_samples(self):
+        rows = surfaces(version=0x208)
+        for base in (0x709, 0x710, 0x809, 0x810):
+            for key in range(base, base+4):
+                for replacement in ([], [(key, 0xffffffff)], [(key, 0xbad00000)], [(key, 1)]*2):
+                    bad = [row for item in rows for row in (replacement if item[0] == key else [item])]
+                    with self.assertRaises(ValueError):
+                        report.surface_details(bad, dict(scan()), 0x90003, "3 100 200", "- - -")
+        mixed = [r for r in rows if r[0] < 0x800] + [r for r in surfaces() if r[0] >= 0x800]
+        with self.assertRaisesRegex(ValueError, "VGA_VERSION_VARIABLE"):
+            report.surface_details(mixed, dict(scan()), 0x90003, "3 100 200", "- - -")
+
     def test_surface_motion_is_distinct_from_channels_and_vram(self):
         prefix = fifo() + scan(active=False)
         details = self.decode(prefix + surfaces(), True, "surface-observe")
@@ -199,7 +236,7 @@ class Scan(unittest.TestCase):
         self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
 
     def test_surface_replay_requires_original_geometry_and_mode(self):
-        data = self.decode(fifo() + scan() + surfaces(), True, "surface-observe")
+        data = self.decode(fifo() + scan() + surfaces(version=0x208), True, "surface-observe")
         boot = "01234567-aaaa-bbbb-cccc-123456789abc"
         head, kernel, digest = "2"*40, "7.3.8-test", "1"*64
         receipt = f"{head} {kernel} {digest}"
@@ -209,10 +246,13 @@ class Scan(unittest.TestCase):
                          "LAB_EXIT=0 PHASE=after"])
         extra = {}
         replay_dma.parse(log, receipt, boot, scan=extra, surface=True)
-        self.assertEqual(extra["surface"], surfaces())
+        self.assertEqual(extra["surface"], surfaces(version=0x208))
         with self.assertRaises(ValueError):
             replay_dma.parse(log, receipt, boot, scan={})
-        for bad in (log.replace("705=02090010", "705=020a0010"), log.replace("1920,1080", "800,600"),
+        for bad in (log.replace("705=02080010", "705=020a0010"), log.replace("1920,1080", "800,600"),
+                    log.replace("VGA_CONFIG=STABLE", "VGA_CONFIG=VARIABLE"), log.replace("CIBLE_RM=0", "CIBLE_RM=2"),
+                    log.replace("VGA_IO_580=OUI", "VGA_IO_580=NON"),
+                    log.replace("VGA_CONFIG=", "VGA_STOP=PASS\nVGA_CONFIG="),
                     log.replace("BALAYAGE_ACTIF", "PASS"), log.replace("SURFACE_RAW=", "LOST="),
                     log.replace("SURFACE_TRACE_SHA256=", "SURFACE_TRACE_SHA256=0")):
             with self.assertRaises(ValueError):

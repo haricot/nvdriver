@@ -219,6 +219,11 @@ if [[ $mode == surface-observe ]]; then
             echo -
         fi
     done > "$out/fb.geometry"
+    # Cached x86 screen_info only. Do not copy the command line or any
+    # other boot parameters. Missing information must remain unknown.
+    if [[ -r /sys/kernel/boot_params/data ]]; then
+        head -c 64 /sys/kernel/boot_params/data > "$out/screen.info" || : > "$out/screen.info"
+    fi
 fi
 phase=journal
 # Exercise the independent return path while the original display is intact.
