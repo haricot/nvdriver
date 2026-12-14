@@ -6,9 +6,17 @@ use nv_rs_core::{
         firmware_unpack::Workspace,
         gp104_pmu,
         legacy_hal::chip::ChipId,
+        lsf_entry::AllocationRequest,
         wpr_blob::{stage_gp104, Composed, Firmware, Inputs},
     },
-    mmu::{gp10x_vram::Gp10xCapacity, placement::InternalHeap},
+    mmu::{
+        gp10x_geometry::{GeometryRequest, Gp10xGeometry, ReservationInventory},
+        gp10x_reservations::{VBIOS_GUARD_BYTES, VGA_GUARD_BYTES},
+        gp10x_vram::Gp10xCapacity,
+        placement::InternalHeap,
+        vram::Range,
+    },
+    rmapi::gp10x_layout::Projection,
 };
 use std::io::{self, IsTerminal, Write};
 
@@ -27,13 +35,48 @@ fn main() {
         sec2_hwcfg: number(),
     };
     let capacity = Gp10xCapacity::from_register(ChipId::Gp104, number()).unwrap();
-    let bytes = u64::from(number());
-    let base = args.next().unwrap().parse::<u64>().unwrap();
     assert!(args.next().is_none());
-    assert!(bytes > 0 && bytes <= 0x200000 && bytes.is_multiple_of(0x20000));
-    // Both limits describe a synthetic allocation only. Report the capacity
-    // separately so an unexpected capacity never becomes a placement grant.
-    let bounds = (base - bytes, base + bytes);
+    // Synthetic fixture only. Empty groups are never inferred from the
+    // observation. No OwnershipReport or physical reservation is produced.
+    let top = capacity.addressable_bytes();
+    let guards = [
+        Range {
+            start: 0,
+            end: VGA_GUARD_BYTES,
+        },
+        Range {
+            start: top - VBIOS_GUARD_BYTES,
+            end: top,
+        },
+    ];
+    let full = Projection::new(
+        Gp10xGeometry::plan(
+            capacity,
+            ReservationInventory {
+                firmware: Some(&guards),
+                display: Some(&[Range {
+                    start: 0x800000,
+                    end: 0x1000000,
+                }]),
+                existing_allocations: Some(&[]),
+                wpr: Some(&[]),
+                vpr: Some(&[]),
+                other: Some(&[]),
+            },
+            GeometryRequest {
+                alignment: 0x10000,
+                internal_bytes: 16 << 20,
+                min_user_bytes: 0x10000,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let profile = AllocationRequest::for_lsf(0xc6000, false, false, false).unwrap();
+    let layout = gp104_pmu::layout::plan(full, profile).unwrap();
+    let bytes = u64::from(profile.allocation_bytes);
+    // Give the real composer the entire unaligned tail up to the ACR code.
+    let bounds = (layout.shadow.start, layout.acr_code.start);
     let mut heap = InternalHeap::<4>::new(bounds.0, bounds.1).unwrap();
     let mut workspace = Box::new(Workspace::new());
     let scratch_len = Firmware::Gp104
@@ -52,8 +95,11 @@ fn main() {
         &mut image,
     )
     .unwrap();
-    assert_eq!(regions.primary_address(), base);
-    assert_eq!(regions.shadow_address(), base - bytes);
+    assert_eq!(image.request, profile);
+    assert_eq!(regions.primary_address(), layout.primary.start);
+    assert_eq!(regions.shadow_address(), layout.shadow.start);
+    let graphics = layout.graphics.preflight(0xb8b00).unwrap();
+    assert_eq!(graphics.dummy().end, layout.excluded.start);
     regions.release().unwrap();
     assert_eq!(heap.free_ranges(), &[bounds]);
     let request = Request::from_image(&image);
@@ -85,7 +131,16 @@ fn main() {
     ] {
         pipe.write_all(&word.to_le_bytes()).unwrap();
     }
-    pipe.write_all(&capacity.addressable_bytes().to_le_bytes())
-        .unwrap();
+    for word in [
+        top,
+        layout.primary.start,
+        layout.shadow.start,
+        layout.instance,
+        layout.levels[0],
+        layout.surface.start,
+        layout.excluded.end,
+    ] {
+        pipe.write_all(&word.to_le_bytes()).unwrap();
+    }
     pipe.write_all(&output[..request.bytes as usize]).unwrap();
 }

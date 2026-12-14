@@ -16,10 +16,8 @@ import gates
 import report
 from _binary_path import resolve_580_binary
 
-# A test address only, independent of the reported capacity and all BARs.
-BASE = 0x1ffea0000
-EXPECTED = ("7039ecfda14248485bc4405f1d4bc330aff87e572c7dca03f61d76daaf6abb8b",
-            "11ee7a2f8c07a66cfa8cd671e5a8dc372072fc13ee1de51087e5c84fd7d688f9")
+EXPECTED = ("3d4852f79f3e3f4407bdcf9131359d6fb6fd28c3105d250e3bceabb0f4688c9c",
+            "ec0e271d5c73f7d218e1281d4d6d4870726b589b08da9b9e1c043969a580367e")
 
 
 def require(ok, message):
@@ -78,7 +76,7 @@ def saved():
     return config
 
 
-def original(config):
+def original(config, base):
     boot0, boot42, pmu, debug, nvdec, sec2, _ = config
     # Same setup boundary as check_gpu_acr_load_binary.py. The GP104 HAL,
     # object hash, expected constructor results and call bounds remain active.
@@ -88,7 +86,7 @@ def original(config):
     code, sep, _ = source.read_text().partition(marker)
     require(sep, "Point de séparation de l'oracle absent")
     exec(compile(code, str(source), "exec", optimize=0), ns)
-    row = ns["run"]("R", base=BASE, r10ac08=debug, r21644=nvdec, r10a108=pmu, r87108=sec2)
+    row = ns["run"]("R", base=base, r10ac08=debug, r21644=nvdec, r10a108=pmu, r87108=sec2)
     require(row["status"] == [0, 0, 0] and not row["inputs"]["pre"],
             f"Échec du pilote de référence {row['status']}")
     names = [entry.partition(":")[0] for entry in row["clients"]]
@@ -121,18 +119,30 @@ def build(directory):
     return program, firmware
 
 
+def decode_layout(result):
+    capacity, base, shadow, instance, root, surface, end = struct.unpack_from("<7Q", result, 20)
+    require(end == capacity - 0x100000 and end >= 0x2000000, "Marge VBIOS incorrecte")
+    require(base == ((end - 0x16000) & ~0x1ffff) - 0xe0000 and shadow == base - 0xe0000,
+            "Placement WPR incorrect")
+    require(instance == shadow - 4096 and root == instance - 4096
+            and surface == instance - 6 * 4096 - 0x208000 and surface > end - 0x1000000,
+            "Placement PMU incorrect")
+    return capacity, base, shadow, instance, root, surface, end
+
+
 def compare(config, program, firmware):
-    row = original(config)
-    result = subprocess.check_output([program, *firmware, *map(str, config[2:]),
-                                      str(row["request"][1]), str(BASE)], timeout=15)
+    result = subprocess.check_output([program, *firmware, *map(str, config[2:])], timeout=15)
+    capacity, base, shadow, instance, root, surface, end = decode_layout(result)
+    row = original(config, base)
     require(struct.unpack_from("<5I", result) == row["request"], "Demandes de région différentes")
-    capacity, = struct.unpack_from("<Q", result, 20)
-    ours, theirs = result[28:], row["blob"]
+    ours, theirs = result[struct.calcsize("<5I7Q"):], row["blob"]
     require(len(ours) == len(theirs), f"Tailles divergentes {len(ours)} et {len(theirs)}")
     if ours != theirs:
         offset = next(i for i, words in enumerate(zip(ours, theirs)) if words[0] != words[1])
         raise ValueError(f"Première différence à l'octet {offset:#x}")
     digest = hashlib.sha256(ours).hexdigest()
+    print(f"BASE_SIMULEE={base:#x} OMBRE={shadow:#x} INSTANCE={instance:#x} "
+          f"RACINE={root:#x} SURFACE={surface:#x} FIN_EXCLUE={end:#x}", flush=True)
     print(f"COMPARAISON_WPR=PASS IMAGE_PMU=PASS ARGUMENTS_DMEM=PASS "
           f"OCTETS={len(ours)} REGION_SIMULEE={row['request'][1]} "
           f"CAPACITE_DECODEE={capacity} NVDEC={config[4] & 1} SHA256={digest}", flush=True)
@@ -149,7 +159,7 @@ def main():
     else:
         profiles = [saved()]
         print("SOURCE=RAPPORT_PMU", flush=True)
-    print(f"EMULATION=580.178.04 BASE_SIMULEE={BASE:#x} ALLOCATION_MATERIELLE=AUCUNE", flush=True)
+    print("EMULATION=580.178.04 INVENTAIRE=SIMULATION ALLOCATION_MATERIELLE=AUCUNE", flush=True)
     with tempfile.TemporaryDirectory(prefix="gp104-replay-") as directory:
         args = build(Path(directory))
         for index, config in enumerate(profiles):

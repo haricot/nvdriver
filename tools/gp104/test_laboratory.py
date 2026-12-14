@@ -2,6 +2,7 @@
 import contextlib
 import io
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 
@@ -11,6 +12,23 @@ import replay_wpr
 
 
 class Laboratory(unittest.TestCase):
+    def test_synthetic_pmu_layout_and_bad_bounds(self):
+        layout = (0x200000000, 0x1ffe00000, 0x1ffd20000, 0x1ffd1f000,
+                  0x1ffd1e000, 0x1ffb11000, 0x1fff00000)
+
+        def decode(values):
+            return replay_wpr.decode_layout(bytes(20) + struct.pack("<7Q", *values))
+
+        self.assertEqual(decode(layout), layout)
+        for field in range(len(layout)):
+            changed = list(layout)
+            changed[field] += 4096
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                decode(changed)
+        # A self-consistent pair of WPR bases can still hit the VBIOS guard.
+        with self.assertRaises(ValueError):
+            decode((layout[0], 0x1ffea0000, 0x1ffdc0000, *layout[3:]))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
