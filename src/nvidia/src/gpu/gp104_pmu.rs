@@ -13,6 +13,9 @@ use super::{
 };
 use nv_rs_abi::NvStatus;
 
+#[path = "gp104_pmu_layout.rs"]
+pub mod layout;
+
 const BUNDLE: u32 = 0x114_3768;
 const LAYOUT: usize = 940;
 const IMAGE: usize = 300_288;

@@ -98,7 +98,7 @@ const VA_LIMIT_WORD: u32 = 0x208;
 const SUBCONTEXT_VALID: u32 = 0x298;
 const SUBCONTEXT_PDB: u32 = 0x2a0;
 /// Root, three directories.
-const UPPER: usize = 4;
+pub(super) const UPPER: usize = 4;
 
 /// Device access and the services of other modules.
 pub trait Io: bar2_setup::Io {
