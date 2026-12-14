@@ -10,13 +10,11 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-**Essai en cours sur le GX501VIK de np** — vérifier d’abord les voyants
-avec `~/tmp/gp104-pmu signal` dans un terminal local de la session habituelle.
-Si deux clignotements sont visibles, la commande de l’essai sur la carte
-est `~/tmp/gp104-pmu essai` dans le démarrage texte NVDRIVER Laboratory.
-Le [mode PMU](#essai-pmu-à-la-console-locale) inclut la reprise des deux
-BAR et demande `OUI PMU`. Ne pas lancer l’ancien essai BAR. Chaque
-copie du laboratoire conserve son propre reçu et ses propres journaux.
+**Observation PMU terminée le 14 décembre 2026.** Inutile de relancer
+les voyants, la reprise des BAR ou le [mode PMU](#essai-pmu-à-la-console-locale).
+Les procédures de console ci-dessous décrivent les essais passés.
+Chaque copie du laboratoire conserve son propre reçu et ses journaux.
+Le travail en cours se fait hors ligne.
 
 ### Ancien essai limité aux BAR
 
@@ -80,6 +78,12 @@ référence PCI libère les deux plages.
 
 ## Observations sur la Max-Q
 
+- **Exécution physique du pilote de remplacement, 14 décembre 2026**.
+  Après le contrôle isolé 36/36, la reprise des deux BAR et la lecture PMU
+  se sont terminées avec `LAB_EXIT=0 PHASE=after`. CPUCTL vaut deux fois
+  `0x20`, DMACTL et IDLE valent zéro. Le bit d’arrêt manque aux deux
+  lectures. Les tailles DMEM sont de 64 Kio et la variante NVDEC vaut 1.
+  Le pilote n’a demandé ni arrêt des moteurs, ni reset, ni démarrage du PMU.
 - **Exécution physique du pilote de remplacement, 13 décembre 2026 à 13 h 06**.
   Après les 36 contrôles, le noyau a renvoyé zéro pour la reprise et les
   deux réservations. La relecture des captures montre que le framebuffer
@@ -247,6 +251,42 @@ recoupe cinq décisions du contrôle WPR. Dans `gp104_first_open_inputs`,
 25 refus dans le code de réservation du noyau avec des objets simulés.
 Le même identifiant de capture reste disponible après ces refus.
 
+## Arrêt d’une file et réservations simulées
+
+**[A/E]** Le banc `nvi3_gp104_fifo_stop_oracle.py` exécute la fonction
+`_nv027771rm` de 580.178.04 avec les liaisons GP104, un moteur graphique
+simulé et deux tampons de liste d’exécution. Le test Rust compare les
+statuts et les accès dans 54 scénarios. Sans forçage, le bit 31 de
+l’état moteur entraîne le refus `0x3f` avant toute écriture. Le premier
+état PBDMA est lu, mais son bit 31 seul ne provoque pas ce refus.
+Après désactivation de l’ordonnancement, une expiration de préemption
+ou un propriétaire manquant peuvent laisser la liste désactivée.
+Ce chemin suppose une liste déjà gérée. Il ne prouve ni l’arrêt de
+l’affichage, ni celui des autres moteurs, ni la vidange du DMA PCI.
+
+Le calcul Rust `gp104_pmu::layout::plan` part d’une projection VRAM
+fournie par l’appelant. Il vérifie les marges VGA et VBIOS, réserve
+dans le modèle deux régions de 896 Kio alignées sur 128 Kio et réduit
+la plage graphique pour exclure aussi le code et l’instance ACR,
+l’instance PMU, six pages de tables, la surface et les intervalles
+d’alignement. Cet ordre de placement est un choix local.
+
+| Plage sur le modèle de 8 Gio | Adresse de début |
+|---|---|
+| Surface PMU arrondie à `0x208000` octets | `0x1ffb11000` |
+| Racine de l’espace PMU | `0x1ffd1e000` |
+| Instance PMU | `0x1ffd1f000` |
+| Copie de travail WPR | `0x1ffd20000` |
+| Région WPR principale | `0x1ffe00000` |
+| Limite exclusive avant la marge VBIOS | `0x1fff00000` |
+
+L’ancienne base de test `0x1ffea0000` ferait entrer 512 Kio dans la
+marge VBIOS du modèle. Elle reste une entrée de comparaison isolée du
+constructeur ACR. Aucune de ces adresses n’a été attribuée sur la carte.
+Le rejeu utilise une zone interne simulée de 16 Mio. Les propriétaires
+existants, l’affichage et les protections WPR/VPR du démarrage réel
+doivent être établis indépendamment.
+
 ## Démarrage du PMU résident côté hôte
 
 **[A/E]** Le profil `--pmu-resident` utilise les instructions x86 de
@@ -348,6 +388,36 @@ Dans le cas nominal, `pmu_bar2::Space::gp104` fournit à Rust l’adresse
 vérifie les arguments du démarrage, le retrait et la libération de
 la racine. Aucune adresse de cet essai ne vaut réservation matérielle.
 
+### Depuis InitLocked jusqu’au traitement de la réponse INIT
+
+**[E]** Le banc `nvi3_gp104_pmu_init_oracle.py` reprend la configuration
+à cinq clients. Après `_nv051858rm`, le chargement du gestionnaire LS
+par `_nv043238rm` fait passer `Falcon+0x3a4` de 1 à 0 et laisse
+`Falcon+0x3a7` à 1. Le banc conserve ces valeurs produites par le code
+x86. Cette classification ne vérifie pas la signature.
+
+Le descripteur supplémentaire de `0x19d0` octets concerne la mémoire
+système. Trois cas DMA couvrent ses deux pages, dont un franchissement
+de 4 Gio. Le rejeu Rust compare 5 904 événements et la libération des
+deux mappages. Dans le cas nominal, la surface reçoit l’adresse virtuelle
+`0x04000000` et le tampon de journalisation `0x04208000`.
+Les deux autres cas de chargement injectent séparément `0x56` à la
+demande de taille de page ou au mappage de ce tampon. Dans les deux
+cas, `_nv052321rm` rend zéro et le chargement atteint l’état 2.
+Il faut donc examiner aussi le résultat du mappage.
+
+Le banc restaure cet état après un chargement nominal pour chaque
+scénario. Cinq messages testent directement le lecteur de file, dont
+un statut d’échec et trois entrées invalides. Cinq attentes bornées
+appellent `_nv051854rm`. Un message simulé au premier, deuxième ou
+troisième passage déclenche le gestionnaire `_nv052477rm` puis le
+lecteur `_nv052433rm`. Le code x86 publie l’état 4 et le bit prêt.
+Le troisième passage est le dernier contrôle après expiration.
+Une livraison prévue au quatrième passage ou l’absence de message
+laisse l’état 2 et produit `0x65`. Le modèle Rust compare le détail
+des lectures, écritures, interruptions et délais. Aucun code Falcon
+n’est exécuté et aucun message n’a été reçu de la carte.
+
 ### Attente de la réponse du PMU et réinitialisation explicite
 
 Sur l’état de sortie nominal de `Load`, `_nv051854rm` ne reçoit aucun
@@ -372,6 +442,10 @@ conteneurs existants. Garder le fichier extrait local et temporaire.
 ```bash
 NV_RS_580_BINARY="$NV_RS_580_BINARY" "$REA_PYTHON" -B \
   tools/nvi3_gp104_pmu_dma_oracle.py --out "$out/dma"
+NV_RS_580_BINARY="$NV_RS_580_BINARY" "$REA_PYTHON" -B \
+  tools/nvi3_gp104_pmu_init_oracle.py --gp104-init-out "$out/host"
+NV_RS_580_BINARY="$NV_RS_580_BINARY" "$REA_PYTHON" -B \
+  tools/nvi3_gp104_fifo_stop_oracle.py "$out/fifo.txt"
 "$REA_PYTHON" -B tools/nvi3_gp104_acr_parent_oracle.py --pmu-resident \
   --rm-object "$NV_RS_580_BINARY" --candidate-json "$out/candidates.json" \
   --selector-json "$out/selector.json" --json-out "$out/resident.json" \
@@ -381,8 +455,11 @@ NV_RS_580_BINARY="$NV_RS_580_BINARY" "$REA_PYTHON" -B \
 NV_RS_GP104_PMU_PACK="$out/gp104-pmu.fw" NV_RS_GP104_RESIDENT_ORACLE="$out/resident.txt" \
   NV_RS_GP104_LIFECYCLE="$out/lifecycle.txt" \
   NV_RS_GP104_DMA_ORACLE="$out/dma/dma.txt" \
+  NV_RS_GP104_LOGGER_ORACLE="$out/dma/logger.txt" NV_RS_GP104_FIFO_STOP="$out/fifo.txt" \
+  NV_RS_GP104_LOAD_ORACLE="$out/host/load.txt" NV_RS_GP104_INIT_ORACLE="$out/host/init.txt" \
   cargo test --offline --locked -p nv-rs-core --lib -- \
-  gp104_resident gp104_pmu_dma gp104_pmu_default_deadlines_match_binary --include-ignored
+  gp104_resident gp104_pmu_dma gp104_pmu_logger gp104_pmu_default_deadlines_match_binary \
+  gp104_stop gp104_host_init gp104_pmu::layout --include-ignored
 ```
 
 ### Enregistrement et composition WPR du GP104
@@ -462,15 +539,19 @@ utilise la taille comme alignement avec un masque de bits, alors que
 896 Kio ne sont pas une puissance de deux. Le chemin à cinq clients
 exige un alignement de 128 Kio et deux régions de 896 Kio. La propriété
 réelle de la VRAM, les protections, l’authentification, les transferts,
-le signal INIT du PMU et la récupération restent à démontrer.
+le signal INIT du PMU et la récupération restent à démontrer sur la carte.
+Le chemin existant de `gp104_residency::start_acr` prépare SEC2 pour le
+chargeur ACR signé avant la relecture WPR. Cette dépendance de démarrage
+est distincte de la mise en service ultérieure de SEC2. Le test simulé
+ne permet pas de franchir cette étape.
 
 ## Essai PMU à la console locale
 
 ### Avant de redémarrer
 
-Le 14 décembre, le contrôle isolé a atteint 36/36. Le lancement s’est
-interrompu pendant la confirmation, sans rapport PMU. L’absence de
-clignotements visibles ne donne aucune information sur l’état du PMU.
+Le premier lancement du 14 décembre a été annulé avant la confirmation.
+Le suivant a produit le rapport complet décrit plus haut. La procédure
+ci-dessous est conservée pour référence. Aucun nouvel essai n’est demandé.
 
 Sur ce portable, lancer `~/tmp/gp104-pmu signal` dans un terminal local
 avec le compte habituel. Le mot de passe sudo éventuel reste sur cette
@@ -540,8 +621,8 @@ de la machine.
 
 Après retour au démarrage habituel, lancer `~/tmp/gp104-pmu status`.
 Exiger ensemble `LAB_EXIT=0 PHASE=after`, `DISPLAY_HANDOFF=PASS`,
-`HOST_APERTURES=PASS` et `PMU_OBSERVATION=PASS`. Les valeurs brutes
-restent à analyser. `PMU_RESET` et `PMU_START` restent à
+`HOST_APERTURES=PASS` et `PMU_OBSERVATION=PASS`. Le dernier rapport donne
+`HALT_NOT_OBSERVED` et `MATCH_PROFILE`. `PMU_RESET` et `PMU_START` restent à
 `NON_ATTEINT`, de même que la quiescence des moteurs. Aucun enchaînement
 automatique vers un essai actif. Qualifier d’abord la quiescence, la
 propriété de la VRAM, les protections WPR/VPR et une procédure de
@@ -556,12 +637,18 @@ récupération. Aucun retour nul du lanceur ne remplace ces preuves.
 | `WPR_INPUTS=INVALID` | Mémoire insuffisante pour au moins un bloc d’arguments. Rejeu refusé. |
 | `MATCH_PROFILE` ou `REPLAY_REQUIRED` | Comparaison des tailles DMEM, du mode de signature et de la capacité au profil simulé. Les deux sélections NVDEC sont couvertes. Rejouer les valeurs brutes dans les deux cas. |
 
-`~/tmp/gp104-pmu rejouer` est une analyse facultative sans sudo, après
-retour à la session normale. Le lecteur refuse tout rapport incomplet,
-incohérent ou associé à un autre module. Le binaire NVIDIA 580.178.04
-sous Unicorn et le compositeur Rust utilisent les entrées enregistrées.
-La base `0x1ffea0000`, les propriétés des objets et les allocations sont
-simulées. La capacité est décodée séparément. La comparaison porte sur
+`~/tmp/gp104-pmu rejouer` reste lié à la copie et au reçu du module de
+l’essai. Le lecteur refuse tout rapport incomplet, incohérent ou associé
+à un autre module. Ne pas déplacer le reçu vers une révision du pilote
+différente. L’ancienne copie conserve sa propre base de simulation.
+
+Pour le contrôle de cette révision, les valeurs décodées du rapport
+validé du 14 décembre ont été fournies séparément à la comparaison
+hors ligne. Le calcul du placement donne `0x1ffe00000` pour la région
+principale. Le binaire NVIDIA 580.178.04 sous Unicorn et le compositeur
+Rust donnent 811 008 octets identiques. Le profil de simulation NVDEC 1
+de `tools/gp104/replay_wpr.py --self-test` reproduit ces entrées.
+La comparaison porte sur
 la demande de région, l’image à cinq clients octet par octet, les deux
 descripteurs d’arguments et le contenu du PMU extrait séparément. Les
 conteneurs temporaires sont supprimés à la fin du rejeu. Ne pas déduire
