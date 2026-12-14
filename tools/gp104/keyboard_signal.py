@@ -87,14 +87,14 @@ def flash(lights, count):
     if count not in (2, 4) or not lights:
         print("STOP Aucun voyant compatible.")
         return False
-    working, touched = list(lights), []
+    working, touched, unconfirmed = list(lights), [], set()
     restored = True
     try:
         # Keep both the on and off states long enough to see. Read back
         # after settling. The user still has to confirm actual visibility.
         for n in range(1, count + 1):
             print(f"SIGNAL={n}/{count}", flush=True)
-            for on, delay in ((False, 1.0), (True, 1.5)):
+            for on in (False, True):
                 for lamp in working.copy():
                     if lamp not in touched:
                         touched.append(lamp)
@@ -105,13 +105,31 @@ def flash(lights, count):
                         working.remove(lamp)
                 if not working:
                     break
-                time.sleep(delay)
+                # Check the ASUS lamp early as well. If the high state
+                # disappears, keep it in the log without certifying it.
+                time.sleep(0.35)
+                for lamp in working.copy():
+                    if lamp.path.name != "asus::kbd_backlight":
+                        continue
+                    try:
+                        early = read(lamp.path / "brightness")
+                        print(f"ASUS_350MS={early}", flush=True)
+                    except OSError as error:
+                        print(f"LECTURE_REFUSEE={lamp.path.name} {error}", flush=True)
+                        working.remove(lamp)
+                time.sleep(1.65)
                 for lamp in working.copy():
                     expected = lamp.maximum if on else 0
                     try:
                         seen = read(lamp.path / "brightness")
                         print(f"RELECTURE={lamp.path.name} attendu={expected} lu={seen}", flush=True)
-                        if seen != str(expected):
+                        if lamp.path.name == "asus::kbd_backlight" and on and seen == "0":
+                            # A successful write followed by zero was observed
+                            # on the GX501VIK. Finish the bounded pattern so
+                            # this lamp also gets each off/on edge. Never
+                            # count it as evidence, even if a later read passes.
+                            unconfirmed.add(lamp)
+                        elif seen != str(expected):
                             working.remove(lamp)
                     except OSError as error:
                         print(f"LECTURE_REFUSEE={lamp.path.name} {error}", flush=True)
@@ -130,8 +148,11 @@ def flash(lights, count):
                     print(f"RESTAURATION_REFUSEE={lamp.path.name} {error}", flush=True)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-    print("VOYANTS_VERIFIES=" + ",".join(lamp.path.name for lamp in working), flush=True)
-    return bool(working) and restored
+    verified = [lamp.path.name for lamp in working if lamp not in unconfirmed]
+    if unconfirmed:
+        print("RELECTURE_ASUS=NON_CONFIRMEE", flush=True)
+    print("VOYANTS_VERIFIES=" + ",".join(verified), flush=True)
+    return bool(verified) and restored
 
 
 def interrupted(sig, _frame):

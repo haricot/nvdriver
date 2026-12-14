@@ -478,17 +478,25 @@ console. Cette commande appelle uniquement le programme des voyants.
 Elle peut être utilisée sous le bureau habituel sans charger de module.
 Elle ne crée aucune tentative PMU et ne remplace pas le dernier rapport.
 
-Regarder le rétroéclairage et le voyant Verr. Maj sans appuyer sur les
-touches. Compter les clignotements sur **un seul** indicateur. Saisir le
+Regarder le clavier pendant les huit secondes du test sans appuyer sur les
+touches. Compter les allumages sur **un seul** indicateur. Saisir le
 nombre réellement observé. Sans visibilité certaine, Entrée seule puis
-arrêt. Conserver le fichier `target/gp104-laboratory/signal-*.log`. Les
-relectures logicielles seules ne prouvent pas que la lumière est visible.
+arrêt. Conserver le fichier `target/gp104-laboratory/signal-*.log`. Le
+test conserve les mesures dans ce fichier et affiche la synthèse après
+la réponse. La relecture logicielle ne prouve pas que le voyant est visible.
 
 Le programme cible le rétroéclairage ASUS et les voyants Verr. Maj des
 deux interfaces internes identifiées sur le GX501VIK. Il mémorise les
-niveaux et les déclencheurs, demande une seconde éteinte puis une seconde
-et demie allumée par cycle et relit chaque niveau. Un voyant muet est
-écarté. Le programme tente de restaurer les réglages même en cas
+niveaux et les déclencheurs, demande deux secondes éteintes puis deux
+secondes allumées par cycle et relit chaque niveau. Une relecture ASUS
+supplémentaire a lieu après 350 ms. Le 14 décembre, la première demande
+au niveau 3 a été relue à zéro dans les deux journaux. Le programme
+retirait alors le rétroéclairage avant la deuxième impulsion.
+Dans ce cas précis, les cycles sont maintenant envoyés en entier et ce
+voyant est exclu des séquences vérifiées. Toute erreur d’écriture ou de
+lecture retire le voyant concerné. Sans deux allumages visibles sur le
+même indicateur, rester en session normale. Le programme tente de
+restaurer les réglages même en cas
 d’interruption. Si la restauration échoue ou si aucune séquence ne
 peut être vérifiée, la confirmation est bloquée.
 

@@ -212,7 +212,7 @@ start_control() {
     [[ $mode != live ]] || return 0
     if [[ $mode == local || $mode == pmu-observe ]]; then
         if [[ $mode == pmu-observe ]]; then
-            echo "Regardez le voyant Verr. Maj et le retroeclairage ASUS. Deux clignotements longs."
+            echo "Regardez le voyant Verr. Maj et le retroeclairage ASUS. Deux allumages de deux secondes."
             echo "Seul un signal vu sur le clavier compte. Les lignes de relecture ne suffisent pas."
             sleep 2
         else

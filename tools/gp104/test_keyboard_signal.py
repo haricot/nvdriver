@@ -89,6 +89,61 @@ class Keyboard(unittest.TestCase):
         self.assertIn("VOYANTS_VERIFIES=input27::capslock\n", text)
         self.restored()
 
+    def test_asus_zero_at_first_high_finishes_pattern_but_never_certifies(self):
+        # Reproduce the failed ATqw9kl2 transcript, then allow subsequent
+        # high levels to succeed. Its first mismatch must stay visible.
+        for count in (2, 4):
+            self.writes.clear()
+            high = 0
+
+            def drop_first(path, value):
+                nonlocal high
+                self.simulate(path, value)
+                if path == self.asus / "brightness" and value == 3:
+                    high += 1
+                    if high == 1:
+                        self.saved_write(path, 0)
+
+            ok, text = self.signal(count, writer=drop_first)
+            self.assertTrue(ok)
+            self.assertEqual(high, count)
+            levels = [v for path, v in self.writes if path == self.asus / "brightness"]
+            self.assertEqual(levels, [0, 3] * count + [2])
+            self.assertEqual(text.count("ASUS_350MS="), 2 * count)
+            self.assertIn("RELECTURE_ASUS=NON_CONFIRMEE", text)
+            self.assertIn("VOYANTS_VERIFIES=input27::capslock\n", text)
+            self.restored()
+
+    def test_zero_on_asus_only_never_passes_even_after_all_pulses(self):
+        (self.caps / "trigger").write_text("[timer]")
+
+        def stuck(path, value):
+            self.simulate(path, value)
+            if value == 3:
+                self.saved_write(path, 0)
+
+        ok, text = self.signal(writer=stuck)
+        self.assertFalse(ok)
+        self.assertEqual(text.count("attendu=3 lu=0"), 2)
+        self.assertIn("VOYANTS_VERIFIES=\n", text)
+        self.assertEqual(ks.read(self.asus / "brightness"), "2")
+
+    def test_asus_write_error_does_not_repeat_failed_command(self):
+        attempts = []
+
+        def refused(path, value):
+            if path == self.asus / "brightness" and value == 3:
+                attempts.append(value)
+                raise OSError("ASUS")
+            self.simulate(path, value)
+
+        ok, text = self.signal(4, writer=refused)
+        self.assertTrue(ok)
+        self.assertEqual(attempts, [3])
+        self.assertIn("ECRITURE_REFUSEE=asus::kbd_backlight", text)
+        self.assertIn("VOYANTS_VERIFIES=input27::capslock\n", text)
+        self.restored()
+
     def test_no_working_light_or_failed_restore_rejected(self):
         ok, _ = self.signal(writer=lambda *_: None)
         self.assertFalse(ok)
