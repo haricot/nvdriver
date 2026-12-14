@@ -44,6 +44,7 @@ if [[ $mode == prepare ]]; then
         [[ $(modinfo -F name "$ko") == nvidia_rs ]]
         modinfo -F parm "$ko" | grep '^gp104_display_handoff:'
         modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
+        modinfo -F parm "$ko" | grep '^gp104_dma_observe:'
         read -r release _ <<< "$(modinfo -F vermagic "$ko")"
         [[ $release == "$(uname -r)" ]]
         python3 - "$ko" <<'PY'
@@ -68,12 +69,12 @@ PY
 fi
 source tools/gp104/session.sh
 case "$mode" in
-    check|status|local|live|handoff|inventory|pmu-observe)
+    check|status|local|live|handoff|inventory|pmu-observe|dma-observe)
         (( EUID != 0 )) || fail "Start from an unprivileged session"
         start_user
         exit 0 ;;
     control|worker) (( EUID == 0 )) || fail "Internal mode" ;;
-    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|status|decode" ;;
+    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|dma-observe|status|decode" ;;
 esac
 phase=$mode
 mode=${2:-}
@@ -97,7 +98,7 @@ uid=$6 gid=$7
 local_signal=false
 case $mode in
     local) local_signal=true; mode=handoff ;;
-    pmu-observe) local_signal=true ;;
+    pmu-observe|dma-observe) local_signal=true ;;
     handoff|inventory) ;;
     *) fail "Unsupported probe mode" ;;
 esac
@@ -130,6 +131,10 @@ finish() {
             echo "PMU_BUILD=$head"
             echo "PMU_MODULE_SHA256=$digest"
             echo "PMU_KERNEL=$release"
+        elif [[ $mode == dma-observe ]]; then
+            echo "DMA_BUILD=$head"
+            echo "DMA_MODULE_SHA256=$digest"
+            echo "DMA_KERNEL=$release"
         fi
         tail -n 25 "$out/session.log" | grep -vE '^(BOOT=|REPORT=)' || true
         [[ ! -f $out/verdict ]] || cat "$out/verdict"
@@ -152,10 +157,15 @@ printf '%s  %s\n' "$digest" "$ko" | sha256sum -c -
 read -r vermagic _ <<< "$(modinfo -F vermagic "$ko")"
 [[ $vermagic == "$release" ]] || fail "Vermagic"
 modinfo -F parm "$ko" | grep '^gp104_display_handoff:'
-pmu_args=()
+probe_args=()
+runtime=1
 if [[ $mode == pmu-observe ]]; then
     modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
-    pmu_args=(gp104_pmu_observe=1)
+    probe_args=(gp104_pmu_observe=1)
+elif [[ $mode == dma-observe ]]; then
+    modinfo -F parm "$ko" | grep '^gp104_dma_observe:'
+    runtime=0
+    probe_args=(gp104_dma_observe=1 gp104_pmu_observe=0 hardware_inventory=0)
 fi
 objcopy --dump-section .note.gnu.build-id="$out/build-id" "$ko" "$out/elf-copy"
 [[ -s $out/build-id ]] || fail "No ELF build ID"
@@ -190,9 +200,9 @@ sync -f "$out"
 health
 kill -0 "$watch"
 attempted=true
-timeout -k 2s 20s insmod "$ko" pci_target="$bdf" bringup=0 runtime_engines=1 \
-    gp104_protection_diagnostic=1 gp104_display_handoff=1 gp104_cold_topology=0 \
-    enable_resizable_bar=0 live_pci_irq=0 "${pmu_args[@]}" || fail "insmod failed or timed out"
+timeout -k 2s 20s insmod "$ko" pci_target="$bdf" bringup=0 runtime_engines="$runtime" \
+    gp104_protection_diagnostic="$runtime" gp104_display_handoff=1 gp104_cold_topology=0 \
+    enable_resizable_bar=0 live_pci_irq=0 "${probe_args[@]}" || fail "insmod failed or timed out"
 health
 phase=after
 udevadm settle --timeout=10
@@ -202,12 +212,15 @@ resources_rc=0
 python3 -IB tools/gp104/resources.py "$out" after || resources_rc=$?
 cmp "$out/build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id
 verify_module_parameters /sys/module/nvidia_rs/parameters "$mode"
+if [[ $mode == dma-observe ]]; then
+    [[ ! -e /dev/nvidia-rs-$bdf ]] || fail "Unexpected GPU node"
+fi
 echo verified > "$out/identity"
 (( resources_rc == 0 )) || fail "BAR resource check failed"
 [[ $(realpath -e "$pci/driver") == /sys/bus/pci/drivers/nvidia_rs ]] || fail "Probe failed"
 capture
 probe_mode=handoff
-if [[ $mode == pmu-observe ]]; then probe_mode=pmu-observe; fi
+if [[ $mode == pmu-observe || $mode == dma-observe ]]; then probe_mode=$mode; fi
 python3 -IB tools/gp104/report.py "$out" "$probe_mode" > "$out/probe.verdict" || fail "Probe evidence incomplete or unexpected open"
 [[ $mode == inventory ]] || exit 0
 node=/dev/nvidia-rs-$bdf

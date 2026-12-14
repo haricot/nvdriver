@@ -39,9 +39,18 @@ lab_boot() {
 }
 
 verify_module_parameters() {
-    local directory=$1 pair expected=N
-    for pair in "pci_target:$bdf" bringup:0 runtime_engines:Y gp104_display_handoff:Y \
-        gp104_protection_diagnostic:Y gp104_cold_topology:N enable_resizable_bar:N live_pci_irq:N; do
+    local directory=$1 pair expected=N runtime=Y dma=N
+    if [[ ${2:-} == dma-observe ]]; then
+        runtime=N
+        dma=Y
+        [[ $(<"$directory/hardware_inventory") == N && $(<"$directory/gp104_pmu_observe") == N ]] ||
+            fail "Diagnostic concurrent"
+    fi
+    if [[ $dma == Y || -e $directory/gp104_dma_observe ]]; then
+        [[ $(<"$directory/gp104_dma_observe") == "$dma" ]] || fail "Parameter gp104_dma_observe"
+    fi
+    for pair in "pci_target:$bdf" bringup:0 runtime_engines:$runtime gp104_display_handoff:Y \
+        gp104_protection_diagnostic:$runtime gp104_cold_topology:N enable_resizable_bar:N live_pci_irq:N; do
         [[ $(<"$directory/${pair%%:*}") == "${pair#*:}" ]] || fail "Parameter $pair"
     done
     if [[ ${2:-} == pmu-observe ]]; then expected=Y; fi
@@ -60,7 +69,7 @@ read_receipt() {
 # The laptop's keyboard light is independent of the GPU. Test it while
 # the user can still decline. Always restore the previous brightness.
 signal_keyboard() (
-    if [[ ${mode:-} == pmu-observe ]]; then
+    if [[ ${mode:-} == pmu-observe || ${mode:-} == dma-observe ]]; then
         exec /usr/bin/python3 -IB tools/gp104/keyboard_signal.py "$1"
     fi
     local old maximum i
@@ -85,6 +94,8 @@ last_status() {
     if [[ -s $path/result.log ]]; then
         cat "$path/result.log"
         if grep -q '^LAB_EXIT=' "$path/result.log"; then return 0; fi
+    elif grep -qx 'MODE=dma-observe' "$path/launch.log"; then
+        echo "Rapport DMA absent. Le controle 36/36 seul ne prouve aucune vidange."
     elif grep -qx 'MODE=pmu-observe' "$path/launch.log"; then
         echo "Aucun rapport de sonde PMU enregistre pour ce lancement."
         if grep -qx 'LAUNCH_EXIT=130' "$path/launch.log"; then
@@ -101,7 +112,14 @@ last_status() {
 
 confirm_local() {
     local answer confirmation=OUI
-    if [[ $mode == pmu-observe ]]; then
+    if [[ $mode == dma-observe ]]; then
+        confirmation="OUI DMA"
+        echo "Reprise de l'affichage, desactivation du bus master PCI et attente des transactions en cours."
+        echo "Lecture des etats FIFO. Aucun arret force, ecriture VRAM, reset ou chargement de firmware."
+        echo "La carte peut rester indisponible jusqu'au redemarrage manuel, qui peut se bloquer."
+        echo "Entree seule pour annuler. Ne rien taper a l'aveugle."
+        echo "CONFIRMATION_DMA=EN_ATTENTE"
+    elif [[ $mode == pmu-observe ]]; then
         confirmation="OUI PMU"
         echo "Lecture des etats PMU et des entrees WPR. Aucun demarrage ni reset du PMU."
         echo "La reprise peut couper l'ecran et imposer un redemarrage manuel qui peut se bloquer."
@@ -112,6 +130,7 @@ confirm_local() {
     IFS= read -r answer || fail "Reprise annulee"
     [[ $answer == "$confirmation" ]] || fail "Reprise annulee"
     if [[ $mode == pmu-observe ]]; then echo "CONFIRMATION_PMU=ACCEPTEE"; fi
+    if [[ $mode == dma-observe ]]; then echo "CONFIRMATION_DMA=ACCEPTEE"; fi
 }
 
 start_user() {
@@ -123,11 +142,16 @@ start_user() {
     mkdir -p "$state"
     exec 8>"$state/prepare.lock"
     flock -n 8 || fail "Concurrent preparation or attempt"
-    if [[ $mode == pmu-observe ]]; then
-        # Preserve the last report if the module predates the PMU sampler.
+    if [[ $mode == pmu-observe || $mode == dma-observe ]]; then
+        # Preserve the last report if the module predates the sampler.
         [[ $(tty) =~ ^/dev/tty[0-9]+$ ]] || fail "Utiliser la console texte locale"
         read_receipt
-        modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_pmu_observe:' >/dev/null || fail "Module sans observation PMU"
+        if [[ $mode == dma-observe ]]; then
+            [[ -z ${SSH_CONNECTION:-} && -t 0 && -t 1 && -t 2 ]] || fail "Console locale requise"
+            modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_dma_observe:' >/dev/null || fail "Module sans observation DMA"
+        else
+            modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_pmu_observe:' >/dev/null || fail "Module sans observation PMU"
+        fi
         lab_boot
         if [[ -s $state/last/boot && $(<"$state/last/boot") == "$boot" ]]; then
             fail "Tentative deja enregistree pour ce demarrage. Consulter le rapport."
@@ -142,7 +166,7 @@ start_user() {
         printf 'RAPPORT=%s/%s\nMODE=%s\n' "$PWD" "$run" "$mode"
         lab_boot
     fi
-    if [[ $mode != pmu-observe ]]; then read_receipt; fi
+    if [[ $mode != pmu-observe && $mode != dma-observe ]]; then read_receipt; fi
     # Collector and documentation updates do not rebuild or relabel the module.
     [[ -z $(git status --porcelain) ]] || fail "Working tree changed"
     git merge-base --is-ancestor "$head" HEAD || fail "Unknown build"
@@ -153,11 +177,11 @@ start_user() {
         python3 -IB tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out "$state/compat32-check"
         return
     fi
-    [[ $mode == live || $mode == local || $mode == handoff || $mode == inventory || $mode == pmu-observe ]] || fail "Unknown mode"
+    [[ $mode == live || $mode == local || $mode == handoff || $mode == inventory || $mode == pmu-observe || $mode == dma-observe ]] || fail "Unknown mode"
     if [[ $mode == local || ( $mode == handoff && -z ${SSH_CONNECTION:-} ) ]]; then
         [[ $(tty) =~ ^/dev/tty[0-9]+$ ]] || fail "Utiliser la console texte locale"
         mode=local
-    elif [[ $mode != live && $mode != pmu-observe ]]; then
+    elif [[ $mode != live && $mode != pmu-observe && $mode != dma-observe ]]; then
         read -r peer _ _ _ <<< "${SSH_CONNECTION:-}"
         [[ -n $peer && $peer != 127.* && $peer != ::1 && $peer != ::ffff:127.* ]] || fail "External SSH required"
     fi
@@ -176,7 +200,7 @@ verified_live() {
 start_control() {
     local control="$dir/control" parent file
     [[ ${SUDO_UID:-} =~ ^[1-9][0-9]*$ && ${SUDO_GID:-} =~ ^[0-9]+$ ]] || fail "Start without sudo"
-    if [[ $mode == pmu-observe ]]; then
+    if [[ $mode == pmu-observe || $mode == dma-observe ]]; then
         [[ -t 0 ]] || fail "Confirmation locale requise"
     fi
     if [[ $mode == inventory || $mode == handoff ]]; then
@@ -210,8 +234,8 @@ start_control() {
     verified_live || fail "Controle incomplet. Ne pas reessayer."
     echo "LIVE=PASS VALIDATION=36/36"
     [[ $mode != live ]] || return 0
-    if [[ $mode == local || $mode == pmu-observe ]]; then
-        if [[ $mode == pmu-observe ]]; then
+    if [[ $mode == local || $mode == pmu-observe || $mode == dma-observe ]]; then
+        if [[ $mode == pmu-observe || $mode == dma-observe ]]; then
             echo "Regardez le voyant Verr. Maj et le retroeclairage ASUS. Deux allumages de deux secondes."
             echo "Seul un signal vu sur le clavier compte. Les lignes de relecture ne suffisent pas."
             sleep 2
