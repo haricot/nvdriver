@@ -10,42 +10,46 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Prochain essai unique · surfaces d’affichage
+### Essai terminé le 14 décembre 2026 · surfaces d’affichage
 
-L’essai précédent montre un balayage actif sur la tête 0 après la
-disparition du framebuffer Linux. Il manque la taille de la zone
-visible et les descripteurs des couches Base et Overlay. Ce nouvel
-essai vise à identifier quelle couche pourrait encore alimenter
-l’écran et à vérifier la version du contrôleur d’affichage.
+**Ne pas relancer cet essai.** La tête 0 continue de balayer une zone
+de 1 920 × 1 080 après le retrait de `simpledrm` et la vidange PCIe.
+Les dimensions correspondent à celles du framebuffer Linux. La source
+de l’image et son emplacement physique en VRAM restent inconnus.
 
-**Risque de console noire et de carte indisponible jusqu’au redémarrage
-manuel, qui peut lui-même se bloquer.** Enregistrer le travail en cours.
-Si ce risque est accepté, démarrer manuellement sur l’entrée texte
-NVDRIVER Laboratory du même noyau. Sur la console locale du portable,
-avec le compte habituel et sans ajouter sudo, lancer une seule fois
+**Sur la carte avec le pilote de remplacement**, le mode `surface-observe`
+a terminé avec `LIVE=PASS VALIDATION=36/36`, `LAB_EXIT=0 PHASE=after` et
+`LAUNCH_EXIT=0`. Le module provient de `1d213abb` et le collecteur de
+`8b35c21c`. Les deux passages ont donné la même configuration.
 
-```sh
-~/tmp/gp104-surfaces essai
-```
+| Mesure | Résultat matériel |
+|---|---|
+| Framebuffer avant retrait | 1 920 × 1 080, 32 bits par pixel, 7 680 octets par ligne. La plage de démarrage dans BAR3 couvre 8 294 400 octets. |
+| Tête 0 après retrait | Lignes successives 1 019, 1 022, 1 127, 1 130, 75, 80, 491 et 496. Seule la tête 0 montre du mouvement. |
+| Contrôleur EVO | Version `0x0208`. Contrôle Core `0x48070088`, champ d’état 7 aux deux lectures. |
+| Base et Overlay | Sur les quatre têtes, contrôle `0x40000088`, champ d’état 0. Identifiants DMA, origines et dimensions du premier descripteur à zéro. |
+| FIFO | Sept statuts de liste nuls, aucun canal lié sur les 4 096 examinés à chaque passage. La propriété des listes reste à établir. |
 
-Le contrôle 36 charge et retire le module avec une cible PCI vide.
-Attendre `LIVE=PASS VALIDATION=36/36` puis deux allumages distincts de
-Verr. Maj sur le même voyant. À la question visible et uniquement en
-cas d’accord, taper **OUI SURFACES** puis Entrée. Dans le doute, Entrée
-seule à la question annule. Ne rien taper à l’aveugle.
+**[E] Rejeu de la capture.** Les 467 messages du journal noyau concordent
+avec le rapport. Le module émulé reproduit 183 lectures FIFO, 16 532
+lectures de canaux et d’affichage, puis 186 lectures du relevé des
+surfaces. Les 18 contrôles EVO concordent avec les fonctions NVIDIA
+580.178.04 exécutées hors ligne. Le modèle Rust refuse la réutilisation
+de la VRAM malgré les identifiants DMA nuls.
 
-Le service enregistre le rapport avant les deux paires d’allumages
-séparées par quatre secondes. Ce signal indique la sauvegarde, y compris
-en cas d’échec. Attendre la fin avant tout redémarrage manuel. Aucune
-relance si le signal est incertain, si une erreur survient ou si la
-machine se bloque. De retour en session ordinaire, lire le résultat avec
+**Suite hors ligne.** Vérifier quelle banque de méthodes et quelle voie
+d’affichage héritée alimentent la tête 0. Établir la traduction des
+adresses et la propriété des plages, puis vérifier l’arrêt et la
+récupération avant d’autoriser une réservation VRAM. Aucun arrêt physique
+ni démarrage du PMU n’a été commandé pendant cet essai.
+
+Dans la copie locale de cette collecte, les deux commandes de lecture
+restent disponibles sans accès au GPU.
 
 ```sh
 ~/tmp/gp104-surfaces status
+~/tmp/gp104-surfaces rejouer
 ```
-
-L’analyse complémentaire `~/tmp/gp104-surfaces rejouer` travaille hors
-ligne sur le rapport enregistré et le module correspondant.
 
 #### Interpréter le relevé
 
@@ -139,11 +143,9 @@ instances valides sur les six entrées. Les codes de refus divergent
 entre les deux familles pour l’instance 4 de Base et Overlay. Le rejeu
 contrôle ces différences et la conservation des sorties en cas de refus.
 
-Le parcours matériel n’a pas lu la version du contrôleur à `0x610018`
-ni les fenêtres Base et Overlay. Les champs nuls du canal Core ne
-permettent donc pas de localiser l’image en VRAM. Il faut relier les
-couches et leurs contextes DMA à leurs plages physiques puis vérifier
-l’arrêt et la récupération avant de rendre ces plages réutilisables.
+Ce premier parcours `scan-observe` ne lisait ni la version du contrôleur
+à `0x610018` ni les fenêtres Base et Overlay. L’essai `surface-observe`
+ci-dessus a complété ces mesures.
 
 ### Ce que mesure le mode écran et canaux
 
