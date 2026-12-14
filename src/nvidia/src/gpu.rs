@@ -71,6 +71,7 @@ pub mod ga10x_gsp;
 pub mod gddr5x_timings;
 pub mod gmcapi;
 pub mod gmmu_fault_buffer_size;
+pub mod gp104_fifo_observe;
 pub mod gp104_nvdec_ownership;
 pub mod gp104_nvdec_signature;
 pub mod gp104_pmu;

@@ -14,6 +14,8 @@
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
+extern int nv_rs_gp104_fifo_observe(struct nv_rs_pci *lease, void *scratch);
+#include "gp104_dma_observe.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
                                u16 subvendor, u16 subdevice);
 extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
@@ -48,6 +50,10 @@ static bool gp104_pmu_observe;
 module_param(gp104_pmu_observe, bool, 0400);
 MODULE_PARM_DESC(gp104_pmu_observe, "Read GP104 Max-Q PMU state once during Laboratory handoff");
 
+static bool gp104_dma_observe;
+module_param(gp104_dma_observe, bool, 0400);
+MODULE_PARM_DESC(gp104_dma_observe, "Laboratory only: drain GP104 PCI DMA and sample FIFO without runtime ownership");
+
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {
     size_t bdf_len;
@@ -80,6 +86,12 @@ static void nv_rs_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
 }
+static void nv_rs_gp104_release_private(void *lease)
+{
+    nv_rs_pci_mark_removed(lease);
+    nv_rs_pci_put(lease);
+}
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
@@ -100,11 +112,14 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     /* Never evict a console via wildcard binding, normal startup or a
      * userspace open. Validate policy before even considering ReBAR. */
-    if (gp104_pmu_observe && !gp104_display_handoff)
+    if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
+        return -EINVAL;
+    if (gp104_dma_observe && gp104_pmu_observe)
         return -EINVAL;
     if (gp104_display_handoff &&
         (strcmp(pci_target, "0000:01:00.0") ||
-         !nv_rs_gp104_protection_diagnostic() || !nv_rs_runtime_engines() ||
+         nv_rs_gp104_protection_diagnostic() == gp104_dma_observe ||
+         nv_rs_runtime_engines() == gp104_dma_observe ||
          nv_rs_live_pci_irq() || nv_rs_gp104_cold_topology() ||
          nv_rs_hardware_inventory() || nv_rs_bringup_level() ||
          !nv_rs_pci_gp104_handoff_allowed(pdev)))
@@ -120,13 +135,34 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (info.boot0 == U32_MAX || info.boot42 == U32_MAX) {
         error = -ENODEV; goto fail_lease;
     }
-    if (gp104_pmu_observe && (info.boot0 >> 20 != 0x134 ||
-                              info.boot42 >> 20 == 0xbad)) {
+    if ((gp104_pmu_observe || gp104_dma_observe) &&
+        (info.boot0 >> 20 != 0x134 || info.boot42 >> 20 == 0xbad)) {
         error = -ENODEV;
         goto fail_lease;
     }
     /* The BAR0 lease is valid but still private. No owner, RM node,
      * operation mutex or open callback can race the platform removal. */
+    if (gp104_dma_observe) {
+        u32 config;
+        /* Rust TopologyScratch, repr(C), 16 masks and 64 PTOP words. */
+        void *scratch = devm_kcalloc(&pdev->dev, 80, sizeof(u32), GFP_KERNEL);
+
+        if (!scratch) {
+            error = -ENOMEM;
+            goto fail_lease;
+        }
+        error = nv_rs_dma_pci_sample(pdev, &config);
+        if (error) goto fail_lease;
+        error = devm_add_action_or_reset(&pdev->dev, nv_rs_gp104_release_private, lease);
+        if (error) return error;
+        error = nv_rs_pci_gp104_handoff(lease);
+        if (error) return error;
+        error = nv_rs_dma_observe_once(pdev, lease, scratch);
+        nv_rs_bringup_note(lease, 0x4c470405, error);
+        /* Even a timeout retains the private lease until removal. Binding
+         * success is never evidence that the measurement succeeded. */
+        return 0;
+    }
     if (gp104_display_handoff) {
         error = nv_rs_pci_gp104_handoff(lease);
         if (error) goto fail_lease;
@@ -443,7 +479,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
         worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }
     pci_clear_master(pdev);
-    if (state == pci_channel_io_perm_failure)
+    if (gp104_dma_observe || state == pci_channel_io_perm_failure)
         return PCI_ERS_RESULT_DISCONNECT;
     /* Refuse slot reset if the runtime worker did not retire before the
      * deadline so the PCI core never resets the device while the worker can
@@ -458,6 +494,8 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
+    if (gp104_dma_observe)
+        return PCI_ERS_RESULT_DISCONNECT;
     if (pci_enable_device_mem(pdev))
         return PCI_ERS_RESULT_DISCONNECT;
     pci_set_master(pdev);

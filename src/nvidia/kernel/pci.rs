@@ -1,6 +1,37 @@
 //! Owning Linux PCI/BAR0 bridge. Constructed only from the PCI core's probe.
 use core::{ffi::c_void, ptr::NonNull};
 use nv_rs_abi::NvStatus;
+
+/// # Safety
+/// The probe owns an unpublished PCI lease and exclusive zeroed, aligned
+/// storage for 80 u32 words until this synchronous call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp104_fifo_observe(pci: *mut c_void, buf: *mut c_void) -> i32 {
+    use nv_rs_core::gpu::{gp104_fifo_observe, gp104_nvdec_ownership::TopologyScratch};
+    unsafe extern "C" {
+        fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    }
+    const _: () = assert!(core::mem::size_of::<TopologyScratch>() == 80 * 4);
+    if pci.is_null() || buf.is_null() || !buf.cast::<TopologyScratch>().is_aligned() {
+        return -22;
+    }
+    let scratch = unsafe { &mut *buf.cast::<TopologyScratch>() };
+    gp104_fifo_observe::capture(
+        scratch,
+        |reg| {
+            let mut word = 0;
+            let rc = unsafe { nv_rs_pci_read32(pci, u64::from(reg), &mut word) };
+            if rc == 0 {
+                Ok(word)
+            } else {
+                Err(rc)
+            }
+        },
+        |code, word| unsafe { nv_rs_bringup_note(pci, 0x4c47_0000 | code, word) },
+    )
+    .err()
+    .unwrap_or(0)
+}
 use nv_rs_core::{
     fifo::{context, lpwr, preempt},
     gpu::{
