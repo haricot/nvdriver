@@ -60,8 +60,17 @@ class Keyboard(unittest.TestCase):
     def test_pulses_and_restoration(self):
         for count in (2, 4):
             self.writes.clear()
-            ok, text = self.signal(count)
+            samples = []
+
+            def record(delay):
+                samples.append((ks.read(self.caps / "brightness"), delay))
+
+            ok, text = self.signal(count, delay=record)
             self.assertTrue(ok)
+            pattern = [("0", 0.35), ("0", 1.65), ("1", 0.35), ("1", 1.65)] * count
+            if count == 4:
+                pattern.insert(10, ("0", 2.0))
+            self.assertEqual(samples, pattern + [("0", 0.25)] * 2)
             self.assertEqual(text.count("RELECTURE="), 4 * count)
             for lamp, high, old in ((self.asus, 3, 2), (self.caps, 1, 0)):
                 self.assertEqual([v for p, v in self.writes if p == lamp / "brightness"],

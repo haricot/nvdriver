@@ -10,11 +10,75 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-**Observation PMU terminée le 14 décembre 2026.** Inutile de relancer
-les voyants, la reprise des BAR ou le [mode PMU](#essai-pmu-à-la-console-locale).
-Les procédures de console ci-dessous décrivent les essais passés.
-Chaque copie du laboratoire conserve son propre reçu et ses journaux.
-Le travail en cours se fait hors ligne.
+**Prochain essai sur la Max-Q, vidange PCI et états FIFO.** La lecture
+PMU du 14 décembre 2026 a confirmé la reprise des deux BAR. Elle n’a
+mesuré ni la vidange PCI ni les états des moteurs. Garder son rapport et
+son reçu dans leur copie d’origine. Ne pas répéter le mode PMU ni lancer
+`inventory`.
+
+### Vidange PCI et observation des moteurs
+
+Utiliser uniquement la copie validée pour ce mode. Avant de quitter la
+session ordinaire, enregistrer son travail. Après démarrage manuel sur
+l’entrée texte NVDRIVER Laboratory, lancer depuis la console locale avec
+le compte habituel, sans ajouter sudo.
+
+```bash
+./tools/gp104/laboratory.sh dma-observe
+```
+
+Le script contrôle le reçu hors ligne 35/35 et effectue le contrôle 36
+avec une cible PCI vide. La suite exige deux allumages distincts de
+Verr. Maj et la confirmation exacte **OUI DMA**. Entrée seule annule.
+La reprise peut couper l’écran et rendre la carte indisponible jusqu’au
+redémarrage manuel, qui peut lui-même se bloquer. Aucun redémarrage
+automatique. Ne rien taper à l’aveugle et ne pas refaire l’essai.
+
+Le service enregistre le rapport avant les quatre allumages de fin,
+en deux paires séparées par quatre secondes. Ils signalent la sauvegarde,
+y compris en cas d’échec. La relecture des voyants est ajoutée ensuite
+si le service a pu finir. Après retour en session ordinaire, utiliser
+`./tools/gp104/laboratory.sh status`. Un signal incertain ne justifie
+aucune relance.
+
+Le paramètre `gp104_dma_observe` impose la reprise ciblée, sans IRQ,
+ReBAR, initialisation du moteur, sonde PMU ou diagnostic WPR/VPR. Le pilote
+garde les ressources PCI privées jusqu’au retrait. Il ne publie aucun
+propriétaire GPU et ne crée aucun nœud d’ouverture pour la carte. Après
+reprise des deux BAR, il désactive le bus master et attend une seule fois
+la fin des transactions PCIe en cours. Un refus coupe la séquence avant
+la lecture FIFO. La commande PCI et le statut PCIe sont enregistrés avant,
+après et à la fin de la collecte. Une liaison réussie ne valide aucune
+mesure à elle seule.
+
+| Champ du rapport | Interprétation et décision |
+|---|---|
+| `PCI_DMA_DRAIN=PASS` | Le contrôle Linux a réussi. Le bit bus master de COMMAND et le bit Transactions Pending de DEVSTA sont nuls aux deux contrôles suivants. Cela ne couvre pas les transferts internes à la carte. |
+| `PCI_DMA_DRAIN=FAIL` ou `UNVERIFIED` | Examiner les six valeurs PCI et les codes de retour. Arrêter la qualification. |
+| `FIFO_OBSERVATION=FAIL` | Conserver la première adresse refusée si disponible et les mots partiels. La vidange PCI peut avoir réussi indépendamment. |
+| `FIFO_DECISION=ACTIVITE_OBSERVEE` | Utiliser les masques de bits pour localiser les moteurs et canaux à examiner avec les listes correspondantes. |
+| `ETAT_VARIABLE` ou `AUCUN_BIT_ACTIF_SUR_DEUX_LECTURES` | L’exclusivité des listes, l’arrêt continu, l’arrêt de l’affichage et les plages VRAM restent à prouver. |
+
+`FIFO_ROUTES` associe chaque identifiant moteur T à sa liste R et aux
+canaux PBDMA P. Les mots moteur suivent l’ordre des identifiants T croissants.
+Les masques de bits sont indexés par identifiant matériel. Les mots bruts
+d’ordonnancement et de préemption sont conservés sans tentative d’écriture.
+Une mesure complète peut se terminer par `LAB_EXIT=0` avec des moteurs actifs.
+Dans tous les cas, ce mode interdit l’attribution de VRAM, les accès aux
+sélecteurs WPR/VPR, le chargement du firmware et le démarrage du PMU.
+
+**[A/E] Vérifications hors ligne.** Les liaisons GP104 de 580.178.04
+associent les deux sorties de `_nv027871rm` aux bits 31 et 15 du mot
+moteur. La troisième sortie testée séparément vient de `_nv027923rm`
+et correspond au bit 15 du mot PBDMA. Le banc
+`tools/nvi3_gp104_fifo_status_oracle.py` couvre 128 cas. Le script
+`tools/gp104/emulate_dma.py` exécute la fonction Rust du module compilé
+dans Unicorn avec des lectures simulées. Il vérifie les refus, les
+adresses et l’ordre du journal. Après un essai complet, le script
+`tools/gp104/replay_dma.py` contrôle le reçu, le démarrage, l’empreinte
+des mesures puis rejoue ces valeurs sur le même module et le pilote de
+référence. Ce dernier utilise un enregistrement de moteur simulé par
+couple moteur et canal. Il ne reconstitue pas le propriétaire réel.
 
 ### Ancien essai limité aux BAR
 
@@ -72,7 +136,8 @@ ReBAR désactivé et le mode de diagnostic. Après validation de BAR0 et avant
 publication du propriétaire, le probe appelle le helper sans conserver de
 verrou d’accès du pilote. Les noyaux sans helper actif refusent la reprise.
 Chaque demande exclusive est journalisée. Un refus sur BAR3 restitue BAR1.
-La première ouverture vérifie que les deux plages sont inchangées et
+Pour les modes qui publient un propriétaire, la première ouverture
+vérifie que les deux plages sont inchangées et
 consomme le droit d’utiliser les réservations une seule fois. La dernière
 référence PCI libère les deux plages.
 

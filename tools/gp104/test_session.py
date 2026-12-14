@@ -102,11 +102,30 @@ class Session(unittest.TestCase):
                     self.shell(command)
                 parameter.write_text(value + "\n")
 
+    def test_dma_flags_disable_all_runtime_paths(self):
+        parameters = dict(pci_target=gates.BDF, bringup="0", runtime_engines="N",
+                          gp104_display_handoff="Y", gp104_protection_diagnostic="N",
+                          gp104_cold_topology="N", enable_resizable_bar="N", live_pci_irq="N",
+                          gp104_dma_observe="Y", gp104_pmu_observe="N", hardware_inventory="N")
+        for name, value in parameters.items():
+            (self.root / name).write_text(value + "\n")
+        cmd = f'bdf={gates.BDF}; fail() {{ exit 1; }}; verify_module_parameters . '
+        self.shell(cmd + "dma-observe")
+        for other in ("pmu-observe", "handoff", "inventory"):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.shell(cmd + other)
+        for name, value in parameters.items():
+            file = self.root / name
+            file.write_text("Y" if value == "N" else "N")
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.shell(cmd + "dma-observe")
+            file.write_text(value)
+
     def test_local_confirmations_are_distinct(self):
-        for mode, word in (("local", "OUI"), ("pmu-observe", "OUI PMU")):
+        for mode, word in (("local", "OUI"), ("pmu-observe", "OUI PMU"), ("dma-observe", "OUI DMA")):
             command = f'mode={mode}; fail() {{ exit 1; }}; confirm_local'
             self.shell(command + f' <<< "{word}"')
-            for other in ("", "OUI", "OUI PMU", "OUI PMU "):
+            for other in ("", "OUI", "OUI PMU", "OUI PMU ", "OUI DMA", "OUI DMA "):
                 if other != word:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.shell(command + f' <<< "{other}"')
@@ -125,13 +144,13 @@ class Session(unittest.TestCase):
         self.assertTrue(last.is_dir())
         self.assertEqual(list(self.root.glob("run-*")), [])
 
-    def test_pmu_signal_and_confirmation_both_required_before_dispatch(self):
+    def test_signal_and_confirmation_both_required_before_dispatch(self):
         (self.root / "control").mkdir()
         # Isolate all side effects. Provide only a PTY for the tty check.
         session = Path(__file__).with_name("session.sh").resolve()
         script = """
             source "$1"
-            dir=. mode=pmu-observe SUDO_UID=1000 SUDO_GID=1000 run=test
+            dir=. mode=$3 SUDO_UID=1000 SUDO_GID=1000 run=test
             script=unused head=unused digest=unused
             fail() { echo "STOP $*"; exit 1; }
             verified_live() { return 0; }
@@ -142,19 +161,23 @@ class Session(unittest.TestCase):
             signal_rc=$2
             start_control
         """
-        for signal_rc, word, success in ((1, "OUI PMU", False), (0, "", False),
-                                         (0, "OUI", False), (0, "OUI PMU", True)):
+        for name, signal_rc, word, success in (
+                ("PMU", 1, "OUI PMU", False), ("PMU", 0, "", False),
+                ("PMU", 0, "OUI", False), ("PMU", 0, "OUI PMU", True),
+                ("DMA", 1, "OUI DMA", False), ("DMA", 0, "", False),
+                ("DMA", 0, "OUI PMU", False), ("DMA", 0, "OUI DMA", True)):
             master, slave = pty.openpty()
             try:
                 os.write(master, (word + "\n").encode())
-                p = subprocess.run(["bash", "-euc", script, "mock", str(session), str(signal_rc)],
+                p = subprocess.run(["bash", "-euc", script, "mock", str(session), str(signal_rc),
+                                    name.lower() + "-observe"],
                                    cwd=self.root, stdin=slave, capture_output=True, timeout=4, text=True)
             finally:
                 os.close(master)
                 os.close(slave)
             self.assertIn("MOCK_SIGNAL=2", p.stdout)
-            self.assertEqual("CONFIRMATION_PMU=EN_ATTENTE" in p.stdout, signal_rc == 0)
-            self.assertEqual("CONFIRMATION_PMU=ACCEPTEE" in p.stdout, success)
+            self.assertEqual(f"CONFIRMATION_{name}=EN_ATTENTE" in p.stdout, signal_rc == 0)
+            self.assertEqual(f"CONFIRMATION_{name}=ACCEPTEE" in p.stdout, success)
             self.assertEqual("MOCK_DISPATCH" in p.stdout, success)
             self.assertEqual(p.returncode == 0, success)
 
@@ -172,12 +195,40 @@ class Session(unittest.TestCase):
             self.assertEqual((last / "boot").read_text(), "previous\n")
             self.assertEqual(list(self.root.glob("run-*")), [])
 
-    def test_pmu_read_sequence(self):
-        source = Path(__file__).with_name("test_pmu_observe.c")
-        binary = self.root / "sample"
-        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                        str(source), "-o", str(binary)], check=True)
-        subprocess.run([str(binary)], check=True)
+    def test_probe_sequences(self):
+        for kind in ("pmu", "dma"):
+            source = Path(__file__).with_name(f"test_{kind}_observe.c")
+            binary = self.root / "sample"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            str(source), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_dma_report_is_saved_before_and_after_the_two_pairs(self):
+        source = Path(__file__).with_name("laboratory.sh").read_text()
+        finish = source[source.index("finish() {"):source.index("trap finish EXIT")]
+        (self.root / "session.log").write_text("BEFORE_INSMOD\n")
+        # Execute the exit handler alone, substituting all external services.
+        script = finish + """
+            mode=dma-observe phase=after out=. watch= attempted=true local_signal=true
+            head=commit digest=module release=kernel
+            capture() { echo CAPTURE; }
+            python3() { echo PCI_DMA_DRAIN=PASS; }
+            sync() { :; }
+            publish_result() { cat summary; }
+            signal_keyboard() { echo PAIRS=$1; return "$signal_rc"; }
+            signal_rc=$1
+            finish
+        """
+        for status, value in ((0, "OUI"), (1, "NON_CONFIRMEE")):
+            p = subprocess.run(["bash", "-euc", script, "mock", str(status)],
+                               text=True, capture_output=True, cwd=self.root, timeout=4)
+            self.assertEqual(p.returncode, status)
+            first, final = p.stdout.split("PAIRS=4\n")
+            for block in (first, final):
+                self.assertIn("PCI_DMA_DRAIN=PASS", block)
+                self.assertTrue(block.endswith("LAB_EXIT=0 PHASE=after\n"))
+            self.assertNotIn("RELECTURE_SIGNAL_FIN", first)
+            self.assertIn(f"RELECTURE_SIGNAL_FIN={value}", final)
 
     def test_keyboard_restores_level_and_counts_pulses(self):
         for flashes in [2, 4]:

@@ -1,4 +1,5 @@
 """Decode a single Max-Q Laboratory attempt. No device or sysfs access."""
+import hashlib
 from pathlib import Path
 import re
 import sys
@@ -57,6 +58,133 @@ def pmu_findings(first, config, end):
     return data
 
 
+def fifo_routes(table, masks):
+    """Reconstruct host tags independently of the order of PTOP entries."""
+    chain, routes, nvdec = {}, {}, 0
+    for raw in table:
+        kind = raw & 3
+        if not kind:
+            continue
+        if kind in chain:
+            raise ValueError("PTOP_DUPLICATE")
+        chain[kind] = raw
+        if raw >> 31:
+            continue
+        header, data = chain.get(2, 0), chain.get(1, 0)
+        device = (chain.get(3, 0) >> 2) & 0x1fffffff
+        runlist, tag = (header >> 21) & 15, (header >> 26) & 15
+        lanes = [i for i, mask in enumerate(masks) if mask & (1 << runlist)]
+        if header & 0x20:
+            if header & 0x38 != 0x38 or tag in routes or not lanes:
+                raise ValueError("PTOP_ROUTE")
+            routes[tag] = (runlist, lanes)
+        if device == 16:
+            nvdec += 1
+            if (header & 0x3c != 0x3c or data & 0x40000004 != 4 or
+                    (data >> 26) & 15 or data & 0xfff000 != 0x84000 or not 1 <= len(lanes) <= 2):
+                raise ValueError("PTOP_NVDEC")
+        chain.clear()
+    if chain or nvdec != 1 or not routes:
+        raise ValueError("PTOP_INCOMPLETE")
+    return dict(sorted(routes.items()))
+
+
+def decode_fifo(notes, result):
+    """Validate the entire bounded read set, including an independent end marker."""
+    stream = iter(notes)
+
+    def word(code):
+        key, value = next(stream, (None, None))
+        if key != code or value == 0xffffffff or value >> 20 == 0xbad:
+            raise ValueError(f"FIFO_WORD_{code:03x}")
+        return value
+
+    def fmt(values):
+        return " ".join(f"{value:08x}" for value in values)
+
+    capacity, boot, cfg, pmc = (word(code) for code in (0x407, 0x409, 0x40a, 0x408))
+    count = cfg & 255
+    if capacity != 0x208 or boot >> 20 != 0x134 or not 1 <= count <= 16:
+        raise ValueError("FIFO_PROFILE")
+    masks = [word(0x410 + i) for i in range(count)]
+    table = [word(0x440 + i) for i in range(64)]
+    routes = fifo_routes(table, masks)
+    result.update(VRAM_CAPACITY_RAW=f"{capacity:08x}", FIFO_BOOT0=f"{boot:08x}",
+                  FIFO_CFG=f"{cfg:08x}", FIFO_PMC=f"{pmc:08x}",
+                  FIFO_MASKS=fmt(masks), FIFO_PTOP=fmt(table),
+                  FIFO_ROUTES=" ".join(f"T{tag}/R{run}/P{','.join(map(str, lanes))}"
+                                       for tag, (run, lanes) in routes.items()))
+    snapshots = []
+    activity = 0
+    for index, base in enumerate((0x490, 0x4d0), 1):
+        control = [word(base), word(base + 1)]
+        dma = {i: word(base + 0x10 + i) for i in range(count)}
+        engines = {i: word(base + 0x20 + i) for i in routes}
+        snapshots.append((control, dma, engines))
+        result[f"FIFO_SCHED_PREEMPT_{index}"] = fmt(control)
+        result[f"FIFO_PBDMA_{index}"] = fmt(dma.values())
+        result[f"FIFO_ENGINE_{index}"] = fmt(engines.values())
+        # 580.178.04 uses distinct status outputs for stop and idle wait.
+        for name, rows, shift in (("PBDMA", dma, 15), ("ENGINE", engines, 31),
+                                  ("ENGINE", engines, 15)):
+            bits = sum(1 << i for i, v in rows.items() if v & (1 << shift))
+            result[f"FIFO_{name}_BIT{shift}_{index}"] = f"{bits:04x}"
+            activity |= bits
+    if word(0x482) != capacity or next(stream, None) is not None:
+        raise ValueError("FIFO_END")
+    result["FIFO_CHANGED"] = "OUI" if snapshots[0] != snapshots[1] else "NON"
+    result["FIFO_DECISION"] = ("ACTIVITE_OBSERVEE" if activity else
+                               "ETAT_VARIABLE" if snapshots[0] != snapshots[1] else
+                               "AUCUN_BIT_ACTIF_SUR_DEUX_LECTURES")
+    result["FIFO_OBSERVATION"] = "PASS"
+
+
+def dma_findings(notes, result):
+    """Require the same private probe from PCI command to final DEVSTA."""
+    keys, values = [key for key, _ in notes], dict(notes)
+    if len(keys) != len(values) or notes[:1] != [(0x400, 1)]:
+        return False
+    for key, label in ((0x401, "BEFORE"), (0x403, "AFTER"), (0x404, "END")):
+        if key not in values:
+            continue
+        command, status = values[key] & 65535, values[key] >> 16
+        result[f"PCI_COMMAND_{label}"] = f"{command:04x}"
+        result[f"PCI_DEVSTA_{label}"] = f"{status:04x}"
+        if (command == 65535 or status == 65535 or not command & 2 or
+                (key != 0x401 and (command & 4 or status & 0x20))):
+            result["PCI_DMA_DRAIN"] = "FAIL"
+            return False
+    for key, label in ((0x402, "DRAIN"), (0x481, "FIFO"), (0x405, "DMA")):
+        if key in values:
+            rc = values[key]
+            result[label + "_RC"] = rc - 2**32 if rc >> 31 else rc
+    if keys[:3] != [0x400, 0x401, 0x402]:
+        return False
+    if values[0x402]:
+        result["PCI_DMA_DRAIN"] = "FAIL"
+        return False
+    if keys[3:4] != [0x403] or keys[-3:] != [0x481, 0x404, 0x405]:
+        return False
+    if values[0x481] != values[0x405]:
+        return False
+    if values[0x481]:
+        # A refusal does not erase the two independently checked PCI samples.
+        if all(0x406 <= k <= 0x4ff for k in keys[4:-3]) and values[0x481] >> 31:
+            result["PCI_DMA_DRAIN"] = "PASS"
+            if 0x406 in values:
+                result["FIFO_STOP_OFFSET"] = f"{values[0x406]:08x}"
+        return False
+    try:
+        decode_fifo(notes[4:-3], result)
+    except ValueError as error:
+        result["FIFO_ERROR"] = str(error)
+        return False
+    result["PCI_DMA_DRAIN"] = "PASS"
+    result["DMA_TRACE_SHA256"] = hashlib.sha256(
+        "".join(f"{key:04x}{value:08x}" for key, value in notes).encode("ascii")).hexdigest()
+    return True
+
+
 def verdict(directory, mode):
     def read(name):
         path = directory / name
@@ -86,6 +214,18 @@ def verdict(directory, mode):
                and read("claims") == "1 3")
     if claimed:
         result["HOST_APERTURES"] = "PASS"
+    if mode == "dma-observe":
+        result.update(PCI_DMA_DRAIN="UNVERIFIED", FIFO_OBSERVATION="FAIL",
+                      RUNLIST_OWNERSHIP="NON_ETABLIE", DISPLAY_ENGINE_STOP="NON_ATTEINT",
+                      VRAM_OWNERSHIP="NON_ETABLIE", FIRMWARE_AUTH="NON_ATTEINT",
+                      PMU_RESET="NON_ATTEINT", PMU_START="NON_ATTEINT")
+        if (not claimed or (directory / "first-open.errno").exists() or
+                any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
+            return result, False
+        ok = dma_findings(notes, result)
+        if not ok:
+            result["DMA_PARTIAL"] = " ".join(f"{k:03x}={v:08x}" for k, v in notes[:180])
+        return result, ok
     if mode == "handoff":
         return result, claimed and not notes
     if pmu:

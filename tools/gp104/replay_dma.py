@@ -1,0 +1,132 @@
+"""Recheck one GP104 DMA report against its own kernel sampler and NVIDIA 580.
+
+Offline only. Reconstruct the stable PTOP reads. For each captured tag/lane
+pair, use the reference driver's GP104 binders and a synthetic single-engine
+record. The reference replay checks addressing and bit extraction only.
+"""
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path[:0] = [str(HERE), str(HERE.parent)]
+import gates
+import report
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def parse(text, receipt, boot):
+    head, kernel, digest = receipt.split()
+    require(re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{64}", digest),
+            "Reçu incorrect")
+    require(re.fullmatch("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot), "Démarrage invalide")
+    rows = text.splitlines()
+    require(rows and re.fullmatch(r"REPORT=/var/log/nvdriver-gp104/" + boot +
+                                  r"/handoff-[a-zA-Z0-9]{6}", rows[0]), "Rapport d'un autre démarrage")
+    require(rows[-1] == "LAB_EXIT=0 PHASE=after", "Essai incomplet ou refusé")
+
+    def get(key):
+        matches = [line.partition("=")[2] for line in rows if line.startswith(key + "=")]
+        require(len(matches) == 1, f"Champ absent ou dupliqué {key}")
+        return matches[0]
+
+    expected = dict(LIVE="PASS VALIDATION=36/36", DMA_BUILD=head, DMA_KERNEL=kernel,
+                    DMA_MODULE_SHA256=digest, DISPLAY_HANDOFF="PASS", HOST_APERTURES="PASS",
+                    RUNLIST_OWNERSHIP="NON_ETABLIE", VRAM_OWNERSHIP="NON_ETABLIE",
+                    LAB_EXIT="0 PHASE=after")
+    for field in [*report.FIELDS[3:], "PMU_RESET", "PMU_START", "FIRMWARE_AUTH", "DISPLAY_ENGINE_STOP"]:
+        expected[field] = "NON_ATTEINT"
+    for key, value in expected.items():
+        require(get(key) == value, f"Rapport incompatible {key}")
+
+    def words(key, count, width=8):
+        items = get(key).split()
+        require(len(items) == count and all(re.fullmatch(f"[0-9a-f]{{{width}}}", s) for s in items),
+                f"Registres incorrects {key}")
+        return [int(value, 16) for value in items]
+
+    def pci(stage):
+        command = words("PCI_COMMAND_" + stage, 1, 4)[0]
+        status = words("PCI_DEVSTA_" + stage, 1, 4)[0]
+        return command | (status << 16)
+
+    cap, chip, cfg, pmc = (words(field, 1)[0] for field in
+                           ("VRAM_CAPACITY_RAW", "FIFO_BOOT0", "FIFO_CFG", "FIFO_PMC"))
+    count = cfg & 255
+    require(1 <= count <= 16, "Nombre de PBDMA")
+    masks, table = words("FIFO_MASKS", count), words("FIFO_PTOP", 64)
+    routes = report.fifo_routes(table, masks)
+    notes = [(0x400, 1), (0x401, pci("BEFORE")), (0x402, 0), (0x403, pci("AFTER")),
+             (0x407, cap), (0x409, chip), (0x40a, cfg), (0x408, pmc),
+             *enumerate(masks, 0x410), *enumerate(table, 0x440)]
+    for i, base in enumerate((0x490, 0x4d0), 1):
+        notes.extend(enumerate(words(f"FIFO_SCHED_PREEMPT_{i}", 2), base))
+        notes.extend(enumerate(words(f"FIFO_PBDMA_{i}", count), base + 16))
+        engines = words(f"FIFO_ENGINE_{i}", len(routes))
+        notes.extend((base + 32 + tag, raw) for tag, raw in zip(routes, engines))
+    notes += [(0x482, cap), (0x481, 0), (0x404, pci("END")), (0x405, 0)]
+    findings = {}
+    require(report.dma_findings(notes, findings), "Vidange ou relevé incohérent")
+    for key, value in findings.items():
+        require(get(key) == str(value), f"Divergence {key}")
+    return notes[4:-3], routes
+
+
+def original(notes, routes):
+    from nvi3_gp104_fifo_stop_oracle import DESCRIPTOR, construct, f
+    word = dict(notes)
+    target = f.OBJ + f.OBJ_SIZE - 64
+    calls = 0
+    for tag, (runlist, lanes) in routes.items():
+        for lane in lanes:
+            case = construct(runlist, tag, lane)
+            for base in (0x490, 0x4d0):
+                dma, engine = word[base + 16 + lane], word[base + 32 + tag]
+                case["reads"] = {0x3080 + 4*lane: [dma], 0x2640 + 8*tag: [engine]}
+                f.cpu.mem_write(target, bytes([0xaa]) * 3)
+                f.state["events"].clear()
+                rc = f.call("_nv027871rm", f.GPU, f.OFIFO, DESCRIPTOR,
+                            target, target + 1, 0, stack=(0,)) & 0xffffffff
+                f.call("_nv027923rm", f.GPU, f.OFIFO, lane, target + 2, 0, 0, stack=(0,))
+                pair = [f"r:{0x3080+4*lane:x}:{dma:x}", f"r:{0x2640+8*tag:x}:{engine:x}"]
+                require(not rc and f.state["events"] == pair + pair[:1], "Adresse ou ordre FIFO")
+                require(list(f.cpu.mem_read(target, 3)) == [engine >> 31, engine >> 15 & 1, dma >> 15 & 1],
+                        "Bits FIFO incompatibles avec 580.178.04")
+                calls += 1
+    return calls
+
+
+def saved():
+    state = ROOT / "target/gp104-laboratory"
+    path = (state / "last").resolve(strict=True)
+    require(path.parent == state and re.fullmatch("run-[a-zA-Z0-9]{8}", path.name), "Répertoire incorrect")
+    receipt = (state / "receipt").read_text()
+    head, _, digest = receipt.split()
+    gates.offline(state, digest)
+    notes, routes = parse((path / "result.log").read_text(), receipt, (path / "boot").read_text().strip())
+    launch = (path / "launch.log").read_text().splitlines()
+    for line in ("MODE=dma-observe", "CONFIRMATION_DMA=ACCEPTEE", f"HORS_LIGNE=35/35 BUILD={head}"):
+        require(launch.count(line) == 1, "Confirmation locale ou reçu absent")
+    require(not subprocess.check_output(["git", "status", "--porcelain"]), "Sources locales modifiées")
+    subprocess.run(["git", "merge-base", "--is-ancestor", head, "HEAD"], check=True)
+    subprocess.run(["git", "diff", "--quiet", head, "HEAD", "--", ".", ":(exclude)tools/gp104/",
+                    ":(exclude)docs/GP104_MAXQ_LAB.md"], check=True)
+    from emulate_dma import Sampler, verify
+    trace = verify(Sampler(state / "nvidia_rs.ko"), notes)
+    pairs = original(notes, routes)
+    print(f"REJEU_MODULE=PASS LECTURES={len(trace)} SORTIES_FIFO_580=PASS PAIRES={pairs}")
+    print("Rejeu hors ligne. Propriété des listes, arrêt physique et propriété VRAM non établis.")
+
+
+if __name__ == "__main__":
+    try:
+        require(len(sys.argv) == 1, "Seul le rapport local est accepté")
+        saved()
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"STOP {error}")

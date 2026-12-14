@@ -1,0 +1,128 @@
+"""Private GP104 probe transcripts. No drivers, devices or privileges."""
+from pathlib import Path
+import tempfile
+import unittest
+
+import report
+import replay_dma
+
+
+def fixture():
+    # Declare two host tags in reverse order, with two distinct lanes.
+    ptop = [0x800840fd, 0x94400e3e, 67, 0x80004005, 0x84000e3e, 3] + [0] * 58
+    notes = [(0x400, 1), (0x401, 0x00200006), (0x402, 0), (0x403, 2),
+             (0x407, 0x208), (0x409, 0x134000a1), (0x40a, 2), (0x408, 0x100),
+             (0x410, 1), (0x411, 4), *enumerate(ptop, 0x440)]
+    for base in (0x490, 0x4d0):
+        notes += [(base + i, 0) for i in [0, 1, 16, 17, 33, 37]]
+    return notes + [(0x482, 0x208), (0x481, 0), (0x404, 2), (0x405, 0)]
+
+
+class Dma(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for key, value in dict(detached=report.BDF, identity="verified", claims="1 3").items():
+            (self.root / key).write_text(value)
+
+    def decode(self, notes, ok=False, extra=""):
+        lines = report.PROBE + [f"bringup note 4c47{k:04x} {v:08x}" for k, v in notes]
+        if extra:
+            lines.append(extra)
+        (self.root / "kernel.log").write_text("".join(
+            f"nvidia_rs {report.BDF}: {line}\n" for line in lines))
+        data, passed = report.verdict(self.root, "dma-observe")
+        self.assertEqual(passed, ok)
+        for key in ("GPU_ENGINES_QUIESCED", "WPR_VPR_CAPTURE", "PMU_START", "PMU_RESET",
+                    "VRAM_RESERVATION_START", "VRAM_READBACK", "FIRMWARE_AUTH", "ACR_SEC2_BOOT"):
+            self.assertEqual(data[key], "NON_ATTEINT")
+        self.assertEqual(data["VRAM_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(data["RUNLIST_OWNERSHIP"], "NON_ETABLIE")
+        return data
+
+    def test_replay_reconstructs_exact_log_and_rejects_stale_reports(self):
+        boot = "01234567-aaaa-bbbb-cccc-123456789abc"
+        head, kernel, digest = "2" * 40, "7.3.8-test", "1" * 64
+        receipt = f"{head} {kernel} {digest}"
+        rows = dict(fixture())
+        rows.update({0x4a1: 0x8000, 0x4f5: 0x8000})
+        data = self.decode(list(rows.items()), True)
+        lines = [f"REPORT=/var/log/nvdriver-gp104/{boot}/handoff-abcdef",
+                 "LIVE=PASS VALIDATION=36/36", f"DMA_BUILD={head}", f"DMA_KERNEL={kernel}",
+                 f"DMA_MODULE_SHA256={digest}", *(f"{k}={v}" for k, v in data.items()),
+                 "LAB_EXIT=0 PHASE=after"]
+        log = "\n".join(lines)
+        notes, routes = replay_dma.parse(log, receipt, boot)
+        self.assertEqual(notes, list(rows.items())[4:-3])
+        self.assertEqual(routes, {1: (0, [0]), 5: (2, [1])})
+        for stale in (log.replace(head, "3" * 40), log.replace(digest, "4" * 64),
+                      log.replace(boot, boot[::-1]), log.replace("00008000", "00008001"),
+                      log.replace("NON_ETABLIE", "PASS"), log + "\nLAB_EXIT=0 PHASE=after",
+                      log.replace("PCI_COMMAND_END=0002", "PCI_COMMAND_END=0006")):
+            with self.assertRaises(ValueError):
+                replay_dma.parse(stale, receipt, boot)
+
+    def test_idle_samples_never_authorize(self):
+        data = self.decode(fixture(), True)
+        self.assertEqual(data["PCI_DMA_DRAIN"], "PASS")
+        self.assertEqual(data["FIFO_OBSERVATION"], "PASS")
+        self.assertEqual(data["FIFO_ROUTES"], "T1/R0/P0 T5/R2/P1")
+        self.assertEqual(data["FIFO_DECISION"], "AUCUN_BIT_ACTIF_SUR_DEUX_LECTURES")
+        for mode in ("inventory", "handoff", "pmu-observe"):
+            self.assertFalse(report.verdict(self.root, mode)[1])
+
+    def test_sparse_tags_and_independent_outputs(self):
+        rows = dict(fixture())
+        rows.update({0x4a1: 0x8000, 0x4b1: 0x80000000, 0x4f5: 0x8000})
+        data = self.decode(list(rows.items()), True)
+        self.assertEqual(data["FIFO_ENGINE_BIT31_1"], "0002")
+        self.assertEqual(data["FIFO_ENGINE_BIT15_1"], "0000")
+        self.assertEqual(data["FIFO_ENGINE_BIT15_2"], "0020")
+        self.assertEqual(data["FIFO_ENGINE_BIT31_2"], "0000")
+        self.assertEqual(data["FIFO_PBDMA_BIT15_1"], "0002")
+        self.assertEqual(data["FIFO_CHANGED"], "OUI")
+        self.assertEqual(data["FIFO_DECISION"], "ACTIVITE_OBSERVEE")
+
+    def test_truncation_duplicate_or_foreign_stage(self):
+        rows = fixture()
+        for i in range(len(rows)):
+            self.decode(rows[:i] + rows[i + 1:])
+            self.decode(rows[:i + 1] + rows[i:])
+        for message in ("bringup note 4c470490", "bringup note 11110000 00000000",
+                        "gp104 handoff rc=0"):
+            self.decode(rows, extra=message)
+        (self.root / "first-open.errno").write_text("95")
+        self.decode(rows)
+
+    def test_timeout_and_final_pci_recheck(self):
+        rc = 2**32 - 110
+        data = self.decode(fixture()[:2] + [(0x402, rc), (0x405, rc)])
+        self.assertEqual(data["DRAIN_RC"], -110)
+        self.assertEqual(data["PCI_DMA_DRAIN"], "FAIL")
+        for code in (0x403, 0x404):
+            for value in (0, 6, 0x200002, 0xffff0002, 0xffff):
+                rows = dict(fixture())
+                rows[code] = value
+                self.assertEqual(self.decode(list(rows.items()))["PCI_DMA_DRAIN"], "FAIL")
+
+    def test_drain_can_succeed_before_fifo_refusal(self):
+        rc = 2**32 - 5
+        rows = fixture()[:4] + [(0x406, 0x100ce0), (0x481, rc), (0x404, 2), (0x405, rc)]
+        data = self.decode(rows)
+        self.assertEqual(data["PCI_DMA_DRAIN"], "PASS")
+        self.assertEqual(data["FIFO_OBSERVATION"], "FAIL")
+        self.assertEqual(data["FIFO_STOP_OFFSET"], "00100ce0")
+        self.assertNotEqual(self.decode(rows[:-1])["PCI_DMA_DRAIN"], "PASS")
+
+    def test_wrong_profile_or_invalid_data(self):
+        for key, replacement in ((0x407, 0x408), (0x482, 0), (0x409, 0x13500000),
+                                  (0x40a, 17), (0x410, 0), (0x411, 0), (0x440, 0),
+                                  (0x441, 0x84400e3e), (0x442, 3), (0x47f, 0x80000001),
+                                  (0x4a0, 0xbad00123), (0x4f1, 0xffffffff), (0x405, 1)):
+            rows = dict(fixture())
+            rows[key] = replacement
+            self.decode(list(rows.items()))
+        for marker in ("claims", "identity", "detached"):
+            (self.root / marker).unlink()
+            self.decode(fixture())

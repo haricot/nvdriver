@@ -142,7 +142,20 @@ finish() {
     } > "$out/summary.tmp" &&
         mv "$out/summary.tmp" "$out/summary" && sync -f "$out" || exit 1
     publish_result || exit 1
-    if "$local_signal" && "$attempted"; then signal_keyboard 4 || exit 1; fi
+    if "$local_signal" && "$attempted"; then
+        if [[ $mode == dma-observe ]]; then
+            # The first publication must survive a power loss during the
+            # signal. The second reports LED readback, never visibility.
+            fin=NON_CONFIRMEE
+            if signal_keyboard 4; then fin=OUI; fi
+            sed "/^LAB_EXIT=/i RELECTURE_SIGNAL_FIN=$fin" "$out/summary" > "$out/summary.tmp" &&
+                mv "$out/summary.tmp" "$out/summary" && sync -f "$out" || exit 1
+            publish_result || exit 1
+            [[ $fin == OUI ]] || exit 1
+        else
+            signal_keyboard 4 || exit 1
+        fi
+    fi
     exit "$rc"
 }
 trap finish EXIT

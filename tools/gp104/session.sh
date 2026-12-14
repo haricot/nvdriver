@@ -245,6 +245,9 @@ start_control() {
         signal_keyboard 2 || fail "Signal clavier non verifie. Reprise annulee."
         echo "La console peut rester noire jusqu'au redemarrage manuel. Aucun redemarrage automatique."
         echo "Attendre les 4 clignotements de fin de collecte. Ne pas relancer en cas de blocage."
+        if [[ $mode == dma-observe || $mode == pmu-observe ]]; then
+            echo "Signal de fin sur Verr. Maj. Deux allumages, quatre secondes de pause, deux allumages."
+        fi
         confirm_local
     fi
     # No PTY, pipes or user-session lifetime dependency for the service.

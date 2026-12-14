@@ -118,6 +118,10 @@ def flash(lights, count):
                         print(f"LECTURE_REFUSEE={lamp.path.name} {error}", flush=True)
                         working.remove(lamp)
                 time.sleep(1.65)
+                if count == 4 and n == 3 and not on:
+                    # Two pairs at the end of collection. The middle dark
+                    # interval lasts four seconds instead of two.
+                    time.sleep(2.0)
                 for lamp in working.copy():
                     expected = lamp.maximum if on else 0
                     try:
