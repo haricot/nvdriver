@@ -16,8 +16,8 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def rust_table(boot, cfg, masks, words):
-    source = Path(__file__).with_name("replay_dma.rs")
+def rust_check(source, values):
+    source = Path(__file__).with_name(source)
     output = subprocess.check_output(["cargo", "build", "--quiet", "--offline", "--locked",
                                       "-p", "nv-rs-core", "--lib", "--message-format=json"])
     libs = {row["target"]["name"]: Path(name) for row in map(json.loads, output.splitlines())
@@ -27,7 +27,11 @@ def rust_table(boot, cfg, masks, words):
         subprocess.run(["rustc", "--edition=2024", "-Dwarnings", source, "--extern",
                         f"nv_rs_core={libs['nv_rs_core']}", "-L", f"dependency={libs['nv_rs_abi'].parent}",
                         "-o", program], check=True)
-        return subprocess.check_output([program, *(f"{v:x}" for v in (boot, cfg, *masks, *words))])
+        return subprocess.check_output([program, *(f"{v:x}" for v in values)])
+
+
+def rust_table(boot, cfg, masks, words):
+    return rust_check("replay_dma.rs", (boot, cfg, *masks, *words))
 
 
 def reference(f, mmio, num_engines, num_lists, num_lanes):

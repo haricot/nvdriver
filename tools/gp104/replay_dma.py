@@ -22,7 +22,7 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def parse(text, receipt, boot):
+def parse(text, receipt, boot, *, scan=None):
     head, kernel, digest = receipt.split()
     require(re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{64}", digest),
             "Reçu incorrect")
@@ -74,6 +74,16 @@ def parse(text, receipt, boot):
     notes += [(0x482, cap), (0x481, 0), (0x404, pci("END")), (0x405, 0)]
     findings = {}
     require(report.dma_findings(notes, findings), "Vidange ou relevé incohérent")
+    if scan is not None:
+        items = get("SCAN_RAW").split()
+        require(0 < len(items) <= 300 and all(re.fullmatch("[56][0-9a-f]{2}=[0-9a-f]{8}", s)
+                                              for s in items), "Notes écran invalides")
+        rows_scan = [(int(s[:3], 16), int(s[4:], 16)) for s in items]
+        details, samples = report.scan_details(rows_scan, dict(notes))
+        findings.update(details)
+        scan.update(rows=rows_scan, samples=samples, missing=details["CHANNEL_UNPRINTED"])
+    else:
+        require(not any(s.startswith("SCAN_") for s in rows), "Rapport d'un autre mode")
     for key, value in findings.items():
         require(get(key) == str(value), f"Divergence {key}")
     return notes[4:-3], routes
@@ -110,10 +120,15 @@ def saved():
     receipt = (state / "receipt").read_text()
     head, _, digest = receipt.split()
     gates.offline(state, digest)
-    notes, routes = parse((path / "result.log").read_text(), receipt, (path / "boot").read_text().strip())
     launch = (path / "launch.log").read_text().splitlines()
-    for line in ("MODE=dma-observe", "CONFIRMATION_DMA=ACCEPTEE", f"HORS_LIGNE=35/35 BUILD={head}"):
+    scan = {} if "MODE=scan-observe" in launch else None
+    mode, token = ("scan-observe", "ECRAN") if scan is not None else ("dma-observe", "DMA")
+    require([line for line in launch if line.startswith("MODE=")] == [f"MODE={mode}"],
+            "Mode ambigu")
+    for line in (f"CONFIRMATION_{token}=ACCEPTEE", f"HORS_LIGNE=35/35 BUILD={head}"):
         require(launch.count(line) == 1, "Confirmation locale ou reçu absent")
+    notes, routes = parse((path / "result.log").read_text(), receipt,
+                          (path / "boot").read_text().strip(), scan=scan)
     require(not subprocess.check_output(["git", "status", "--porcelain"]), "Sources locales modifiées")
     subprocess.run(["git", "merge-base", "--is-ancestor", head, "HEAD"], check=True)
     subprocess.run(["git", "diff", "--quiet", head, "HEAD", "--", ".", ":(exclude)tools/gp104/",
@@ -124,6 +139,17 @@ def saved():
     print(f"REJEU_MODULE=PASS LECTURES={len(trace)} SORTIES_FIFO_580=PASS PAIRES={pairs}")
     from replay_engine_cache import replay
     replay(notes, routes)
+    if scan is not None:
+        from replay_engine_cache import rust_check
+        require(not scan["missing"], "Canaux non imprimés, rejeu intégral impossible")
+        bindings = sorted({inst for _, _, entries in scan["samples"]
+                           for inst, _ in entries.values() if inst >> 31})
+        print(rust_check("replay_exclusions.rs", (dict(notes)[0x407], *bindings)).decode().strip())
+        import replay_scan
+        from nvi3_gp104_fifo_stop_oracle import f
+        reads = replay_scan.verify(state / "nvidia_rs.ko", scan["rows"], scan["samples"])
+        checked = replay_scan.original(f, scan["rows"], scan["samples"])
+        print(f"REJEU_ECRAN_CANAL=PASS LECTURES={reads} CONTROLES_CANAL_580={checked}")
     print("Rejeu hors ligne. Propriété des listes, arrêt physique et propriété VRAM non établis.")
 
 

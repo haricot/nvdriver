@@ -70,12 +70,12 @@ PY
 fi
 source tools/gp104/session.sh
 case "$mode" in
-    check|status|local|live|handoff|inventory|pmu-observe|dma-observe)
+    check|status|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe)
         (( EUID != 0 )) || fail "Start from an unprivileged session"
         start_user
         exit 0 ;;
     control|worker) (( EUID == 0 )) || fail "Internal mode" ;;
-    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|dma-observe|status|decode" ;;
+    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|status|decode" ;;
 esac
 phase=$mode
 mode=${2:-}
@@ -99,7 +99,7 @@ uid=$6 gid=$7
 local_signal=false
 case $mode in
     local) local_signal=true; mode=handoff ;;
-    pmu-observe|dma-observe) local_signal=true ;;
+    pmu-observe|dma-observe|scan-observe) local_signal=true ;;
     handoff|inventory) ;;
     *) fail "Unsupported probe mode" ;;
 esac
@@ -132,7 +132,7 @@ finish() {
             echo "PMU_BUILD=$head"
             echo "PMU_MODULE_SHA256=$digest"
             echo "PMU_KERNEL=$release"
-        elif [[ $mode == dma-observe ]]; then
+        elif [[ $mode == dma-observe || $mode == scan-observe ]]; then
             echo "DMA_BUILD=$head"
             echo "DMA_MODULE_SHA256=$digest"
             echo "DMA_KERNEL=$release"
@@ -144,7 +144,7 @@ finish() {
         mv "$out/summary.tmp" "$out/summary" && sync -f "$out" || exit 1
     publish_result || exit 1
     if "$local_signal" && "$attempted"; then
-        if [[ $mode == dma-observe ]]; then
+        if [[ $mode == dma-observe || $mode == scan-observe ]]; then
             # The first publication must survive a power loss during the
             # signal. The second reports LED readback, never visibility.
             fin=NON_CONFIRMEE
@@ -176,10 +176,14 @@ runtime=1
 if [[ $mode == pmu-observe ]]; then
     modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
     probe_args=(gp104_pmu_observe=1)
-elif [[ $mode == dma-observe ]]; then
+elif [[ $mode == dma-observe || $mode == scan-observe ]]; then
     modinfo -F parm "$ko" | grep '^gp104_dma_observe:'
     runtime=0
     probe_args=(gp104_dma_observe=1 gp104_pmu_observe=0 hardware_inventory=0)
+    if [[ $mode == scan-observe ]]; then
+        modinfo -F parm "$ko" | grep '^gp104_scan_observe:'
+        probe_args+=(gp104_scan_observe=1)
+    fi
 fi
 objcopy --dump-section .note.gnu.build-id="$out/build-id" "$ko" "$out/elf-copy"
 [[ -s $out/build-id ]] || fail "No ELF build ID"
@@ -226,7 +230,7 @@ resources_rc=0
 python3 -IB tools/gp104/resources.py "$out" after || resources_rc=$?
 cmp "$out/build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id
 verify_module_parameters /sys/module/nvidia_rs/parameters "$mode"
-if [[ $mode == dma-observe ]]; then
+if [[ $mode == dma-observe || $mode == scan-observe ]]; then
     [[ ! -e /dev/nvidia-rs-$bdf ]] || fail "Unexpected GPU node"
 fi
 echo verified > "$out/identity"
@@ -234,7 +238,7 @@ echo verified > "$out/identity"
 [[ $(realpath -e "$pci/driver") == /sys/bus/pci/drivers/nvidia_rs ]] || fail "Probe failed"
 capture
 probe_mode=handoff
-if [[ $mode == pmu-observe || $mode == dma-observe ]]; then probe_mode=$mode; fi
+if [[ $mode == pmu-observe || $mode == dma-observe || $mode == scan-observe ]]; then probe_mode=$mode; fi
 python3 -IB tools/gp104/report.py "$out" "$probe_mode" > "$out/probe.verdict" || fail "Probe evidence incomplete or unexpected open"
 [[ $mode == inventory ]] || exit 0
 node=/dev/nvidia-rs-$bdf

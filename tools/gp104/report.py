@@ -185,6 +185,184 @@ def dma_findings(notes, result):
     return True
 
 
+def channel_flags(raw):
+    """580.178.04 _nv027717rm. No bit in this projection grants ownership."""
+    state = raw >> 24 & 15
+    return ((raw & 1) | (raw >> 27 & 2) | ((raw & 2) << 4)
+            | (4 if state in (3, 8) else 0)
+            | (8 if state in (2, 4, 10, 11, 12, 13, 14) else 0)
+            | (16 if state == 1 else 64 if state == 5 else 0))
+
+
+def surface_fields(data):
+    """Armed core methods. Coordinates stay within a DMA object's address space.
+
+    NVIDIA 580 _nv000297kms, _nv024568rm and _nv013148rm. Only decode a
+    linear, single-sample, known 32-bit layout. A handle cannot translate
+    this to VRAM. A core surface need not be the visible base plane.
+    """
+    offset, size, storage, params, handle, cursor, cur_offset, cur_handle = data[4:12]
+    width, height = size & 65535, size >> 16
+    pitch = storage & 0x1fff00
+    origin = offset << 8
+    layout = "INDETERMINE"
+    if (handle and width and height and storage & (1 << 24) and not params & 3
+            and params >> 8 & 255 in (0xcf, 0xd1, 0xd5) and pitch >= width * 4):
+        layout = f"DMA={handle:08x} OFFSET={origin:#x} PAS={pitch} EMPREINTE={pitch*height}"
+    cur = "BIT_ENABLE_NUL"
+    if cursor & 0x80000000:
+        side = 32 << (cursor >> 26 & 3)
+        cur = f"DMA={cur_handle:08x} OFFSET={cur_offset << 8:#x} DIM={side}x{side}"
+    return layout, cur
+
+
+def scan_details(notes, dma):
+    """Check both complete passes, including exact order, limits and PCI fences."""
+    def check(ok, why):
+        if not ok:
+            raise ValueError(why)
+
+    def word(code):
+        key, value = next(stream, (None, None))
+        check(key == base + code and 0 <= value < 0xffffffff and value >> 20 != 0xbad,
+              f"SCAN_WORD_{base + code:03x}")
+        return value
+
+    def pci(code):
+        value = word(code)
+        check(value == dma[0x404] and value & 6 == 2 and not value & 0x200000,
+              "SCAN_PCI_CHANGED")
+
+    def fmt(words):
+        return " ".join(f"{v:08x}" for v in words)
+
+    stream = iter(notes)
+    profile = [0x134000a1, 0x208, 4, 1, 1, 0x26, 0x58, dma[0x408]]
+    check([dma[k] for k in (0x409, 0x407, 0x40a, 0x410, 0x411, 0x412, 0x413, 0x408)]
+          == profile, "SCAN_PROFILE")
+    routes = fifo_routes([dma[0x440+i] for i in range(64)], profile[3:7])
+    check(set(routes) == set(range(9)) and {r for r, _ in routes.values()} == set(range(7)),
+          "SCAN_ROUTES")
+    check(dma[0x403] == dma[0x404] and dma[0x403] >> 16 & 15 & ~(dma[0x401] >> 16) == 0,
+          "SCAN_PCI_ERROR")
+    details = {}
+    pending = changed = truncated = 0
+    positions, configs, previous = {}, {}, {}
+    samples = []
+    for index, base in enumerate((0x500, 0x600), 1):
+        pci(0xf0)
+        check([word(i) for i in range(8)] == profile, "SCAN_IDENTITY")
+        count, heads = word(8), word(9)
+        check(1 <= count <= 4096 and heads & 15, "SCAN_LIMIT")
+        if index == 1:
+            identity = count, heads
+        check((count, heads) == identity, "SCAN_CHANGED")
+        lists = [word(0x10 + i) for i in range(7)]
+        pending |= sum(1 << i for i, raw in enumerate(lists) if raw & (1 << 20))
+        details[f"RUNLIST_RAW_{index}"] = fmt(lists)
+        for h in range(4):
+            if not heads & (1 << h):
+                continue
+            data = [word(0x20 + h*16 + j) for j in range(13)]
+            positions.setdefault(h, []).extend([data[0] & 65535, data[12] & 65535])
+            configs.setdefault(h, []).append(data[1:12])
+            details[f"HEAD_{h}_RAW_{index}"] = fmt(data)
+            layout, cursor = surface_fields(data)
+            details[f"HEAD_{h}_CORE_RELATIVE_{index}"] = layout
+            details[f"HEAD_{h}_CURSOR_{index}"] = cursor
+        # Sparse samples from the first eight of each kind are interleaved by ID.
+        entries, order, shown = {}, [], [0, 0]
+        while True:
+            key, value = next(stream, (None, None))
+            if key == base + 0xa0:
+                bound = value
+                break
+            which = int(key is not None and key >= base + 0x80)
+            code = 0x60 + which * 0x20 + 3 * shown[which]
+            check(key == base + code and shown[which] < 8 and 0 <= value < count
+                  and (not order or value > order[-1]), "SCAN_CHANNEL_ID")
+            inst, ctrl = word(code + 1), word(code + 2)
+            check((inst or ctrl) and (inst >> 31) == 1 - which, "SCAN_INSTANCE")
+            entries[value] = inst, ctrl
+            order.append(value)
+            shown[which] += 1
+        other, flags, delta = (word(i) for i in (0xa1, 0xa2, 0xa3))
+        check(0 <= bound <= count and bound + other <= count and
+              shown == [min(8, bound), min(8, other)], "SCAN_TOTAL")
+        missing = bound + other - len(entries)
+        known_flags = sum(bool(channel_flags(ctrl)) for _, ctrl in entries.values())
+        check(known_flags <= flags <= known_flags + missing, "SCAN_FLAGS")
+        truncated += missing
+        check(delta <= count and (index == 2 or not delta), "SCAN_DELTA")
+        if index == 2:
+            changed = delta
+            common = previous.keys() & entries.keys()
+            check(delta >= sum(previous[i] != entries[i] for i in common), "SCAN_COMMON")
+            for name, value in (("BOUND", bound), ("OTHER", other), ("FLAGS", flags)):
+                check(abs(value - details[f"CHANNEL_{name}_1"]) <= delta, "SCAN_COUNT_CHANGE")
+            check(delta or entries == previous, "SCAN_UNCHANGED")
+            if not truncated:
+                check(delta == sum(previous.get(i) != entries.get(i)
+                                   for i in previous.keys() | entries.keys()), "SCAN_PAIRS")
+        previous = entries
+        samples.append((count, heads, entries))
+        details[f"CHANNEL_BOUND_{index}"] = bound
+        details[f"CHANNEL_OTHER_{index}"] = other
+        details[f"CHANNEL_FLAGS_{index}"] = flags
+        # _nv027684rm encodes target + instance page. This is a lower
+        # bound on evidence needed, not a length for a future reservation.
+        details[f"CHANNEL_INSTANCES_{index}"] = " ".join(
+            f"CH{i}/T{inst >> 28 & 3}/ADDR{(inst & 0xfffffff) << 12:#x}"
+            for i, (inst, _) in entries.items() if inst >> 31) or "AUCUNE_OBSERVEE"
+        # _nv027839rm, _nv027673rm and _nv027701rm call +390 with
+        # different predicates. Their software channel objects are absent.
+        for mask in (1, 8, 32, 0x28):
+            ids = [str(i) for i, (_, ctrl) in entries.items() if channel_flags(ctrl) & mask]
+            details[f"CCSR_MATCH_{mask:02x}_{index}"] = "INCOMPLET" if missing else ",".join(ids) or "-"
+        check([word(i) for i in range(0xa4, 0xa9)] == [count, heads, profile[7], *profile[:2]],
+              "SCAN_TAIL")
+        pci(0xf1)
+        check(word(0xff) == 0, "SCAN_RC")
+    check(next(stream, None) is None, "SCAN_EXTRA")
+    moving = sum(1 << h for h, pos in positions.items() if len(set(pos)) > 1)
+    different = sum(1 << h for h, pair in configs.items() if pair[0] != pair[1])
+    for h, pair in configs.items():
+        size = pair[-1][4]
+        details[f"HEAD_{h}_SIZE_FIELDS"] = f"{size & 65535}x{size >> 16}"
+        details[f"HEAD_{h}_LINES"] = " ".join(map(str, positions[h]))
+    details.update(SCAN_OBSERVATION="PASS", CHANNEL_COUNT=count, CHANNEL_CHANGED=changed,
+                   CHANNEL_UNPRINTED=truncated, RUNLIST_PENDING_MASK=f"{pending:02x}",
+                   HEAD_MASK=f"{heads & 15:x}", HEAD_CONFIG_CHANGED=f"{different:x}",
+                   RASTER_MOVING_MASK=f"{moving:x}",
+                   RASTER_DECISION="MOUVEMENT_OBSERVE" if moving else "ARRET_NON_PROUVE",
+                   VRAM_REUSE="REFUSEE", VRAM_SURFACE_MAPPING="NON_ETABLI",
+                   SCAN_RAW=" ".join(f"{k:03x}={v:08x}" for k, v in notes))
+    details["SCAN_TRACE_SHA256"] = hashlib.sha256(details["SCAN_RAW"].encode("ascii")).hexdigest()
+    return details, samples
+
+
+def scan_findings(notes, result):
+    result.update(SCAN_OBSERVATION="FAIL", VRAM_REUSE="REFUSEE")
+    split = next((i for i, (k, _) in enumerate(notes) if k >= 0x500), len(notes))
+    if not dma_findings(notes[:split], result):
+        return False
+    try:
+        details, _ = scan_details(notes[split:], dict(notes[:split]))
+    except ValueError as error:
+        result["SCAN_ERROR"] = str(error)
+        tail = notes[split:]
+        if len(dict(tail)) == len(tail):
+            for k, v in tail:
+                if k in (0x5fe, 0x6fe):
+                    result["SCAN_STOP_OFFSET"] = f"{v:08x}"
+                if k in (0x5ff, 0x6ff) and v >> 31:
+                    result["SCAN_STOP_PASS"] = (k >> 8) - 4
+                    result["SCAN_STOP_RC"] = v - 2**32
+        return False
+    result.update(details)
+    return True
+
+
 def verdict(directory, mode):
     def read(name):
         path = directory / name
@@ -214,7 +392,9 @@ def verdict(directory, mode):
                and read("claims") == "1 3")
     if claimed:
         result["HOST_APERTURES"] = "PASS"
-    if mode == "dma-observe":
+    if mode in ("dma-observe", "scan-observe"):
+        if mode == "scan-observe":
+            result.update(SCAN_OBSERVATION="FAIL", VRAM_REUSE="REFUSEE")
         result.update(PCI_DMA_DRAIN="UNVERIFIED", FIFO_OBSERVATION="FAIL",
                       RUNLIST_OWNERSHIP="NON_ETABLIE", DISPLAY_ENGINE_STOP="NON_ATTEINT",
                       VRAM_OWNERSHIP="NON_ETABLIE", FIRMWARE_AUTH="NON_ATTEINT",
@@ -222,9 +402,9 @@ def verdict(directory, mode):
         if (not claimed or (directory / "first-open.errno").exists() or
                 any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
             return result, False
-        ok = dma_findings(notes, result)
+        ok = (scan_findings if mode == "scan-observe" else dma_findings)(notes, result)
         if not ok:
-            result["DMA_PARTIAL"] = " ".join(f"{k:03x}={v:08x}" for k, v in notes[:180])
+            result["DMA_PARTIAL"] = " ".join(f"{k:03x}={v:08x}" for k, v in notes[:420])
         return result, ok
     if mode == "handoff":
         return result, claimed and not notes

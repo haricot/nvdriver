@@ -10,6 +10,94 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
+### Prochain essai · listes, canaux et affichage
+
+Utiliser la copie dédiée à `scan-observe`. L’essai précédent a confirmé
+la vidange PCIe et le routage de neuf moteurs sur sept listes et quatre
+PBDMA. Il ne contient ni le registre des demandes de chaque liste, ni
+les canaux hérités, ni les paramètres de l’image après retrait de simpledrm.
+La perte de la console peut durer jusqu’au redémarrage manuel, qui peut
+se bloquer. Sauvegarder son travail avant de choisir l’entrée texte
+NVDRIVER Laboratory. Seul l’utilisateur lance cet essai depuis le clavier
+du portable, sous son compte habituel.
+
+```sh
+~/tmp/gp104-scan essai
+```
+
+Le contrôle 36 charge et retire le module à cible PCI vide. Si le contrôle
+36/36 réussit, regarder le voyant Verr. Maj. Confirmer avec `OUI ECRAN`
+uniquement après deux allumages physiques sur le même voyant et si le
+risque est accepté. Entrée seule annule. Après confirmation, ne rien
+taper à l’aveugle. Attendre la fin de la collecte, signalée par deux
+allumages, quatre secondes de pause et deux autres allumages. Le rapport
+est enregistré avant ce signal. Ne pas relancer en cas de doute. Une
+fois revenu manuellement au démarrage habituel, lire le résultat.
+
+```sh
+~/tmp/gp104-scan status
+```
+
+La commande facultative `~/tmp/gp104-scan rejouer` travaille hors ligne
+sur ce seul rapport. Elle refuse les captures incomplètes, les mélanges
+de modes et les données provenant d’un autre démarrage ou module.
+
+### Ce que mesure le nouveau mode
+
+Le paramètre `gp104_scan_observe` dépend du mode DMA privé. Le pilote
+alloue les deux zones de travail CPU avant le retrait de la console.
+Après la vidange PCIe et le premier relevé FIFO, chaque passage vérifie
+de nouveau le bus master et les transactions en attente avant et après
+les lectures. Le pilote ne réarme pas les transferts. Les deux passages
+sont espacés d’au moins 2,3 ms. Le premier refus interrompt les lectures
+BAR0. Les contrôles PCI et la consignation de l’erreur restent possibles.
+
+| Champ du rapport | Interprétation et limite |
+|---|---|
+| `SCAN_OBSERVATION=PASS` | Les deux relevés sont complets. Une activité observée est un résultat valide de cet essai. |
+| `RUNLIST_PENDING_MASK` | Un bit par liste ayant présenté une demande en attente sur au moins un passage. Zéro ne prouve aucune exclusivité. |
+| `CHANNEL_BOUND_1/2`, `CHANNEL_CHANGED` | Instances liées et nombre de couples instance/contrôle différents entre les deux parcours. La comparaison couvre tous les canaux, y compris au-delà de la limite du journal. |
+| `CHANNEL_UNPRINTED` | Nombre d’entrées omises au total au-delà des huit premières liaisons et huit autres couples non nuls de chaque passage. Si ce nombre est positif, le rejeu intégral est refusé. |
+| `RASTER_MOVING_MASK` | Une ligne de balayage a varié sur les têtes indiquées. Un zéro ne certifie pas l’arrêt. |
+| `HEAD_*_CORE_RELATIVE_*` | Pour un format reconnu, décalage et empreinte en octets dans le contexte DMA de la couche principale. La couche visible et la traduction physique restent à déterminer. |
+| `VRAM_REUSE=REFUSEE` | Aucun droit sur les anciennes allocations, l’image, le curseur, les tables ou les protections WPR/VPR. |
+
+La sonde ne désactive ni liste ni tête d’affichage. Elle ne modifie aucun
+sélecteur, ne réserve ni n’écrit de VRAM et ne démarre aucun Falcon.
+Le retrait de simpledrm et la désactivation du bus master PCI sont les
+changements matériels de cette procédure. Un écran noir ne prouve pas
+un arrêt du balayage.
+
+### Sources et preuves du relevé
+
+- **[D] NVIDIA 580.178.04**. La table GP104 sélectionne
+  `OBJFIFO+0x1a8` → `_nv027729rm` pour la capacité réelle. Les chemins
+  `+0x360` et `+0x480` utilisent le mot d’instance. Les chemins
+  `+0x390` et `+0x5e8` utilisent le mot de contrôle. Les appelants
+  `_nv027839rm`, `_nv027673rm` et `_nv027701rm` interrogent respectivement
+  les masques 1, 8 et 32 séparément, puis 0x28 avec correspondance partielle.
+  Leurs objets logiciels ne peuvent être reconstitués à partir de ces
+  seuls bits. En particulier, les bits 19 à 16 ne servent pas à attribuer
+  un propriétaire GP104. `_nv028191rm` teste le bit 20 du statut de liste.
+- **[D] Affichage**. `_nv040140rm` sépare les deux demi-mots du relevé de
+  balayage. `_nv024397rm` et `_nv024568rm` avec `_nv013148rm` accèdent au
+  banc de méthodes armées. `_nv000297kms` encode l’origine en unités de
+  256 octets et le champ du pas. Le routage GP102 vers
+  [core917d](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/dispnv50/core.c),
+  les [méthodes de tête](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/dispnv50/head907d.c)
+  et le [curseur](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/dispnv50/head917d.c)
+  permettent de recouper les champs. Une adresse BOOTFB dans BAR3 ne
+  donne aucune base de contexte DMA.
+- **[E] Rejeu**. Les lectures Rust du module lié sont rejouées dans Unicorn
+  avec un accès PCI simulé. Les fonctions originales sont appelées sur
+  des objets synthétiques pour la capacité, les positions de ligne et les
+  prédicats de canal. Aucune commande de soumission ou d’arrêt n’est exécutée.
+  Le calculateur Rust vérifie séparément le refus d’attribution et un
+  modèle d’exclusion des premières pages d’instance vidéo et des marges
+  VGA et VBIOS. La taille complète de chaque instance reste inconnue.
+
+### Historique des essais précédents
+
 **Essai de vidange PCI et observation FIFO terminé le 14 décembre 2026.**
 Les deux relevés sont disponibles pour le rejeu hors ligne. Garder les
 rapports DMA et PMU dans leurs copies d’origine. Ne pas répéter ces essais

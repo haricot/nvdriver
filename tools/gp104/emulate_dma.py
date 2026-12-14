@@ -23,7 +23,11 @@ def require(condition, reason):
 
 
 class Sampler:
-    def __init__(self, path):
+    def __init__(self, path, *, scan=False):
+        entry = "nv_rs_gp104_scan_observe" if scan else ENTRY
+        self.size = 4098 * 8 if scan else 320
+        self.limit = 2000000 if scan else 100000
+        self.pages = (self.size + 4095) & ~4095
         cpu = self.cpu = Uc(UC_ARCH_X86, UC_MODE_64)
         with Path(path).open("rb") as source:
             elf = ELFFile(source)
@@ -34,9 +38,15 @@ class Sampler:
             funcs = {s.name: (s["st_value"], s["st_size"]) for s in symbols.iter_symbols()
                      if s["st_shndx"] == index and s["st_info"]["type"] == "STT_FUNC"
                      and not s.name.startswith("__pfx_") and
-                     (ENTRY in s.name or ("gp104_nvdec_ownership" in s.name
-                                          and s.name.endswith("8Topology6decode")))}
-            self.entry = BASE + funcs[ENTRY][0]
+                     (entry in s.name or (not scan and "gp104_nvdec_ownership" in s.name
+                                          and s.name.endswith("8Topology6decode")) or
+                      (scan and s.name.endswith("20channel_status_flags")) or
+                      # rustc may outline .enumerate().next() for the bounded
+                      # Take<IterMut<u64>> walk. Execute the real helper.
+                      (scan and "4core4iter8adapters9enumerate" in s.name and
+                       "9Enumerate" in s.name and "4take4Take" in s.name and
+                       "5slice4iter7IterMuty" in s.name and "8Iterator4next" in s.name))}
+            self.entry = BASE + funcs[entry][0]
             raw = text.data()
             image = bytearray(b"\xcc" * ((len(raw) + 4095) & ~4095))
             for start, size in funcs.values():
@@ -59,7 +69,7 @@ class Sampler:
         cpu.mem_map(READ, 4096, UC_PROT_READ | UC_PROT_EXEC)
         for pc in (READ, NOTE, RET):
             cpu.mem_write(pc, b"\xc3")
-        cpu.mem_map(BUF, 4096, UC_PROT_READ | UC_PROT_WRITE)
+        cpu.mem_map(BUF, self.pages, UC_PROT_READ | UC_PROT_WRITE)
         cpu.mem_map(STACK, 16384, UC_PROT_READ | UC_PROT_WRITE)
         cpu.hook_add(UC_HOOK_CODE, self.callback, begin=READ, end=NOTE)
 
@@ -79,16 +89,19 @@ class Sampler:
             require(pc == NOTE and arg >> 16 == 0x4c47, "journal")
             self.notes.append((arg & 65535, dest & 0xffffffff))
 
-    def run(self, trace, fault=None):
+    def run(self, trace, fault=None, *, phase=0):
         self.trace, self.fault, self.n, self.notes = trace, fault, 0, []
         cpu = self.cpu
-        # The permitted 320 bytes end exactly at the unmapped page boundary.
-        ptr, sp = BUF + 4096 - 320, STACK + 16384 - 8
-        cpu.mem_write(ptr, bytes(320))
+        # Scratch ends exactly at the unmapped page boundary. Only phase
+        # zero gets fresh memory. The second pass must compare the first.
+        ptr, sp = BUF + self.pages - self.size, STACK + 16384 - 8
+        if phase == 0:
+            cpu.mem_write(ptr, bytes(self.size))
+        cpu.reg_write(UC_X86_REG_RDX, phase)
         cpu.mem_write(sp, struct.pack("<Q", END))
         for reg, value in ((UC_X86_REG_RDI, LEASE), (UC_X86_REG_RSI, ptr), (UC_X86_REG_RSP, sp)):
             cpu.reg_write(reg, value)
-        cpu.emu_start(self.entry, END, timeout=1000000, count=100000)
+        cpu.emu_start(self.entry, END, timeout=3000000, count=self.limit)
         require(cpu.reg_read(UC_X86_REG_RIP) == END, "limite d'émulation")
         rc = cpu.reg_read(UC_X86_REG_RAX) & 0xffffffff
         return rc - (1 << 32) if rc >> 31 else rc, self.n, self.notes
