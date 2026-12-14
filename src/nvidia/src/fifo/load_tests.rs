@@ -472,6 +472,99 @@ fn runlist_buffer_request_of_the_traced_board() {
     assert_eq!(runlist_buffer_bytes(1), 0x20);
 }
 
+// Same cached GR row and empty owner as nvi3_gp104_fifo_stop_oracle.py.
+// The HW trigger here is a recorded event on Model, never a device access.
+fn gp104_stop_vector(row: &str) {
+    let fields: Vec<_> = row.split('|').collect();
+    assert_eq!(fields.len(), 4);
+    let args: [u64; 8] = words(fields[0]).try_into().unwrap();
+    let [id, tag, dma, engine, force, pbdma, missing, status] = args.map(|v| v as u32);
+    let mut gr = [0u8; 100];
+    for (index, word) in [
+        (0, 0xd334_df00),
+        (1, tag),
+        (3, id),
+        (12, 1),
+        (16, dma),
+        (20, 1),
+    ] {
+        gr[4 * index..4 * index + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let mut sw = [0u8; 100];
+    sw[..4].copy_from_slice(&0x95a6_f500u32.to_le_bytes());
+    let records = [gr, sw].map(|bytes| EngineRecord::from_bytes(&bytes).unwrap());
+    let inputs = Inputs {
+        records: &records,
+        pbdma_count: (dma + 1) as u8,
+        objmc: true,
+        gpu: GpuFlags {
+            byte_911: true,
+            ..GpuFlags::default()
+        },
+        mc: NO_MC,
+        clock: clock_gating::Inputs {
+            gpu_22c8: None,
+            gpu_6d41: false,
+        },
+        overrides: &[],
+        config: config(None, None, 500_000, 0).0,
+        flags: 0,
+    };
+    let mut owners = owners(
+        &records,
+        &[0x1fd200, 0x1fd100],
+        (missing != 0).then_some(id),
+    );
+    let mut state = State {
+        mc: MC_STATE,
+        gpu_99f: false,
+        fifo_7f0: 0,
+        debug_80d: 0,
+        owners: &mut owners,
+        lpwr: lpwr::Reference::default(),
+    };
+    let mut io = Model::new();
+    io.reads.insert(0x3080 + 4 * dma, vec![pbdma]);
+    io.reads.insert(0x2640 + 8 * tag, vec![engine]);
+    io.reads.insert(0x2630, vec![0x5a00]);
+    io.reads.insert(0x2638, listed(fields[1]));
+    io.check = listed(fields[2]);
+    // Keep an unexpected extra poll finite and detectable.
+    io.check.push(0x65);
+    let result = stop_engine(
+        &mut io,
+        &inputs,
+        &mut state,
+        runlist_count(&records).unwrap(),
+        0,
+        force != 0,
+    );
+    assert_eq!(result, Ok(NvStatus(status)), "{row}");
+    assert_eq!(io.events.join(" "), fields[3], "{row}");
+    assert_eq!(io.check, [0x65]);
+}
+
+#[test]
+fn gp104_stop_refuses_busy_before_scheduling() {
+    gp104_stop_vector("3 2 1 80000000 0 0 0 3f|0|-|r:3084:0 r:2650:80000000");
+    gp104_stop_vector("3 2 1 0 0 0 1 1f|0|-|r:3084:0 r:2650:0 r:2630:5a00 w:2630:5a08 ts:7a120:0 e:e2829d9:53d0000 A:53d e:e1419f7:4ba1000 e:e48c8c4:a151000 S:1f:a15");
+}
+
+#[test]
+#[ignore = "requires tools/nvi3_gp104_fifo_stop_oracle.py output"]
+fn gp104_stop_matches_580() {
+    let path = std::env::var_os("NV_RS_GP104_FIFO_STOP").unwrap();
+    let vectors = std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        crate::gpu::wpr_blob::tests::sha256(vectors.as_bytes()),
+        "759399e49adbfa77f843f46d87091bc6d11c3d12f25341189c018ae52771b33b"
+    );
+    assert_eq!(vectors.lines().count(), 54);
+    for row in vectors.lines() {
+        gp104_stop_vector(row);
+    }
+}
+
 #[test]
 fn constructor_defaults() {
     let (config, log) = config(None, None, 0x7a120, 0);

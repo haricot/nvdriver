@@ -468,6 +468,36 @@ fn row(records: &[EngineRecord], index: u32) -> Result<(u32, u32, u32), NvStatus
     Ok((runlist, tag, pbdma))
 }
 
+/// _nv027771rm on an existing, unrestricted owner. Also checked with
+/// the GP104 binders in tools/nvi3_gp104_fifo_stop_oracle.py. The engine
+/// busy output of _nv027871rm comes from +3f0 (_nv028082rm). The PBDMA
+/// read precedes it but is not the output tested by this caller.
+/// A successful preempt does not exclude other VRAM users or prove idle.
+fn stop_engine<S: Services>(
+    services: &mut S,
+    inputs: &Inputs<'_>,
+    state: &mut State<'_>,
+    runlists: u32,
+    index: u32,
+    force: bool,
+) -> Result<NvStatus, NvStatus> {
+    let (runlist, tag, pbdma) = row(inputs.records, index)?;
+    services.read32(PBDMA_STATUS.wrapping_add(pbdma.wrapping_mul(4)))?;
+    let engine = services.read32(ENGINE_STATUS.wrapping_add(tag.wrapping_mul(8)))?;
+    if engine >> 31 != 0 && !force {
+        return Ok(NvStatus(0x3f));
+    }
+    restricted(services, &inputs.gpu, runlist)?;
+    set_scheduling(services, inputs, &mut state.lpwr, runlist, true)?;
+    services.timeout_start(inputs.config.wait_timeout_us)?;
+    let status = stop_runlist(services, inputs, state, runlists, runlist)?;
+    if status != NvStatus::OK {
+        services.log(LOG_FIFO, 0xa15_1000)?;
+        services.assert_status(status, 0xa15)?;
+    }
+    Ok(status)
+}
+
 /// OBJFIFO+160 _nv027753rm(gpu, fifo, 0, enable, timeout).
 fn program_context_switch_timeout<S: Services>(
     services: &mut S,
@@ -486,17 +516,8 @@ fn program_context_switch_timeout<S: Services>(
     let runlists = runlist_count(inputs.records)?;
     // _nv027770rm.
     for index in 0..engines {
-        let (runlist, tag, pbdma) = row(inputs.records, index)?;
-        // _nv027871rm; with the caller's flag set the busy answer is unused.
-        services.read32(PBDMA_STATUS.wrapping_add(pbdma.wrapping_mul(4)))?;
-        services.read32(ENGINE_STATUS.wrapping_add(tag.wrapping_mul(8)))?;
-        restricted(services, &inputs.gpu, runlist)?;
-        set_scheduling(services, inputs, &mut state.lpwr, runlist, true)?;
-        services.timeout_start(inputs.config.wait_timeout_us)?;
-        let status = stop_runlist(services, inputs, state, runlists, runlist)?;
+        let status = stop_engine(services, inputs, state, runlists, index, true)?;
         if status != NvStatus::OK {
-            services.log(LOG_FIFO, 0xa15_1000)?;
-            services.assert_status(status, 0xa15)?;
             services.log(LOG_ENGINES, 0xce1_1000)?;
             services.assert_status(status, 0xce1)?;
             services.log(LOG_TIMEOUT, 0x4b8_1000)?;
