@@ -202,16 +202,32 @@ impl Io for Replay<'_> {
 fn compare_original_pmu_vaspace() {
     let path = std::env::var_os("NV_RS_PMU_VASPACE_ORACLE").expect("generate the oracle first");
     let fixture = std::fs::read_to_string(path).unwrap();
-    compare_space(&fixture, v100_plan(), false);
+    compare_space(&fixture, v100_plan(), None);
 }
 
 #[test]
 #[ignore = "requires GP104 DMA vectors for 580.178.04"]
 fn gp104_pmu_dma_matches_original() {
-    compare_space(&gp104_dma_vectors(), gp104_plan(), true);
+    compare_space(&gp104_dma_vectors(), gp104_plan(), Some(9));
 }
 
-fn compare_space(fixture: &str, plan: Plan, gp104: bool) {
+pub(in crate::gpu) fn gp104_logger_vectors() -> String {
+    let path = std::env::var_os("NV_RS_GP104_LOGGER_ORACLE").expect("generate logger.txt first");
+    let data = std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        crate::gpu::wpr_blob::tests::sha256(data.as_bytes()),
+        "00a2cdcd3df5a26e5433334006bad124c8d920ca7d06ebbd2e9be847a670b67b"
+    );
+    data
+}
+
+#[test]
+#[ignore = "requires GP104 DMA logger vectors"]
+fn gp104_pmu_logger_matches_original() {
+    compare_space(&gp104_logger_vectors(), gp104_plan(), Some(3));
+}
+
+fn compare_space(fixture: &str, plan: Plan, gp104: Option<usize>) {
     let (mut count, mut accesses) = (0, 0usize);
     for line in fixture.lines() {
         let fields: Vec<&str> = line.split(';').collect();
@@ -238,10 +254,11 @@ fn compare_space(fixture: &str, plan: Plan, gp104: bool) {
         assert_eq!(addresses[..2], [VA_START, VA_EXTENT]);
         let mut replay = Replay::new(name, events, &plan);
         let total = replay.tokens.len();
-        let mut space = if gp104 {
-            assert!(buffers.is_empty() && subcontexts == 0);
-            assert_eq!(words(statuses).len(), 8);
-            assert_eq!(addresses.len(), 3);
+        let mut space = if gp104.is_some() {
+            assert_eq!(subcontexts, 0);
+            assert!(matches!(buffers.as_slice(), [] | [(0x19d0, _)]));
+            assert_eq!(words(statuses).len(), 8 + buffers.len() * 3);
+            assert_eq!(addresses.len(), 3 + buffers.len());
             Space::gp104(bar2_base as u32)
         } else {
             Space::new(bar2_base as u32, subcontexts as u32)
@@ -272,10 +289,26 @@ fn compare_space(fixture: &str, plan: Plan, gp104: bool) {
         );
         for (index, (size, address)) in buffers.iter().enumerate() {
             replay.expect(&format!("a:e:{address:x}"));
+            if gp104.is_some() {
+                assert_eq!(
+                    space.map_system(&mut replay, &plan, *address, 4096),
+                    Err(NvStatus::NOT_SUPPORTED)
+                );
+                assert_eq!(
+                    space.map_system(&mut replay, &plan, address + 1, *size),
+                    Err(NvStatus::INVALID_ARGUMENT)
+                );
+            }
             assert_eq!(
                 space.map_system(&mut replay, &plan, *address, *size),
                 Ok(Ok(addresses[3 + index]))
             );
+            if gp104.is_some() {
+                assert_eq!(
+                    space.map_system(&mut replay, &plan, *address, *size),
+                    Err(NvStatus::NOT_SUPPORTED)
+                );
+            }
         }
         // Unload.
         space.surface_cpu_unmap(&mut replay).unwrap();
@@ -305,8 +338,8 @@ fn compare_space(fixture: &str, plan: Plan, gp104: bool) {
         count += 1;
         accesses += total;
     }
-    if gp104 {
-        assert_eq!(count, 9);
+    if let Some(expected) = gp104 {
+        assert_eq!(count, expected);
     } else {
         assert!(count >= 40);
     }

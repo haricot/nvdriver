@@ -13,7 +13,6 @@ import hashlib
 import json
 from pathlib import Path
 import struct
-import sys
 
 from _gpu_pmu_oracle_check import require
 
@@ -84,6 +83,26 @@ class Gp104:
         finally:
             self.registry = self.entry = 0
 
+    def logger(self, address):
+        """The secondary descriptor allocated by GP104 PMU InitLocked."""
+        h = self.h
+        name = f"logger_{address:x}"
+        result = h["pmu_case"](name, gp104=self, instance=0x1ffd1f000, surface=0x1ffb11000,
+                               surface_bytes=0x207a00, levels=h["levels"](6, 0x1ffd1e000),
+                               subcontexts=0, buffers=[(0x19d0, address)], bar2_base=0x1000, mmu=[])
+        require(result["statuses"] == [0] * 11 and result["addresses"] == [0x4000000, 0x4208000],
+                f"{name} status/VA")
+        require(h["state"]["phases"] == [
+            "_nv060601rm", "_nv044111rm", "_nv026096rm", "_nv040832rm", "_nv044111rm",
+            "_nv026096rm", "_nv026107rm", "_nv026107rm", "_nv040832rm", "_nv060602rm",
+        ] and h["state"]["map_flags"] == 0, f"{name} mapping lifecycle")
+        events = result["events"]
+        start = events.index("P:buffer")
+        for i in range(2):
+            pte = (((address >> 12) + i) << 8 | 0xf).to_bytes(8, "little")
+            token = f"C:{0x7040 + 8*i:x}:{0x1ffd19040 + 8*i:x}:{pte.hex()}"
+            start = events.index(token, start) + 1
+
     def run(self, name, size, instance, surface, top, base=0x1000, poll=False):
         h = self.h
         levels = h["levels"](4 + (size + 0x1fffff) // 0x200000, top)
@@ -145,6 +164,13 @@ def main():
         json.dump(report, f, indent=2)
         f.write("\n")
     print("GP104_DMA_PASS", len(cases), report["vectors_sha256"])
+    for address in (0x12345000, 0x400000000, 0xfffff000):
+        profile.logger(address)
+    require(len(env["rows"]) == 12, "incomplete logger sweep")
+    data = ("\n".join(env["rows"][9:]) + "\n").encode("ascii")
+    with (args.out / "logger.txt").open("xb") as f:
+        f.write(data)
+    print("GP104_LOGGER_PASS", 3, hashlib.sha256(data).hexdigest())
 
 
 if __name__ == "__main__":

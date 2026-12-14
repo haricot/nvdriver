@@ -73,7 +73,6 @@ Oracle row: name;inputs;statuses;events. Events as in the Falcon harness,
 plus P:<phase>, bind and sc:<n> (subcontext count asked).
 """
 import hashlib
-import json
 from pathlib import Path
 import sys
 
@@ -220,7 +219,10 @@ def pmu_case(name, record=False, *, gp104=None, **changes):  # noqa: C901
         require(q(fifo + 0x170) == by_name["_nv040326rm"])  # noqa: F821
         wd(fifo + 0x3c0, case["subcontexts"])  # noqa: F821
     else:
-        require(not case["subcontexts"] and not case["buffers"])
+        require(not case["subcontexts"])
+        if case["buffers"]:
+            require(len(case["buffers"]) == 1 and case["buffers"][0][0] == 0x19d0
+                    and case["surface_bytes"] == 0x207a00, "GP104 logger profile")
         require(cpu.mem_read(fifo + 0x44d, 1)[0] == 0)  # noqa: F821
         require(q(fifo + 0x170) == by_name["_nv040327rm"])  # noqa: F821
     wq(GPU + 0x22d0, fifo)  # noqa: F821

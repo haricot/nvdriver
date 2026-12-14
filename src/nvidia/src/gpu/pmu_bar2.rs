@@ -1,7 +1,9 @@
 //! PMU address space on BAR0 and BAR2. The opt-in GP104 framebuffer
 //! profile is checked by tools/nvi3_gp104_pmu_dma_oracle.py, chip HAL
 //! 0x1f. It uses register flushes, no subcontext writes, and one
-//! post-invalidate flush. The description below covers the GV100 profile.
+//! post-invalidate flush. The optional InitLocked logger is a 0x19d0-byte
+//! system allocation after the 0x207a00-byte surface. The description
+//! below covers the GV100 profile.
 //!
 //! The GV100 PMU address space on BAR0 and BAR2: instance block, super
 //! surface, page levels, mappings and their removal, for a GV100 whose BAR2
@@ -673,7 +675,18 @@ impl Space {
         bytes: u64,
     ) -> Result<Result<u64, NvStatus>, NvStatus> {
         self.usable(plan)?;
-        if self.profile == Profile::Gp104 {
+        // The only GP104 system mapping exercised through the GP104 DMA
+        // binders is the logger, after the complete CPU-mapped surface.
+        if self.profile == Profile::Gp104
+            && (bytes != 0x19d0
+                || !matches!(
+                    self.surface,
+                    Some((_, super::gp104_pmu::layout::SURFACE_BYTES))
+                )
+                || self.surface_cpu.is_none()
+                || self.removed
+                || self.ranges.iter().flatten().count() != 1)
+        {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         if self.pending.is_some() || !self.in_use() || address & (PAGE - 1) != 0 {
