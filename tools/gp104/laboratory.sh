@@ -45,6 +45,7 @@ if [[ $mode == prepare ]]; then
         modinfo -F parm "$ko" | grep '^gp104_display_handoff:'
         modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
         modinfo -F parm "$ko" | grep '^gp104_dma_observe:'
+        modinfo -F parm "$ko" | grep '^gp104_scan_observe:'
         read -r release _ <<< "$(modinfo -F vermagic "$ko")"
         [[ $release == "$(uname -r)" ]]
         python3 - "$ko" <<'PY'

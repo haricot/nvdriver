@@ -15,6 +15,7 @@
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
 extern int nv_rs_gp104_fifo_observe(struct nv_rs_pci *lease, void *scratch);
+extern int nv_rs_gp104_scan_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
 #include "gp104_dma_observe.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
                                u16 subvendor, u16 subdevice);
@@ -53,6 +54,9 @@ MODULE_PARM_DESC(gp104_pmu_observe, "Read GP104 Max-Q PMU state once during Labo
 static bool gp104_dma_observe;
 module_param(gp104_dma_observe, bool, 0400);
 MODULE_PARM_DESC(gp104_dma_observe, "Laboratory only: drain GP104 PCI DMA and sample FIFO without runtime ownership");
+static bool gp104_scan_observe;
+module_param(gp104_scan_observe, bool, 0400);
+MODULE_PARM_DESC(gp104_scan_observe, "Laboratory only: sample inherited GP104 display and channel state after DMA drain");
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {
@@ -114,7 +118,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * userspace open. Validate policy before even considering ReBAR. */
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
         return -EINVAL;
-    if (gp104_dma_observe && gp104_pmu_observe)
+    if ((gp104_dma_observe && gp104_pmu_observe) ||
+        (gp104_scan_observe && !gp104_dma_observe))
         return -EINVAL;
     if (gp104_display_handoff &&
         (strcmp(pci_target, "0000:01:00.0") ||
@@ -143,13 +148,21 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     /* The BAR0 lease is valid but still private. No owner, RM node,
      * operation mutex or open callback can race the platform removal. */
     if (gp104_dma_observe) {
-        u32 config;
+        u32 config, pass;
+        void *scan = NULL;
         /* Rust TopologyScratch, repr(C), 16 masks and 64 PTOP words. */
         void *scratch = devm_kcalloc(&pdev->dev, 80, sizeof(u32), GFP_KERNEL);
 
         if (!scratch) {
             error = -ENOMEM;
             goto fail_lease;
+        }
+        if (gp104_scan_observe) {
+            scan = devm_kcalloc(&pdev->dev, 4098, sizeof(u64), GFP_KERNEL);
+            if (!scan) {
+                error = -ENOMEM;
+                goto fail_lease;
+            }
         }
         error = nv_rs_dma_pci_sample(pdev, &config);
         if (error) goto fail_lease;
@@ -159,6 +172,21 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         if (error) return error;
         error = nv_rs_dma_observe_once(pdev, lease, scratch);
         nv_rs_bringup_note(lease, 0x4c470405, error);
+        for (pass = 0; scan && !error && pass < 2; pass++) {
+            u32 base = 0x4c470500 + pass * 0x100;
+            int end;
+
+            if (pass)
+                usleep_range(2300, 2800);
+            error = nv_rs_dma_checkpoint(pdev, lease, base + 0xf0);
+            if (!error) {
+                error = nv_rs_gp104_scan_observe(lease, scan, pass);
+                end = nv_rs_dma_checkpoint(pdev, lease, base + 0xf1);
+                if (end)
+                    error = end;
+            }
+            nv_rs_bringup_note(lease, base + 0xff, error);
+        }
         /* Even a timeout retains the private lease until removal. Binding
          * success is never evidence that the measurement succeeded. */
         return 0;
