@@ -19,7 +19,8 @@ def trace(words, base, windows, controls):
     if routes and report.sor1_selected(words[base+4], words[base+5],
                                       [words[base+0xb0+i] for i in range(16)]):
         start = 2*base - 0x500
-        reads += [(reg, words[start+i]) for i, reg in enumerate(report.sor1_registers())]
+        registers = (*report.sor1_registers(), *report.EVO_REGS)
+        reads += [(reg, words[start+i]) for i, reg in enumerate(registers)]
     for h in range(4):
         if not words[base+4] & (1 << h):
             continue
@@ -117,7 +118,7 @@ def verify(cpu, rows, mappings):
     for phase, base in enumerate((0x700, 0x800)):
         reads = trace(words, base, *mappings[phase])
         start = 2*base - 0x500
-        expected = [(k, v) for k, v in rows if base <= k < base + 0xf0 or start <= k < start+310]
+        expected = [(k, v) for k, v in rows if base <= k < base + 0xf0 or start <= k < start+342]
         rc, n, log = cpu.run(reads, phase=phase, surface=True)
         require(not rc and n == len(reads) and log == expected, "Rejeu des surfaces divergent")
         total += n

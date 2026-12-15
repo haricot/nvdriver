@@ -60,7 +60,7 @@ module_param(gp104_scan_observe, bool, 0400);
 MODULE_PARM_DESC(gp104_scan_observe, "Laboratory only: sample inherited GP104 display and channel state after DMA drain");
 static bool gp104_surface_observe;
 module_param(gp104_surface_observe, bool, 0400);
-MODULE_PARM_DESC(gp104_surface_observe, "Laboratory only: read GP104 EVO surfaces and 0208 SOR1 pre-transition context after both channel scans");
+MODULE_PARM_DESC(gp104_surface_observe, "Laboratory only: read GP104 surfaces and 0208 EVO channel and class context after both channel scans");
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {

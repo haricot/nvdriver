@@ -149,11 +149,12 @@ class Session(unittest.TestCase):
     def test_local_confirmations_are_distinct(self):
         for mode, word in (("local", "OUI"), ("pmu-observe", "OUI PMU"),
                            ("dma-observe", "OUI DMA"), ("scan-observe", "OUI ECRAN"),
-                           ("surface-observe", "OUI SOR1")):
+                           ("surface-observe", "OUI EVO")):
             command = f'mode={mode}; fail() {{ exit 1; }}; confirm_local'
             self.shell(command + f' <<< "{word}"')
             for other in ("", "OUI", "OUI PMU", "OUI PMU ", "OUI DMA", "OUI DMA ",
-                          "OUI ECRAN", "OUI ECRAN ", "OUI SURFACES", "OUI VGA", "OUI CRTC", "OUI ROUTES", "OUI SOR1", "OUI SOR1 "):
+                          "OUI ECRAN", "OUI ECRAN ", "OUI SURFACES", "OUI VGA", "OUI CRTC",
+                          "OUI ROUTES", "OUI SOR1", "OUI EVO", "OUI EVO "):
                 if other != word:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.shell(command + f' <<< "{other}"')
@@ -196,13 +197,13 @@ class Session(unittest.TestCase):
                 ("DMA", 0, "OUI PMU", False), ("DMA", 0, "OUI DMA", True),
                 ("ECRAN", 1, "OUI ECRAN", False), ("ECRAN", 0, "", False),
                 ("ECRAN", 0, "OUI DMA", False), ("ECRAN", 0, "OUI ECRAN", True),
-                ("SOR1", 1, "OUI SOR1", False), ("SOR1", 0, "", False),
-                ("SOR1", 0, "OUI ROUTES", False), ("SOR1", 0, "OUI SOR1", True)):
+                ("EVO", 1, "OUI EVO", False), ("EVO", 0, "", False),
+                ("EVO", 0, "OUI SOR1", False), ("EVO", 0, "OUI EVO", True)):
             master, slave = pty.openpty()
             try:
                 os.write(master, (word + "\n").encode())
                 p = subprocess.run(["bash", "-euc", script, "mock", str(session), str(signal_rc),
-                                    {"ECRAN": "scan-observe", "SOR1": "surface-observe"}
+                                    {"ECRAN": "scan-observe", "EVO": "surface-observe"}
                                     .get(name, name.lower() + "-observe")],
                                    cwd=self.root, stdin=slave, capture_output=True, timeout=4, text=True)
             finally:

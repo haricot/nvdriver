@@ -71,7 +71,10 @@ def sor1_rows(count=32, active=True):
                    0x660230: 123, 0x640230: 456, 0x619e04: 1, 0x619e08: 0xabcdef34,
                    0x616104: 0x102, 0x616108: 0x10001, 0x61610c: 0x2222,
                    0x619f00: 9, 0x619f04: 0x20e09, 0x61940c: 0xa51b3e40, 0x619480: 0xf1234567}
-            result.extend(enumerate((raw.get(reg, 0) for reg in report.sor1_registers()),
+            raw.update({0x61000c: 0x280, 0x612018: 4, 0x619498: 0x8000, 0x610490: 0x48070088,
+                        **{0x610490+16*i: 0x40000 if i <= 4 else 0x30000 for i in range(1, 9)}})
+            registers = (*report.sor1_registers(), *report.EVO_REGS)
+            result.extend(enumerate((raw.get(reg, 0) for reg in registers),
                                     0x900 if k == 0x7bf else 0xb00))
     return result
 
@@ -160,7 +163,7 @@ class Scan(unittest.TestCase):
 
     def test_sor1_capture_is_not_a_release(self):
         rows = sor1_rows()
-        self.assertEqual(len(rows), 916)
+        self.assertEqual(len(rows), 980)
         prefix = fifo() + scan(heads=0x30700f0f)
         data = self.decode(prefix + rows, True, "surface-observe")
         self.assertEqual(data["SOR1_CAPTURE"], "STABLE")
@@ -181,6 +184,30 @@ class Scan(unittest.TestCase):
         self.decode(prefix + list(values.items()), False, "surface-observe")
         self.assertEqual(self.decode(prefix + [(k, v) for k, v in values.items() if k < 0xb00],
                                      True, "surface-observe")["SOR1_CAPTURE"], "INCOMPLETE")
+
+    def test_channel_ids_and_selector(self):
+        prefix = fifo() + scan(heads=0x30700f0f)
+        rows = dict(sor1_rows())
+        def verify():
+            return self.decode(prefix + list(rows.items()), True, "surface-observe")
+        self.assertEqual(verify()["EVO_CAPTURE"], "STABLE")
+        self.assertEqual(verify()["EVO_CLASSE_9870_SANS_OPTION"], "DEJA_SELECTIONNEE")
+        for start in (0xa36, 0xc36):
+            rows[start] = rows[start+31] = 0xc1000280
+            rows[start+3+9] = rows[start+3+16] = 1
+            rows[start+20+8] = 0x80000001
+        data = verify()
+        self.assertEqual(data["EVO_CAPTURE"], "STABLE")
+        self.assertEqual(data["EVO_CLASSE_9870_SANS_OPTION"], "REQUETE_NECESSAIRE")
+        self.assertEqual(data["EVO_MASQUES_1"], "CANAUX_B0=102000 PORTS_B0=100 PORTS_B31=100")
+        self.assertEqual(data["EVO_CHANNEL_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+        for key in (0x708, 0x824, 0x78c, 0xa36, 0xc37, 0xa38, 0xa4a, 0xc55, 0xc48):
+            rows[key] ^= 1
+            data = verify()
+            self.assertEqual(data["EVO_CAPTURE"], "VARIABLE")
+            self.assertEqual(data["EVO_CLASSE_9870_SANS_OPTION"], "INDETERMINEE")
+            rows[key] ^= 1
 
     def test_sor1_strict_order_and_read_errors(self):
         rows = sor1_rows()
@@ -213,6 +240,9 @@ class Scan(unittest.TestCase):
         replay_dma.parse(log, receipt, boot, scan=extra, surface=True)
         self.assertEqual(extra["surface"], rows)
         for key, value in (("SOR1_CAPTURE=STABLE", "SOR1_CAPTURE=VARIABLE"),
+                           ("EVO_CAPTURE=STABLE", "EVO_CAPTURE=STABLE\nEVO_STOP=PASS"),
+                           ("EVO_CHANNEL_OWNERSHIP=NON_ETABLIE", "EVO_CHANNEL_OWNERSHIP=PASS"),
+                           ("a36=00000280", "a36=00000281"),
                            ("SOR1_RESTORE=NON_TESTEE", "SOR1_RESTORE=PASS"),
                            ("SOR1_SNAPSHOTS=2", "SOR1_SNAPSHOTS=2\nSOR1_STOP=PASS"),
                            ("SOR1_SNAPSHOTS=2", "SOR1_SNAPSHOTS=2\nSOR1_SNAPSHOTS=2"),

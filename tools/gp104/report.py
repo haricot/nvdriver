@@ -547,6 +547,48 @@ def sor1_registers():
     yield 0x61940c
 
 
+EVO_IDS = (*range(9), *range(13, 21))
+EVO_REGS = (0x61000c, 0x612018, 0x619498,
+            *(0x610490+16*i for i in range(17)), *(0x611700+8*i for i in range(9)),
+            0x619498, 0x612018, 0x61000c)
+
+
+def evo_channel_details(result, frames):
+    """Compare two complete frames. The HAL tests bit zero, not ownership."""
+    result["EVO_CHANNEL_OWNERSHIP"] = "NON_ETABLIE"
+    result["EVO_CAPTURE"] = "INCOMPLETE" if frames else "HORS_PROFIL"
+    result["EVO_CLASSE_9870_SANS_OPTION"] = "INDETERMINEE"
+    stable = len(frames) == 2 and result.get("SOR1_CAPTURE") == "STABLE"
+    for index, (values, repeated, method) in frames.items():
+        selector, count, vga = values[:3]
+        controls, ports = values[3:20], values[20:29]
+        # Compare Core, the four Base and four Overlay controls from
+        # the plane samples and the method port sampled with the routes.
+        coherent = (values[:3] == values[-3:][::-1] and controls[:9] == repeated
+                    and ports[0] == method)
+        stable = stable and coherent and values == frames[1][0]
+        active = sum((v & 1) << ch for ch, v in zip(EVO_IDS, controls, strict=True))
+        claimed = sum((v & 1) << ch for ch, v in enumerate(ports))
+        busy = sum((v >> 31) << ch for ch, v in enumerate(ports))
+        result[f"EVO_COHERENCE_{index}"] = "OUI" if coherent else "NON"
+        result[f"EVO_SELECTEUR_{index}"] = (f"{selector:08x} ID={selector & 65535:04x} "
+            f"B24={selector >> 24 & 1} B30={selector >> 30 & 1} B31={selector >> 31}")
+        result[f"EVO_TETES_SI_LECTURE_{index}"] = str(count & 15)
+        result[f"EVO_VGA_BIT15_{index}"] = str(vga >> 15 & 1)
+        result[f"EVO_CONTROLES_{index}"] = " ".join(
+            f"{ch}={v:08x}" for ch, v in zip(EVO_IDS, controls, strict=True))
+        result[f"EVO_PORTS_{index}"] = " ".join(f"{v:08x}" for v in ports)
+        result[f"EVO_MASQUES_{index}"] = (f"CANAUX_B0={active:06x} PORTS_B0={claimed:03x} "
+                                         f"PORTS_B31={busy:03x}")
+    if len(frames) == 2:
+        result["EVO_CAPTURE"] = "STABLE" if stable else "VARIABLE"
+    if stable:
+        # _nv040153rm -> _nv024775rm. Conditional on a fresh context,
+        # 0280 in the supported list and no force flag. No request issued.
+        result["EVO_CLASSE_9870_SANS_OPTION"] = (
+            "DEJA_SELECTIONNEE" if frames[1][0][0] & 0x0100ffff == 0x280 else "REQUETE_NECESSAIRE")
+
+
 def sor1_selected(heads, caps, routes):
     return (heads == 0x30700f0f and caps == 0x02080000 and routes[2] == routes[3] == 0x901
             and routes[14] == 0)
@@ -594,6 +636,7 @@ def surface_details(notes, scan, pci, aperture, geometry):
     legacy = []
     routes = []
     contexts = []
+    evo = {}
     positions = {}
     for index, base in enumerate((0x700, 0x800), 1):
         check(word(0xf0) == pci, "SURFACE_PCI_BEFORE")
@@ -603,6 +646,8 @@ def surface_details(notes, scan, pci, aperture, geometry):
         result[f"EVO_RAW_{index}"] = f"{caps:08x} {cfg:08x} {addr:08x} {ctrl:08x}"
         result[f"EVO_CORE_{index}"] = f"VERSION={caps >> 16:04x} ETAT={(ctrl >> 16) & 31}"
         state = [caps, cfg, addr, ctrl]
+        channel = None
+        planes = {}
         if caps >> 16 == 0x208:
             legacy.append(tuple(word(i) for i in range(9, 19)))
             routes.append(tuple(word(i) for i in range(0xb0, 0xc0)))
@@ -624,10 +669,12 @@ def surface_details(notes, scan, pci, aperture, geometry):
                     f"{by_reg[reg]:08x}" for reg in (0x660220, 0x660230, 0x640220, 0x640230))
                 result[f"SOR1_REPEATED_CHANGES_{index}"] = str(len(
                     {reg for reg, raw in block if raw != by_reg[reg]}))
+                channel = tuple(word(0x100 * (index+1) + len(block) + i) for i in range(len(EVO_REGS)))
         for h in range(4):
             if not masks & (1 << h):
                 continue
             data = [word(0x20 + 32*h + i) for i in range(19)]
+            planes[h] = (data[4], data[12])
             state.extend(data[1:-1])
             if h not in positions:
                 positions[h] = [scan[b + 16*h + j] & 65535 for b in (0x520, 0x620) for j in (0, 12)]
@@ -647,6 +694,9 @@ def surface_details(notes, scan, pci, aperture, geometry):
             for overlay, plane in enumerate(("BASE", "OVERLAY")):
                 result[f"{key}_{plane}_{index}"] = plane_description(data, overlay)
         snapshots.append(state)
+        if channel is not None:
+            repeated = (ctrl, *(planes[h][kind] for kind in (0, 1) for h in range(4)))
+            evo[index] = (channel, repeated, routes[-1][14])
         if caps >> 16 == 0x208:
             routes.append(tuple(word(i) for i in range(0xc0, 0xd0)))
             legacy.append(tuple(word(i) for i in range(0x14, 0x1e)))
@@ -682,6 +732,7 @@ def surface_details(notes, scan, pci, aperture, geometry):
         result["SOR1_RESTORE"] = "NON_TESTEE"
     else:
         result["VGA_CONFIG"] = "HORS_PROFIL"
+    evo_channel_details(result, evo)
     moving = sum(1 << h for h, lines in positions.items() if len(set(lines)) > 1)
     for h, lines in positions.items():
         result[f"SURFACE_{h}_LINES"] = " ".join(map(str, lines))

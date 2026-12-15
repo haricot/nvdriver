@@ -308,6 +308,24 @@ pub fn surfaces(
             }
             capture(0x619480)?;
             capture(0x61940c)?;
+            // 0208 only. Bracket the channel controls with the class
+            // selector (_nv024775rm), head count (_nv024227rm read path)
+            // and selector 17's backing word on the Core release path.
+            capture(0x61000c)?;
+            capture(0x612018)?;
+            capture(0x619498)?;
+            // _nv023267rm rejects software IDs 9..12. _nv023280rm
+            // maps the other 17 to contiguous controls. Only IDs 0..8
+            // also have a method port here (_nv023356rm). No requests.
+            for i in 0..17 {
+                capture(0x610490 + 16 * i)?;
+            }
+            for i in 0..9 {
+                capture(0x611700 + 8 * i)?;
+            }
+            capture(0x619498)?;
+            capture(0x612018)?;
+            capture(0x61000c)?;
         }
     }
     for head in 0..4 {
@@ -551,7 +569,7 @@ mod tests {
                 assert_eq!(power, if expected { 2 } else { 0 });
                 assert_eq!(
                     next - (0x900 + pass * 0x200),
-                    if expected { 310 } else { 0 }
+                    if expected { 342 } else { 0 }
                 );
             }
         }
