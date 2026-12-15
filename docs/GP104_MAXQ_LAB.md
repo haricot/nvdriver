@@ -10,32 +10,49 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Un essai manuel de préparation de l’arrêt de SOR 1 sur EVO 0208
+### Collecte SOR1 du 15 décembre 2026 terminée
 
-Les essais CRTC et ROUTES sont clos. Garder l’entrée **NVDRIVER Laboratory**
-existante et laisser GRUB inchangé. Le test SOR1 mesure les entrées que le
-pilote 580.178.04 utilise pour préparer la sortie, capturer l’état des
-quatre têtes et sauvegarder la console. L’arrêt et la récupération restent
-en émulation. Aucune commande de détachement de SOR 1 n’est envoyée.
+**Ne pas relancer cet essai.** Le rapport `run-EbNM8Q74` a été obtenu
+avec le module `2d9ca9db` pour 7.3.8-1-MANJARO. Le contrôle 36/36 est
+passé et les deux codes de sortie valent zéro. Pour consulter cette
+tentative, utiliser `~/tmp/gp104-sor1 bilan`, `~/tmp/gp104-sor1 status`
+ou `~/tmp/gp104-sor1 rejouer` pour l’analyse hors ligne.
 
-1. Sauvegarder le travail et quitter les applications. La perte de la
-   console peut durer jusqu’au redémarrage manuel, qui peut se bloquer.
-   Cet essai ne tente pas de restaurer la console.
-2. À la console texte locale Laboratory, avec le compte habituel,
-   lancer une seule fois `~/tmp/gp104-sor1 essai`. Le contrôle 36
-   charge puis retire le module avec une cible PCI vide.
-3. Vérifier `LIVE=PASS VALIDATION=36/36`. Après deux allumages physiques
-   visibles sur le même voyant, taper `OUI SOR1` uniquement à la
-   question affichée et en cas d’accord. Entrée seule annule.
-   Après accord, le pilote retire la console du firmware, désactive
-   le bus master PCI et vérifie la vidange.
-4. Attendre **deux allumages, quatre secondes de pause, deux allumages**.
-   Aucune frappe à l’aveugle. Ne jamais relancer dans le doute ou
-   après un blocage. Aucun redémarrage automatique.
-5. Après retour manuel au démarrage normal, consulter
-   `~/tmp/gp104-sor1 bilan`. Le rapport intégral reste accessible par
-   `~/tmp/gp104-sor1 status`. Un rapport complet peut être rejoué hors
-   ligne par `~/tmp/gp104-sor1 rejouer`.
+Sur le portable, les deux captures de 310 mots sont identiques. La tête
+0 reste associée à SOR 1 dans les deux fenêtres (0x901). Les huit
+positions successives de la ligne de balayage sont 1057, 1060, 14, 17,
+180, 185, 695 et 700. Le balayage se poursuit après la vidange PCIe.
+Les quatre lectures de 0x61c804 donnent 1. La décision SKIP concerne
+uniquement la demande de préparation électrique si le service est actif.
+Aucune commande de retrait, restauration de console, écriture VRAM ou
+activation de firmware n’a été tentée.
+
+**[D/E] Recherche de la sortie avant la capture.** Sur le chemin simulé
+de `_nv024537rm`, la préparation du contexte `_nv025057rm` précède
+`_nv024424rm`. Le HAL GP104 de la table des sorties du BIOS (DCB) appelle
+`_nv021805rm`. Les sélecteurs 0x24 et 0x23 donnent ici les masques
+0001, 0000, 0000, 0000. Le premier bit désigne l’entrée 0 de la table
+logicielle. La correspondance avec un objet est ensuite vérifiée par
+`_nv023483rm`. Ni cette table ni le type de cet objet n’ont été lus sur
+le matériel. La position du bit ne donne pas le numéro du connecteur.
+
+Le banc `tools/gp104/emulate_sor1_dcb.py` compare le décodage de
+65 536 masques aux instructions de référence sur une table synthétique.
+Le rejeu du profil observé exerce sept variantes avec et sans objet
+résolu, y compris un échec du résolveur de `_nv024456rm`. Les valeurs
+de liaison et le résultat de `_nv022969rm` sont simulés. Le code de
+référence peut conserver un identifiant non nul après cette erreur.
+Le banc conserve séparément l’échec. La préparation du masque de
+`_nv052478rm` est exécutée jusqu’à `_nv037739rm`, dont les effets
+restent simulés.
+
+Dans les deux hypothèses sur le drapeau logiciel +0x378, les 81
+combinaisons d’attente VGA et des trois méthodes donnent la même suite
+de demandes de retrait pour les sept variantes. Dans 96 des 1 134
+scénarios, aucune des quatre attentes n’expire, mais la sortie ne peut
+être confirmée. Le modèle garde alors la VRAM indisponible. Le test
+ne prouve ni la restauration physique de la console, ni la propriété
+du canal ou des listes d’exécution.
 
 **Entrées de récupération.** Pour chaque passage, le module vérifie
 le profil 0208 à quatre têtes, la paire de mots 0x901 et le contrôle
@@ -67,8 +84,9 @@ ne suffit donc pas pour autoriser la récupération de mémoire.
 
 Si les deux passages concordent et que le profil complet est reconnu,
 le rejeu compare les 288 lectures de chaque capture aux instructions
-de référence. Il teste ensuite neuf scénarios pour chacune des deux
-hypothèses sur le drapeau logiciel. Le contrôle des réservations utilise
+de référence. Pour chaque hypothèse sur le drapeau logiciel, il teste
+567 scénarios sur le profil SOR1 ci-dessus, ou les neuf scénarios
+généraux sur les autres valeurs prises en charge. Le contrôle des réservations utilise
 les entrées des deux fenêtres et de la console. Les états après demande
 restent simulés. Conserver les deux passages et le verdict initial même en
 cas de variation. Ne jamais utiliser un relevé comme une suite de commandes

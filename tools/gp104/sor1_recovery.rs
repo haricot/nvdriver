@@ -53,7 +53,10 @@ enum Outcome {
 
 fn assess(before: &Sample, failures: u8, pair: &[Sample; 2]) -> Outcome {
     let end = &pair[1];
-    if pair[0] != *end
+    // Bits 0..5 describe command waits. Bit 6 is an independent failure
+    // to establish a display object in a simulated DCB lookup.
+    if failures & 64 != 0
+        || pair[0] != *end
         || before.id != end.id
         || before.sor != [0x901; 2]
         || before.control != 0
@@ -196,8 +199,8 @@ fn main() {
     // remain counterfactual and cannot certify a hardware transition.
     let (masks, origin) = match args.len() {
         729 => (&args[..], "MATRICE"),
-        319 => {
-            let (masks, frame) = args.split_at(9);
+        319 | 877 => {
+            let (masks, frame) = args.split_at(args.len() - 310);
             assert_eq!(frame[0], frame[289]);
             before.power = frame[0];
             before.context[..288].copy_from_slice(&frame[1..289]);
@@ -230,12 +233,16 @@ fn main() {
     let mut late = 0;
     let mut blocked = 0;
     let mut seen = 0_u64;
+    let mut unresolved = 0;
     for &arg in masks {
         let failures = u8::try_from(arg).unwrap();
-        assert!(failures < 64);
-        seen |= 1_u64 << failures;
+        assert!(failures < 128 && (masks.len() == 567 || failures < 64));
+        let waits = failures & 63;
+        let missing = failures & 64 != 0;
+        seen |= 1_u64 << waits;
         total += 1;
-        late += usize::from(failures != 0);
+        late += usize::from(waits != 0);
+        unresolved += usize::from(missing);
         let mut check = |pair, expected| {
             let actual = assess(&before, failures, &pair);
             assert_eq!(actual, expected);
@@ -252,7 +259,11 @@ fn main() {
         );
         check(
             [resumed; 2],
-            if busy { Quarantined } else { ConsoleObserved },
+            if busy || missing {
+                Quarantined
+            } else {
+                ConsoleObserved
+            },
         );
         check([stopped, resumed], Quarantined);
         for bad in [
@@ -305,6 +316,13 @@ fn main() {
     }
     if masks.len() == 729 {
         assert_eq!((total, late, seen), (729, 665, u64::MAX));
+    } else if masks.len() == 567 {
+        assert_eq!(before.power, 1);
+        assert_eq!((total, late, unresolved), (7 * 81, 7 * 65, 3 * 81));
+        assert_eq!(masks.iter().filter(|&&m| m == 64).count(), 3 * 16);
+        for mask in 0..64 {
+            assert_eq!(seen & (1_u64 << mask) != 0, mask & 6 == 0);
+        }
     } else {
         assert_eq!(total, 9);
         assert_eq!(masks[0], 0);

@@ -9,6 +9,7 @@ struct Trace {
     saved: bool,
     active: bool,
     sor1: bool,
+    topology: bool,
     snapshot: Option<[u32; 5]>,
     prepare: Option<(emulate_crtc_head::Poll, emulate_crtc_head::Poll)>,
 }
@@ -85,6 +86,10 @@ impl Trace {
             if heads.iter().any(|v| v & 3 != 0) {
                 for name in ["lookup", "aux", "apply"] {
                     self.service(name);
+                    if self.topology && name == "aux" {
+                        // _nv025057rm runs after the preparation timer.
+                        self.log.push("dcb".into());
+                    }
                 }
             }
             self.service("notify");

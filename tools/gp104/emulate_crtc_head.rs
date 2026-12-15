@@ -185,6 +185,7 @@ pub(super) fn cases() {
 // Profile of the paired 0x901 observations, assuming the fields survive
 // acknowledgement. +378 is unknown, both hypotheses have separate traces.
 pub(super) fn sor1_cases() {
+    let skip = std::env::args().nth(3).as_deref() == Some("skip");
     let snapshot = std::env::args().nth(2).map(|arg| {
         let data: [u32; 5] = arg
             .split(',')
@@ -199,7 +200,14 @@ pub(super) fn sor1_cases() {
     for mut id in 0..3_usize.pow(6) {
         // For each recorded initial state, cover the immediate, delayed,
         // six single failures and combined timeout paths in the simulator.
-        if snapshot.is_some() && !matches!(id, 0 | 364 | 2 | 6 | 18 | 54 | 162 | 486 | 728) {
+        if skip {
+            // Both preparation timers are unreachable with the sampled
+            // power predicate. Exercise each of the 3^4 remaining paths once.
+            assert_eq!(snapshot.unwrap()[1] & 0x30003, 1);
+            if id / 3 % 9 != 0 {
+                continue;
+            }
+        } else if snapshot.is_some() && !matches!(id, 0 | 364 | 2 | 6 | 18 | 54 | 162 | 486 | 728) {
             continue;
         }
         let [vga, before, after, output, first, last] = std::array::from_fn(|_| {
@@ -209,6 +217,7 @@ pub(super) fn sor1_cases() {
         });
         let mut t = Trace {
             sor1: true,
+            topology: skip,
             snapshot,
             prepare: Some((before, after)),
             ..Trace::default()

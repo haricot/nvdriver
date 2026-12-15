@@ -23,7 +23,7 @@ def vectors(*args):
         return subprocess.check_output([exe, *args], text=True).splitlines()
 
 
-def bind(d, detailed=False, *, capture=False):
+def bind(d, detailed=False, *, capture=False, topology=False):
     d.bind_208()
     # Full display object. _nv030825rm +0x103/+0x115 uses this pair
     # with the RM/EVO owner first and the architecture second.
@@ -78,7 +78,8 @@ def bind(d, detailed=False, *, capture=False):
     d.hook(f.STOP+0x420, output)
     d.hook(f.STOP+0x450, service("notify"))
     d.hook(f.STOP+0x460, service("head"))
-    d.hook(f.BASES[".text"]+0x3510e0, service("aux"))
+    if not topology:
+        d.hook(f.BASES[".text"]+0x3510e0, service("aux"))
     d.hook(f.by_name["_nv049813rm"], service("queue"))
     for slot, function, name in ((0x240, "024849", "prepare"), (0x1228, "023797", "reconfigure"),
                                  (0x10d8, "023325", "lookup"), (0x9a0, "024424", "apply")):

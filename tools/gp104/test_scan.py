@@ -134,6 +134,15 @@ class DisplayReplay(unittest.TestCase):
 
 
 class Scan(unittest.TestCase):
+    def test_sor1_dcb_fixture_requires_one_selector_and_power_one(self):
+        from emulate_sor1_dcb import supported
+        words = {0x61c804: 1, 0x619e08: 0x12340001, 0x619e18: 0, 0x619e28: 0, 0x619e38: 0}
+        self.assertTrue(supported(words))
+        for reg, raw in ((0x61c804, 0), (0x61c804, 0x80000001),
+                         (0x619e08, 0), (0x619e08, 0x101),
+                         (0x619e18, 1), (0x619e28, 1), (0x619e38, 0x8000)):
+            self.assertFalse(supported({**words, reg: raw}))
+
     def test_sor1_capture_is_not_a_release(self):
         rows = sor1_rows()
         self.assertEqual(len(rows), 916)

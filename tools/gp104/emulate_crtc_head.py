@@ -2,7 +2,7 @@
 from replay_vga import require
 
 
-def bind_head(d, disp, profile=0x30700f0f):
+def bind_head(d, disp, profile=0x30700f0f, *, interrupt_mask=False):
     """Replace the +e8 recorder with the real 0208 head, output and method HALs."""
     f = d.f
 
@@ -19,7 +19,8 @@ def bind_head(d, disp, profile=0x30700f0f):
     slot(kd, 0x128, "040093")
 
     # _nv029329rm looks up id 15. Only channel 0 is used in this fixture.
-    entry, ctx, record = f.allocate(0x20), f.allocate(0x2400), f.allocate(0x70)
+    # _nv025057rm writes both software head arrays at +4424 and +4484.
+    entry, ctx, record = f.allocate(0x20), f.allocate(0x4500), f.allocate(0x70)
     f.wd(entry, 15)
     f.wq(entry+8, ctx)
     f.wq(ctx+0x40, record)
@@ -72,5 +73,17 @@ def bind_head(d, disp, profile=0x30700f0f):
         d.io.append(("platform", None, None))
         return 0
 
-    d.hook(f.by_name["_nv052478rm"], platform)
+    if interrupt_mask:
+        # _nv052478rm builds a 179-bit set, then reaches the interrupt
+        # service. Keep that service and its effects external to this test.
+        def interrupts(gpu, intr, bits, flag, *_):
+            require(gpu == f.GPU and intr == f.q(gpu+0x2110) and flag == 0
+                    and [f.q(bits+8*i) for i in range(3)] == [0x4086, 0, 0]
+                    and f.b(disp+0x2b48) == 1, "Masque du service d’interruption")
+            d.io.append(("platform", None, None))
+            return 0
+        require(not f.b(kd+0x21d), "Service conditionnel KDISP inattendu")
+        d.hook(f.by_name["_nv037739rm"], interrupts)
+    else:
+        d.hook(f.by_name["_nv052478rm"], platform)
     return count, ctx

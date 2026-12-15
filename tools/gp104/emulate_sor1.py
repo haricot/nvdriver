@@ -1,12 +1,13 @@
 """CPU-only GP104 EVO 0208 SOR1 release and context capture. No device backend."""
+import itertools
 from emulate_vga_release import bind, bind_head, construct, dispatch_pending, f, Legacy, require, vectors
 from replay_engine_cache import rust_check
 import report
 
 
-def bindings(d):
-    disp = bind(d, True, capture=True)
-    count, ctx = bind_head(d, disp)
+def bindings(d, *, topology=False):
+    disp = bind(d, True, capture=True, topology=topology)
+    count, ctx = bind_head(d, disp, interrupt_mask=topology)
     for slot, function in ((0x9a0, "024424"), (0x9b0, "024399"), (0xa00, "024795")):
         require(f.q(disp+slot) == f.by_name["_nv"+function+"rm"], f"Capture HAL {slot:x}")
     return disp, count, ctx
@@ -124,23 +125,31 @@ def replay(rows):
                 for offset in (0x200, 0x220, 0x240, 0x260, 0x300, 0x320, 0x340))):
         print("TRANSITION_SOR1_SIMULEE=CONTEXTE_DIVERGENT")
         return
+    import emulate_sor1_dcb as dcb
+    profiles = dcb.scenarios(frame) if dcb.supported(frame) else None
     for enabled in (False, True):
-        compare(frame, enabled)
+        compare(frame, enabled, profiles=profiles)
 
 
-def compare(frame=None, enabled=True):
+def compare(frame=None, enabled=True, *, profiles=None):
     indices = range(729)
     args = []
     if frame is not None:
         indices = [0, 2, 6, 18, 54, 162, 364, 486, 728]
         args = [",".join(f"{v:x}" for v in (int(enabled), frame[0x61c804],
                                             frame[0x616104], frame[0x616108], frame[0x61610c]))]
+        if profiles:
+            indices = [i for i in range(729) if i // 3 % 9 == 0]
+            args.append("skip")
     cases = vectors("sor1", *args)
     require(len(cases) == len(indices), "Matrice SOR1 incomplète")
     construct(0, 0, 0)
     outcomes = []
     with Legacy(f) as d:
-        disp, count, ctx = bindings(d)
+        disp, count, ctx = bindings(d, topology=bool(profiles))
+        if profiles:
+            from emulate_sor1_dcb import Topology
+            topology = Topology(d, disp, ctx)
         # 0x378 is a software capability, never inferred from a head bit.
         for i in range(4):
             f.wb(f.q(disp+0x1a98+8*i)+0x378, int(enabled and i == 1))
@@ -162,11 +171,16 @@ def compare(frame=None, enabled=True):
             0x660230: 0x1234, 0x640230: 0x5678}
         capture = ",".join(f"r:{reg:x}:{words.get(reg, 0):x}"
                            for reg in list(report.sor1_registers())[1:289])
-        for index, row in zip(indices, cases):
+        for profile, (index, row) in itertools.product(profiles or [None], zip(indices, cases)):
             path, saved, active, trace, log = row.split()
             require((path, saved, active) == ("sor1", "1", "1") and trace.count("apply") == 1,
                     "Scénario de transition invalide")
             trace = trace.replace("apply", "apply,"+capture)
+            if profile:
+                require(trace.count("aux") == 1, "Préparation DCB absente")
+                trace = trace.replace("aux", topology.configure(profile))
+                require(log.count("dcb,") == 1, "Point de résolution DCB absent")
+                log = log.replace("dcb,", "e:e7a9ab9:8701000," if topology.status else "")
             checks = [int(x[2], 16) for item in log.split(",") if (x := item.split(":"))[0] == "tc"]
             f.state["case"]["check"] = checks.copy()
             f.state["checks"] = 0
@@ -183,6 +197,10 @@ def compare(frame=None, enabled=True):
             dispatch_pending(disp)
             actual = ",".join(op if reg is None else f"{op}:{reg:x}:{value:x}" for op, reg, value in d.io)
             require(actual == trace and not d.reads, f"Accès SOR1 {index}")
+            if profile:
+                require(topology.verified == 44, "Contexte logiciel DCB non vérifié")
+                require(not any(op == "w" and reg == 0x61c804 for op, reg, _ in d.io),
+                        "Préparation électrique inattendue")
             require(",".join(f.state["events"]) == log and f.state["checks"] == len(checks)
                     and not f.state["case"]["check"], f"Diagnostics SOR1 {index} {log} vs {f.state['events']}")
             verify_sor1(ctx, words)
@@ -203,8 +221,22 @@ def compare(frame=None, enabled=True):
             failures[1:2] = [0x65 if f"tc:{site}:65" in f.state["events"] else 0
                              for site in ("848", "85c")]
             require([v == 0x65 for v in failures] == late, "Perte d’une expiration")
-            outcomes.append(sum(1 << i for i, value in enumerate(failures) if value == 0x65))
+            mask = sum(1 << i for i, value in enumerate(failures) if value == 0x65)
+            if profile:
+                require(topology.unresolved is not None, "Aucune décision DCB")
+                mask |= int(topology.unresolved) << 6
+            outcomes.append(mask)
     if frame is not None:
+        if profiles:
+            waits = [mask & 63 for mask in outcomes]
+            unresolved = sum(bool(mask & 64) for mask in outcomes)
+            require(len(waits) == len(profiles)*81 and waits == waits[:81]*len(profiles)
+                    and unresolved == 3*81,
+                    "Délais de méthode dépendants de la table simulée")
+            print(f"DCB_SOR1_580_RUST=PASS CAS={len(outcomes)} TABLES_SIMULEES={len(profiles)} "
+                  f"CHAMPS_VERIFIES={44*len(outcomes)} MASQUES_IRQ_VERIFIES={3*len(outcomes)} "
+                  f"DCB_NON_RESOLU={unresolved} SANS_EXPIRATION_MAIS_NON_RESOLU={outcomes.count(64)} "
+                  f"DISPONIBILITE_SIMULEE={int(enabled)} ECRITURES_ALIMENTATION=0 PROPRIETE=NON_ETABLIE")
         # Preserve repeats in their original positions. replay() required
         # matching values both inside each sample and across both samples.
         inputs = [frame[reg] for reg in report.sor1_registers()]
