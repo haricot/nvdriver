@@ -216,8 +216,82 @@ pub fn surfaces(
         for (i, reg) in legacy_regs.into_iter().enumerate() {
             sample(reg, 9 + i as u32)?;
         }
+        let mut sor1 = scratch.heads == 0x3070_0f0f && caps == 0x0208_0000;
         for (i, reg) in routes.into_iter().enumerate() {
-            sample(reg, 0xb0 + i as u32)?;
+            let raw = sample(reg, 0xb0 + i as u32)?;
+            if matches!(i, 2 | 3) {
+                sor1 &= raw == 0x901;
+            } else if i == 14 {
+                sor1 &= raw == 0;
+            }
+        }
+        if sor1 {
+            // Same pre-transition inputs as run-yYFKmavN. Only observe
+            // SOR1's _nv024849rm predicate. Never follow its write path.
+            let mut tag = 0x200 + pass * 0x100;
+            let mut capture = |reg| {
+                let raw = sample(reg, tag)?;
+                tag += 1;
+                if reg == 0x612004 && raw != 0x3070_0f0f {
+                    return Err(-116);
+                }
+                Ok(())
+            };
+            capture(0x61c804)?;
+            // _nv024424rm(flag=1) on 0208, 4 present uncached heads.
+            // Preserve repeated reads and the two different views.
+            // These are pre-ACK samples, never a restore image.
+            for h in 0..4 {
+                let bank = 0x800 * h;
+                let mut present = || {
+                    capture(0x612004)?;
+                    capture(0x616104 + bank)?;
+                    capture(0x616108 + bank)?;
+                    capture(0x61610c + bank)
+                };
+                // _nv024399rm -> _nv024397rm, then _nv024795rm.
+                for _ in 0..3 {
+                    present()?;
+                }
+                let armed = 0x660000 + 0x300 * h;
+                let assembly = 0x640000 + 0x300 * h;
+                macro_rules! fields {
+                    ($window:expr, $($offset:expr),+) => {
+                        $(capture($window + $offset)?;)+
+                    };
+                }
+                fields!(
+                    armed, 0x450, 0x454, 0x458, 0x408, 0x40c, 0x414, 0x418, 0x41c, 0x420, 0x424,
+                    0x428, 0x498, 0x4d4, 0x4d0, 0x4b8, 0x4c4, 0x4c8, 0x494, 0x470, 0x494, 0x4d0,
+                    0x4d4, 0x440, 0x448, 0x404, 0x54c
+                );
+                fields!(
+                    assembly, 0x450, 0x454, 0x458, 0x408, 0x414, 0x418, 0x41c, 0x420, 0x424, 0x428,
+                    0x4b8, 0x4c4, 0x404, 0x54c
+                );
+                fields!(armed, 0x528, 0x568);
+                fields!(assembly, 0x528, 0x568);
+                fields!(armed, 0x4a0, 0x520);
+                capture(0x612004)?;
+                fields!(bank, 0x616104, 0x616108, 0x61610c);
+            }
+            // _nv024408rm and _nv024405rm, decoded form, selector 2.
+            for i in 0..4 {
+                for view in [0x660200, 0x640200] {
+                    capture(view + 32 * i)?;
+                    capture(view + 32 * i + 16)?;
+                }
+            }
+            for i in 0..3 {
+                for view in [0x660300, 0x640300] {
+                    capture(view + 32 * i)?;
+                    capture(view + 32 * i + 4)?;
+                    capture(view + 32 * i + 16)?;
+                }
+                capture(0x660300 + 32 * i)?;
+                capture(0x660300 + 32 * i)?;
+            }
+            capture(0x61c804)?;
         }
     }
     for head in 0..4 {
@@ -411,6 +485,58 @@ mod tests {
                 .unwrap();
                 assert_eq!(n, if version == 0x208 { 20 } else { 0 });
                 assert_eq!(routes, if version == 0x208 { 32 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn sor1_context_only_on_matching_dual_view_and_idle_method_port() {
+        for (reg, replacement, expected) in [
+            (0, 0, true),
+            (0x612004, 0x3070_0e0f, false),
+            (0x610018, 0x0208_0001, false),
+            (0x640220, 0x0900, false),
+            (0x660220, 0x0801, false),
+            (0x611700, 1, false),
+            (0x611700, 0x80000000, false),
+        ] {
+            let s = &mut blank();
+            let read = |r| {
+                Ok(match r {
+                    _ if reg != 0 && r == reg => replacement,
+                    0x612004 => 0x3070_0f0f,
+                    0x660220 | 0x640220 => 0x901,
+                    _ => word(r),
+                })
+            };
+            for pass in 0..2 {
+                capture(s, pass, read, |_, _| {}).unwrap();
+            }
+            for pass in 0..2 {
+                let mut next = 0x900 + pass * 0x200;
+                let mut power = 0;
+                surfaces(
+                    s,
+                    pass,
+                    |r| {
+                        if r == 0x61c804 {
+                            power += 1;
+                        }
+                        read(r)
+                    },
+                    |code, _| {
+                        if code >= 0x900 {
+                            assert_eq!(code, next);
+                            next += 1;
+                        }
+                    },
+                )
+                .unwrap();
+                assert_eq!(power, if expected { 2 } else { 0 });
+                assert_eq!(
+                    next - (0x900 + pass * 0x200),
+                    if expected { 290 } else { 0 }
+                );
             }
         }
     }
