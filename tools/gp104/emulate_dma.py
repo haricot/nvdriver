@@ -41,10 +41,12 @@ class Sampler:
                      if s["st_shndx"] == index and s["st_info"]["type"] == "STT_FUNC"
                      and not s.name.startswith("__pfx_") and
                      (entry in s.name or (surface and surface_entry in s.name)
-                      # Two calls from the 0208 surface sampler to
-                      # Enumerate<array::IntoIter<u32, 10>>::next.
+                      # Bounded 0208 arrays, 10 VGA words and 16 output
+                      # words. Both use the linked Enumerate::next.
                       or (surface and "4core4iter8adapters9enumerate" in s.name
-                          and "9Enumerate" in s.name and "5array4iter8IntoItermKja_" in s.name
+                          and "9Enumerate" in s.name
+                          and ("5array4iter8IntoItermKja_" in s.name or
+                               "5array4iter8IntoItermKj10_" in s.name)
                           and "8Iterator4next" in s.name and s.name.endswith("12nv_rs_kernel"))
                       or (not scan and "gp104_nvdec_ownership" in s.name
                                           and s.name.endswith("8Topology6decode")) or

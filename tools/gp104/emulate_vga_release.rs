@@ -8,6 +8,7 @@ struct Trace {
     log: Vec<String>,
     saved: bool,
     active: bool,
+    prepare: Option<(emulate_crtc_head::Poll, emulate_crtc_head::Poll)>,
 }
 
 impl Trace {
@@ -72,6 +73,9 @@ impl Trace {
         self.active = global != 0 || heads.iter().any(|&v| v != 0);
         if self.active {
             self.service("prepare");
+            if let Some(poll) = self.prepare {
+                emulate_crtc_head::prepare(self, poll);
+            }
         }
         self.read(0x610490, 0x4807_0088);
         if self.active {

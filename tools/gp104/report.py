@@ -472,11 +472,18 @@ def output_routes(snapshots):
                                      f"BIT_31={row[14] >> 31} INTR={row[15]:08x}")
     stable = len(set(masks)) == 1
     result["ROUTES_MASQUES"] = "STABLES" if stable else "VARIABLES"
-    result["ROUTES_MOTS"] = "STABLES" if len({s[:14] for s in snapshots}) == 1 else "VARIABLES"
+    result["ROUTES_MOTS"] = "STABLES" if len({tuple(s[:14]) for s in snapshots}) == 1 else "VARIABLES"
     result["ROUTES_VUES"] = "IDENTIQUES" if all(a == b for a, b in masks) else "DIVERGENTES"
-    for family, words in zip(("660", "640"), masks[0]):
+    for window, words in zip(("660", "640"), masks[0]):
         mask = sum((word & 1) << index for index, word in enumerate(words))
-        result[f"ROUTES_TETE_0_{family}"] = f"{mask:02x}" if stable else "INDETERMINE"
+        result[f"ROUTES_TETE_0_{window}"] = f"{mask:02x}" if stable else "INDETERMINE"
+    if not stable:
+        result["ROUTES_TETE_0"] = "MASQUES_VARIABLES"
+    elif result["ROUTES_TETE_0_660"] != result["ROUTES_TETE_0_640"]:
+        result["ROUTES_TETE_0"] = "VUES_DIVERGENTES"
+    else:
+        outputs = [str(i) for i, word in enumerate(masks[0][0]) if word & 1]
+        result["ROUTES_TETE_0"] = ",".join(outputs) or "AUCUN_BIT"
     result["ROUTES_TRANSITION"] = "NON_TESTEE"
     return result
 

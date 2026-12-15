@@ -23,7 +23,7 @@ def vectors():
         return subprocess.check_output([exe], text=True).splitlines()
 
 
-def bind(d):
+def bind(d, detailed=False):
     d.bind_208()
     # Full display object. _nv030825rm +0x103/+0x115 uses this pair
     # with the RM/EVO owner first and the architecture second.
@@ -66,6 +66,10 @@ def bind(d):
                         "Rappel VGA inattendu")
             if name == "head":
                 require(gpu == f.GPU and owner == disp and target in heads, "Tête VGA inconnue")
+            if detailed and name == "apply":
+                ctx = f.q(f.q(disp+0x19d8)+8)
+                require((gpu, owner, target, param) == (f.GPU, disp, ctx+0xb70, 1),
+                        "Contexte d’affichage de _nv023325rm")
             d.io.append((name+str(heads.index(target)) if name == "head" else name, None, None))
             return 0
         return record
@@ -79,7 +83,15 @@ def bind(d):
     for slot, function, name in ((0x240, "024849", "prepare"), (0x1228, "023797", "reconfigure"),
                                  (0x10d8, "023325", "lookup"), (0x9a0, "024424", "apply")):
         require(f.q(disp+slot) == f.by_name["_nv"+function+"rm"], f"Service {slot:x}")
-        d.hook(f.q(disp+slot), service(name))
+        if not detailed or name == "apply":
+            d.hook(f.q(disp+slot), service(name))
+        else:
+            pc = f.q(disp+slot)
+
+            def observe(*_, label=name):
+                d.io.append((label, None, None))
+
+            d.hooks.append(f.cpu.hook_add(f.UC_HOOK_CODE, observe, begin=pc, end=pc))
     return disp
 
 
@@ -102,13 +114,10 @@ def dispatch_pending(disp):
             and f.cpu.reg_read(f.UC_X86_REG_RBP) == f.STACK+0x80000, "Sortie du bloc IRQ VGA")
 
 
-def run():
-    require(len(sys.argv) == 1, "Scénarios synthétiques seulement")
-    cases = vectors()
-    require(len(cases) == 303 + 768, "Matrice de reprise VGA incomplète")
+def compare(cases, detailed):
     construct(0, 0, 0)
     with Legacy(f) as d:
-        disp = bind(d)
+        disp = bind(d, detailed)
         # Observe the actual return of _nv024698rm at +1360's call site.
         pc = f.BASES[".text"] + 0x3589ce
         returns = []
@@ -117,24 +126,38 @@ def run():
             returns.append(cpu.reg_read(f.UC_X86_REG_RAX) & 0xffffffff)
 
         d.hooks.append(f.cpu.hook_add(f.UC_HOOK_CODE, observe, begin=pc, end=pc))
-        count = None
         method_status = []
+        prep_status = []
+
+        def prep_return(cpu, *_):
+            prep_status.append(cpu.reg_read(f.UC_X86_REG_RAX) & 0xffffffff)
 
         def method_return(cpu, *_):
             method_status.append(cpu.reg_read(f.UC_X86_REG_RAX) & 0xffffffff)
 
+        if detailed:
+            count, ctx = bind_head(d, disp)
+            require(f.q(disp+0x10e0) == f.by_name["_nv023327rm"], "Contexte de sortie")
+            # Artificial output availability. No enabled route is inferred.
+            for i in range(4):
+                f.wb(f.q(disp+0x1a98+8*i)+0x378, int(i in (0, 2)))
+            entries = [ctx+0x2110+0xfc+i*0x28 for i in range(4)]
+            for offset in (0x37bf74, 0x38f904, 0x3780df, 0x3572a3):
+                pc = f.BASES[".text"] + offset
+                observer = prep_return if offset == 0x3572a3 else method_return
+                d.hooks.append(f.cpu.hook_add(f.UC_HOOK_CODE, observer, begin=pc, end=pc))
+        # The base matrix can already have translated the return site at
+        # 0x3572a3 before the observer above existed. Rebuild these blocks.
+        f.cpu.ctl_flush_tb()
         for index, row in enumerate(cases):
             path, saved, active, trace, log = row.split()
-            detailed = path in ("head", "nested")
-            require(detailed == (index >= 303), "Ordre des matrices VGA")
-            if detailed and count is None:
-                count = bind_head(d, disp)
-                for offset in (0x37bf74, 0x38f904, 0x3780df):
-                    pc = f.BASES[".text"] + offset
-                    d.hooks.append(f.cpu.hook_add(f.UC_HOOK_CODE, method_return, begin=pc, end=pc))
+            require(detailed == (path in ("head", "nested")), "Ordre des matrices VGA")
             if detailed:
                 f.wd(count, int(path == "nested"))
+                for entry in entries:
+                    f.wd(entry, 0xffffffff)
             method_status.clear()
+            prep_status.clear()
             d.io.clear()
             returns.clear()
             d.reads = [int(item.split(":")[2], 16) for item in trace.split(",") if item.startswith("r:")]
@@ -155,6 +178,8 @@ def run():
             require(",".join(f.state["events"]) == log and f.state["checks"] == len(checks)
                     and not f.state["case"]["check"], f"Diagnostic ou délai VGA {index}")
             if detailed:
+                require(prep_status == [0x65 if "tc:85c:65" in log or "tc:848:65" in log else 0]
+                        and all(not f.d(p) for p in entries), f"Préparation des sorties {index}")
                 # Only one release poll in these cases. No extra timer
                 # check on an immediately available method.
                 status = 0x65 if "tc:a5:65" in log else 0
@@ -165,7 +190,18 @@ def run():
             require(returns == expected and not f.b(disp+0x2b48)
                     and f.b(disp+0x2be0) == int(saved) and f.b(disp+0x1914) == int(active)
                     and f.b(disp+0x45088) == int(not checks), f"Sortie VGA {index}")
+
+
+def run():
+    require(len(sys.argv) == 1, "Scénarios synthétiques seulement")
+    cases = vectors()
+    require(len(cases) == 303 + 768, "Matrice de reprise VGA incomplète")
     base, heads = cases[:303], cases[303:]
+    compare(base, False)
+    compare(heads, True)
+    print(f"PREPARATION_SORTIES_580_RUST=PASS CAS={len(heads)} "
+          f"EXPIRATIONS_AVANT={sum('tc:848:65' in c for c in heads)} "
+          f"EXPIRATIONS_APRES={sum('tc:85c:65' in c for c in heads)} DISPONIBILITE=SIMULEE")
     print(f"REPRISE_VGA_580_RUST=PASS CAS={len(base)} RAPPELS={sum(not c.startswith('direct ') for c in base)} "
           f"EXPIRATIONS={sum('tc:ef:65' in c for c in base)} SERVICES=SIMULES ARRET_PHYSIQUE=NON_ETABLI")
     print(f"REPRISE_TETE_580_RUST=PASS CAS={len(heads)} METHODES={sum(c.count('platform') for c in heads)} "

@@ -165,11 +165,63 @@ class Legacy(Display):
         return count
 
 
+def verify_outputs(d, profile, samples):
+    """Compare the two raw results, then stop each head path at +1320.
+
+    Only the requested method and data are recorded. The seven words
+    are not pointers. Never send a method or reuse the channel state.
+    """
+    from emulate_crtc_head import bind_head
+    f = d.f
+    disp = f.allocate(0x60000)
+    f.call("_nv005960rm", disp, d.owner, f.CHIP)
+    f.call("_nv005816rm", disp, d.owner, f.CHIP)
+    f.wq(f.GPU+0x1f70, disp)
+    f.wq(disp+0x3d38, d.obj+0x5000)
+    f.wd(disp+0x1a20, 4)
+    bind_head(d, disp, profile)
+
+    def record(gpu, owner, channel, method, data, flag):
+        require((gpu, owner, channel, flag) == (f.GPU, disp, 0, 0), "Commande EVO inattendue")
+        d.io.append(("method", method, data))
+        return 0
+
+    f.wq(disp+0x1320, f.STOP+0x490)
+    d.hook(f.STOP+0x490, record)
+    total = checks = 0
+    for row in samples:
+        for i, method in enumerate((0x200, 0x220, 0x240, 0x260, 0x300, 0x320, 0x340)):
+            slot, objects, handler, index = ((0x9d8, 0x1a98, 0xc0, i) if i < 4 else
+                                              (0x9e0, 0x1ae8, 0xa0, i-4))
+            output = f.q(disp+objects+8*index)
+            a, b = row[2*i:2*i+2]
+            d.io.clear()
+            d.reads = [a, b]
+            f.wd(d.out, a ^ 0xffffffff)
+            f.wd(d.out+8, b ^ 0xffffffff)
+            f.call(f.q(disp+slot), f.GPU, disp, index, d.out, d.out+8, 1, stack=(0,))
+            read = ("r", 0x660000+method, a)
+            require(d.io == [read, ("r", 0x640000+method, b)] and not d.reads
+                    and (f.d(d.out), f.d(d.out+8)) == (a, b), "Vues de sortie divergentes")
+            total += 2
+            for h in range(4):
+                d.io.clear()
+                d.reads = [a]
+                rc = f.call(f.q(output+handler), f.GPU, disp, output, h) & 0xffffffff
+                expected = [read]
+                if a & (1 << h):
+                    expected.append(("method", method, a & ~(1 << h)))
+                require(rc == 0 and not d.reads and d.io == expected, f"Sélection de sortie {i}/{h}")
+                checks += 1
+    require((total, checks) == (56, 112), "Couverture des sorties")
+    return total, checks
+
+
 def replay(f, rows):
     words = dict(rows)
     if words[0x705] >> 16 != 0x208:
         return
-    previous = f.q(f.GPU+0x1f70)
+    previous, kernel = f.q(f.GPU+0x1f70), f.q(f.GPU+0x1f58)
     try:
         with Legacy(f) as display:
             display.bind_208()
@@ -179,15 +231,22 @@ def replay(f, rows):
             require(fields == 124, "Champs CRTC incomplets")
             limits = {display.output_counts(words[i]) for i in (0x704, 0x7a3, 0x804, 0x8a3)}
             require(len(limits) == 1, "Limites de sorties variables")
+            routes = [tuple(words[base+i] for i in range(16)) for base in (0x7b0, 0x7c0, 0x8b0, 0x8c0)]
+            total, checks = verify_outputs(display, words[0x704], routes)
     finally:
         f.wq(f.GPU+0x1f70, previous)
+        f.wq(f.GPU+0x1f58, kernel)
     print("REJEU_VGA_580=PASS ECHANTILLONS=4 ARRET_PHYSIQUE=NON_ETABLI")
     print("VGA_PAIRES_INITIALES_580=" + ",".join(f"{a}/{b}" for a, b in pairs)
           + f" CHAMPS_CRTC_580={fields} HYPOTHESE_AVANT_ACQUITTEMENT={report.crtc_path(samples)}"
           + " TRANSITION=NON_TESTEE")
     print("SORTIES_OBJETS_580=" + ",".join(map(str, limits.pop()))
           + " TETES_SI_CHAMPS_INCHANGES=" + candidate_heads(samples, (words[0x708], words[0x808]))
-          + " ROUTAGE=NON_MESURE")
+          + " TRANSITION=NON_TESTEE")
+    decoded = report.output_routes(routes)
+    print(f"REJEU_ROUTES_580=PASS MOTS={total} SELECTIONS={checks}"
+          f" MASQUES={decoded['ROUTES_MASQUES']} VUES={decoded['ROUTES_VUES']}"
+          " METHODES=INTERCEPTEES ARRET_PHYSIQUE=NON_ETABLI")
 
 
 def candidate_heads(samples, core):

@@ -193,6 +193,67 @@ class Scan(unittest.TestCase):
             changed = self.decode(prefix + list(values.items()), True, "surface-observe")
             self.assertEqual(changed["VGA_HYPOTHESE_AVANT_ACQUITTEMENT"], "VARIABLE")
 
+    def test_route_views_and_changing_masks_do_not_authorize_stop(self):
+        prefix = fifo() + scan(count=4096, heads=15, active=False)
+        values = dict(surfaces(count=4096, heads=15, version=0x208))
+
+        def decode():
+            result = self.decode(prefix + list(values.items()), True, "surface-observe")
+            self.assertEqual(result["VRAM_REUSE"], "REFUSEE")
+            self.assertEqual(result["ROUTES_TRANSITION"], "NON_TESTEE")
+            return result
+
+        data = decode()
+        self.assertEqual(data["ROUTES_1"], "1/1 2/2 0/0 4/4 8/8 0/0 3/3")
+        self.assertEqual(data["ROUTES_TETE_0_660"], "41")
+        self.assertEqual(data["ROUTES_TETE_0_640"], "41")
+        self.assertEqual(data["ROUTES_TETE_0"], "0,6")
+        self.assertEqual(data["ROUTES_CANAL_4"], "CTRL=80000001 BIT_0=1 BIT_31=1 INTR=00000000")
+        self.assertEqual(data["ROUTES_VUES"], "IDENTIQUES")
+        for base in (0x7b0, 0x7c0, 0x8b0, 0x8c0):
+            values[base+1] ^= 1
+        data = decode()
+        self.assertEqual(data["ROUTES_MASQUES"], "STABLES")
+        self.assertEqual(data["ROUTES_VUES"], "DIVERGENTES")
+        self.assertEqual(data["ROUTES_TETE_0_640"], "40")
+        self.assertEqual(data["ROUTES_TETE_0"], "VUES_DIVERGENTES")
+        values[0x8c2] ^= 0x100
+        data = decode()
+        self.assertEqual(data["ROUTES_MOTS"], "VARIABLES")
+        self.assertEqual(data["ROUTES_MASQUES"], "STABLES")
+        values[0x8c2] ^= 8
+        data = decode()
+        self.assertEqual(data["ROUTES_MASQUES"], "VARIABLES")
+        self.assertEqual(data["ROUTES_TETE_0"], "MASQUES_VARIABLES")
+        for view in ("660", "640"):
+            self.assertEqual(data[f"ROUTES_TETE_0_{view}"], "INDETERMINE")
+
+    def test_output_numbering_for_every_head_zero_mask(self):
+        for mask in range(128):
+            bits = [(mask >> i) & 1 for i in range(7)]
+            row = tuple(word for bit in bits for word in (0x1234000e | bit, 2 | bit)) + (0, 0)
+            data = report.output_routes([row]*4)
+            self.assertEqual(data["ROUTES_VUES"], "DIVERGENTES")
+            self.assertEqual(data["ROUTES_TETE_0_660"], f"{mask:02x}")
+            self.assertEqual(data["ROUTES_TETE_0_640"], f"{mask:02x}")
+            expected = ",".join(str(i) for i in range(7) if mask & 1 << i) or "AUCUN_BIT"
+            self.assertEqual(data["ROUTES_TETE_0"], expected)
+
+    def test_route_reads_are_ordered_complete_and_only_for_208(self):
+        rows = surfaces(version=0x208)
+        tags = {base+i for base in (0x7b0, 0x7c0, 0x8b0, 0x8c0) for i in range(16)}
+        self.assertTrue(tags.isdisjoint(dict(surfaces())))
+        for key in tags:
+            for replacement in ([], [(key, 0xffffffff)], [(key, 0xbad00000)], [(key, 1)]*2):
+                bad = [item for pair in rows for item in (replacement if pair[0] == key else [pair])]
+                with self.assertRaises(ValueError):
+                    report.surface_details(bad, dict(scan()), 0x90003, "3 100 200", "- - -")
+        crtc = [row for row in rows if row[0] not in tags]
+        self.decode(fifo() + scan(active=False) + crtc, False, "surface-observe")
+        i = next(i for i, pair in enumerate(rows) if pair[0] == 0x8b2)
+        rows[i], rows[i+1] = rows[i+1], rows[i]
+        self.decode(fifo() + scan(active=False) + rows, False, "surface-observe")
+
     def test_surface_motion_is_distinct_from_channels_and_vram(self):
         prefix = fifo() + scan(active=False)
         details = self.decode(prefix + surfaces(), True, "surface-observe")

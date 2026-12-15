@@ -10,6 +10,55 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
+### Un essai manuel de routage sur EVO 0208
+
+La collecte CRTC est close. Le nouveau lanceur conserve cet historique
+et utilise un reçu indépendant. Garder l’entrée **NVDRIVER Laboratory**
+existante et laisser GRUB inchangé. Le test vise à identifier les sorties
+dont la tête 0 est destinataire avant toute tentative de désactivation.
+
+1. Sauvegarder le travail et quitter les applications. La perte de la
+   console peut durer jusqu’au redémarrage manuel, qui peut se bloquer.
+   Cet essai ne tente pas de restaurer la console.
+2. À la console texte locale Laboratory, avec le compte habituel,
+   lancer une seule fois `~/tmp/gp104-routes essai`. Le contrôle 36
+   charge puis retire le module avec une cible PCI vide.
+3. Vérifier `LIVE=PASS VALIDATION=36/36`. Après deux allumages physiques
+   visibles sur le même voyant, taper `OUI ROUTES` uniquement à la
+   question affichée et en cas d’accord. Entrée seule annule.
+   Après accord, le pilote retire la console du firmware, désactive
+   le bus master PCI et vérifie la vidange.
+4. Attendre **deux allumages, quatre secondes de pause, deux allumages**.
+   Aucune frappe à l’aveugle. Ne jamais relancer dans le doute ou
+   après un blocage. Aucun redémarrage automatique.
+5. Après retour manuel au démarrage normal, consulter
+   `~/tmp/gp104-routes status`. Pour un rapport complet, la commande
+   `~/tmp/gp104-routes rejouer` le vérifie hors ligne.
+
+Le relevé encadre chacun des deux passages de lecture des surfaces. Il
+ajoute quatre groupes de 16 mots. Il ne soumet aucune méthode, ne
+modifie aucun registre VGA et n’acquitte aucune interruption. Il
+n’écrit pas en VRAM et ne démarre aucun firmware.
+
+| Champ | Lecture |
+|---|---|
+| `ROUTES_1` à `ROUTES_4` | Sept paires de masques hexadécimaux. Dans chaque paire, le premier vient de la fenêtre `0x660000`, le second de `0x640000`. Les décalages successifs sont `200 220 240 260 300 320 340` en hexadécimal. Le bit de rang h correspond à la tête h. |
+| `ROUTES_TETE_0` | Indices des sorties portant le bit de tête 0 dans les deux fenêtres, ou `AUCUN_BIT`, `VUES_DIVERGENTES`, `MASQUES_VARIABLES`. Des variations de routage d’autres têtes rendent aussi le relevé instable. |
+| `ROUTES_TETE_0_660` et `ROUTES_TETE_0_640` | Le bit de rang i indique que la sortie i porte le bit 0. Un masque variable rend cette synthèse indéterminée. Les indices ne désignent pas des connecteurs physiques. |
+| `ROUTES_MASQUES`, `ROUTES_MOTS` et `ROUTES_VUES` | Stabilité des quatre séries de masques, stabilité des mots de routage complets et accord des masques entre fenêtres. Une variation des bits hauts peut laisser les masques identiques. |
+| `ROUTES_CANAL_1` à `ROUTES_CANAL_4` | Contrôle du canal 0 et interruption brute. Les bits 0 et 31 sont relevés sans acquisition, attente ni écriture. |
+| `ROUTES_TRANSITION=NON_TESTEE` | Une sortie absente des masques peut coïncider avec un balayage hérité. Aucun champ ne prouve l’arrêt ou la propriété de la VRAM. |
+
+**[D/E] Vérification.** Le rejeu fait exécuter les accesseurs de la
+version 580 pour les 56 mots de routage. Pour chaque sortie et chaque
+tête, il vérifie en émulation la sélection de la première fenêtre et
+la préservation des autres bits. Les 112 chemins sont interceptés à
+l’entrée de la soumission de méthode. Un masque stable et non nul dans
+la première fenêtre donne les sorties que cette fonction examinerait
+pour la tête 0 si l’état persistait. Une divergence des vues demande
+une analyse avant toute écriture. Aucune valeur d’un démarrage précédent
+ne constitue une sauvegarde de restauration.
+
 ### Collecte CRTC du 15 décembre 2026 terminée
 
 Conserver le rapport original dans la copie CRTC. Les commandes
@@ -36,6 +85,14 @@ préalable au canal. Il simule une réponse immédiate, une réponse
 après attente ou une expiration. Il suppose les champs inchangés après
 acquittement et conserve des services de plateforme et de reconfiguration
 simulés. Aucune autre source d’interruption n’intervient.
+
+Dans la copie de routage, ces mêmes cas exécutent en plus la préparation
+`_nv024849rm` avec deux sorties disponibles artificiellement. Les attentes
+avant et après écriture expirent chacune dans 384 cas. Après expiration
+de la première, la fonction tente encore l’écriture en mémoire simulée.
+Le retour d’erreur à son appelant n’empêche pas la suite de ce traitement.
+La remise à zéro de quatre champs par `_nv023797rm` et le contexte
+renvoyé par `_nv023325rm` sont aussi vérifiés.
 
 Les 768 cas supplémentaires vérifient 4 224 commandes, dont 1 408 expirent
 en simulation. Après une expiration de la méthode `0x52c`, `_nv035129rm`

@@ -6,10 +6,45 @@ const CTRL: u32 = 0x611700;
 const BUSY: u32 = 1 << 31;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Poll {
+pub(super) enum Poll {
     Ready,
     Delayed,
     Timeout,
+}
+
+// _nv024849rm on a synthetic set of enabled outputs (indices 0 and 2).
+// The first mask ignores bit 31. The second fixture enters both waits.
+// The original instructions reach the write even after the first timeout.
+pub(super) fn prepare(t: &mut Trace, (before, after): (Poll, Poll)) {
+    let reg = 0x61d004;
+    t.log.push("ts:0:0".into());
+    t.read(0x61c004, BUSY | 1);
+    if before == Poll::Ready {
+        t.read(reg, 0);
+    } else {
+        t.read(reg, BUSY);
+        if before == Poll::Timeout {
+            t.read(reg, BUSY);
+            t.log
+                .extend(["tc:848:65".into(), "e:efb0da6:84a1100".into()]);
+        } else {
+            t.read(reg, 0);
+            t.log.push("tc:848:0".into());
+        }
+    }
+    t.output(reg, BUSY | 1);
+    if after == Poll::Timeout {
+        t.read(reg, BUSY | 1);
+        t.log
+            .extend(["tc:85c:65".into(), "e:efb0da6:85e1100".into()]);
+    } else {
+        if after == Poll::Delayed {
+            t.read(reg, BUSY | 1);
+            t.log.push("tc:85c:0".into());
+        }
+        t.read(reg, 1);
+        t.log.push("tc:85c:0".into());
+    }
 }
 
 struct Channel<'a> {
@@ -88,7 +123,13 @@ pub(super) fn cases() {
     for nested in [false, true] {
         for routes in 0..128 {
             for poll in [Poll::Ready, Poll::Delayed, Poll::Timeout] {
-                let mut t = Trace::default();
+                // Include isolated and combined timeouts, even when both
+                // later head methods return immediately.
+                let waits = [Poll::Ready, Poll::Delayed, Poll::Timeout, Poll::Timeout];
+                let mut t = Trace {
+                    prepare: Some((waits[routes as usize % 4], waits[routes as usize / 4 % 4])),
+                    ..Trace::default()
+                };
                 t.read(0x6100ac, 0x100);
                 t.event(0x121b_0000);
                 t.read(0x6100ac, 0x100);

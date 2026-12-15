@@ -95,11 +95,11 @@ def parse(text, receipt, boot, *, scan=None, surface=False):
         findings.update(report.console_platform(get("FB_BOOT_INFO"), get("VGA_ROM_FLAGS"), pci("AFTER"),
                                                 get("FB_APERTURE"), get("FB_GEOMETRY")))
         require(all(line.partition("=")[0] in findings for line in rows
-                    if line.startswith(("VGA_", "FB_BOOT_", "FB_MODELE_"))), "Champ VGA inattendu")
+                    if line.startswith(("VGA_", "ROUTES_", "FB_BOOT_", "FB_MODELE_"))), "Champ EVO inattendu")
         scan.update(surface=extra, moving=findings["SURFACE_MOVING_MASK"])
     else:
         require(not any(s.startswith(("SURFACE_", "EVO_RAW_", "EVO_CORE_", "FB_APERTURE=", "FB_GEOMETRY=",
-                                      "VGA_", "FB_BOOT_", "FB_MODELE_",
+                                      "VGA_", "ROUTES_", "FB_BOOT_", "FB_MODELE_",
                                       "DISPLAY_STOP_DECISION=")) for s in rows), "Surfaces inattendues")
     for key, value in findings.items():
         require(get(key) == str(value), f"Divergence {key}")

@@ -2,7 +2,7 @@
 from replay_vga import require
 
 
-def bind_head(d, disp):
+def bind_head(d, disp, profile=0x30700f0f):
     """Replace the +e8 recorder with the real 0208 head, output and method HALs."""
     f = d.f
 
@@ -19,7 +19,7 @@ def bind_head(d, disp):
     slot(kd, 0x128, "040093")
 
     # _nv029329rm looks up id 15. Only channel 0 is used in this fixture.
-    entry, ctx, record = f.allocate(0x20), f.allocate(0x50), f.allocate(0x70)
+    entry, ctx, record = f.allocate(0x20), f.allocate(0x2400), f.allocate(0x70)
     f.wd(entry, 15)
     f.wq(entry+8, ctx)
     f.wq(ctx+0x40, record)
@@ -39,7 +39,7 @@ def bind_head(d, disp):
         require(f.d(head+0x3cc) == index and not f.b(head+0x3c6), "Tête synthétique")
 
     # Same _nv023755rm limits as in the actual replay. No +1a78 object.
-    limits = d.output_counts(0x30700f0f, disp)
+    limits = d.output_counts(profile, disp)
     require(limits == (0, 4, 3), "Limites du modèle 0208")
     for offset, limit in zip((0x1a90, 0x1ab8, 0x1b00), limits):
         f.wd(disp+offset, limit)
@@ -73,4 +73,4 @@ def bind_head(d, disp):
         return 0
 
     d.hook(f.by_name["_nv052478rm"], platform)
-    return count
+    return count, ctx
