@@ -71,6 +71,21 @@ de `_nv023824rm`, qui renvoie encore vrai. Une prise simulée avec un
 compteur initial nul peut effacer à la restitution un bit 0 déjà posé.
 Ces comportements excluent de déduire le propriétaire du seul mot lu.
 
+**[D/E] Association des sorties.** Sur le profil VGA 0001,0000,0000,0000,
+`emulate_sor1_rows.py` exécute la lecture d’une ligne préparée dans
+`_nv021797rm`, la recherche de l’objet par `_nv022967rm` et le début
+de `_nv049182rm` jusqu’au premier contrôle de classe. L’objet existe
+par hypothèse et le constructeur `_nv022970rm` est simulé. Le banc
+réutilise séparément ces indices dans `_nv025057rm`. Aucune ROM n’est lue.
+
+Le masque cumulé de l’objet peut garder le bit de tête 0 alors que
+la dernière ligne a remplacé son indice par 0x7f. Le décalage x86
+produit alors 0x80000000, hors des 16 bits du sélecteur VGA. Sur
+225 cas simulés de réutilisation, 105 conduisent à cette situation et
+120 à un autre indice. Ces effectifs décrivent la couverture du banc.
+La topologie effective reste inconnue. Vérifier la correspondance dans
+les deux sens avant de conclure qu’une sortie est restituable.
+
 ### Collecte SOR1 du 15 décembre 2026 terminée
 
 **Ne pas relancer cet essai.** Le rapport `run-EbNM8Q74` a été obtenu
