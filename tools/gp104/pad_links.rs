@@ -1,0 +1,423 @@
+//! ASUS GX501VIK only. Unprivileged reader of an inherited read-only PCI BAR0.
+//! No address, length, file or value can be supplied on the command line.
+use std::io::{self, Write};
+
+const SELECTORS: [usize; 7] = [
+    0x612308, 0x612388, 0x612408, 0x612488, 0x612508, 0x612588, 0x612608,
+];
+const PROFILE: [(usize, u32); 3] = [
+    (0, 0x134000a1),
+    (0x61000c, 0x02080000),
+    (0x612004, 0x30700f0f),
+];
+type Result<T> = io::Result<T>;
+fn ensure(ok: bool, why: &'static str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::other(why))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    None,
+    Sor(u32, u32),
+    Invalid,
+}
+
+fn route(word: u32) -> Route {
+    // _nv024877rm checks the range. _nv023486rm uses zero-based SORs,
+    // _nv023297rm ignores bit 4 if the low nibble is zero.
+    match word & 15 {
+        0 => Route::None,
+        n @ 1..=4 => Route::Sor(n - 1, 1 << ((word >> 4) & 1)),
+        _ => Route::Invalid,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Frame {
+    pads: [u32; 7],
+    sor: [[u32; 4]; 2],
+    vga: [u32; 4],
+    power: u32,
+    branch: Option<(u32, Option<u32>)>,
+}
+
+impl Frame {
+    fn verdict(&self) -> &'static str {
+        let routes = self.pads.map(route);
+        if routes.contains(&Route::Invalid) {
+            return "SELECTEUR_INVALIDE";
+        }
+        if self.sor != [[0, 0x901, 0, 0]; 2]
+            || self.power != 1
+            || self.vga.map(|v| v & 0xffff) != [1, 0, 0, 0]
+        {
+            return "CONTEXTE_DIFFERENT";
+        }
+        let mut matches = routes
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| **r == Route::Sor(1, 2));
+        let first = matches.next().map(|(i, _)| i);
+        if matches.next().is_some() {
+            return "PLUSIEURS_LIENS_SOR1_B";
+        }
+        match first {
+            None => "SOR1_B_NON_TROUVE",
+            Some(3) => "D_VERS_SOR1_B_TETE0",
+            Some(2) => "C_VERS_SOR1_B_ECART_DCB",
+            _ => "AUTRE_LIEN_SOR1_B",
+        }
+    }
+
+    fn print(&self, n: u8) {
+        println!("LIENS_BRUTS_{n}={:08x?}", self.pads);
+        println!(
+            "SOR_660_{n}={:08x?} SOR_640_{n}={:08x?}",
+            self.sor[0], self.sor[1]
+        );
+        println!(
+            "VGA_{n}={:08x?} SOR1_POWER_{n}={:08x}",
+            self.vga, self.power
+        );
+        if let Some((length, data)) = self.branch {
+            println!("SOR1_B_61C984_{n}={length:08x}");
+            if let Some(value) = data {
+                println!("SOR1_B_61C980_{n}={value:08x}");
+            }
+        }
+    }
+}
+
+fn snapshot(mut read: impl FnMut(usize) -> Result<u32>) -> Result<Frame> {
+    for (reg, expected) in PROFILE {
+        ensure(
+            read(reg)? == expected,
+            "GP104, EVO ou capacités hors profil",
+        )?;
+    }
+    let mut pads = [0; 7];
+    for (word, reg) in pads.iter_mut().zip(SELECTORS) {
+        *word = read(reg)?;
+    }
+    let mut sor = [[0; 4]; 2];
+    for (slots, base) in sor.iter_mut().zip([0x660200, 0x640200]) {
+        for (i, word) in slots.iter_mut().enumerate() {
+            *word = read(base + 32 * i)?;
+        }
+    }
+    let mut vga = [0; 4];
+    for (i, word) in vga.iter_mut().enumerate() {
+        *word = read(0x619e08 + 16 * i)?;
+    }
+    let mut frame = Frame {
+        pads,
+        sor,
+        vga,
+        power: read(0x61c804)?,
+        branch: None,
+    };
+    // Conditional inputs of _nv024456rm for SOR1/B only. Never follow a
+    // register as an address or claim that the RM actually ran the resolver.
+    if frame.verdict() == "D_VERS_SOR1_B_TETE0" {
+        let length = read(0x61c984)?;
+        let data = if matches!(length & 15, 1..=8) {
+            Some(read(0x61c980)?)
+        } else {
+            None
+        };
+        frame.branch = Some((length, data));
+    }
+    Ok(frame)
+}
+
+fn report(a: &Frame, b: &Frame) {
+    if a != b {
+        println!("ROUTAGE=VARIABLE");
+        return;
+    }
+    for (letter, value) in ('A'..='G').zip(a.pads) {
+        let description = match route(value) {
+            Route::Sor(s, link) => format!("SOR{s}_{}", if link == 1 { 'A' } else { 'B' }),
+            Route::None => "NON_ROUTE".into(),
+            Route::Invalid => "INVALIDE".into(),
+        };
+        println!("LIEN_{letter}={description}");
+    }
+    println!("ROUTAGE={}", a.verdict());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod bar {
+    use super::*;
+    use std::{ffi::c_void, fs, os::unix::fs::MetadataExt, ptr};
+    const PCI: &str = "/sys/bus/pci/devices/0000:01:00.0";
+    const PAGES: [usize; 7] = [
+        0, 0x610000, 0x612000, 0x619000, 0x61c000, 0x640000, 0x660000,
+    ];
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    pub fn check() -> Result<()> {
+        // SAFETY: no pointer arguments. F_GETFL=3, O_ACCMODE=3, O_RDONLY=0.
+        ensure(
+            unsafe { geteuid() != 0 && fcntl(3, 3) & 3 == 0 },
+            "Compte ou descripteur non conforme",
+        )?;
+        let fd = fs::metadata("/proc/self/fd/3")?;
+        let bar = fs::metadata(format!("{PCI}/resource0"))?;
+        ensure(
+            fd.dev() == bar.dev() && fd.ino() == bar.ino() && bar.len() == 0x1000000,
+            "BAR0 inattendu",
+        )?;
+        let pci = std::path::Path::new(PCI);
+        ensure(
+            !pci.join("driver").try_exists()?
+                && fs::read_to_string(pci.join("power_state"))?.trim() == "D0",
+            "Pilote lié ou alimentation hors D0",
+        )?;
+        let taint = fs::read_to_string("/proc/sys/kernel/tainted")?;
+        ensure(
+            taint.trim().parse::<u64>().is_ok_and(|t| t & 128 == 0),
+            "Erreur noyau",
+        )?;
+        Ok(())
+    }
+    #[test]
+    fn memory_backed_bar() -> Result<()> {
+        use std::{
+            fs::File,
+            os::{
+                fd::{AsRawFd, FromRawFd},
+                unix::fs::FileExt,
+            },
+        };
+        unsafe extern "C" {
+            fn memfd_create(name: *const i8, flags: u32) -> i32;
+        }
+        // Anonymous test memory only. Never open a device in this test.
+        let fd = unsafe { memfd_create(c"gp104-test".as_ptr(), 1) };
+        ensure(fd >= 0, "memfd")?;
+        let file = unsafe { File::from_raw_fd(fd) };
+        file.set_len(0x1000000)?;
+        let expected = snapshot(|reg| {
+            let value = super::tests::sample(reg);
+            file.write_all_at(&value.to_le_bytes(), reg as u64)?;
+            Ok(value)
+        })?;
+        let pages = Pages::map(file.as_raw_fd())?;
+        assert_eq!(snapshot(|reg| pages.read(reg))?, expected);
+        assert!(pages.read(0x612489).is_err());
+        assert!(pages.read(0x661000).is_err());
+        for v in [u32::MAX, 0xbadf0000] {
+            file.write_all_at(&v.to_le_bytes(), 0x612488)?;
+            assert!(snapshot(|reg| pages.read(reg)).is_err());
+        }
+        Ok(())
+    }
+
+    pub struct Pages(Vec<(usize, *mut c_void)>);
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            for (_, p) in self.0.drain(..) {
+                // SAFETY: only successful mappings owned by this object.
+                unsafe {
+                    munmap(p, 4096);
+                }
+            }
+        }
+    }
+    impl Pages {
+        pub fn open() -> Result<Self> {
+            check()?;
+            Self::map(3)
+        }
+        fn map(fd: i32) -> Result<Self> {
+            let mut pages = Self(Vec::new());
+            for base in PAGES {
+                // SAFETY: single aligned sysfs page, PROT_READ, MAP_SHARED.
+                let p = unsafe { mmap(ptr::null_mut(), 4096, 1, 1, fd, base as i64) };
+                if p as isize == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                ensure(!p.is_null(), "Page nulle")?;
+                pages.0.push((base, p));
+            }
+            Ok(pages)
+        }
+        pub fn read(&self, reg: usize) -> Result<u32> {
+            let (_, page) = self
+                .0
+                .iter()
+                .find(|(base, _)| *base == reg & !4095)
+                .ok_or_else(|| io::Error::other("Page inconnue"))?;
+            ensure(reg % 4 == 0, "Alignement MMIO")?;
+            // SAFETY: fixed aligned offsets within this live read-only page.
+            // One x86 little-endian 32-bit volatile load per requested word.
+            let value = unsafe { ptr::read_volatile(page.byte_add(reg & 4095).cast::<u32>()) };
+            ensure(
+                value != u32::MAX && value >> 16 != 0xbadf,
+                "Réponse MMIO invalide",
+            )?;
+            Ok(value)
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["--vectors"] {
+        // CPU-only input for the Unicorn comparison.
+        for (index, reg) in SELECTORS.iter().enumerate() {
+            for value in (0..32).chain(0xfee0..0xff00) {
+                let (sor, link) = match route(value) {
+                    Route::Sor(s, l) => (s, l),
+                    Route::None => (u32::MAX, 0),
+                    Route::Invalid => (u32::MAX, 0xff),
+                };
+                println!("{index} {reg:x} {value:x} {sor:x} {link:x}");
+            }
+        }
+        return Ok(());
+    }
+    ensure(args == ["--lab-fd3"], "Mode inconnu")?;
+    let pages = bar::Pages::open()?;
+    let capture = |n| {
+        bar::check()?;
+        let frame = snapshot(|reg| pages.read(reg))?;
+        frame.print(n);
+        io::stdout().flush()?;
+        bar::check()?;
+        Ok::<_, io::Error>(frame)
+    };
+    let a = capture(1)?;
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let b = capture(2)?;
+    drop(pages);
+    report(&a, &b);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    pub(super) fn sample(reg: usize) -> u32 {
+        match reg {
+            0 => 0x134000a1,
+            0x61000c => 0x02080000,
+            0x612004 => 0x30700f0f,
+            0x612488 => 0x12,
+            0x660220 | 0x640220 => 0x901,
+            0x619e08 | 0x61c804 => 1,
+            0x61c984 => 3,
+            0x61c980 => 0x1abc,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn exact_trace() {
+        let mut reads = Vec::new();
+        let data = snapshot(|reg| {
+            reads.push(reg);
+            Ok(sample(reg))
+        })
+        .unwrap();
+        assert_eq!(
+            reads,
+            [
+                0, 0x61000c, 0x612004, 0x612308, 0x612388, 0x612408, 0x612488, 0x612508, 0x612588,
+                0x612608, 0x660200, 0x660220, 0x660240, 0x660260, 0x640200, 0x640220, 0x640240,
+                0x640260, 0x619e08, 0x619e18, 0x619e28, 0x619e38, 0x61c804, 0x61c984, 0x61c980
+            ]
+        );
+        assert_eq!(data.verdict(), "D_VERS_SOR1_B_TETE0");
+        assert_eq!(data.branch, Some((3, Some(0x1abc))));
+    }
+
+    #[test]
+    fn deny_unexpected_profile_and_stop_on_first_error() {
+        for stop in 1..=25 {
+            let mut n = 0;
+            assert!(snapshot(|r| {
+                n += 1;
+                ensure(n != stop, "échec simulé")?;
+                Ok(sample(r))
+            })
+            .is_err());
+            assert_eq!(n, stop);
+        }
+        for (reg, _) in PROFILE {
+            let mut last = None;
+            assert!(snapshot(|r| {
+                last = Some(r);
+                Ok(if r == reg { 0 } else { sample(r) })
+            })
+            .is_err());
+            assert_eq!(last, Some(reg));
+        }
+    }
+
+    #[test]
+    fn ambiguous_unmapped_invalid_or_other_connector() {
+        for (c, d, expected) in [
+            (0x12, 0x12, "PLUSIEURS_LIENS_SOR1_B"),
+            (0, 0x10, "SOR1_B_NON_TROUVE"),
+            (0x12, 2, "C_VERS_SOR1_B_ECART_DCB"),
+            (15, 0x12, "SELECTEUR_INVALIDE"),
+            (0, 0x11, "SOR1_B_NON_TROUVE"),
+        ] {
+            let frame = snapshot(|r| {
+                Ok(match r {
+                    0x612408 => c,
+                    0x612488 => d,
+                    _ => sample(r),
+                })
+            })
+            .unwrap();
+            assert_eq!(frame.verdict(), expected);
+            assert!(frame.branch.is_none());
+        }
+    }
+
+    #[test]
+    fn skip_optional_reads_on_context_drift() {
+        for reg in [0x619e08, 0x619e38, 0x61c804, 0x660220, 0x640220, 0x640240] {
+            let frame = snapshot(|r| {
+                assert!(!matches!(r, 0x61c984 | 0x61c980));
+                Ok(sample(r) ^ u32::from(r == reg))
+            })
+            .unwrap();
+            assert_eq!(frame.verdict(), "CONTEXTE_DIFFERENT");
+        }
+    }
+
+    #[test]
+    fn conditional_second_word() {
+        for n in 0..16 {
+            let mut loads = 0;
+            let frame = snapshot(|r| {
+                if r == 0x61c980 {
+                    loads += 1;
+                }
+                Ok(if r == 0x61c984 { n } else { sample(r) })
+            })
+            .unwrap();
+            assert_eq!(loads, usize::from((1..=8).contains(&n)));
+            assert_eq!(frame.branch.unwrap().0, n);
+        }
+    }
+}

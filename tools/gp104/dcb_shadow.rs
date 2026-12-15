@@ -123,7 +123,7 @@ fn table(data: &[u8]) -> Result<String> {
             "DCB_LIGNE_{slot}={path:08x} {caps:08x} TYPE={} TETES={:x} OR={:x} LIEN={} INDEX={} CONNECTEUR={connector}\n",
             entry.dev_type, entry.head_mask, entry.or_mask, entry.sor_link_mask, entry.connector_index
         ));
-        // Only a necessary subset of predicates. The previous scan used SOR 1.
+        // Raw filter only. DCB 4.1 OR=2 describes pad macro 1, not a SOR.
         // No PCI, runtime ID, link negotiation or connector ownership inferred.
         if output.is_dp() && entry.location == 0 && entry.head_mask & 1 != 0 && entry.or_mask == 2 {
             candidates.push(slot.to_string());

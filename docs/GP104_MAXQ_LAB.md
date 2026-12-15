@@ -10,19 +10,97 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Prochaine collecte DCB · copie du BIOS vidéo
+### Prochain essai · routage des liens de la dalle
+
+Sur le GX501VIK préparé, depuis le compte habituel de la console texte
+locale **NVDRIVER Laboratory**, lancer `~/tmp/gp104-liens essai` sans sudo.
+Confirmer par `OUI LIENS` à l’invite visible si le risque est accepté.
+Entrée seule annule. Le mot de passe sudo peut ensuite être demandé.
+
+La console simpledrm reste attachée. Aucun clignotement attendu.
+Une lecture MMIO peut bloquer la machine et imposer un redémarrage
+manuel qui peut lui-même se bloquer. Le délai logiciel ne peut pas
+interrompre un accès matériel bloqué. Aucun redémarrage automatique.
+En cas de refus, de blocage ou de résultat incomplet, ne pas relancer.
+Conserver le rapport et les protections du noyau. `~/tmp/gp104-liens bilan`
+relit le dernier résultat même depuis la session normale.
+Chaque essai confirmé dispose de son propre dossier sous
+`~/.local/share/nvdriver-gp104/liens/`.
+
+Le lanceur vérifie le reçu EVO et le 36/36 archivé pour le module inchangé.
+Il ne charge aucun module. Après vérification du mode texte, de la carte
+sans pilote lié, de D0, de la console et du décodage mémoire PCI, sudo
+ouvre uniquement `resource0` en lecture seule. Le processus abandonne ses
+privilèges avant de lancer le lecteur Rust. Sept pages fixes sont mappées
+en lecture seule via [sysfs PCI](https://docs.kernel.org/PCI/sysfs-pci.html).
+Chaque passe lit au plus 25 mots de 32 bits. Les deux passes sont séparées
+de 50 ms. Les entrées conditionnelles du résolveur SOR1/B sont relevées
+uniquement si le routage et les deux vues SOR concordent avec ce profil.
+
+- `ROUTAGE=D_VERS_SOR1_B_TETE0` exige deux relevés identiques, le lien D
+  seul associé à SOR1/B, les deux banques SOR conformes, le mot de
+  puissance SOR1 égal à 1 et les masques VGA attendus.
+- `VARIABLE`, un sélecteur invalide, un autre lien ou un autre contexte
+  exigent d’examiner les mots bruts. `LIENS_EXIT=0` indique une collecte
+  complète, quel que soit le routage.
+- Ces lectures ne prouvent ni la propriété du canal EVO, ni la réussite
+  du résolveur logiciel, ni la possibilité d’éteindre puis de restaurer la
+  dalle. Aucune écriture de registre, de VRAM ou de firmware.
+
+### DCB · collecte terminée
+
+La copie vidéo du portable contient une DCB 4.1 avec quatre entrées
+et trois connecteurs. La ligne 0 est la dalle DisplayPort interne
+(type de connecteur 0x47). Les lignes 1 et 2 partagent le connecteur
+0x46. La ligne 3 correspond au connecteur 0x61. Selon la
+[spécification NVIDIA DCB 4.1](https://nvidia.github.io/open-gpu-doc/DCB/DCB-4.x-Specification.html),
+le masque OR désigne ici les blocs de broches physiques. OR=2 indique
+le bloc 1. Le lien 2 de ce bloc donne D, le lien 1 donne C. Le numéro
+du SOR actif dépend du routage programmé.
+
+**[D/E] Vérification hors ligne.** `emulate_pad_links.py` rejoue les
+instructions de 580.178.04 sur la copie privée fournie comme données
+non exécutables. `_nv000055rm` lit la version 0x41 et active le champ
++0x1916 de l’objet d’affichage. `_nv000057rm` prépare quatre entrées.
+Dans les préfixes des deux lignes DP de `_nv021797rm`, `_nv049182rm`,
+`_nv022533rm` et `_nv025046rm` donnent les masques 8 et 4. Les deux
+identifiants DP sont distincts, y compris si la banque 0xf00 est
+préoccupée dans le modèle. Les services de plateforme, les capacités I²C,
+l’allocateur et deux initialisations de classe sont simulés. Le banc
+s’arrête avant `_nv022442rm` pour chaque ligne et saute la fin de la
+première. Il ne prouve pas l’initialisation complète des objets sur carte.
+
+Le HAL GP104 `_nv024235rm` renvoie sept liens. `_nv024560rm` relève
+leurs sélecteurs à partir de 0x612308 par pas de 0x80. Le banc compare
+le lecteur Rust à `_nv024877rm`, `_nv024921rm`, `_nv023486rm` et
+`_nv023297rm` sur 448 entrées. Les 308 cas hors plage sont signalés
+explicitement, y compris lorsque le retour simulé d’une assertion du
+pilote d’origine donnerait zéro.
+
+Pour reproduire le contrôle hors ligne, depuis la racine du dépôt et
+dans l’environnement des oracles 580, utiliser les commandes suivantes.
+Les trois dernières lignes nécessitent la copie vidéo privée locale
+et son empreinte connue.
+
+```sh
+out=target/gp104-laboratory/evidence/liens
+mkdir -p "$out"
+rustc --edition 2024 -Dwarnings --test tools/gp104/pad_links.rs -o "$out/tests"
+"$out/tests"
+rustc --edition 2024 -Dwarnings -C target-feature=+crt-static -C opt-level=2 tools/gp104/pad_links.rs -o "$out/pad-links"
+"$REA_PYTHON" -EsB tools/gp104/emulate_pad_links.py
+test -n "$ROM" && test -n "$SHA256"
+"$REA_PYTHON" -EsB tools/gp104/emulate_pad_links.py --rom "$ROM" --sha256 "$SHA256"
+"$REA_PYTHON" -EsB tools/gp104/emulate_pad_links.py --rom "$ROM" --sha256 "$SHA256" --occupied
+```
+
+### Rappel de la collecte DCB passée, à ne pas répéter
 
 Cet essai indépendant laisse la console attachée. Il ne lance aucune
 phase de validation ou de reprise du module. Le reçu EVO et le lien
 `target/gp104-laboratory/last` restent inchangés.
 
-Sur le portable préparé, depuis le compte habituel de la console texte
-locale **NVDRIVER Laboratory**, lancer `~/tmp/gp104-dcb essai` sans sudo.
-Confirmer par `OUI DCB` à l’invite visible, puis saisir le mot de passe
-sudo si demandé. Entrée seule annule. Le résultat apparaît à l’écran.
-`~/tmp/gp104-dcb bilan` le relit également en session normale.
-Pas de séquence lumineuse. En cas de refus, conserver le motif et
-les protections du noyau. Aucun nouvel essai nécessaire pour relire.
+Le résultat reste accessible par `~/tmp/gp104-dcb bilan` en session normale.
 
 Le lanceur vérifie le démarrage, la console active, l’identité PCI,
 l’absence de pilote lié et le drapeau de carte VGA principale. Sur le
@@ -63,8 +141,8 @@ l’intégralité de `_nv049182rm` dans le profil choisi. L’allocateur,
 deux services d’initialisation et les identifiants sont simulés.
 Sur 240 paires, 120 réemploient le premier objet par égalité d’identifiant.
 Dans 60 de ces cas, l’échec injecté pour la deuxième allocation produit
-une assertion simulée, puis `_nv022967rm` peut retourner zéro. La présence
-d’une telle paire sur le portable reste inconnue.
+une assertion simulée, puis `_nv022967rm` peut retourner zéro. Les deux lignes DP préparées à partir de la copie du portable
+ont des identifiants distincts dans les deux scénarios ci-dessus.
 
 Dans la boucle de `_nv024937rm`, la lecture 0x100 de 0x6100ac conduit
 à l’indice 3 et saute l’appel de `_nv023682rm`. Avec l’événement 2

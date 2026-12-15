@@ -1,0 +1,180 @@
+"""Offline HAL comparison and optional replay of a pinned GX501VIK Video ROM.
+
+No PCI or device backend. Use only a verified local copy. The ROM region in
+Unicorn is data, never an instruction source. No dump is distributed.
+"""
+import argparse
+import hashlib
+from pathlib import Path
+import subprocess
+
+from unicorn import UC_PROT_READ
+from emulate_sor1 import Legacy, bindings, construct, f, require
+from emulate_sor1_dcb import Topology
+
+HERE = Path(__file__).resolve().parent
+READER = HERE.parents[1] / "target/gp104-laboratory/evidence/liens/pad-links"
+
+
+def selectors(d, disp, layout):
+    slots = {0x5b0: "024560", 0x600: "024877", 0x608: "024921", 0x5a8: "023486",
+             0x5c8: "023297", 0x1378: "024235"}
+    for slot, name in slots.items():
+        require(f.q(disp+slot) == f.by_name["_nv"+name+"rm"], "Liaison HAL GP104")
+    f.cpu.ctl_flush_tb()
+    count = f.call(f.q(disp+0x1378), f.GPU, disp)
+    require(count == 7 and f.d(disp+0x1ab8) == 4, "Profil PAD/SOR")
+    f.wd(disp+0x1f78, count)
+    words = [0x10000 + i for i in range(count)]
+    d.io.clear()
+    d.reads = words.copy()
+    f.call(f.q(disp+0x5b0), f.GPU, disp)
+    require(not d.reads and [f.d(disp+0x2050+4*i) for i in range(count)] == words
+            and [(op, v) for op, _, v in d.io] == [("r", w) for w in words], "Capture des liens")
+    addresses = [reg for _, reg, _ in d.io]
+    cases = subprocess.check_output([READER, "--vectors"], timeout=5).decode().splitlines()
+    seen = set()
+    invalid = 0
+    for row in cases:
+        index, address, value, sor, link = (int(x, 16) for x in row.split())
+        require(address == addresses[index], "Adresse PAD")
+        seen.add((index, value))
+        f.wd(layout.device+0x5cc, 1 << index)
+        outputs = []
+        for off in (0x600, 0x608, 0x5a8, 0x5c8):
+            f.state["events"].clear()
+            d.io.clear()
+            d.reads = [value]
+            output = f.call(f.q(disp+off), f.GPU, disp,
+                            index if off >= 0x600 else layout.device) & 0xffffffff
+            outputs.append(output)
+            events = (["e:e9357ee:6dc1100", "e:e9357ee:6df0000", "A:6df"]
+                      if off == 0x600 and link == 0xff else [])
+            require(d.io == [("r", address, value)] and not d.reads and f.state["events"] == events,
+                    f"Accès ou assertion PAD {row}")
+        # A returning assertion in 024877 yields zero. The observation
+        # policy explicitly rejects this input instead of declaring it off.
+        raw, sublink, selected, mask = outputs
+        require(selected == sor and raw == ((sor+1) & 0xffffffff)
+                and sublink == (value >> 4 & 1), f"Sortie SOR {row}")
+        if link == 0xff:
+            invalid += 1
+            require(mask == 1 << sublink and value & 15 > 4, "Sélecteur invalide")
+        else:
+            require(mask == link, f"Sous-lien {row}")
+    require(len(seen) == len(cases) == 448 and invalid == 308, "Couverture des vecteurs")
+    print(f"LIENS_580_RUST=PASS CAS={len(seen)} INVALIDES={invalid} LECTURES_HAL={4*len(seen)+7}")
+
+
+def board(d, disp, layout, image, occupied):
+    """Stop each DP row before _nv022442rm. Skip the first row's tail.
+
+    This compares the two *prefixes*, not completed RM initialization.
+    """
+    text = f.BASES[".text"]
+    require(f.by_name["_nv000057rm"] == text+0x24db20
+            and f.by_name["_nv021797rm"] == text+0x24fc60, "Version du pilote")
+    dcb = layout.dcb
+    # Remove the synthetic device from Topology. The identifier bank can
+    # optionally be preoccupied to demonstrate the effect on assignment.
+    f.wd(disp+0x1d88, 0)
+    f.wq(disp+0x1b08, 0)
+    f.wd(disp+0x1d0c, 0)
+    f.wd(disp+0x2b0c, occupied)
+    vb, offset = f.allocate(0x2000), f.allocate(4)
+    buf = 0x50000000
+    f.cpu.mem_map(buf, 0x10000, UC_PROT_READ)
+    f.cpu.mem_write(buf, image)
+    f.wq(f.GPU+0x20c8, vb)
+    f.wd(f.GPU+0xcf4, 0x1bf01043)
+    f.wq(vb+0x2e8, buf)
+    f.wd(vb+0x2f0, len(image))
+    f.cpu.ctl_flush_tb()
+    require(f.call(f.q(dcb+0x100), f.GPU, dcb, offset) == 0 and f.d(offset) == 0x54dd,
+            "Adresse DCB")
+    f.wd(dcb+0x180, f.d(offset))
+    require(not f.b(disp+0x1916) and f.call("_nv000055rm", f.GPU, f.d(offset)) == 0x41
+            and f.b(disp+0x1916) == 1 and f.d(dcb+0x17c) == f.d(vb+0x510) == 0x41,
+            "Activation du routage par version DCB")
+    # Simulated platform and I2C capabilities. No peripheral emulation.
+    bus = f.allocate(0x8000)
+    f.wq(f.GPU+0x20e8, bus)
+    f.wq(f.GPU+0x2118, f.allocate(0x8000))
+    for i in range(15):
+        f.wd(bus+0xfb0+4*i, 0x10)
+    for name in ("059935", "060136"):
+        d.hook(f.by_name["_nv"+name+"rm"], lambda *_: 0)
+    # Same base and class metadata as emulate_sor1_objects.prepared_dp.
+    meta = f.BASES[".rodata"]+0x4d9fd00
+    devices = []
+    calls = []
+
+    def create(out, owner, flags, *_):
+        require((owner, flags) == (disp, 0) and len(devices) < 2 and f.STACK < out < base,
+                "Allocation DP")
+        dev = f.allocate(0x16e0)
+        devices.append(dev)
+        for i in range(3):
+            f.wq(dev+8*i, meta+24*i)
+        f.wq(dev+0xe08, dev+8)
+        f.wq(dev+8+0x580, dev+16)
+        f.wq(out, dev)
+        return 0
+
+    def initialize(gpu, owner, target, ident, *_):
+        require((gpu, owner) == (f.GPU, disp), "Propriétaire DP")
+        calls.append((target-devices[-1], ident))
+        f.wd(devices[-1]+16+0x94, ident)
+        return 0
+
+    d.hook(f.by_name["_nv006477rm"], create)
+    for name in ("021624", "021625"):
+        d.hook(f.by_name["_nv"+name+"rm"], initialize)
+    f.wd(disp+0x1f78, f.call(f.q(disp+0x1378), f.GPU, disp))
+    base = f.STACK+0x80000
+    stack = base-0x210
+    f.cpu.reg_write(f.UC_X86_REG_RBP, base)
+    f.cpu.reg_write(f.UC_X86_REG_RSP, f.STACK+0xe0000-8)
+    f.wq(f.STACK+0xe0000-8, f.STOP)
+    f.cpu.reg_write(f.ARGS[0], f.GPU)
+    f.cpu.reg_write(f.ARGS[1], f.d(offset))
+    f.cpu.ctl_flush_tb()
+    f.state["events"].clear()
+    d.io.clear()
+    for start, end in [(0x24db20, 0x24e465), (0x24e465, 0x25010b), (0x24fd34, 0x25010b)]:
+        f.cpu.emu_start(text+start, text+end, count=200000)
+        require(f.cpu.reg_read(f.UC_X86_REG_RIP) == text+end and not d.io and not f.state["events"],
+                f"Préfixe DCB {end:x}")
+    ports = f.q(stack+0x58)
+    ids = [f.d(stack+0x158+12*i) for i in range(4)]
+    expected = [v << (4 if occupied else 0) for v in (0x400, 0x100, 0x200, 0x800)]
+    require(f.d(stack+0x48) == 4 and [f.d(ports+12*i) for i in range(3)] == [0x47, 0x46, 0x61]
+            and ids == expected and len(devices) == 2 and f.d(disp+0x1d88) == 2
+            and calls == [(off, ident) for ident in ids[:2] for off in (8, 0)], "Table préparée")
+    for i, dev in enumerate(devices):
+        require(f.d(dev+16+0xc4) == 15 and f.d(dev+16+0xc8) == i
+                and f.d(dev+8+0x5c8) == 1 and f.d(dev+8+0x5cc) == 1 << (3-i)
+                and f.d(dev+8+0x5d0) == 2-i and f.d(disp+0x1f5c+4*(3-i)) == ids[i],
+                f"Routage DP {i}")
+    print(f"DCB_PREFIXES_580=PASS VERSION=41 OCCUPES={occupied:x} ID_SIMULES="
+          + ",".join(f"{v:x}" for v in ids) + " DP_0=D DP_1=C SERVICES_SIMULES=OUI")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rom", type=Path)
+    parser.add_argument("--sha256")
+    parser.add_argument("--occupied", action="store_true")
+    args = parser.parse_args()
+    construct(0, 0, 0)
+    with Legacy(f) as driver:
+        display, _, context = bindings(driver, topology=True)
+        topology = Topology(driver, display, context)
+        if args.rom:
+            with args.rom.open("rb") as source:
+                data = source.read(59393)
+            require(len(data) == 59392 and hashlib.sha256(data).hexdigest() == args.sha256,
+                    "Copie vidéo différente")
+            board(driver, display, topology, data, 0xf00 if args.occupied else 0)
+        else:
+            selectors(driver, display, topology)
