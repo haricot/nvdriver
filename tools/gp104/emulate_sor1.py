@@ -131,8 +131,10 @@ def replay(rows):
         compare(frame, enabled, profiles=profiles)
     if profiles:
         import emulate_sor1_rows
+        import emulate_sor1_objects
         import emulate_sor1_return
         emulate_sor1_rows.verify(frame)
+        emulate_sor1_objects.verify(frame, words[0x709], words[0x70a])
         emulate_sor1_return.verify(frame, words)
 
 
