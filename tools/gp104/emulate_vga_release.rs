@@ -1,5 +1,7 @@
 //! Offline branch and register traces for the GP104 0208 display fixture.
 //! No input, hardware backend, infinite polling or permission to reuse VRAM.
+mod emulate_crtc_head;
+
 #[derive(Default)]
 struct Trace {
     io: Vec<String>,
@@ -51,12 +53,14 @@ impl Trace {
 
     // _nv024537rm with four heads, no optional GPU +1ec0 or +20c8
     // object and Core bit 0 clear. Record the external service boundaries.
-    fn core(&mut self, global: u32, heads: [u32; 4]) {
-        let mut fields = vec![(0x61949c, 0xa5a5_80f5 | global << 8, &[9, 8][..])];
-        for (h, flags) in heads.iter().enumerate() {
+    fn core(&mut self, general: u32, words: [u32; 4], mut dispatch: impl FnMut(&mut Self, usize)) {
+        let global = general >> 8 & 3;
+        let heads = words.map(|w| w >> 8 & 0x7f);
+        let mut fields = vec![(0x61949c, general, &[9, 8][..])];
+        for (h, word) in words.iter().enumerate() {
             fields.push((
                 0x619e00 + (h as u32) * 16,
-                0xc3c3_805a | *flags << 8,
+                *word,
                 &[9, 8, 12, 11, 10, 13, 14][..],
             ));
         }
@@ -83,7 +87,7 @@ impl Trace {
             // Bits 3 and 4 alone enter reconfiguration, but do not
             // select the head's +e8 service.
             if flags & 0x67 != 0 {
-                self.service(&format!("head{h}"));
+                dispatch(self, h);
             }
         }
         for (reg, mut word, bits) in fields {
@@ -142,7 +146,11 @@ fn scenario(path: &str, busy: usize, last: u32, status: u32, global: u32, heads:
         t.read(0x619494, 0x40);
     }
     t.release(busy, last, status);
-    t.core(global, heads);
+    t.core(
+        0xa5a5_80f5 | global << 8,
+        heads.map(|flags| 0xc3c3_805a | flags << 8),
+        |trace, h| trace.service(&format!("head{h}")),
+    );
     t.event(if path == "direct" {
         0x123a_0000
     } else {
@@ -177,4 +185,5 @@ fn main() {
             scenario(path, 1, 0x800, 0, 0, heads);
         }
     }
+    emulate_crtc_head::cases();
 }

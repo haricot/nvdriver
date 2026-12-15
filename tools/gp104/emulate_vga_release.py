@@ -12,6 +12,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nvi3_gp104_fifo_stop_oracle import construct, f
 from replay_vga import Legacy, require
+from emulate_crtc_head import bind_head
 
 
 def vectors():
@@ -104,7 +105,7 @@ def dispatch_pending(disp):
 def run():
     require(len(sys.argv) == 1, "Scénarios synthétiques seulement")
     cases = vectors()
-    require(len(cases) == 303, "Matrice de reprise VGA incomplète")
+    require(len(cases) == 303 + 768, "Matrice de reprise VGA incomplète")
     construct(0, 0, 0)
     with Legacy(f) as d:
         disp = bind(d)
@@ -116,12 +117,28 @@ def run():
             returns.append(cpu.reg_read(f.UC_X86_REG_RAX) & 0xffffffff)
 
         d.hooks.append(f.cpu.hook_add(f.UC_HOOK_CODE, observe, begin=pc, end=pc))
+        count = None
+        method_status = []
+
+        def method_return(cpu, *_):
+            method_status.append(cpu.reg_read(f.UC_X86_REG_RAX) & 0xffffffff)
+
         for index, row in enumerate(cases):
             path, saved, active, trace, log = row.split()
+            detailed = path in ("head", "nested")
+            require(detailed == (index >= 303), "Ordre des matrices VGA")
+            if detailed and count is None:
+                count = bind_head(d, disp)
+                for offset in (0x37bf74, 0x38f904, 0x3780df):
+                    pc = f.BASES[".text"] + offset
+                    d.hooks.append(f.cpu.hook_add(f.UC_HOOK_CODE, method_return, begin=pc, end=pc))
+            if detailed:
+                f.wd(count, int(path == "nested"))
+            method_status.clear()
             d.io.clear()
             returns.clear()
             d.reads = [int(item.split(":")[2], 16) for item in trace.split(",") if item.startswith("r:")]
-            checks = [int(s[6:], 16) for s in log.split(",") if s.startswith("tc:ef:")]
+            checks = [int(s.split(":")[2], 16) for s in log.split(",") if s.startswith("tc:")]
             f.state["case"]["check"] = checks.copy()
             f.state["checks"] = 0
             f.state["events"].clear()
@@ -130,19 +147,29 @@ def run():
             f.wb(disp+0x45088, 1)
             f.wb(f.GPU+0x909, int(path == "unavailable"))
             dispatch_pending(disp)
-            if path != "direct":
+            if not detailed and path != "direct":
                 require(d.io[-1][0] == "queue" and not returns, "Rappel VGA absent")
                 f.call("_nv023686rm", f.GPU, 0)
             actual = ",".join(op if reg is None else f"{op}:{reg:x}:{value:x}" for op, reg, value in d.io)
             require(actual == trace and not d.reads, f"Accès VGA {path} cas {index}")
             require(",".join(f.state["events"]) == log and f.state["checks"] == len(checks)
                     and not f.state["case"]["check"], f"Diagnostic ou délai VGA {index}")
+            if detailed:
+                # Only one release poll in these cases. No extra timer
+                # check on an immediately available method.
+                status = 0x65 if "tc:a5:65" in log else 0
+                require(method_status == [status]*trace.count("platform") and len(method_status) >= 2
+                        and f.d(count) == int(path == "nested"), f"Canal synthétique {index}")
+                checks = checks[:1]
             expected = [0x65 if checks[-1] == 0x65 else 0] if checks else []
             require(returns == expected and not f.b(disp+0x2b48)
                     and f.b(disp+0x2be0) == int(saved) and f.b(disp+0x1914) == int(active)
                     and f.b(disp+0x45088) == int(not checks), f"Sortie VGA {index}")
-    print(f"REPRISE_VGA_580_RUST=PASS CAS={len(cases)} RAPPELS={sum(not c.startswith('direct ') for c in cases)} "
-          f"EXPIRATIONS={sum('tc:ef:65' in c for c in cases)} SERVICES=SIMULES ARRET_PHYSIQUE=NON_ETABLI")
+    base, heads = cases[:303], cases[303:]
+    print(f"REPRISE_VGA_580_RUST=PASS CAS={len(base)} RAPPELS={sum(not c.startswith('direct ') for c in base)} "
+          f"EXPIRATIONS={sum('tc:ef:65' in c for c in base)} SERVICES=SIMULES ARRET_PHYSIQUE=NON_ETABLI")
+    print(f"REPRISE_TETE_580_RUST=PASS CAS={len(heads)} METHODES={sum(c.count('platform') for c in heads)} "
+          f"EXPIRATIONS={sum(c.count('tc:a5:65') for c in heads)} ROUTAGE=SIMULE ARRET_PHYSIQUE=NON_ETABLI")
 
 
 if __name__ == "__main__":

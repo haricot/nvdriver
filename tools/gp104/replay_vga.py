@@ -72,6 +72,26 @@ class Legacy(Display):
             for slot, name in slots.items():
                 require(f.q(obj+slot) == f.by_name["_nv"+name+"rm"], f"Liaison 0208 {slot:x}")
 
+    def output_counts(self, raw, disp=None):
+        """Three limits in _nv023755rm, in _nv035174rm iteration order.
+
+        These are object counts, never evidence of a connected output.
+        Only the first getter reads a register on this 0208 binding.
+        """
+        f = self.f
+        disp = self.obj if disp is None else disp
+        self.io.clear()
+        self.reads = [raw]
+        counts = []
+        for offset, name in ((0x458, "024220"), (0x448, "024244"), (0x440, "024241")):
+            target = f.q(disp+offset)
+            require(target == f.by_name["_nv"+name+"rm"], f"Accesseur de sortie {offset:x}")
+            counts.append(f.call(target, f.GPU, disp) & 0xffffffff)
+        require(self.io == [("r", 0x612004, raw)] and not self.reads
+                and counts == [((raw >> 4) & 15).bit_length(), 4, 3], "Limites de sorties EVO")
+        require(counts[0] <= 3, "Nombre de sorties hors limites de _nv023755rm")
+        return tuple(counts)
+
     def pointer(self, raw, work):
         f, out = self.f, self.out
         f.cpu.mem_write(out, b"\xff"*16)
@@ -157,9 +177,22 @@ def replay(f, rows):
             pairs = [display.snapshot(row[:4]) for row in samples]
             fields = sum(display.crtc(row[4:]) for row in samples)
             require(fields == 124, "Champs CRTC incomplets")
+            limits = {display.output_counts(words[i]) for i in (0x704, 0x7a3, 0x804, 0x8a3)}
+            require(len(limits) == 1, "Limites de sorties variables")
     finally:
         f.wq(f.GPU+0x1f70, previous)
     print("REJEU_VGA_580=PASS ECHANTILLONS=4 ARRET_PHYSIQUE=NON_ETABLI")
     print("VGA_PAIRES_INITIALES_580=" + ",".join(f"{a}/{b}" for a, b in pairs)
           + f" CHAMPS_CRTC_580={fields} HYPOTHESE_AVANT_ACQUITTEMENT={report.crtc_path(samples)}"
           + " TRANSITION=NON_TESTEE")
+    print("SORTIES_OBJETS_580=" + ",".join(map(str, limits.pop()))
+          + " TETES_SI_CHAMPS_INCHANGES=" + candidate_heads(samples, (words[0x708], words[0x808]))
+          + " ROUTAGE=NON_MESURE")
+
+
+def candidate_heads(samples, core):
+    """Conditional +e8 dispatch on the direct path, never a stop decision."""
+    if report.crtc_path(samples) != "DIRECT" or len(core) != 2 or core[0] != core[1] or core[0] & 1:
+        return "INDETERMINEES"
+    _, _, heads = report.crtc_fields(samples[0][4:])
+    return ",".join(str(i) for i, flags in enumerate(heads) if flags & 0x67) or "AUCUNE"

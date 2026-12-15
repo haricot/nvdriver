@@ -1,0 +1,109 @@
+//! Synthetic post-ACK branch of the 0208 VGA fixture. No device input.
+//! The seven route words and the entire method transport are simulated.
+use super::Trace;
+
+const CTRL: u32 = 0x611700;
+const BUSY: u32 = 1 << 31;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Poll {
+    Ready,
+    Delayed,
+    Timeout,
+}
+
+struct Channel<'a> {
+    trace: &'a mut Trace,
+    control: u32,
+}
+
+impl Channel<'_> {
+    // _nv023140rm for _nv040093rm(3, 0) = channel 0, flag = 0.
+    fn method(&mut self, offset: u32, data: u32, poll: Poll) {
+        let t = &mut self.trace;
+        t.service("platform");
+        t.log.push("ts:0:0".into());
+        t.output(0x610704, data);
+        t.read(CTRL, self.control);
+        self.control = (self.control & 0xfffe_f003) | (offset & 0xffc) | BUSY;
+        t.output(CTRL, self.control);
+        if poll != Poll::Ready {
+            // No other interrupt source. The outer VGA handler is active.
+            t.read(CTRL, self.control);
+            t.read(0x6194e8, 0x803);
+            t.read(0x610088, 0);
+            t.read(0x6100ac, 0);
+            if poll == Poll::Timeout {
+                t.log.extend(["tc:a5:65".into(), "e:ef58c48:a71110".into()]);
+                let errors: &[_] = match offset {
+                    0x200..=0x260 => &["e:e61a625:4d60000", "A:4d6", "e:e596e69:5280000", "A:528"],
+                    0x300..=0x340 => &["e:e92f0f7:1a70000", "A:1a7", "e:e596e69:52e0000", "A:52e"],
+                    0x52c | 0x530 => &["e:e596e69:a310000", "A:a31"],
+                    _ => unreachable!(),
+                };
+                t.log.extend(errors.iter().map(|s| s.to_string()));
+                return;
+            }
+            t.log.push("tc:a5:0".into());
+        }
+        self.control &= !BUSY;
+        t.read(CTRL, self.control);
+    }
+
+    fn head_zero(&mut self, routes: u32, nested: bool, poll: Poll) {
+        // _nv035174rm -> _nv023098rm. A reference can predate this call.
+        self.trace.read(CTRL, self.control);
+        if self.control & 1 == 0 {
+            self.control |= 1;
+            self.trace.output(CTRL, self.control);
+        }
+        // _nv056811rm and _nv051386rm read the first window (selector
+        // 0, raw value). Preserve all other heads and upper control bits.
+        for (i, offset) in [0x200, 0x220, 0x240, 0x260, 0x300, 0x320, 0x340]
+            .into_iter()
+            .enumerate()
+        {
+            let word = 0x5a00_0000 | (i as u32) << 12 | 0xe | ((routes >> i) & 1);
+            self.trace.read(0x660000 + offset, word);
+            if word & 1 != 0 {
+                self.method(offset, word & !1, poll);
+            }
+        }
+        // _nv035129rm -> _nv035273rm (uncached) -> _nv035315rm.
+        self.trace.read(0x612004, 0x3070_0f0f);
+        for reg in [0x616104, 0x616108, 0x61610c] {
+            self.trace.read(reg, 0);
+        }
+        self.method(0x52c, 0, poll);
+        self.method(0x530, 0, poll);
+        // _nv023011rm. Even a failed method reaches this point.
+        if !nested {
+            self.trace.read(CTRL, self.control);
+            self.trace.output(CTRL, self.control & !1);
+        }
+    }
+}
+
+pub(super) fn cases() {
+    for nested in [false, true] {
+        for routes in 0..128 {
+            for poll in [Poll::Ready, Poll::Delayed, Poll::Timeout] {
+                let mut t = Trace::default();
+                t.read(0x6100ac, 0x100);
+                t.event(0x121b_0000);
+                t.read(0x6100ac, 0x100);
+                t.output(0x6100ac, 0x100);
+                // Assume the observed pre-ACK words persisted.
+                t.read(0x619494, 0x00f3_0008);
+                t.release(0, 0x800, 0);
+                t.core(0x0200_0300, [0x0200_3d00, 0, 0, 0], |trace, head| {
+                    assert_eq!(head, 0);
+                    let control = 0x2001_0ffe | u32::from(nested);
+                    Channel { trace, control }.head_zero(routes, nested, poll);
+                });
+                t.event(0x123a_0000);
+                t.emit(if nested { "nested" } else { "head" });
+            }
+        }
+    }
+}

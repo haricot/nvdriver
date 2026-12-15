@@ -10,30 +10,39 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Un essai manuel CRTC · décision de reprise de l’affichage
+### Collecte CRTC du 15 décembre 2026 terminée
 
-L’essai VGA est terminé. Garder l’entrée **NVDRIVER Laboratory**
-existante. Ne rien modifier dans GRUB. La nouvelle collecte mesure
-six mots qui manquaient au rapport, à quatre instants du même essai.
-Elle sert à déterminer quelle branche du service d’affichage de la
-version 580 serait compatible avec l’état initial du portable.
+Conserver le rapport original dans la copie CRTC. Les commandes
+`~/tmp/gp104-crtc status` et `~/tmp/gp104-crtc rejouer` le relisent
+hors ligne. Ne pas répéter cet essai ni modifier GRUB.
 
-1. Enregistrer le travail en cours. L’écran peut rester noir et la carte
-   indisponible jusqu’au redémarrage manuel, qui peut lui-même se bloquer.
-2. À la console texte locale Laboratory, avec le compte habituel,
-   lancer une seule fois `~/tmp/gp104-crtc essai`. Le contrôle 36
-   charge et retire d’abord le module avec une cible PCI vide.
-3. Vérifier `LIVE=PASS VALIDATION=36/36`. Après deux allumages visibles
-   sur le même voyant, taper `OUI CRTC` uniquement à la question affichée
-   et en cas d’accord. Entrée seule annule. Le pilote détache la console
-   du firmware, coupe le bus master PCI et vérifie la vidange.
-4. Attendre **deux allumages, quatre secondes de pause, deux allumages**.
-   Ne rien saisir à l’aveugle. Ne pas répéter en cas d’incertitude ou
-   de blocage. Aucun redémarrage automatique.
-5. Après retour manuel au démarrage normal, consulter
-   `~/tmp/gp104-crtc status`. Un rapport complet est vérifiable
-   hors ligne avec `~/tmp/gp104-crtc rejouer`. L’ancien relevé reste
-   dans la copie séparée `~/tmp/gp104-vga status`.
+**Observation sur le portable.** La validation a atteint 36/36.
+Les 504 notes correspondent au rapport. Après le retrait de simpledrm
+et la vidange PCIe, seule la tête 0 continue de balayer. Ses lignes
+successives sont 82, 85, 91, 94, 163, 168, 587 et 592. Sur les quatre
+relevés, le bit 7 vaut zéro, le champ global vaut 3 et les champs
+par tête valent `3d,00,00,00`. Le Core conserve `0x48070088`.
+Le traitement direct appellerait le service de la tête 0 si ces champs
+persistaient après acquittement. Le rapport ne mesure aucun routage.
+
+**[D/E] Chemin de la tête 0.** Le rejeu des accesseurs de
+`_nv023755rm` sur les quatre lectures de `0x612004` donne 0, 4 et 3
+objets dans les familles successives de `_nv035174rm`. Ces limites ne
+comptent pas les écrans. Les sept lectures de routage de `_nv056811rm`
+et `_nv051386rm` sélectionnent les sorties par le bit de tête. Le banc
+`tools/gp104/emulate_vga_release.py` compare le code x86 et le modèle
+Rust sur les 128 combinaisons de ces sept bits, avec ou sans référence
+préalable au canal. Il simule une réponse immédiate, une réponse
+après attente ou une expiration. Il suppose les champs inchangés après
+acquittement et conserve des services de plateforme et de reconfiguration
+simulés. Aucune autre source d’interruption n’intervient.
+
+Les 768 cas supplémentaires vérifient 4 224 commandes, dont 1 408 expirent
+en simulation. Après une expiration de la méthode `0x52c`, `_nv035129rm`
+tente encore `0x530`. `_nv023011rm` ne retire le bit de contrôle que
+lorsque le nombre de références revient à zéro. Ni la fin du traitement
+ni cette décrémentation ne prouvent un arrêt. La réutilisation de la VRAM
+et le démarrage du PMU restent refusés.
 
 **Interprétation des champs sur EVO 0208.** L’échantillonnage de la sonde
 ne commande ni acquittement, ni changement de mode vidéo, ni arrêt de

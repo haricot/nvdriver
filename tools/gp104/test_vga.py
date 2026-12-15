@@ -3,7 +3,7 @@ import struct
 import unittest
 
 import report
-from replay_vga import origin
+from replay_vga import candidate_heads, origin
 
 
 def saved(bar=3, lo=0xc1000000):
@@ -17,6 +17,20 @@ def saved(bar=3, lo=0xc1000000):
 
 
 class Console(unittest.TestCase):
+    def test_head_selection_is_conditional_on_the_pre_ack_samples(self):
+        sample = (0x100, 0x803, 9, 0x20e09, 0xf30008, 0x02000300, 0x02003d00, 0, 0, 0)
+        core = (0x48070088,)*2
+        self.assertEqual(candidate_heads([sample]*4, core), "0")
+        for i, mask in ((0, 1), (1, 2), (4, 0x80)):
+            other = sample[:i]+(sample[i] ^ mask,)+sample[i+1:]
+            self.assertEqual(candidate_heads([other]*4, core), "INDETERMINEES")
+            self.assertEqual(candidate_heads([sample]*3+[other], core), "INDETERMINEES")
+        for bad in ((), core[:1], (core[0], 0), (1, 1)):
+            self.assertEqual(candidate_heads([sample]*4, bad), "INDETERMINEES")
+        for flags, result in (((8, 16, 24, 0), "AUCUNE"), ((1, 8, 4, 64), "0,2,3")):
+            row = sample[:6]+tuple(flag << 8 for flag in flags)
+            self.assertEqual(candidate_heads([row]*4, core), result)
+
     def test_exact_address_required_even_when_claim_name_ends_with_fb(self):
         self.assertIn("CONSOLE_580=VBIOS", origin(saved()))
         self.assertIn("CONSOLE_580=GOP", origin(saved(1, 0xb0000000)))
