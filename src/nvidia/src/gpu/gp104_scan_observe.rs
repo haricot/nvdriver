@@ -292,6 +292,22 @@ pub fn surfaces(
                 capture(0x660300 + 32 * i)?;
             }
             capture(0x61c804)?;
+            // _nv057599rm PRE save on this primary VESA profile.
+            // _nv060364rm selectors 46, 23 and 24, then the two bases.
+            for h in 0..4 {
+                capture(0x619e04 + 16 * h)?;
+                capture(0x619e08 + 16 * h)?;
+                capture(0x619e08 + 16 * h)?;
+            }
+            capture(0x619f00)?;
+            capture(0x619f04)?;
+            // Observe the other words read by the recovery service.
+            // No selector writes, VBE calls or recovery on the host.
+            for h in 0..4 {
+                capture(0x619e0c + 16 * h)?;
+            }
+            capture(0x619480)?;
+            capture(0x61940c)?;
         }
     }
     for head in 0..4 {
@@ -535,7 +551,7 @@ mod tests {
                 assert_eq!(power, if expected { 2 } else { 0 });
                 assert_eq!(
                     next - (0x900 + pass * 0x200),
-                    if expected { 290 } else { 0 }
+                    if expected { 310 } else { 0 }
                 );
             }
         }
