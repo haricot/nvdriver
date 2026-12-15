@@ -10,13 +10,14 @@ import replay_display
 import replay_surface
 import replay_vga
 import report
-from test_scan import fifo, scan, surfaces
+from test_scan import fifo, scan, surfaces, sor1_rows
 
 
 def fixture(count, heads, version, active):
     rows = scan(count, heads, active)
     _, samples = report.scan_details(rows, dict(fifo()))
-    extra = surfaces(count, heads, active, version)
+    extra = (sor1_rows(count, active) if heads == 0x30700f0f
+             else surfaces(count, heads, active, version))
     result = report.surface_details(extra, dict(rows), 0x90003, "3 100 200", "- - -")
     return dict(rows=rows, samples=samples, surface=extra, moving=result["SURFACE_MOVING_MASK"]), result
 
@@ -32,7 +33,12 @@ def check(path):
         replay_surface.replay(f, cpu, data)
         replay_vga.replay(f, data["surface"])
         require(result["SURFACE_MOVING_MASK"] == ("9" if active else "0"), "Masque")
-    data, _ = fixture(4, 15, 0x208, True)
+    data, result = fixture(4, 0x30700f0f, 0x208, True)
+    require(result["SOR1_CAPTURE"] == "STABLE", "Contexte SOR1")
+    replay_scan.verify(path, data["rows"], data["samples"], cpu=cpu)
+    replay_surface.replay(f, cpu, data)
+    import emulate_sor1
+    emulate_sor1.replay(data["surface"])
     with replay_surface.Display(f) as display:
         controls = display.bind(0x208)
     reads = [replay_surface.trace(dict(data["surface"]), base, windows, controls)
@@ -60,10 +66,15 @@ def check(path):
     print(f"SURFACES_DEFAUTS=PASS CAS={faults} REPRISES_REFUSEES={2*faults}")
     changed = 0
     for phase in (0, 1):
+        # All 16 repeated head capabilities inside the 580 context must
+        # still agree, including a change after the last output head.
+        identity = [j for j, (reg, _) in enumerate(reads[phase]) if reg == 0x612004][1:-1]
+        require(len(identity) == 16, "Profil SOR1 incomplet")
         for i, value, error in ((0, 0x13500001, -116), (1, 0x108, -116), (2, 0, -116),
                                 (3, 5, -116), (4, 1, -116), (5, 0x203ffff, -19),
                                 (5, 0x20a0000, -19), (5, 0x3000000, -19),
                                 (6, 0xffffffff, -5), (7, 0xbad00001, -5),
+                                *[(j, 0x30700e0f, -116) for j in identity],
                                 *[(j, 0, -116) for j in range(-8, 0)]):
             prefix(phase)
             altered = reads[phase].copy()

@@ -10,21 +10,22 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Un essai manuel de routage sur EVO 0208
+### Un essai manuel de préparation de l’arrêt de SOR 1 sur EVO 0208
 
-La collecte CRTC est close. Le nouveau lanceur conserve cet historique
-et utilise un reçu indépendant. Garder l’entrée **NVDRIVER Laboratory**
-existante et laisser GRUB inchangé. Le test vise à identifier les sorties
-dont la tête 0 est destinataire avant toute tentative de désactivation.
+Les essais CRTC et ROUTES sont clos. Garder l’entrée **NVDRIVER Laboratory**
+existante et laisser GRUB inchangé. Le test SOR1 mesure les entrées que le
+pilote 580.178.04 utilise pour préparer la sortie, capturer l’état des
+quatre têtes et sauvegarder la console. L’arrêt et la récupération restent
+en émulation. Aucune commande de détachement de SOR 1 n’est envoyée.
 
 1. Sauvegarder le travail et quitter les applications. La perte de la
    console peut durer jusqu’au redémarrage manuel, qui peut se bloquer.
    Cet essai ne tente pas de restaurer la console.
 2. À la console texte locale Laboratory, avec le compte habituel,
-   lancer une seule fois `~/tmp/gp104-routes essai`. Le contrôle 36
+   lancer une seule fois `~/tmp/gp104-sor1 essai`. Le contrôle 36
    charge puis retire le module avec une cible PCI vide.
 3. Vérifier `LIVE=PASS VALIDATION=36/36`. Après deux allumages physiques
-   visibles sur le même voyant, taper `OUI ROUTES` uniquement à la
+   visibles sur le même voyant, taper `OUI SOR1` uniquement à la
    question affichée et en cas d’accord. Entrée seule annule.
    Après accord, le pilote retire la console du firmware, désactive
    le bus master PCI et vérifie la vidange.
@@ -32,8 +33,53 @@ dont la tête 0 est destinataire avant toute tentative de désactivation.
    Aucune frappe à l’aveugle. Ne jamais relancer dans le doute ou
    après un blocage. Aucun redémarrage automatique.
 5. Après retour manuel au démarrage normal, consulter
-   `~/tmp/gp104-routes status`. Pour un rapport complet, la commande
-   `~/tmp/gp104-routes rejouer` le vérifie hors ligne.
+   `~/tmp/gp104-sor1 bilan`. Le rapport intégral reste accessible par
+   `~/tmp/gp104-sor1 status`. Un rapport complet peut être rejoué hors
+   ligne par `~/tmp/gp104-sor1 rejouer`.
+
+**Entrées de récupération.** Pour chaque passage, le module vérifie
+le profil 0208 à quatre têtes, la paire de mots 0x901 et le contrôle
+du canal à zéro. Si ces conditions tiennent, il ajoute 310 lectures.
+Deux lectures du prédicat de préparation de SOR 1 encadrent les 288
+lectures de la capture. Les 20 autres portent sur la console. Un défaut
+de lecture interrompt la collecte. Un profil différent ne doit jamais
+être complété avec des données d’un autre essai.
+
+| Champ | Interprétation |
+|---|---|
+| `SOR1_SNAPSHOTS`, `SOR1_CAPTURE` | Deux passages concordants donnent STABLE. Une variation, une capture partielle ou un profil différent empêchent de conclure à la stabilité. |
+| `SOR1_POWER_1`, `SOR1_POWER_2` | Mots avant et après la capture. Le bit 31 apparaît séparément dans SOR1_BUSY. |
+| `SOR1_PREPARE_IF_ENABLED_1` et `_2` | Si le service logiciel est actif, SKIP évite la demande, WAIT passe d’abord par une attente et REQUEST arrive directement à la demande dans le modèle. Le drapeau logiciel reste inconnu. |
+| `SOR1_CONTEXT_1` et `_2` | Deux mots par fenêtre, contrôle de SOR 1 et champ complémentaire à +0x10. |
+| `SOR1_CONSOLE_1` et `_2` | Trois champs de sauvegarde VGA par tête. Les doublons sont contrôlés, y compris les deux lectures de chaque mot partagé. |
+| `SOR1_RESTORE=NON_TESTEE` | Aucun rétablissement physique de la console. Une réponse normale du pilote ou une ligne de balayage immobile ne suffit pas à autoriser la VRAM. |
+
+**[D/E] Vérification hors ligne.** `tools/gp104/emulate_sor1.py` compare
+les instructions originales à un modèle Rust. Les 729 scénarios font
+varier indépendamment la libération VGA, les deux attentes de préparation
+et les trois méthodes de la tête 0. Le pilote de référence peut poursuivre
+après une expiration. Le modèle de protection retient tous les échecs et
+refuse de rendre la VRAM au planificateur, même en cas de retour apparent
+de la console. Les services de plateforme, les réponses matérielles et
+l’acquittement restent simulés. Dans 422 des 729 scénarios, la dernière
+méthode réussit après une expiration antérieure. Le code de retour final
+ne suffit donc pas pour autoriser la récupération de mémoire.
+
+Si les deux passages concordent et que le profil complet est reconnu,
+le rejeu compare les 288 lectures de chaque capture aux instructions
+de référence. Il teste ensuite neuf scénarios pour chacune des deux
+hypothèses sur le drapeau logiciel. Le contrôle des réservations utilise
+les entrées des deux fenêtres et de la console. Les états après demande
+restent simulés. Conserver les deux passages et le verdict initial même en
+cas de variation. Ne jamais utiliser un relevé comme une suite de commandes
+de restauration.
+
+### Collecte ROUTES du 15 décembre 2026 terminée
+
+L’essai run-yYFKmavN a identifié la tête 0 sur SOR 1 en DisplayPort B
+avec 0x901 aux quatre paires de lectures. La tête continue de balayer.
+Le connecteur physique reste inconnu. Conserver la copie ROUTES, son
+reçu et son journal. Ne pas répéter cette collecte.
 
 Le relevé encadre chacun des deux passages de lecture des surfaces. Il
 ajoute quatre groupes de 16 mots. Il ne soumet aucune méthode, ne

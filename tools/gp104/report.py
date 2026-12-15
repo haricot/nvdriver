@@ -508,6 +508,58 @@ def crtc_path(samples):
     return "RAPPEL" if crtc_fields(fields)[0] else "DIRECT"
 
 
+def sor1_registers():
+    """580.178.04 _nv024424rm, flag=1, GP104 0208 with all heads present.
+
+    The SOR1 power predicate brackets this block. No register is selected
+    by the recorded data. These are inputs to an offline replay only.
+    """
+    yield 0x61c804
+    for head in range(4):
+        present = [0x612004, *(reg + 0x800*head for reg in (0x616104, 0x616108, 0x61610c))]
+        yield from present * 3
+        armed, assembly = (base + 0x300*head for base in (0x660000, 0x640000))
+        for window, offsets in (
+            (armed, (0x450, 0x454, 0x458, 0x408, 0x40c, 0x414, 0x418, 0x41c, 0x420, 0x424,
+                     0x428, 0x498, 0x4d4, 0x4d0, 0x4b8, 0x4c4, 0x4c8, 0x494, 0x470, 0x494,
+                     0x4d0, 0x4d4, 0x440, 0x448, 0x404, 0x54c)),
+            (assembly, (0x450, 0x454, 0x458, 0x408, 0x414, 0x418, 0x41c, 0x420, 0x424, 0x428,
+                        0x4b8, 0x4c4, 0x404, 0x54c)),
+            (armed, (0x528, 0x568)), (assembly, (0x528, 0x568)), (armed, (0x4a0, 0x520)),
+        ):
+            yield from (window + offset for offset in offsets)
+        yield from present
+    for i in range(4):
+        for bank in (0x660200, 0x640200):
+            yield bank + 32*i
+            yield bank + 32*i + 16
+    for i in range(3):
+        for bank in (0x660300, 0x640300):
+            yield from (bank + 32*i + offset for offset in (0, 4, 16))
+        yield from [0x660300 + 32*i] * 2
+    yield 0x61c804
+    for head in range(4):
+        yield from (reg+head*16 for reg in (0x619e04, 0x619e08, 0x619e08))
+    yield 0x619f00
+    yield 0x619f04
+    yield from (0x619e0c+head*16 for head in range(4))
+    yield 0x619480
+    yield 0x61940c
+
+
+def sor1_selected(heads, caps, routes):
+    return (heads == 0x30700f0f and caps == 0x02080000 and routes[2] == routes[3] == 0x901
+            and routes[14] == 0)
+
+
+def sor1_power_predicate(raw):
+    # _nv024849rm tests the masked value *before* considering the busy bit.
+    # This predicts one branch, not the software flag at output +0x378.
+    if raw & 0x30003 == 1:
+        return "SKIP"
+    return "WAIT" if raw >> 31 else "REQUEST"
+
+
 def surface_details(notes, scan, pci, aperture, geometry):
     """Ordered descriptors, correlated only with this lease and fbdev snapshot."""
     def check(ok, why):
@@ -541,6 +593,7 @@ def surface_details(notes, scan, pci, aperture, geometry):
     snapshots = []
     legacy = []
     routes = []
+    contexts = []
     positions = {}
     for index, base in enumerate((0x700, 0x800), 1):
         check(word(0xf0) == pci, "SURFACE_PCI_BEFORE")
@@ -553,6 +606,24 @@ def surface_details(notes, scan, pci, aperture, geometry):
         if caps >> 16 == 0x208:
             legacy.append(tuple(word(i) for i in range(9, 19)))
             routes.append(tuple(word(i) for i in range(0xb0, 0xc0)))
+            if sor1_selected(profile[-1], caps, routes[-1]):
+                block = [(reg, word(0x100 * (index+1) + i)) for i, reg in enumerate(sor1_registers())]
+                check(len(block) == 310 and all(raw == profile[-1] for reg, raw in block
+                                                 if reg == 0x612004), "SOR1_PROFILE")
+                contexts.append(block)
+                by_reg = dict(block)
+                power = (block[0][1], block[289][1])
+                result[f"SOR1_CONSOLE_{index}"] = " ".join(
+                    f"{by_reg[0x619e04+h*16]&1}/{block[291+h*3][1]&255:02x}/{block[292+h*3][1]>>8&255:02x}"
+                    for h in range(4))
+                result[f"SOR1_POWER_{index}"] = " ".join(f"{p:08x}" for p in power)
+                result[f"SOR1_BUSY_{index}"] = " ".join(str(p >> 31) for p in power)
+                result[f"SOR1_PREPARE_IF_ENABLED_{index}"] = " ".join(
+                    sor1_power_predicate(p) for p in power)
+                result[f"SOR1_CONTEXT_{index}"] = " ".join(
+                    f"{by_reg[reg]:08x}" for reg in (0x660220, 0x660230, 0x640220, 0x640230))
+                result[f"SOR1_REPEATED_CHANGES_{index}"] = str(len(
+                    {reg for reg, raw in block if raw != by_reg[reg]}))
         for h in range(4):
             if not masks & (1 << h):
                 continue
@@ -598,6 +669,17 @@ def surface_details(notes, scan, pci, aperture, geometry):
         result["VGA_HYPOTHESE_AVANT_ACQUITTEMENT"] = crtc_path(legacy)
         result["VGA_TRANSITION"] = "NON_TESTEE"
         result["VGA_VRAM_OWNERSHIP"] = "NON_ETABLIE"
+        result["SOR1_SNAPSHOTS"] = str(len(contexts))
+        result["SOR1_CAPTURE"] = "HORS_PROFIL" if not contexts else "INCOMPLETE"
+        if len(contexts) == 2:
+            result["SOR1_CAPTURE"] = ("STABLE" if contexts[0] == contexts[1]
+                and all(result[f"SOR1_REPEATED_CHANGES_{i}"] == "0" for i in (1, 2))
+                and all(pair[2] == pair[3] == 0x901 and pair[14] == 0 for pair in routes)
+                and len(set(legacy)) == 1
+                and all(dict(c)[r] == 0x901 for c in contexts for r in (0x660220, 0x640220))
+                and all((dict(c)[0x619f00], dict(c)[0x619f04]) == legacy[0][2:4] for c in contexts)
+                else "VARIABLE")
+        result["SOR1_RESTORE"] = "NON_TESTEE"
     else:
         result["VGA_CONFIG"] = "HORS_PROFIL"
     moving = sum(1 << h for h, lines in positions.items() if len(set(lines)) > 1)

@@ -50,6 +50,32 @@ def surfaces(count=32, heads=9, moving=True, version=0x209):
     return rows
 
 
+def sor1_rows(count=32, active=True):
+    profile = 0x30700f0f
+    vga = [0x100, 0x803, 9, 0x20e09, 0xf30008, 0x02000300, 0x02003d00, 0, 0, 0]
+    result = []
+    for k, v in surfaces(count, profile, active, 0x208):
+        i = k & 255
+        if i in (5, 0xa2):
+            v = 0x02080000
+        if i == 8:
+            v = 0x48070088
+        for start in (9, 0x14):
+            if start <= i < start+10:
+                v = vga[i-start]
+        if 0xb0 <= i < 0xd0:
+            v = {2: 0x901, 3: 0x901, 15: 0x0f100000}.get(i & 15, 0)
+        result.append((k, v))
+        if i == 0xbf:
+            raw = {0x61c804: 1, 0x612004: profile, 0x660220: 0x901, 0x640220: 0x901,
+                   0x660230: 123, 0x640230: 456, 0x619e04: 1, 0x619e08: 0xabcdef34,
+                   0x616104: 0x102, 0x616108: 0x10001, 0x61610c: 0x2222,
+                   0x619f00: 9, 0x619f04: 0x20e09, 0x61940c: 0xa51b3e40, 0x619480: 0xf1234567}
+            result.extend(enumerate((raw.get(reg, 0) for reg in report.sor1_registers()),
+                                    0x900 if k == 0x7bf else 0xb00))
+    return result
+
+
 def scan(count=32, heads=9, active=True):
     rows = []
     for phase, base in enumerate((0x500, 0x600)):
@@ -108,6 +134,71 @@ class DisplayReplay(unittest.TestCase):
 
 
 class Scan(unittest.TestCase):
+    def test_sor1_capture_is_not_a_release(self):
+        rows = sor1_rows()
+        self.assertEqual(len(rows), 916)
+        prefix = fifo() + scan(heads=0x30700f0f)
+        data = self.decode(prefix + rows, True, "surface-observe")
+        self.assertEqual(data["SOR1_CAPTURE"], "STABLE")
+        self.assertEqual(data["SOR1_SNAPSHOTS"], "2")
+        self.assertEqual(data["SOR1_RESTORE"], "NON_TESTEE")
+        self.assertEqual(data["SOR1_CONTEXT_1"], "00000901 0000007b 00000901 000001c8")
+        self.assertEqual(data["SOR1_CONSOLE_1"], "1/34/ef 0/00/00 0/00/00 0/00/00")
+        self.assertEqual(data["SOR1_PREPARE_IF_ENABLED_1"], "SKIP SKIP")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+        self.assertEqual(data["DISPLAY_STOP_DECISION"], "BALAYAGE_ACTIF")
+        values = dict(rows)
+        values.update({0xb00: 0x80000000, 0xc21: 0})
+        data = self.decode(prefix + list(values.items()), True, "surface-observe")
+        self.assertEqual(data["SOR1_PREPARE_IF_ENABLED_2"], "WAIT REQUEST")
+        self.assertEqual(data["SOR1_CAPTURE"], "VARIABLE")
+        self.assertEqual(data["SOR1_REPEATED_CHANGES_2"], "1")
+        values[0x8b2] = 0x801
+        self.decode(prefix + list(values.items()), False, "surface-observe")
+        self.assertEqual(self.decode(prefix + [(k, v) for k, v in values.items() if k < 0xb00],
+                                     True, "surface-observe")["SOR1_CAPTURE"], "INCOMPLETE")
+
+    def test_sor1_strict_order_and_read_errors(self):
+        rows = sor1_rows()
+        scan_words = dict(scan(heads=0x30700f0f))
+        def verify(data):
+            return report.surface_details(data, scan_words, 0x90003, "3 100 200", "- - -")
+        with self.assertRaises(ValueError):
+            verify([(k, v) for k, v in rows if k < 0x900])
+        for i, (k, v) in enumerate(rows):
+            if k < 0x900:
+                continue
+            for change in ([], [(k, v)]*2, [(k, 0xffffffff)], [(k, 0xbad00001)]):
+                with self.assertRaises(ValueError):
+                    verify(rows[:i] + change + rows[i+1:])
+            if v == 0x30700f0f:
+                with self.assertRaises(ValueError):
+                    verify(rows[:i] + [(k, v ^ 1)] + rows[i+1:])
+
+    def test_sor1_replay_requires_both_saves_and_refuses_invented_success(self):
+        rows = sor1_rows()
+        data = self.decode(fifo() + scan(heads=0x30700f0f) + rows, True, "surface-observe")
+        boot = "01234567-aaaa-bbbb-cccc-123456789abc"
+        head, kernel, digest = "2"*40, "7.3.8-test", "1"*64
+        receipt = f"{head} {kernel} {digest}"
+        log = "\n".join([f"REPORT=/var/log/nvdriver-gp104/{boot}/handoff-abcdef",
+                         "LIVE=PASS VALIDATION=36/36", f"DMA_BUILD={head}", f"DMA_KERNEL={kernel}",
+                         f"DMA_MODULE_SHA256={digest}", *(f"{k}={v}" for k, v in data.items()),
+                         "LAB_EXIT=0 PHASE=after"])
+        extra = {}
+        replay_dma.parse(log, receipt, boot, scan=extra, surface=True)
+        self.assertEqual(extra["surface"], rows)
+        for key, value in (("SOR1_CAPTURE=STABLE", "SOR1_CAPTURE=VARIABLE"),
+                           ("SOR1_RESTORE=NON_TESTEE", "SOR1_RESTORE=PASS"),
+                           ("SOR1_SNAPSHOTS=2", "SOR1_SNAPSHOTS=2\nSOR1_STOP=PASS"),
+                           ("SOR1_SNAPSHOTS=2", "SOR1_SNAPSHOTS=2\nSOR1_SNAPSHOTS=2"),
+                           ("a35=a51b3e40", "a35=a51b3e41"),
+                           ("c35=a51b3e40", "c35=ffffffff"),
+                           ("900=00000001 ", "")):
+            self.assertIn(key, log)
+            with self.assertRaises(ValueError):
+                replay_dma.parse(log.replace(key, value), receipt, boot, scan={}, surface=True)
+
     def test_surface_coordinates_are_only_relative(self):
         raw = [0]*4 + [65536, 0x04380780, 0x01001e00, 0xcf00, 0xcafe,
                        0x85000000, 0x100, 0xbabe, 0]

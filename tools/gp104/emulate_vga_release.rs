@@ -8,6 +8,8 @@ struct Trace {
     log: Vec<String>,
     saved: bool,
     active: bool,
+    sor1: bool,
+    snapshot: Option<[u32; 5]>,
     prepare: Option<(emulate_crtc_head::Poll, emulate_crtc_head::Poll)>,
 }
 
@@ -164,6 +166,9 @@ fn scenario(path: &str, busy: usize, last: u32, status: u32, global: u32, heads:
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("sor1") {
+        return emulate_crtc_head::sor1_cases();
+    }
     for path in ["unavailable", "withdrawn", "defer"] {
         scenario(path, 0, 0, 0, 0, [0; 4]);
     }

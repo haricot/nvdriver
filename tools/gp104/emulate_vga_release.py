@@ -15,15 +15,15 @@ from replay_vga import Legacy, require
 from emulate_crtc_head import bind_head
 
 
-def vectors():
+def vectors(*args):
     with tempfile.TemporaryDirectory(prefix="vga-release-") as directory:
         exe = Path(directory) / "cases"
         subprocess.run(["rustc", "--edition=2024", "-Dwarnings", Path(__file__).with_suffix(".rs"),
                         "-o", exe], check=True)
-        return subprocess.check_output([exe], text=True).splitlines()
+        return subprocess.check_output([exe, *args], text=True).splitlines()
 
 
-def bind(d, detailed=False):
+def bind(d, detailed=False, *, capture=False):
     d.bind_208()
     # Full display object. _nv030825rm +0x103/+0x115 uses this pair
     # with the RM/EVO owner first and the architecture second.
@@ -83,12 +83,16 @@ def bind(d, detailed=False):
     for slot, function, name in ((0x240, "024849", "prepare"), (0x1228, "023797", "reconfigure"),
                                  (0x10d8, "023325", "lookup"), (0x9a0, "024424", "apply")):
         require(f.q(disp+slot) == f.by_name["_nv"+function+"rm"], f"Service {slot:x}")
-        if not detailed or name == "apply":
+        if not detailed or (name == "apply" and not capture):
             d.hook(f.q(disp+slot), service(name))
         else:
             pc = f.q(disp+slot)
 
-            def observe(*_, label=name):
+            def observe(cpu, *_, label=name):
+                if label == "apply":
+                    ctx = f.q(f.q(disp+0x19d8)+8)
+                    require([cpu.reg_read(reg) for reg in f.ARGS[:4]] == [f.GPU, disp, ctx+0xb70, 1],
+                            "Contexte de capture incohérent")
                 d.io.append((label, None, None))
 
             d.hooks.append(f.cpu.hook_add(f.UC_HOOK_CODE, observe, begin=pc, end=pc))

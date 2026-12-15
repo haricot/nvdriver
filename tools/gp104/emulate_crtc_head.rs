@@ -16,13 +16,28 @@ pub(super) enum Poll {
 // The first mask ignores bit 31. The second fixture enters both waits.
 // The original instructions reach the write even after the first timeout.
 pub(super) fn prepare(t: &mut Trace, (before, after): (Poll, Poll)) {
-    let reg = 0x61d004;
     t.log.push("ts:0:0".into());
-    t.read(0x61c004, BUSY | 1);
-    if before == Poll::Ready {
-        t.read(reg, 0);
+    let reg = if t.sor1 {
+        0x61c804
     } else {
-        t.read(reg, BUSY);
+        t.read(0x61c004, BUSY | 1);
+        0x61d004
+    };
+    let raw = if let Some([enabled, raw, ..]) = t.snapshot {
+        if enabled == 0 {
+            return;
+        }
+        raw
+    } else if before == Poll::Ready {
+        0
+    } else {
+        BUSY
+    };
+    t.read(reg, raw);
+    if raw & 0x30003 == 1 {
+        return;
+    }
+    if raw & BUSY != 0 {
         if before == Poll::Timeout {
             t.read(reg, BUSY);
             t.log
@@ -50,6 +65,7 @@ pub(super) fn prepare(t: &mut Trace, (before, after): (Poll, Poll)) {
 struct Channel<'a> {
     trace: &'a mut Trace,
     control: u32,
+    interrupts: [u32; 3],
 }
 
 impl Channel<'_> {
@@ -63,11 +79,19 @@ impl Channel<'_> {
         self.control = (self.control & 0xfffe_f003) | (offset & 0xffc) | BUSY;
         t.output(CTRL, self.control);
         if poll != Poll::Ready {
-            // No other interrupt source. The outer VGA handler is active.
+            // The outer VGA handler is active. No SV1..3 or channel exception.
             t.read(CTRL, self.control);
-            t.read(0x6194e8, 0x803);
-            t.read(0x610088, 0);
-            t.read(0x6100ac, 0);
+            for (reg, value) in [0x6194e8, 0x610088, 0x6100ac]
+                .into_iter()
+                .zip(self.interrupts)
+            {
+                t.read(reg, value);
+                // _nv023333rm diagnoses an unfinished VGA transition
+                // even while a later method is still making progress.
+                if reg == 0x6194e8 && matches!(value & 3, 1 | 2) {
+                    t.log.extend(["e:efb0da6:1140000".into(), "A:114".into()]);
+                }
+            }
             if poll == Poll::Timeout {
                 t.log.extend(["tc:a5:65".into(), "e:ef58c48:a71110".into()]);
                 let errors: &[_] = match offset {
@@ -85,7 +109,7 @@ impl Channel<'_> {
         t.read(CTRL, self.control);
     }
 
-    fn head_zero(&mut self, routes: u32, nested: bool, poll: Poll) {
+    fn head_zero(&mut self, words: [u32; 7], nested: bool, poll: [Poll; 3]) {
         // _nv035174rm -> _nv023098rm. A reference can predate this call.
         self.trace.read(CTRL, self.control);
         if self.control & 1 == 0 {
@@ -98,19 +122,20 @@ impl Channel<'_> {
             .into_iter()
             .enumerate()
         {
-            let word = 0x5a00_0000 | (i as u32) << 12 | 0xe | ((routes >> i) & 1);
+            let word = words[i];
             self.trace.read(0x660000 + offset, word);
             if word & 1 != 0 {
-                self.method(offset, word & !1, poll);
+                self.method(offset, word & !1, poll[0]);
             }
         }
         // _nv035129rm -> _nv035273rm (uncached) -> _nv035315rm.
         self.trace.read(0x612004, 0x3070_0f0f);
-        for reg in [0x616104, 0x616108, 0x61610c] {
-            self.trace.read(reg, 0);
+        for (i, reg) in [0x616104, 0x616108, 0x61610c].into_iter().enumerate() {
+            self.trace
+                .read(reg, self.trace.snapshot.map_or(0, |row| row[2 + i]));
         }
-        self.method(0x52c, 0, poll);
-        self.method(0x530, 0, poll);
+        self.method(0x52c, 0, poll[1]);
+        self.method(0x530, 0, poll[2]);
         // _nv023011rm. Even a failed method reaches this point.
         if !nested {
             self.trace.read(CTRL, self.control);
@@ -140,11 +165,76 @@ pub(super) fn cases() {
                 t.core(0x0200_0300, [0x0200_3d00, 0, 0, 0], |trace, head| {
                     assert_eq!(head, 0);
                     let control = 0x2001_0ffe | u32::from(nested);
-                    Channel { trace, control }.head_zero(routes, nested, poll);
+                    let words = std::array::from_fn(|i| {
+                        0x5a00_0000 | (i as u32) << 12 | 0xe | ((routes >> i) & 1)
+                    });
+                    Channel {
+                        trace,
+                        control,
+                        interrupts: [0x803, 0, 0],
+                    }
+                    .head_zero(words, nested, [poll; 3]);
                 });
                 t.event(0x123a_0000);
                 t.emit(if nested { "nested" } else { "head" });
             }
         }
+    }
+}
+
+// Profile of the paired 0x901 observations, assuming the fields survive
+// acknowledgement. +378 is unknown, both hypotheses have separate traces.
+pub(super) fn sor1_cases() {
+    let snapshot = std::env::args().nth(2).map(|arg| {
+        let data: [u32; 5] = arg
+            .split(',')
+            .map(|s| u32::from_str_radix(s, 16).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(data[0] <= 1 && data.iter().all(|&x| x != u32::MAX && x >> 20 != 0xbad));
+        data
+    });
+    let polls = [Poll::Ready, Poll::Delayed, Poll::Timeout];
+    for mut id in 0..3_usize.pow(6) {
+        // For each recorded initial state, cover the immediate, delayed,
+        // six single failures and combined timeout paths in the simulator.
+        if snapshot.is_some() && !matches!(id, 0 | 364 | 2 | 6 | 18 | 54 | 162 | 486 | 728) {
+            continue;
+        }
+        let [vga, before, after, output, first, last] = std::array::from_fn(|_| {
+            let poll = polls[id % 3];
+            id /= 3;
+            poll
+        });
+        let mut t = Trace {
+            sor1: true,
+            snapshot,
+            prepare: Some((before, after)),
+            ..Trace::default()
+        };
+        t.read(0x6100ac, 0x100);
+        t.event(0x121b_0000);
+        t.read(0x6100ac, 0x100);
+        t.output(0x6100ac, 0x100);
+        t.read(0x619494, 0x00f3_0008);
+        let timed_out = vga == Poll::Timeout;
+        let control = if timed_out { 0x802 } else { 0x800 };
+        t.release(
+            usize::from(vga == Poll::Delayed),
+            control,
+            if timed_out { 0x65 } else { 0 },
+        );
+        t.core(0x0200_0300, [0x0200_3d00, 0, 0, 0], |trace, head| {
+            assert_eq!(head, 0);
+            Channel {
+                trace,
+                control: 0,
+                interrupts: [control, 0x0f10_0000, 0],
+            }
+            .head_zero([0, 0x901, 0, 0, 0, 0, 0], false, [output, first, last]);
+        });
+        t.event(0x123a_0000);
+        t.emit("sor1");
     }
 }

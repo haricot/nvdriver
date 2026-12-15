@@ -1,5 +1,6 @@
 """Saved GP104 EVO observations or synthetic inputs only. No device I/O."""
 import replay_display
+import report
 from replay_engine_cache import require, rust_check
 
 
@@ -15,6 +16,10 @@ def trace(words, base, windows, controls):
                   for window in (0x660000, 0x640000)] + [0x611700, 0x610088]
     reads += [(reg, words[base+9+i]) for i, reg in enumerate(legacy)]
     reads += [(reg, words[base+0xb0+i]) for i, reg in enumerate(routes)]
+    if routes and report.sor1_selected(words[base+4], words[base+5],
+                                      [words[base+0xb0+i] for i in range(16)]):
+        start = 2*base - 0x500
+        reads += [(reg, words[start+i]) for i, reg in enumerate(report.sor1_registers())]
     for h in range(4):
         if not words[base+4] & (1 << h):
             continue
@@ -111,7 +116,8 @@ def verify(cpu, rows, mappings):
     words = dict(rows)
     for phase, base in enumerate((0x700, 0x800)):
         reads = trace(words, base, *mappings[phase])
-        expected = [(k, v) for k, v in rows if base <= k < base + 0xf0]
+        start = 2*base - 0x500
+        expected = [(k, v) for k, v in rows if base <= k < base + 0xf0 or start <= k < start+310]
         rc, n, log = cpu.run(reads, phase=phase, surface=True)
         require(not rc and n == len(reads) and log == expected, "Rejeu des surfaces divergent")
         total += n
