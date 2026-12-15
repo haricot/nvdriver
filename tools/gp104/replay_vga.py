@@ -63,7 +63,8 @@ class Legacy(Display):
         f.wq(self.obj+0x1a70, self.vga)
         require(not f.b(f.GPU+0x994) and not f.b(self.obj+0x190a), "Voie VGA synthétique inactive")
         for obj, slots in (
-            (self.vga, {0xb0: "060352", 0xc0: "060370", 0xe8: "060407",
+            (self.vga, {0x48: "060343", 0x50: "060357", 0x80: "060363", 0x128: "060390",
+                        0xb0: "060352", 0xc0: "060370", 0xe8: "060407",
                         0xf8: "060372", 0x108: "060378", 0x138: "060396"}),
             (self.obj, {0x1e8: "023333", 0x310: "024292", 0x330: "024297", 0x338: "024494", 0x1348: "023691",
                         0x1350: "023688", 0x1368: "024537"}),
@@ -117,6 +118,32 @@ class Legacy(Display):
                 and events[start:] == expected, "Lecture préalable VGA différente de NVIDIA 580")
         return request, response
 
+    def crtc(self, words):
+        """Repeat each saved word across getters. No post-ACK state exists."""
+        f = self.f
+        f.call(f.q(self.vga+0x48), self.vga)
+        require(f.d(self.vga+0x14c) == 16, "Initialisation des banques CRTC")
+        gate, general, heads = report.crtc_fields(words)
+        count = 0
+
+        def verify(head, selector, reg, raw, expected):
+            nonlocal count
+            self.io.clear()
+            self.reads = [raw]
+            start = len(f.state["events"])
+            actual = f.call("_nv060364rm", f.GPU, self.vga, head, selector) & 255
+            require(self.io == [("r", reg, raw)] and not self.reads and expected == actual
+                    and len(f.state["events"]) == start, f"Champ CRTC {head}/{selector:x}")
+            count += 1
+
+        verify(0, 0x50, 0x619494, words[0], gate)
+        for selector in (0x3e, 0x3d):
+            verify(0, selector, 0x61949c, words[1], general >> (selector-0x3d) & 1)
+        for head, flags in enumerate(heads):
+            for selector in (0x40, 0x3f, 0x43, 0x42, 0x41, 0x44, 0x45):
+                verify(head, selector, 0x619e00+16*head, words[2+head], flags >> (selector-0x3f) & 1)
+        return count
+
 
 def replay(f, rows):
     words = dict(rows)
@@ -126,10 +153,13 @@ def replay(f, rows):
     try:
         with Legacy(f) as display:
             display.bind_208()
-            pairs = [display.snapshot(tuple(words[base+i] for i in range(4)))
-                     for base in (0x709, 0x710, 0x809, 0x810)]
+            samples = [tuple(words[base+i] for i in range(10)) for base in (0x709, 0x714, 0x809, 0x814)]
+            pairs = [display.snapshot(row[:4]) for row in samples]
+            fields = sum(display.crtc(row[4:]) for row in samples)
+            require(fields == 124, "Champs CRTC incomplets")
     finally:
         f.wq(f.GPU+0x1f70, previous)
     print("REJEU_VGA_580=PASS ECHANTILLONS=4 ARRET_PHYSIQUE=NON_ETABLI")
     print("VGA_PAIRES_INITIALES_580=" + ",".join(f"{a}/{b}" for a, b in pairs)
-          + " BIT_7_619494=NON_MESURE TRANSITION=NON_TESTEE")
+          + f" CHAMPS_CRTC_580={fields} HYPOTHESE_AVANT_ACQUITTEMENT={report.crtc_path(samples)}"
+          + " TRANSITION=NON_TESTEE")

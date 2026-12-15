@@ -109,6 +109,9 @@ impl Trace {
 
 fn scenario(path: &str, busy: usize, last: u32, status: u32, global: u32, heads: [u32; 4]) {
     let mut t = Trace::default();
+    // _nv024675rm samples the pending word once. Its two getters use
+    // the saved value. _nv024494rm later confirms it independently.
+    t.read(0x6100ac, 0x100);
     t.event(0x121b_0000);
     t.read(0x6100ac, 0x100);
     t.output(0x6100ac, 0x100);

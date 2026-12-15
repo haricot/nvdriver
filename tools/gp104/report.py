@@ -458,6 +458,26 @@ def vga_snapshot(words):
             vga_pointer(screen, False), vga_pointer(workspace, True))
 
 
+def crtc_fields(words):
+    gate, global_word, *heads = words
+    if len(heads) != 4:
+        raise ValueError("VGA_CRTC_COUNT")
+    return gate >> 7 & 1, global_word >> 8 & 3, tuple(h >> 8 & 0x7f for h in heads)
+
+
+def crtc_path(samples):
+    # This is a pre-acknowledgement observation. The actual field 0x50
+    # would be read later, with an active driver and an IRQ service.
+    if len(samples) != 4 or any(len(row) != 10 for row in samples):
+        raise ValueError("VGA_CRTC_COUNT")
+    if len(set(samples)) != 1:
+        return "VARIABLE"
+    pending, control, _, _, *fields = samples[0]
+    if pending & 0x307 != 0x100 or control & 3 != 3:
+        return "HORS_SCENARIO"
+    return "RAPPEL" if crtc_fields(fields)[0] else "DIRECT"
+
+
 def surface_details(notes, scan, pci, aperture, geometry):
     """Ordered descriptors, correlated only with this lease and fbdev snapshot."""
     def check(ok, why):
@@ -500,7 +520,7 @@ def surface_details(notes, scan, pci, aperture, geometry):
         result[f"EVO_CORE_{index}"] = f"VERSION={caps >> 16:04x} ETAT={(ctrl >> 16) & 31}"
         state = [caps, cfg, addr, ctrl]
         if caps >> 16 == 0x208:
-            legacy.append(tuple(word(i) for i in range(9, 13)))
+            legacy.append(tuple(word(i) for i in range(9, 19)))
         for h in range(4):
             if not masks & (1 << h):
                 continue
@@ -525,7 +545,7 @@ def surface_details(notes, scan, pci, aperture, geometry):
                 result[f"{key}_{plane}_{index}"] = plane_description(data, overlay)
         snapshots.append(state)
         if caps >> 16 == 0x208:
-            legacy.append(tuple(word(i) for i in range(0x10, 0x14)))
+            legacy.append(tuple(word(i) for i in range(0x14, 0x1e)))
         check([word(i) for i in range(0xa0, 0xa8)] == [addr, cfg, caps, *reversed(profile)],
               "SURFACE_TAIL")
         check(word(0xf1) == pci and word(0xff) == 0, "SURFACE_END")
@@ -533,11 +553,16 @@ def surface_details(notes, scan, pci, aperture, geometry):
     if legacy:
         check(len(legacy) == 4, "VGA_VERSION_VARIABLE")
         for i, sample in enumerate(legacy, 1):
-            event, screen, workspace = vga_snapshot(sample)
+            event, screen, workspace = vga_snapshot(sample[:4])
+            gate, global_bits, heads = crtc_fields(sample[4:])
+            result[f"VGA_CRTC_{i}"] = (f"BIT_7={gate} GLOBAL={global_bits} TETES="
+                                       + ",".join(f"{h:02x}" for h in heads))
             result[f"VGA_ETAT_{i}"] = event
             result[f"VGA_BASE_{i}"] = screen
             result[f"VGA_TRAVAIL_{i}"] = workspace
         result["VGA_CONFIG"] = "STABLE" if len(set(legacy)) == 1 else "VARIABLE"
+        result["VGA_HYPOTHESE_AVANT_ACQUITTEMENT"] = crtc_path(legacy)
+        result["VGA_TRANSITION"] = "NON_TESTEE"
         result["VGA_VRAM_OWNERSHIP"] = "NON_ETABLIE"
     else:
         result["VGA_CONFIG"] = "HORS_PROFIL"

@@ -10,6 +10,75 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
+### Un essai manuel CRTC · décision de reprise de l’affichage
+
+L’essai VGA est terminé. Garder l’entrée **NVDRIVER Laboratory**
+existante. Ne rien modifier dans GRUB. La nouvelle collecte mesure
+six mots qui manquaient au rapport, à quatre instants du même essai.
+Elle sert à déterminer quelle branche du service d’affichage de la
+version 580 serait compatible avec l’état initial du portable.
+
+1. Enregistrer le travail en cours. L’écran peut rester noir et la carte
+   indisponible jusqu’au redémarrage manuel, qui peut lui-même se bloquer.
+2. À la console texte locale Laboratory, avec le compte habituel,
+   lancer une seule fois `~/tmp/gp104-crtc essai`. Le contrôle 36
+   charge et retire d’abord le module avec une cible PCI vide.
+3. Vérifier `LIVE=PASS VALIDATION=36/36`. Après deux allumages visibles
+   sur le même voyant, taper `OUI CRTC` uniquement à la question affichée
+   et en cas d’accord. Entrée seule annule. Le pilote détache la console
+   du firmware, coupe le bus master PCI et vérifie la vidange.
+4. Attendre **deux allumages, quatre secondes de pause, deux allumages**.
+   Ne rien saisir à l’aveugle. Ne pas répéter en cas d’incertitude ou
+   de blocage. Aucun redémarrage automatique.
+5. Après retour manuel au démarrage normal, consulter
+   `~/tmp/gp104-crtc status`. Un rapport complet est vérifiable
+   hors ligne avec `~/tmp/gp104-crtc rejouer`. L’ancien relevé reste
+   dans la copie séparée `~/tmp/gp104-vga status`.
+
+**Interprétation des champs sur EVO 0208.** L’échantillonnage de la sonde
+ne commande ni acquittement, ni changement de mode vidéo, ni arrêt de
+moteur. Il ne modifie aucun registre VGA et n’écrit pas en VRAM.
+Le PMU n’est ni réinitialisé ni démarré.
+
+| Champ | Sens et limites |
+|---|---|
+| `VGA_CRTC_1` à `VGA_CRTC_4` | Bit 7 de `0x619494`, bits 9 et 8 de `0x61949c`, bits 14 à 8 des quatre mots `0x619e00 + 16 × tête`. Les valeurs par tête sont des champs VGA, leur présence ne démontre aucun balayage. |
+| `VGA_HYPOTHESE_AVANT_ACQUITTEMENT` | Pour quatre relevés bruts identiques, priorité 3, masque 1 et bits de contrôle 1/1, `DIRECT` ou `RAPPEL` indique la branche possible si le bit 7 persiste jusqu’au service. `VARIABLE` ou `HORS_SCENARIO` interdit cette conclusion. |
+| `VGA_TRANSITION=NON_TESTEE` | Même une hypothèse stable ne confirme ni l’exécution du service, ni le changement d’état, ni la récupération. Le refus de réutiliser la VRAM subsiste. |
+
+**[D/E] Vérification.** Le rejeu réutilise chaque mot lu pour comparer
+les 31 champs de chaque relevé aux accesseurs de `_nv060364rm`. Les
+124 comparaisons reposent sur 24 nouvelles lectures matérielles au total.
+Le test synthétique balaie séparément les 192 positions de bits des six
+mots. Dans le simulateur de reprise, le bloc de `_nv024675rm` commence
+à +0x2cd après la sélection de la source d’interruption et la section
+verrouillée. Il se termine à +0x34d avant les autres services. Le pilote
+utilise la même valeur pour les deux accesseurs de priorité et de masque,
+puis la relit indépendamment dans `_nv024494rm`. L’activation de cette
+source et l’ordonnancement réels restent inconnus.
+
+**[E] Récupération et mémoire.** `tools/gp104/emulate_vga_console.py`
+enchaîne les contrôles PRE et POST de sauvegarde puis de restauration
+sur les 16 masques de têtes, avec des services de plateforme, de polices
+et de routage simulés. Le code original manipule une banque de registres
+en mémoire. Sur 192 cycles, 64 injectent une réponse négative de changement
+de mode VBE. Dans ces 64 cas, `_nv057598rm` retourne zéro et efface
+l’indicateur de sauvegarde, sans rétablir les quatre octets modifiés du
+registre simulé `0x61940c`. En cas de succès VBE simulé, il les rétablit.
+La récupération sur la carte reste à démontrer. Les relevés d’un démarrage
+antérieur ne peuvent pas servir de sauvegarde pour un autre démarrage.
+
+Le contre-exemple Rust `emulate_vga_guard.rs` utilise le planificateur du
+projet pour tester l’hypothèse d’une console locale de `0x7f0000` octets
+à partir de zéro. Déclarer les réservations d’affichage vides au lieu
+d’inconnues laisserait 8 060 928 octets de cette console hypothétique
+dans la plage utilisateur, malgré la marge VGA de 256 Kio. Exclure cette
+seule console laisserait encore le point `0x20e0000` dans cette plage.
+Le planificateur refuse bien un inventaire d’affichage inconnu. Dix
+configurations artificielles vérifient les exclusions dans les deux
+ordres de présentation. Aucune taille n’est attribuée à la zone de
+travail réelle et aucune plage physique n’est proposée.
+
 ### Essai terminé le 15 décembre 2026 · console vidéo héritée
 
 **Ne pas relancer l’essai VGA.** Le module `bad1f8cf` et le collecteur

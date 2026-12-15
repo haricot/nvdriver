@@ -350,7 +350,17 @@ def main():
         for raw in range(1024):
             high = (raw * 0x9e3779b9) & 0xfffffc00
             d.snapshot((raw, high, high | raw, ~high & 0xfffffc00 | raw))
+        # Sweep every bit in isolation, including the ignored bits.
+        crtc = 0
+        for reg in range(6):
+            for bit in range(32):
+                crtc += d.crtc(tuple((1 << bit) if i == reg else 0 for i in range(6)))
+        require(crtc == 6*32*31, "Matrice CRTC incomplète")
+        print(f"CHAMPS_CRTC_580=PASS CAS=192 COMPARAISONS={crtc}")
     print("VGA_DECODEUR_580=PASS CAS=1024 ARRET_PHYSIQUE=NON_ETABLI")
+    # PRE hooks _nv060364rm at entry after its full, unhooked execution
+    # in the bit sweep. Do not retain a translation without the new hook.
+    f.cpu.ctl_flush_tb()
     save()
     vt_switch()
     console_region()

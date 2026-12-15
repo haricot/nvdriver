@@ -125,13 +125,13 @@ last_status() {
 confirm_local() {
     local answer confirmation=OUI
     if [[ $mode == surface-observe ]]; then
-        confirmation="OUI VGA"
+        confirmation="OUI CRTC"
         echo "Retrait de la console, désactivation du bus master PCI et contrôle des transactions en cours."
-        echo "Lecture des canaux, des surfaces et des registres VGA hérités sur EVO 0208."
+        echo "Lecture des canaux, des surfaces et des champs CRTC avant acquittement sur EVO 0208."
         echo "Aucun acquittement d’événement, arrêt forcé, reset, chargement de firmware ou écriture VRAM."
         echo "La carte peut rester indisponible jusqu’au redémarrage manuel, qui peut se bloquer."
         echo "Entrée seule pour annuler. Ne rien taper à l’aveugle."
-        echo "CONFIRMATION_VGA=EN_ATTENTE"
+        echo "CONFIRMATION_CRTC=EN_ATTENTE"
     elif [[ $mode == scan-observe ]]; then
         confirmation="OUI ECRAN"
         echo "Retrait de la console, désactivation du bus master PCI et contrôle des transactions en cours."
@@ -159,7 +159,7 @@ confirm_local() {
     if [[ $mode == pmu-observe ]]; then echo "CONFIRMATION_PMU=ACCEPTEE"; fi
     if [[ $mode == dma-observe ]]; then echo "CONFIRMATION_DMA=ACCEPTEE"; fi
     if [[ $mode == scan-observe ]]; then echo "CONFIRMATION_ECRAN=ACCEPTEE"; fi
-    if [[ $mode == surface-observe ]]; then echo "CONFIRMATION_VGA=ACCEPTEE"; fi
+    if [[ $mode == surface-observe ]]; then echo "CONFIRMATION_CRTC=ACCEPTEE"; fi
 }
 
 start_user() {
@@ -181,7 +181,7 @@ start_user() {
             if [[ $mode == @(scan|surface)-observe ]]; then
                 modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_scan_observe:' >/dev/null || fail "Module sans observation écran"
                 if [[ $mode == surface-observe ]]; then
-                    modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_surface_observe:.*0208 VGA' >/dev/null || fail "Module sans observation VGA 0208"
+                    modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_surface_observe:.*0208 VGA CRTC' >/dev/null || fail "Module sans observation CRTC 0208"
                 fi
                 [[ ! -e $state/last ]] || fail "Essai déjà enregistré. Consulter le rapport."
             fi

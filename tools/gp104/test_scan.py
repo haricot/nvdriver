@@ -31,7 +31,7 @@ def surfaces(count=32, heads=9, moving=True, version=0x209):
                0xabc, 0x54, 0x50000]
         rows.extend(enumerate(pre, base))
         if version == 0x208:
-            legacy = [0x105, 2, 0x01ff0409, 0x01fffb09]
+            legacy = [0x105, 2, 0x01ff0409, 0x01fffb09, 0x80, 0x300, 0x100, 0x400, 0x2000, 0x4000]
             rows.extend(enumerate(legacy, base+9))
         for h in range(4):
             if heads & (1 << h):
@@ -41,7 +41,7 @@ def surfaces(count=32, heads=9, moving=True, version=0x209):
                         0x30000, 0xbabe, 0x20000, 0x00f00140, 0x01000500, 0xcf00, line]
                 rows.extend(enumerate(data, base + 0x20 + h*32))
         if version == 0x208:
-            rows.extend(enumerate(legacy, base+0x10))
+            rows.extend(enumerate(legacy, base+0x14))
         rows.extend(enumerate(reversed(pre[:8]), base + 0xa0))
         rows.extend([(base + 0xf1, 0x90003), (base + 0xff, 0)])
     return rows
@@ -151,7 +151,7 @@ class Scan(unittest.TestCase):
         self.assertEqual(d["DISPLAY_STOP_DECISION"], "ARRET_NON_PROUVE")
         self.assertEqual(d["VRAM_REUSE"], "REFUSEE")
         data = dict(rows)
-        data.update({0x809: 0x300, 0x80b: 8, 0x813: 0x01000002})
+        data.update({0x809: 0x300, 0x80b: 8, 0x817: 0x01000002})
         d = self.decode(prefix + list(data.items()), True, "surface-observe")
         self.assertEqual(d["VGA_CONFIG"], "VARIABLE")
         self.assertEqual(d["VGA_ETAT_3"], "EVT=3 MASQUE=3 CONTROLE=00000002")
@@ -161,8 +161,8 @@ class Scan(unittest.TestCase):
 
     def test_legacy_requires_all_four_samples(self):
         rows = surfaces(version=0x208)
-        for base in (0x709, 0x710, 0x809, 0x810):
-            for key in range(base, base+4):
+        for base in (0x709, 0x714, 0x809, 0x814):
+            for key in range(base, base+10):
                 for replacement in ([], [(key, 0xffffffff)], [(key, 0xbad00000)], [(key, 1)]*2):
                     bad = [row for item in rows for row in (replacement if item[0] == key else [item])]
                     with self.assertRaises(ValueError):
@@ -170,6 +170,25 @@ class Scan(unittest.TestCase):
         mixed = [r for r in rows if r[0] < 0x800] + [r for r in surfaces() if r[0] >= 0x800]
         with self.assertRaisesRegex(ValueError, "VGA_VERSION_VARIABLE"):
             report.surface_details(mixed, dict(scan()), 0x90003, "3 100 200", "- - -")
+
+    def test_crtc_pre_ack_never_grants_memory(self):
+        values = dict(surfaces(count=4096, heads=15, version=0x208))
+        self.assertEqual(len(values), 232)
+        prefix = fifo() + scan(count=4096, heads=15, active=False)
+        for gate, event, ctrl, path in ((0x40, 0x100, 0x803, "DIRECT"), (0xc0, 0x100, 0x803, "RAPPEL"),
+                                        (0x80, 0x101, 0x803, "HORS_SCENARIO"),
+                                        (0, 0x300, 0x803, "HORS_SCENARIO"),
+                                        (0, 0x100, 0x802, "HORS_SCENARIO")):
+            for base in (0x709, 0x714, 0x809, 0x814):
+                values[base], values[base+1], values[base+4] = event, ctrl, gate
+            data = self.decode(prefix + list(values.items()), True, "surface-observe")
+            self.assertEqual(data["VGA_CRTC_4"], f"BIT_7={gate >> 7} GLOBAL=3 TETES=01,04,20,40")
+            self.assertEqual(data["VGA_HYPOTHESE_AVANT_ACQUITTEMENT"], path)
+            self.assertEqual(data["VGA_TRANSITION"], "NON_TESTEE")
+            self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+            values[0x818] ^= 0x80
+            changed = self.decode(prefix + list(values.items()), True, "surface-observe")
+            self.assertEqual(changed["VGA_HYPOTHESE_AVANT_ACQUITTEMENT"], "VARIABLE")
 
     def test_surface_motion_is_distinct_from_channels_and_vram(self):
         prefix = fifo() + scan(active=False)
@@ -252,6 +271,8 @@ class Scan(unittest.TestCase):
         for bad in (log.replace("705=02080010", "705=020a0010"), log.replace("1920,1080", "800,600"),
                     log.replace("VGA_CONFIG=STABLE", "VGA_CONFIG=VARIABLE"), log.replace("CIBLE_RM=0", "CIBLE_RM=2"),
                     log.replace("VGA_IO_580=OUI", "VGA_IO_580=NON"),
+                    log.replace("BIT_7=1", "BIT_7=0"), log.replace("VGA_TRANSITION=NON_TESTEE", "VGA_TRANSITION=PASS"),
+                    log.replace("HORS_SCENARIO", "DIRECT"), log.replace("TETES=01", "TETES=00"),
                     log.replace("VGA_CONFIG=", "VGA_STOP=PASS\nVGA_CONFIG="),
                     log.replace("BALAYAGE_ACTIF", "PASS"), log.replace("SURFACE_RAW=", "LOST="),
                     log.replace("SURFACE_TRACE_SHA256=", "SURFACE_TRACE_SHA256=0")):

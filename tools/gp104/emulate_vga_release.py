@@ -82,6 +82,25 @@ def bind(d):
     return disp
 
 
+def dispatch_pending(disp):
+    """Execute the VGA block of _nv024675rm for a selected interrupt.
+
+    Start after the synthetic IRQ source and lock scope. Stop before
+    dispatching any other source. Pin all registers live at entry.
+    """
+    start = f.by_name["_nv024675rm"]
+    require(start == f.BASES[".text"]+0x3631c0 and not f.b(disp+0x5557f), "Contexte IRQ VGA")
+    f.cpu.reg_write(f.UC_X86_REG_R12, f.GPU)
+    f.cpu.reg_write(f.UC_X86_REG_RBX, disp)
+    f.cpu.reg_write(f.UC_X86_REG_RBP, f.STACK+0x80000)
+    rsp = f.STACK+0xf0000
+    f.cpu.reg_write(f.UC_X86_REG_RSP, rsp)
+    f.cpu.emu_start(start+0x2cd, start+0x34d, count=100000)
+    require(f.cpu.reg_read(f.UC_X86_REG_RIP) == start+0x34d
+            and f.cpu.reg_read(f.UC_X86_REG_RSP) == rsp
+            and f.cpu.reg_read(f.UC_X86_REG_RBP) == f.STACK+0x80000, "Sortie du bloc IRQ VGA")
+
+
 def run():
     require(len(sys.argv) == 1, "Scénarios synthétiques seulement")
     cases = vectors()
@@ -110,7 +129,7 @@ def run():
                 f.wb(disp+offset, 0)
             f.wb(disp+0x45088, 1)
             f.wb(f.GPU+0x909, int(path == "unavailable"))
-            f.call(f.q(disp+0x1348), f.GPU, disp, 1, 0)
+            dispatch_pending(disp)
             if path != "direct":
                 require(d.io[-1][0] == "queue" and not returns, "Rappel VGA absent")
                 f.call("_nv023686rm", f.GPU, 0)
