@@ -10,7 +10,21 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Console vidéo héritée · collecte VGA du 15 décembre 2026
+### Essai terminé le 15 décembre 2026 · console vidéo héritée
+
+**Ne pas relancer l’essai VGA.** Le module `bad1f8cf` et le collecteur
+`d08a3247` ont terminé avec `LIVE=PASS VALIDATION=36/36`,
+`LAB_EXIT=0 PHASE=after` et `LAUNCH_EXIT=0`. Sur le même démarrage,
+les 480 notes du noyau reproduisent les 152 champs du décodage.
+Parmi les 192 notes de surfaces communes avec le 14 décembre, seules
+les quatre positions de balayage de la tête 0 ont changé.
+
+| Mesure sur la carte avec le pilote de remplacement | Résultat |
+|---|---|
+| Console initiale | VESA `0x23`, VGA principale avec E/S activées. La géométrie 1 920 × 1 080, le pas de 7 680 octets et la plage de 8 294 400 octets correspondent au framebuffer de ce démarrage. |
+| Après retrait de simpledrm et vidange PCIe | La tête 0 continue de balayer les lignes 640, 643, 777, 781, 849, 854, 128 et 133. Les autres têtes restent à zéro pendant l’échantillonnage. |
+| Quatre relevés identiques | Événements `0x100`, contrôle `0x803`, base `0x9`, travail `0x20e09`. Le masque vaut 1. Les bits 0 et 1 du contrôle valent tous deux 1. |
+| Décodage des deux bases par les fonctions 580 | Cible 0 et validité 1 pour les deux. Les adresses retournées valent `0` et `0x20e0000`. La validité de l’adresse zéro exclut de l’écarter. La longueur de la zone de travail et la source du balayage restent à établir. |
 
 **Conserver l’entrée NVDRIVER Laboratory sans modifier GRUB.** Elle garde
 le mode graphique du firmware avec `gfxpayload=keep`. Le collecteur exige
@@ -30,7 +44,7 @@ lui aussi le framebuffer à ce décalage. Séparément, le démarrage normal
 indique un framebuffer VESA de même géométrie. Le décalage PCI ne
 localise pas les pixels en VRAM.
 
-**But de la nouvelle collecte.** Déterminer ce que le pilote NVIDIA
+**But de la collecte.** Déterminer ce que le pilote NVIDIA
 trouverait au moment de sauvegarder les bases VGA et distinguer un
 événement en attente d’un écran arrêté. Sur EVO `0x0208` uniquement,
 quatre lectures encadrent chaque passage sur les surfaces. Elles ont lieu
@@ -86,16 +100,31 @@ arrondie ne permettent d’identifier la plage physique sur le portable.
 Les tests GP106 de `insert_console_region` utilisent un autre chemin
 avec une réponse simulée de `_nv049691rm`.
 
-**Un seul essai manuel sur la console locale**, après contrôle hors ligne
-et accord de l’utilisateur. Le raccourci local `~/tmp/gp104-vga essai`
-lance le contrôle 36 sur cible PCI vide puis le test des voyants.
-La reprise peut couper la console et rendre la carte indisponible
-jusqu’au redémarrage manuel, qui peut lui-même se bloquer. Taper
-`OUI VGA` uniquement à la question visible après deux allumages physiques
-sur le même voyant. Entrée seule annule. Attendre les deux paires
-d’allumages de fin, séparées de quatre secondes. Ne rien saisir à
-l’aveugle et ne pas relancer. Après retour normal, lire
-`~/tmp/gp104-vga status` et, si complet, `~/tmp/gp104-vga rejouer`.
+**[D/E] Reprise sur EVO 0208.** Le rejeu du rapport vérifie aussi
+`_nv023333rm` sur les quatre lectures. Il ne soumet aucune demande.
+Dans un test indépendant, `tools/gp104/emulate_vga_release.py` reproduit
+la liaison complète `_nv005960rm` puis `_nv005816rm` de `_nv030825rm`.
+Le constructeur GP104 positionne Display +1938. Avec le masque 1,
+`_nv023688rm` consulte alors le champ VGA 0x50 après l’acquittement.
+Le bit 7 de `0x619494` sélectionne le rappel `_nv023686rm` quand il est
+à 1, ou l’entrée immédiate dans `_nv024537rm` quand il est à 0.
+Ce bit manque à la collecte. Même un relevé avant acquittement ne
+garantirait pas sa valeur après acquittement.
+
+Dans le chemin immédiat, `_nv023613rm` appelle `_nv024698rm` et
+mémorise le bit initial. La vérification du délai précède la comparaison
+du bit 1. Même après le retour `0x65`, l’appelant rejoint la lecture
+des champs VGA dans les scénarios testés. Les deux attentes Core sont
+distinctes de ce délai. Le champ global vient de `0x61949c` et les
+champs par tête de `0x619e00 + 16 × tête`. Une demande de service de
+tête ne prouve pas l’arrêt physique.
+
+Le modèle Rust et les instructions originales concordent sur 303 scénarios
+synthétiques, dont 153 rappels et 20 expirations. Le temps, l’ordonnanceur,
+les services de reconfiguration, les sorties et les têtes sont simulés.
+Le contrôle du retour, la lecture indépendante de l’état, l’arrêt du
+balayage et la récupération restent indispensables avant toute réutilisation
+de la mémoire. L’essai réel n’a tenté aucune de ces transitions.
 
 ### Essai terminé le 14 décembre 2026 · surfaces d’affichage
 

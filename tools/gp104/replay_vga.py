@@ -65,7 +65,7 @@ class Legacy(Display):
         for obj, slots in (
             (self.vga, {0xb0: "060352", 0xc0: "060370", 0xe8: "060407",
                         0xf8: "060372", 0x108: "060378", 0x138: "060396"}),
-            (self.obj, {0x310: "024292", 0x330: "024297", 0x338: "024494", 0x1348: "023691",
+            (self.obj, {0x1e8: "023333", 0x310: "024292", 0x330: "024297", 0x338: "024494", 0x1348: "023691",
                         0x1350: "023688", 0x1368: "024537"}),
         ):
             for slot, name in slots.items():
@@ -103,6 +103,19 @@ class Legacy(Display):
         actual = (f"EVT={event} MASQUE={mask} CONTROLE={control:08x}",
                   self.pointer(screen, False), self.pointer(workspace, True))
         require(actual == report.vga_snapshot(values), "Décodage VGA différent de NVIDIA 580")
+        # _nv023333rm is the getter used before the transition. It can
+        # return bit 0 even after reporting a disagreement with bit 1.
+        self.io.clear()
+        self.reads = [control]
+        f.wd(out, 0xffffffff)
+        events = f.state["events"]
+        start = len(events)
+        f.call(f.q(self.obj+0x1e8), f.GPU, self.obj, out)
+        request, response = control & 1, (control >> 1) & 1
+        expected = [] if request == response else ["e:efb0da6:1140000", "A:114"]
+        require(self.io == [("r", 0x6194e8, control)] and f.d(out) == request
+                and events[start:] == expected, "Lecture préalable VGA différente de NVIDIA 580")
+        return request, response
 
 
 def replay(f, rows):
@@ -113,8 +126,10 @@ def replay(f, rows):
     try:
         with Legacy(f) as display:
             display.bind_208()
-            for base in (0x709, 0x710, 0x809, 0x810):
-                display.snapshot(tuple(words[base+i] for i in range(4)))
+            pairs = [display.snapshot(tuple(words[base+i] for i in range(4)))
+                     for base in (0x709, 0x710, 0x809, 0x810)]
     finally:
         f.wq(f.GPU+0x1f70, previous)
     print("REJEU_VGA_580=PASS ECHANTILLONS=4 ARRET_PHYSIQUE=NON_ETABLI")
+    print("VGA_PAIRES_INITIALES_580=" + ",".join(f"{a}/{b}" for a, b in pairs)
+          + " BIT_7_619494=NON_MESURE TRANSITION=NON_TESTEE")
