@@ -10,6 +10,70 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
+### Prochaine collecte DCB · copie du BIOS vidéo
+
+Cet essai indépendant laisse la console attachée. Il ne lance aucune
+phase de validation ou de reprise du module. Le reçu EVO et le lien
+`target/gp104-laboratory/last` restent inchangés.
+
+Sur le portable préparé, depuis le compte habituel de la console texte
+locale **NVDRIVER Laboratory**, lancer `~/tmp/gp104-dcb essai` sans sudo.
+Confirmer par `OUI DCB` à l’invite visible, puis saisir le mot de passe
+sudo si demandé. Entrée seule annule. Le résultat apparaît à l’écran.
+`~/tmp/gp104-dcb bilan` le relit également en session normale.
+Pas de séquence lumineuse. En cas de refus, conserver le motif et
+les protections du noyau. Aucun nouvel essai nécessaire pour relire.
+
+Le lanceur vérifie le démarrage, la console active, l’identité PCI,
+l’absence de pilote lié et le drapeau de carte VGA principale. Sur le
+noyau local 7.3.8-1-MANJARO, `pci_fixup_video.cold` établit la ressource
+6 à 0xc0000–0xdffff avec les drapeaux 0x212. Cette enveloppe de 128 Kio
+ne donne pas la longueur utile. La lecture se limite à l’unique plage
+`Video ROM` de `/proc/iomem` commençant à 0xc0000, sans chevauchement.
+Seules les commandes système pour la carte mémoire et la lecture bornée
+de `/dev/mem` utilisent sudo. Aucun accès à l’attribut PCI `rom`, aux
+BAR ou aux périphériques NVIDIA. Aucun code du BIOS n’est exécuté.
+
+Chaque collecte confirmée utilise un nouveau dossier privé sous
+`~/.local/share/nvdriver-gp104/dcb/`. Seule une image vidéo avec
+signature PCIR NVIDIA et taille déclarée dans la plage peut être conservée
+sous `video.rom`. Garder la copie locale. Le bilan suffit à partager.
+L’outil `python3 -B tools/gp104/prepare_dcb.py` compile et teste le
+décodeur hors ligne. Il réutilise `rom_dcb_factory::legacy_offset`,
+`rom_dcb::parse_header` et `BoardOutputs::enumerate` du pilote Rust.
+
+- `DCB_LECTURE=LISIBLE` indique une table décodée, un identifiant
+  PCIR concordant, une longueur cohérente et une somme de contrôle nulle.
+  `A_VERIFIER` conserve un relevé diagnostic si un de ces contrôles échoue.
+  `REFUSEE` signale une image ou une table inexploitable.
+- `DCB_LIGNE_*` conserve les indices d’origine, y compris après une
+  ligne ignorée. `DCB_DP_TETE0_OR2` liste les lignes DP internes à la
+  puce dont le masque autorise la tête 0 avec OR égal à 2. C’est un
+  filtre sur les entrées brutes. Ni l’objet logiciel actif, ni le câblage
+  réel du portable ne sont établis par cette liste.
+- `DCB_EXIT=0` indique la fin de la collecte. La propriété du canal,
+  l’arrêt physique, la restauration et la disponibilité de la VRAM
+  restent à établir avant le démarrage du PMU.
+
+**[D/E] Chemins du pilote 580.178.04.** Sur la liaison GP104 simulée,
+DCB+0x12d est nul et +0x100 pointe vers `_nv021800rm`, qui lit le
+pointeur 16 bits à 0x36. Le banc `emulate_sor1_objects.py` passe par
+la branche type 6 de `_nv021797rm`, la fabrique `_nv022970rm` et
+l’intégralité de `_nv049182rm` dans le profil choisi. L’allocateur,
+deux services d’initialisation et les identifiants sont simulés.
+Sur 240 paires, 120 réemploient le premier objet par égalité d’identifiant.
+Dans 60 de ces cas, l’échec injecté pour la deuxième allocation produit
+une assertion simulée, puis `_nv022967rm` peut retourner zéro. La présence
+d’une telle paire sur le portable reste inconnue.
+
+Dans la boucle de `_nv024937rm`, la lecture 0x100 de 0x6100ac conduit
+à l’indice 3 et saute l’appel de `_nv023682rm`. Avec l’événement 2
+injecté, la lecture 0x803 de 0x6194e8 écarte encore le retour +0x13c0.
+Le banc compare huit variantes, intercepte les services intermédiaires
+et s’arrête avant l’appel. La restauration UNIX suit PRE, l’éventuel
+appel VBE puis POST sur son chemin complet. L’ordre relatif avec un
+futur événement reste inconnu.
+
 ### Collecte EVO du 15 décembre 2026 terminée
 
 **Ne pas relancer EVO.** Le rapport `run-hrfXf9md` du module
