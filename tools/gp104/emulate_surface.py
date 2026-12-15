@@ -39,6 +39,18 @@ def check(path):
     replay_surface.replay(f, cpu, data)
     import emulate_sor1
     emulate_sor1.replay(data["surface"])
+    import emulate_evo
+    require(result["EVO_CAPTURE"] == "STABLE", "Contexte EVO")
+    emulate_evo.replay(data["surface"])
+    # Distinguish the class list comparison from the forced transition
+    # bit. Exercise both cases of each channel and an asserted busy port.
+    changed = dict(data["surface"])
+    for start, selector in ((0xa36, 0x81000280), (0xc36, 0x409a0270)):
+        changed[start] = changed[start+31] = selector
+        changed[start+2] = changed[start+29] = 0
+        for offset in range(3, 29):
+            changed[start+offset] |= 0x80000001
+    emulate_evo.replay(list(changed.items()))
     with replay_surface.Display(f) as display:
         controls = display.bind(0x208)
     reads = [replay_surface.trace(dict(data["surface"]), base, windows, controls)

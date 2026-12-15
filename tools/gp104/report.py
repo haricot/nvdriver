@@ -558,6 +558,7 @@ def evo_channel_details(result, frames):
     result["EVO_CHANNEL_OWNERSHIP"] = "NON_ETABLIE"
     result["EVO_CAPTURE"] = "INCOMPLETE" if frames else "HORS_PROFIL"
     result["EVO_CLASSE_9870_SANS_OPTION"] = "INDETERMINEE"
+    result["EVO_ECARTS_MODELE"] = "INDETERMINES"
     stable = len(frames) == 2 and result.get("SOR1_CAPTURE") == "STABLE"
     for index, (values, repeated, method) in frames.items():
         selector, count, vga = values[:3]
@@ -585,8 +586,22 @@ def evo_channel_details(result, frames):
     if stable:
         # _nv040153rm -> _nv024775rm. Conditional on a fresh context,
         # 0280 in the supported list and no force flag. No request issued.
+        selected = selector & 0x0100ffff == 0x280
         result["EVO_CLASSE_9870_SANS_OPTION"] = (
-            "DEJA_SELECTIONNEE" if frames[1][0][0] & 0x0100ffff == 0x280 else "REQUETE_NECESSAIRE")
+            "DEJA_SELECTIONNEE" if selected else "REQUETE_NECESSAIRE")
+        # Compare *only* the preconditions of the offline model. Matching
+        # reads cannot establish software ownership or a post-ACK state.
+        differences = (
+            ("CLASSE", not selected),
+            ("CLASSE_B30", selector & 0x40000000),
+            ("TETES", count & 15 != 4),
+            ("VGA_17", not vga & 0x8000),
+            ("CORE_BASE_OVERLAY", controls[:9] != (0x48070088,)+(0x40000088,)*8),
+            ("CANAL_ACTIF", active),
+            ("PORT_B0", claimed),
+            ("PORT_B31", busy),
+        )
+        result["EVO_ECARTS_MODELE"] = ",".join(name for name, diff in differences if diff) or "AUCUN_OBSERVE"
 
 
 def sor1_selected(heads, caps, routes):

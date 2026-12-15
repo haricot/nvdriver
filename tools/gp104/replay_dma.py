@@ -182,6 +182,8 @@ def saved():
             replay_vga.replay(f, scan["surface"])
             import emulate_sor1
             emulate_sor1.replay(scan["surface"])
+            import emulate_evo
+            emulate_evo.replay(scan["surface"])
         else:
             replay_display.replay(f, scan["rows"], scan["samples"])
     print("Rejeu hors ligne. Propriété des listes, arrêt physique et propriété VRAM non établis.")

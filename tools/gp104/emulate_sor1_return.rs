@@ -142,7 +142,7 @@ impl Trace {
     }
 
     // _nv024726rm -> _nv023975rm -> _nv025106rm. One matching slot.
-    fn remove_slot(&mut self, full: bool) -> bool {
+    fn remove_slot(&mut self, full: bool, slot: u32) -> bool {
         if full {
             self.log
                 .extend(["e:efb0da6:9880000", "e:e9ee97e:8b0000", "A:8b"].map(String::from));
@@ -150,8 +150,8 @@ impl Trace {
         }
         self.service("heads");
         self.read(0x612018, 4);
-        self.write(0x610340, 0);
-        self.write(0x610344, 0);
+        self.write(0x610340 + 8 * slot, 0);
+        self.write(0x610344 + 8 * slot, 0);
         true
     }
 }
@@ -210,11 +210,20 @@ fn select_class() {
 // are artificial. No laptop address is supplied to the constructor.
 fn cycles(raw: u32, vga: u32) {
     let active = 0xa0003;
-    for (peer, failures) in (1..21).map(|p| (p, 0)).chain((0..=4).map(|n| (0, n))) {
+    // Independent constructions, then one persistent context. The first
+    // matching type-6 entry wins even when there is a lower free slot.
+    let independent = (1..21)
+        .map(|p| (p, 0, None))
+        .chain((0..=4).map(|n| (0, n, None)));
+    let mut slots = [false; 32];
+    for (peer, failures, iteration) in independent.chain((0..33).map(|i| (0, 0, Some(i)))) {
         let mut t = Trace::default();
-        t.read(0x61000c, 0x280);
+        if iteration.unwrap_or(0) == 0 {
+            t.read(0x61000c, 0x280);
+        }
         t.read(0x61000c, 0x280);
         if failures == 4 {
+            t.log.push("e:e303887:891100".into());
             t.emit("cycle", &[peer, failures], &[0xffff], Evidence::Refused);
             continue;
         }
@@ -230,8 +239,15 @@ fn cycles(raw: u32, vga: u32) {
         t.read(0x6194e8, 0x800);
         if failures == 3 {
             t.read(CORE, raw);
-            t.log
-                .extend(["tc:89b:65", "e:e126bc6:8a11110", "e:e126bc6:33d0000"].map(String::from));
+            t.log.extend(
+                [
+                    "tc:89b:65",
+                    "e:e126bc6:8a11110",
+                    "e:e126bc6:33d0000",
+                    "e:e303887:891100",
+                ]
+                .map(String::from),
+            );
             t.emit("cycle", &[peer, failures], &[TIMEOUT], Evidence::Refused);
             continue;
         }
@@ -245,9 +261,23 @@ fn cycles(raw: u32, vga: u32) {
         t.write(0x627010, 0x50);
         t.service("heads");
         t.read(0x612018, 4);
+        let start = if iteration.is_some() {
+            slots.iter().position(|v| *v).unwrap_or(0) as u32
+        } else {
+            0
+        };
         for h in 0..4 {
             for sor in 0..4 {
-                let entry = 0x610340 + 8 * (4 * h + sor);
+                let slot = start + 4 * h + sor;
+                // _nv025106rm logs each excess pair and skips both writes.
+                if slot >= 32 {
+                    t.log.push("e:e7a9ab9:3fa1110".into());
+                    continue;
+                }
+                if iteration.is_some() {
+                    slots[slot as usize] = true;
+                }
+                let entry = 0x610340 + 8 * slot;
                 t.write(entry + 4, (sor << 21) | (h << 13) | 10);
                 t.write(entry, 0xc0000080);
             }
@@ -257,10 +287,24 @@ fn cycles(raw: u32, vga: u32) {
             0xffff
         } else {
             let rc = t.stop(active, vga, failures);
-            assert!(t.remove_slot(false));
+            assert!(t.remove_slot(false, start));
             rc
         };
-        t.emit("cycle", &[peer, failures], &[rc], Evidence::Refused);
+        if let Some(i) = iteration {
+            let mask = slots
+                .iter()
+                .enumerate()
+                .fold(0, |m, (k, v)| m | ((*v as u32) << k));
+            slots[start as usize] = false;
+            t.emit(
+                "reuse",
+                &[i],
+                &[rc, mask, mask & !(1 << start)],
+                Evidence::Refused,
+            );
+        } else {
+            t.emit("cycle", &[peer, failures], &[rc], Evidence::Refused);
+        }
     }
 }
 
@@ -324,14 +368,14 @@ fn close(raw: u32, vga: u32) {
                                     t.log.push("e:e126bc6:d711000".into());
                                 } else if linked == 1 {
                                     if wrong == 0 {
-                                        dropped = t.remove_slot(full != 0);
+                                        dropped = t.remove_slot(full != 0, 0);
                                         cleared = true;
                                         t.read(CORE, raw);
                                     }
                                 } else {
                                     rc = t.stop(raw, vga, errors);
                                     if wrong & 1 == 0 {
-                                        dropped = t.remove_slot(full != 0);
+                                        dropped = t.remove_slot(full != 0, 0);
                                     }
                                     remaining = t.release(0, refs, 0x531 | (busy << 31));
                                     cleared = true;

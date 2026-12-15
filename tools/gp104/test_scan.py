@@ -199,6 +199,8 @@ class Scan(unittest.TestCase):
         data = verify()
         self.assertEqual(data["EVO_CAPTURE"], "STABLE")
         self.assertEqual(data["EVO_CLASSE_9870_SANS_OPTION"], "REQUETE_NECESSAIRE")
+        self.assertEqual(data["EVO_ECARTS_MODELE"],
+                         "CLASSE,CLASSE_B30,CORE_BASE_OVERLAY,CANAL_ACTIF,PORT_B0,PORT_B31")
         self.assertEqual(data["EVO_MASQUES_1"], "CANAUX_B0=102000 PORTS_B0=100 PORTS_B31=100")
         self.assertEqual(data["EVO_CHANNEL_OWNERSHIP"], "NON_ETABLIE")
         self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
@@ -207,7 +209,28 @@ class Scan(unittest.TestCase):
             data = verify()
             self.assertEqual(data["EVO_CAPTURE"], "VARIABLE")
             self.assertEqual(data["EVO_CLASSE_9870_SANS_OPTION"], "INDETERMINEE")
+            self.assertEqual(data["EVO_ECARTS_MODELE"], "INDETERMINES")
             rows[key] ^= 1
+
+    def test_idle_control_bits_do_not_prove_ownership(self):
+        prefix = fifo() + scan(heads=0x30700f0f)
+        rows = dict(sor1_rows())
+        for base, start in ((0x700, 0xa36), (0x800, 0xc36)):
+            for h in range(4):
+                for off in (0x24, 0x2c):
+                    rows[base+off+32*h] = 0x40000088
+            for ctl in range(1, 9):
+                rows[start+3+ctl] = 0x40000088
+        data = self.decode(prefix + list(rows.items()), True, "surface-observe")
+        self.assertEqual(data["EVO_ECARTS_MODELE"], "AUCUN_OBSERVE")
+        self.assertEqual(data["EVO_CHANNEL_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+        self.assertEqual(data["PMU_START"], "NON_ATTEINT")
+        for start in (0xa36, 0xc36):
+            rows[start+1] = rows[start+30] = 3
+            rows[start+2] = rows[start+29] = 0
+        data = self.decode(prefix + list(rows.items()), True, "surface-observe")
+        self.assertEqual(data["EVO_ECARTS_MODELE"], "TETES,VGA_17")
 
     def test_sor1_strict_order_and_read_errors(self):
         rows = sor1_rows()
@@ -242,6 +265,7 @@ class Scan(unittest.TestCase):
         for key, value in (("SOR1_CAPTURE=STABLE", "SOR1_CAPTURE=VARIABLE"),
                            ("EVO_CAPTURE=STABLE", "EVO_CAPTURE=STABLE\nEVO_STOP=PASS"),
                            ("EVO_CHANNEL_OWNERSHIP=NON_ETABLIE", "EVO_CHANNEL_OWNERSHIP=PASS"),
+                           ("EVO_ECARTS_MODELE=CORE_BASE_OVERLAY", "EVO_ECARTS_MODELE=AUCUN_OBSERVE"),
                            ("a36=00000280", "a36=00000281"),
                            ("SOR1_RESTORE=NON_TESTEE", "SOR1_RESTORE=PASS"),
                            ("SOR1_SNAPSHOTS=2", "SOR1_SNAPSHOTS=2\nSOR1_STOP=PASS"),

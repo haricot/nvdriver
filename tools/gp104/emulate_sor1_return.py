@@ -1,8 +1,8 @@
 """GP104 Core release and VGA return, entirely inside Unicorn.
 
 The report supplies pre-ACK samples only. No driver device, PCI or MMIO
-backend. The five groups of tests are independent. They
-are not a proposed sequence to run on a laptop.
+backend. Only the explicit reuse group preserves its software table
+across cycles. Hardware replies after the initial sample are synthetic.
 """
 from collections import Counter
 
@@ -197,19 +197,41 @@ def restore(f, disp, record, ctx, args, expected, calls):
     return eax
 
 
-def lifecycle(f, disp, ctx, record, mode, args, expected, calls, counts):
+def caller(d, disp):
+    """Single-GPU owner for _nv040067rm and _nv040147rm, synthetic handles."""
+    f = d.f
+    require(f.q(f.GPU+0x1f70) == disp and not f.q(f.GPU+0x2068)
+            and not f.q(f.GPU+0x20f8) and not f.d(f.GPU+0xc9c), "Profil appelant Core")
+    owner, proxy, node, client, state, helper = [f.allocate(0x200) for _ in range(6)]
+    f.wq(owner+0x140, proxy)
+    f.wq(proxy+0x48, node)
+    f.wq(node, client)
+    f.wd(client+0x48, 77)
+    f.wd(node+0x10, 78)
+    f.wd(node+0x11c, 0x987d)
+    f.wq(owner+0x158, state)
+    f.wq(state+0xe0, f.GPU)
+    f.wb(state+0xf8, 1)
+    f.wq(owner+0x178, helper)
+    f.wd(owner+0x184, 0)
+
+    def next_gpu(mask, *_):
+        require(mask == 0, "Autre GPU dans la simulation")
+        return 0
+
+    d.hook(f.by_name["_nv031424rm"], next_gpu)
+    f.cpu.ctl_flush_tb()
+    return owner
+
+
+def initialize(f, disp, ctx, mode, args, expected, calls, counts):
     # _nv023747rm supplies the channel count and the real sentinel.
     # Poison the entire table before each call, including its spare half.
     f.cpu.mem_write(ctx+0x44e0, b"\xab"*(32*20))
     f.call(f.q(disp+0xdd0), f.GPU, disp)
 
-    def table():
-        return [tuple(f.d(ctx+0x44e0+20*i+4*j) for j in range(4)) for i in range(32)]
-
-    empty = (21, 0, 0, 0)
-    occupied = (0, 0x20, 6, 0x31)
     require([f.d(ctx+i) for i in (0x48, 0x4c, 0x50)] == [21, 13, 32]
-            and not f.b(ctx+0x64) and table() == [empty]*32, "Initialisation du contexte 0208")
+            and not f.b(ctx+0x64) and occupancy(f, ctx) == 0, "Initialisation du contexte 0208")
     f.wd(ctx+0x54, 0x280)
     f.wd(ctx+0x60, args[1] if mode == "class" else 1)
     kd = f.q(f.GPU+0x1f58)
@@ -224,35 +246,61 @@ def lifecycle(f, disp, ctx, record, mode, args, expected, calls, counts):
     require(rc == 0 and calls == [0] and f.b(ctx+0x64) == 1 and f.d(ctx+0x68) == 0x280,
             "Ouverture de classe")
     calls.clear()
-    peer, errors = args
+
+
+def occupancy(f, ctx):
+    mask = 0
+    for i in range(32):
+        slot = tuple(f.d(ctx+0x44e0+20*i+4*j) for j in range(4))
+        require(slot in ((21, 0, 0, 0), (0, 0x20, 6, 0x31)), f"Entrée EVO inattendue {i}")
+        if not slot[0]:
+            mask |= 1 << i
+    return mask
+
+
+def lifecycle(f, disp, ctx, record, owner, mode, args, expected, calls, counts):
+    reuse = mode == "reuse"
+    if not reuse or args == (0,):
+        initialize(f, disp, ctx, mode, args, expected, calls, counts)
+    if mode == "class":
+        return
+    peer, errors = (0, 0) if reuse else args
     f.wb(record+0x40, int(errors != 4))
     f.wq(record+0x28, 0xffc)
     f.wd(record+0x30, 2)
     f.wq(record+0x38, 0x45678000)
     f.wd(record+0x68, 1)
-    rc = f.call(f.q(disp+0x4f8), f.GPU, disp, 77, 78, 0x987d, 0, stack=(0x18,)) & 0xffffffff
+    # +508 tests the active byte. The inactive path runs _nv022645rm
+    # and +4f8. On this single GPU, failure bypasses multi-GPU cleanup.
+    kd = f.q(f.GPU+0x1f58)
+    rc = f.call("_nv040067rm", kd, owner, 0, 0, 0x18, 0, stack=(0,)) & 0xffffffff
     if errors >= 3:
         require(rc == expected[0] and calls == (["023011"] if errors == 3 else [])
                 and not f.b(record) and not f.q(record+4) and not f.b(record+0x40)
-                and table() == [empty]*32, "Échec de construction Core")
+                and occupancy(f, ctx) == 0, "Échec de construction Core")
         return
     require(rc == 0 and calls == ["023011", "024726", "023975", "025106"]
             and f.b(record) == 1 and not f.d(record+0x68) and not f.q(record+0x50)
             and [f.d(record+4*i) for i in range(1, 6)] == [77, 78, 0x987d, 3, 0]
-            and table() == [occupied]*16+[empty]*16, "Création et table Core")
+            and occupancy(f, ctx) == (expected[1] if reuse else 0xffff), "Création et table Core")
     calls.clear()
     if peer:
         f.wb(record+0x70*peer, 1)
-    rc = f.call(f.q(disp+0x520), f.GPU, disp, 77, 78, 0x987d, 0, stack=(0,)) & 0xffffffff
+    rc = f.call("_nv040147rm", kd, owner) & 0xffffffff
     require(rc == expected[0] and f.b(record) == bool(peer), f"Fin du cycle {args} {rc:x}")
     if peer:
-        require(not calls and table() == [occupied]*16+[empty]*16 and f.q(record+4) == (77 | 78 << 32),
+        require(not calls and occupancy(f, ctx) == 0xffff and f.q(record+4) == (77 | 78 << 32),
                 "Fermeture malgré un autre canal")
         counts["other"] += 1
     else:
         require(calls == ["023176", "024726", "023975", "025106", "023011"] and not f.q(record+4)
-                and table() == [empty]+[occupied]*15+[empty]*16, "État de la table après fermeture")
-        counts["partial"] += 1
+                and occupancy(f, ctx) == (expected[2] if reuse else 0xfffe), "État après fermeture")
+        if reuse:
+            missing = f.state["events"].count("e:e7a9ab9:3fa1110")
+            counts["short"] += bool(missing)
+            counts["skipped"] += missing
+        else:
+            counts["partial"] += 1
 
 
 def controls(words):
@@ -287,8 +335,8 @@ def verify(frame, words):
         f.wd(ctx+0x48, 21)
         topo = Topology(d, disp, ctx)
         calls = fixtures(d, disp, topo)
-        # Isolate cases. Only the matching constructor and destructor
-        # inside one cycle may share their changes to the object graph.
+        owner = caller(d, disp)
+        # Isolate all cases except the explicit sequence of 33 cycles.
         top = f.state["heap"]
         heap = bytes(f.cpu.mem_read(f.HEAP, top-f.HEAP))
         objects = bytes(f.cpu.mem_read(f.OBJ, f.OBJ_SIZE))
@@ -298,9 +346,12 @@ def verify(frame, words):
             expected = tuple(int(v, 16) for v in outputs.split(","))
             require((mode, args) not in seen, "Doublon de scénario")
             seen.add((mode, args))
-            f.cpu.mem_write(f.HEAP, heap)
-            f.cpu.mem_write(f.OBJ, objects)
-            f.state["heap"] = top
+            if mode == "reuse":
+                require(args == (counts["reuse"],), "Ordre des réouvertures Core")
+            if mode != "reuse" or args == (0,):
+                f.cpu.mem_write(f.HEAP, heap)
+                f.cpu.mem_write(f.OBJ, objects)
+                f.state["heap"] = top
             if mode in ("owner", "close"):
                 f.wd(record+4, 77)
                 f.wd(record+8, 78)
@@ -314,8 +365,8 @@ def verify(frame, words):
             f.state["checks"] = 0
             f.state["case"]["check"] = [int(x.split(":")[2], 16) for x in log.split(",") if x.startswith("tc:")]
             d.reads = [int(x.split(":")[2], 16) for x in io.split(",") if x.startswith("r:")]
-            if mode in ("class", "cycle"):
-                lifecycle(f, disp, ctx, record, mode, args, expected, calls, counts)
+            if mode in ("class", "cycle", "reuse"):
+                lifecycle(f, disp, ctx, record, owner, mode, args, expected, calls, counts)
             elif mode == "owner":
                 active, foreign, flags = args
                 f.wb(record, active)
@@ -339,11 +390,14 @@ def verify(frame, words):
                     f"Divergence {mode} {args} {trace(d)} / {io} {f.state['events']} / {log}")
             counts[mode] += 1
     require((counts["owner"], counts["close"], counts["return"]) == (24, 384, 408)
+            and (counts["reuse"], counts["short"], counts["skipped"]) == (33, 15, 120)
             and (counts["class"], counts["cycle"], counts["masked"], counts["other"], counts["partial"])
             == (6, 25, 3, 20, 3)
             and tuple(counts[k] for k in ("peer", "noop", "late", "lost", "busy", "different"))
             == (144, 84, 48, 30, 68, 384),
             "Couverture du retour Core incomplète")
+    print("REOUVERTURE_CORE_580_RUST=PASS CYCLES=33 TABLES_INCOMPLETES=15 PAIRES_OMISES=120 "
+          "CONTEXTE_LOGICIEL=CONSERVE REPONSES_MATERIELLES=SIMULEES")
     print(f"CLASSE_EVO_580_RUST=PASS CAS={counts['class']} EXPIRATIONS_MASQUEES={counts['masked']} "
           f"CYCLES={counts['cycle']} AUTRES_CANAUX_REFUSES={counts['other']} "
           f"FERMETURES_PARTIELLES={counts['partial']} ENTREES_RESTANTES=15/16")

@@ -10,6 +10,61 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
+### Essai EVO du 15 décembre 2026 à effectuer une seule fois
+
+L’essai doit déterminer si le sélecteur de classe, les canaux et leurs
+ports correspondent aux hypothèses utilisées pour fermer le Core et
+rétablir la console. L’ancien relevé SOR1 ne contient pas ces données.
+La fermeture et la restauration restent limitées à l’émulation.
+
+1. Enregistrer le travail en cours et choisir manuellement l’entrée texte
+   **NVDRIVER Laboratory**. Utiliser le compte habituel et le clavier
+   local. Aucun changement de GRUB ou de montage n’est prévu.
+2. Lancer `~/tmp/gp104-evo essai`. Le contrôle 36 charge et retire le
+   module avec une cible PCI vide. La suite peut couper l’écran et
+   rendre la carte indisponible jusqu’à un redémarrage manuel qui
+   peut se bloquer.
+3. Si deux allumages sont bien visibles sur le même voyant et si le
+   risque est accepté, saisir `OUI EVO` à la question affichée.
+   Entrée seule annule. Ne rien saisir à l’aveugle.
+4. Attendre les deux paires d’allumages séparées de quatre secondes.
+   Elles indiquent la fin de la collecte, sans en garantir le succès.
+   Après retour manuel au démarrage normal, lire `~/tmp/gp104-evo bilan`.
+   Conserver le rapport même si le signal est incomplet ou le test
+   s’interrompt. Ne pas relancer.
+
+La reprise retire le framebuffer et désactive la maîtrise du bus PCI.
+Le nouveau bloc ajoute uniquement des lectures sur le profil SOR1 reconnu.
+Il n’envoie aucune méthode, ne change pas la classe et ne touche ni aux
+tables de méthodes ni à la VRAM. Aucun démarrage de firmware.
+
+Chaque passage conserve les 310 mots SOR1 puis ajoute 32 mots.
+Les 17 contrôles et les neuf ports sont encadrés par le sélecteur de
+classe, le mot de comptage des têtes et le mot VGA du sélecteur 0x17.
+Le rapport vérifie aussi le Core, les plans et le port zéro contre leurs
+autres lectures. Le rejeu refuse les mots absents ou ajoutés et les
+champs EVO contradictoires. Les commandes `~/tmp/gp104-evo status` et
+`~/tmp/gp104-evo rejouer` lisent respectivement le journal et les
+données sauvegardées de cette nouvelle copie.
+
+| Champ | Interprétation |
+|---|---|
+| `EVO_CAPTURE` | STABLE requiert deux passages identiques, des relectures cohérentes et un contexte SOR1 stable. Sinon le modèle reste indéterminé. |
+| `EVO_SELECTEUR_1`, `EVO_SELECTEUR_2` | Mot brut de 0x61000c. Le test de classe 9870 vise 0280, distinct de la version 0208 de l’affichage. |
+| `EVO_CLASSE_9870_SANS_OPTION` | Branche de `_nv024775rm` sur un contexte neuf, avec 0280 admis dans la liste logicielle et sans forçage. Le masque est 0x0100ffff. Les bits 31 et 30 sont publiés séparément. |
+| `EVO_MASQUES_1`, `EVO_MASQUES_2` | Bit 0 des contrôles par indice logiciel, bits 0 et 31 des ports de méthode. Un bit à zéro ne démontre ni l’absence d’une référence logicielle ni l’arrêt du balayage. |
+| `EVO_ECARTS_MODELE` | Écarts observables avec les hypothèses du banc. Le nombre de têtes suppose le chemin de lecture de `_nv024227rm`. Aucun résultat de cette comparaison n’autorise la réutilisation de la VRAM. |
+
+**[D/E] Contrôles sur CPU.** `_nv023267rm` refuse les indices 9 à 12
+avec 0x21. `_nv040093rm` donne les indices inverses. `_nv023280rm`
+mappe les autres indices sur 17 contrôles contigus. Parmi ces indices,
+seuls 0 à 8 ont aussi un port accepté par `_nv023356rm`. Le banc
+`emulate_evo.py` compare les lectures avec les instructions de
+580.178.04. Une fiche active et un bit 0 éteint entraînent un diagnostic
+de `_nv023824rm`, qui renvoie encore vrai. Une prise simulée avec un
+compteur initial nul peut effacer à la restitution un bit 0 déjà posé.
+Ces comportements excluent de déduire le propriétaire du seul mot lu.
+
 ### Collecte SOR1 du 15 décembre 2026 terminée
 
 **Ne pas relancer cet essai.** Le rapport `run-EbNM8Q74` a été obtenu
@@ -57,16 +112,18 @@ du canal ou des listes d’exécution.
 **[D/E] Propriété du canal et retour de console.** Le rejeu SOR1
 vérifie aussi les deux séries de neuf contrôles, Core à 0x48070088,
 quatre Base et quatre Overlay à 0x40000088. Si un mot manque ou change,
-le banc de retour ne s’exécute pas. Les 847 cas de
+le banc de retour ne s’exécute pas. Les 880 cas de
 `tools/gp104/emulate_sor1_return.py` comparent les instructions x86
 de 580.178.04 et le modèle Rust. Les mesures précèdent l’acquittement.
 Les objets, les identifiants, les états ultérieurs et les services de
-plateforme sont simulés. Les groupes du banc sont indépendants.
+plateforme sont simulés. Seule la série de 33 cycles partage son
+contexte logiciel entre les réouvertures.
 
 | Chemin émulé | Résultat et limite |
 |---|---|
 | Sélection de classe, 6 cas | Pour 9870, `_nv040153rm` sélectionne 0280 parmi les valeurs proposées. Dans trois cas, une attente de `_nv024775rm` expire alors que le contexte est marqué prêt et que l’appelant rend zéro. La valeur de 0x61000c est simulée. |
 | Construction et fermeture, 25 cas | `_nv023747rm` initialise 21 fiches et 32 entrées. Après une création Core 987d par `_nv022648rm`, chacun des 20 autres canaux marqué actif isolément bloque la fermeture. Deux cas échouent à la création. Dans les trois cas sans autre canal actif, la fermeture isolée laisse 15 des 16 entrées logicielles créées, y compris si elle rend zéro. |
+| Réouvertures, 33 cycles | Sur un GPU simulé, `_nv040067rm` et `_nv040147rm` parcourent les chemins de création et de fermeture du Core. La première entrée de type 6 qui correspond est prioritaire sur toute entrée libre. Du 18ᵉ au 32ᵉ cycle, 120 paires sont omises au total malgré un retour à zéro. Le cycle 33 repart de l’entrée 0. |
 | Contrôle d’identité, 24 cas | `_nv023150rm` peut ignorer une fiche inactive. Sur une fiche active, certains drapeaux donnent 0x40 avant la comparaison de l’identifiant, qui peut donner 0x39. Une référence au port de méthode ne prouve pas cette identité. |
 | Fermeture isolée, 384 cas | Sur une table réduite à une entrée, les cas négatifs couvrent les deux identifiants, un lien artificiel, les références et les délais. Dans 48 cas, `_nv023172rm` efface la fiche après une expiration finale de `_nv023176rm`. Dans 30 autres, le retour vaut zéro malgré une table pleine. |
 | Retour VGA, 408 cas | Le banc prépare les deux couches, puis exécute `_nv023679rm` directement avec les sélecteurs de `_nv025057rm`. Pour 16 positions de bit et une table vide, 384 cas sur 408 redonnent un sélecteur différent du relevé. Dans 68 cas, le bit occupé du port subsiste après la restitution de sa dernière référence. |
@@ -74,8 +131,8 @@ plateforme sont simulés. Les groupes du banc sont indépendants.
 Ces nombres décrivent le choix des scénarios. Ils ne mesurent aucune
 fréquence de panne sur le portable. Les 15 entrées restantes dans ce
 chemin isolé ne prouvent pas que le matériel utilise encore ces entrées.
-Il faut suivre leur durée de vie dans l’appelant et vérifier quel objet
-de sortie le firmware a réellement choisi. Le banc exerce pour chaque
+La persistance du contexte entre les réouvertures est une hypothèse.
+L’objet de sortie choisi par le firmware reste inconnu. Le banc exerce pour chaque
 cas le refus du planificateur de VRAM sur le critère de détachement de
 l’affichage, avec un témoin positif fictif distinct. Aucun chemin
 d’écriture sur le portable n’a été ajouté.
