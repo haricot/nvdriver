@@ -195,7 +195,14 @@ pub fn surfaces(
     // raster samples with independent reads. No acknowledgement, VGA
     // index, address translation or access through a sampled pointer.
     let legacy = caps >> 16 == 0x208;
-    let legacy_regs = [0x6100ac, 0x6194e8, 0x619f00, 0x619f04];
+    // _nv060364rm via _nv060357rm (0x50, 0x3e, 0x3d) and
+    // _nv060363rm (0x3f..=0x45). Read each backing word once per
+    // sample. The four VGA banks are fixed, independent of active heads.
+    // No indexed VGA I/O, callback scheduling, or read-modify-write.
+    let legacy_regs = [
+        0x6100ac, 0x6194e8, 0x619f00, 0x619f04, 0x619494, 0x61949c, 0x619e00, 0x619e10, 0x619e20,
+        0x619e30,
+    ];
     if legacy {
         for (i, reg) in legacy_regs.into_iter().enumerate() {
             sample(reg, 9 + i as u32)?;
@@ -236,7 +243,7 @@ pub fn surfaces(
     }
     if legacy {
         for (i, reg) in legacy_regs.into_iter().enumerate() {
-            sample(reg, 0x10 + i as u32)?;
+            sample(reg, 0x14 + i as u32)?;
         }
     }
     if sample(0x610014, 0xa0)? != addr
@@ -352,11 +359,14 @@ mod tests {
                         if r == 0x616340 {
                             rasters += 1;
                         }
-                        let regs = [0x6100ac, 0x6194e8, 0x619f00, 0x619f04];
+                        let regs = [
+                            0x6100ac, 0x6194e8, 0x619f00, 0x619f04, 0x619494, 0x61949c, 0x619e00,
+                            0x619e10, 0x619e20, 0x619e30,
+                        ];
                         if regs.contains(&r) {
                             assert_eq!(version, 0x208);
-                            assert_eq!(r, regs[n % 4]);
-                            assert_eq!(rasters, if n < 4 { 0 } else { 2 });
+                            assert_eq!(r, regs[n % regs.len()]);
+                            assert_eq!(rasters, if n < regs.len() { 0 } else { 2 });
                             n += 1;
                         }
                         Ok(word(r))
@@ -364,14 +374,14 @@ mod tests {
                     |_, _| {},
                 )
                 .unwrap();
-                assert_eq!(n, if version == 0x208 { 8 } else { 0 });
+                assert_eq!(n, if version == 0x208 { 20 } else { 0 });
             }
         }
     }
 
     #[test]
     fn surface_faults_poison_lease() {
-        for fail in 1..=63 {
+        for fail in 1..=75 {
             let s = &mut blank();
             for i in 0..2 {
                 capture(s, i, |r| Ok(word(r)), |_, _| {}).unwrap();
