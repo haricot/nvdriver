@@ -152,6 +152,32 @@ class Scan(unittest.TestCase):
                 self.assertIsNone(controls({**rows, reg: raw ^ mask}))
         self.assertIsNone(controls(dict.fromkeys(rows, 0)))
 
+    def test_return_uses_only_two_matching_evo_extensions(self):
+        from emulate_sor1_return import evo_inputs
+        channels = [0x48070088] + [0x40000088]*8
+        rows = {}
+        self.assertIsNone(evo_inputs(rows, channels))
+        for start in (0xa36, 0xc36):
+            block = [0x280, 0x21a04, 0, *channels, *([0x84]*8), *([0]*9), 0, 0x21a04, 0x280]
+            rows.update(enumerate(block, start))
+        self.assertEqual(evo_inputs(rows, channels), (0x280, 0x21a04, 0))
+        for key in rows:
+            partial = rows.copy()
+            del partial[key]
+            self.assertIsNone(evo_inputs(partial, channels))
+            self.assertIsNone(evo_inputs({**rows, key: rows[key] ^ 0x8000}, channels))
+
+        def changed(offsets, value):
+            return {**rows, **{base+i: value for base in (0xa36, 0xc36) for i in offsets}}
+
+        for word in (0x8000, 0x12345678, 0xabcdaffe):
+            self.assertEqual(evo_inputs(changed((2, 29), word), channels), (0x280, 0x21a04, word))
+        for offsets, value in [((0, 31), 0x1000280), ((1, 30), 0x21a03),
+                               ((2,), 0x8000), ((2, 29), 0xbad00000), ((2, 29), 0xffffffff),
+                               ((3,), 0), ((11,), 0), ((12,), 1), ((19,), 0x85),
+                               ((20,), 1), ((28,), 0x80000000)]:
+            self.assertIsNone(evo_inputs(changed(offsets, value), channels))
+
     def test_sor1_dcb_fixture_requires_one_selector_and_power_one(self):
         from emulate_sor1_dcb import supported
         words = {0x61c804: 1, 0x619e08: 0x12340001, 0x619e18: 0, 0x619e28: 0, 0x619e38: 0}

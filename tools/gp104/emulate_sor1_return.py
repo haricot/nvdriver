@@ -313,20 +313,51 @@ def controls(words):
     return None
 
 
+def evo_inputs(words, channels):
+    """Only reuse the stable EVO extension of a matching SOR1 capture.
+
+    The calling replay has already checked the legacy routes, both SOR1
+    contexts and the nine plane controls. Never fill gaps from a fixture.
+    """
+    frames = []
+    offset = len(tuple(report.sor1_registers()))
+    for base in (0x900, 0xb00):
+        start = base + offset
+        values = tuple(words.get(start+i) for i in range(len(report.EVO_REGS)))
+        if any(v is None or not 0 <= v < 0xffffffff or v >> 20 == 0xbad for v in values):
+            return None
+        if (values[:3] != values[-3:][::-1] or values[3:12] != tuple(channels)
+                or any(word & 1 for word in values[12:20]) or any(values[20:29])):
+            return None
+        frames.append(values)
+    selector, count, vga = frames[0][:3]
+    if frames[0] == frames[1] and selector == 0x280 and count & 15 == 4:
+        return selector, count, vga
+    return None
+
+
 def verify(frame, words):
     from emulate_sor1_dcb import Topology, supported
     channels = controls(words)
     if not channels or not supported(frame):
         print("RETOUR_CONSOLE_580_RUST=HORS_PROFIL_OU_VARIABLE")
         return
+    evo = evo_inputs(words, channels)
+    if evo is None:
+        print("RETOUR_CONSOLE_580_RUST=EVO_ABSENT_OU_HORS_PROFIL VRAM=REFUSEE")
+        return
     from emulate_sor1 import construct, f, Legacy, bindings
+    sampled = {0x61000c: evo[0], 0x612018: evo[1]}
     heads = [frame[0x619e00+16*h+off] for h in range(4) for off in (4, 8, 12)]
-    rows = rust_check("emulate_sor1_return.rs", [*channels, frame[0x619480], *heads]).decode().splitlines()
+    rows = rust_check("emulate_sor1_return.rs", [*channels, frame[0x619480], *evo, *heads]).decode().splitlines()
     counts = Counter()
     seen = set()
     construct(0, 0, 0)
     with Legacy(f) as d:
         disp, _, _ = bindings(d, topology=True)
+        vga = f.q(disp+0x1a70)
+        require(vga == d.vga and f.q(vga+0x50) == f.by_name["_nv060357rm"]
+                and f.q(vga+0x58) == f.by_name["_nv060423rm"], "Accesseurs VGA du Core")
         # +d68 uses +4a00. Replace the smaller capture-only context.
         ctx, record, link = f.allocate(0x8000), f.allocate(21*0x70), f.allocate(0x100)
         f.wq(f.q(disp+0x19d8)+8, ctx)
@@ -365,7 +396,13 @@ def verify(frame, words):
             f.state["checks"] = 0
             f.state["case"]["check"] = [int(x.split(":")[2], 16) for x in log.split(",") if x.startswith("tc:")]
             d.reads = [int(x.split(":")[2], 16) for x in io.split(",") if x.startswith("r:")]
-            if mode in ("class", "cycle", "reuse"):
+            if mode == "field":
+                selector, first, second, bit = args
+                require(selector in (0x17, 0x2e) and bit in (0, 1)
+                        and d.reads == [first, second] and expected == (0,), "Entrées VGA")
+                f.call("_nv060430rm", f.GPU, vga, 0, selector, bit)
+                require(not calls, "Effet annexe du sélecteur VGA")
+            elif mode in ("class", "cycle", "reuse"):
                 lifecycle(f, disp, ctx, record, owner, mode, args, expected, calls, counts)
             elif mode == "owner":
                 active, foreign, flags = args
@@ -382,20 +419,42 @@ def verify(frame, words):
             else:
                 require(mode == "return", "Entrée inconnue")
                 restore(f, disp, record, ctx, args, expected, calls)
-                final = [v for op, r, v in d.io if op == "w" and r == 0x619e08][-1]
-                counts["different"] += final != frame[0x619e08]
+                written = {r: v for op, r, v in d.io if op == "w"}
+                require(written[0x619480] == frame[0x619480] | 0x4000
+                        and 0x619498 not in written, "Sélecteurs VGA au retour")
+                counts["different"] += written[0x619e08] != frame[0x619e08]
+                counts["changed_2e"] += written[0x619480] != frame[0x619480]
+                counts["both_match"] += all(written[r] == frame[r] for r in (0x619e08, 0x619480))
                 counts["busy"] += ("w", 0x611700, 0x80000530) in d.io
+            if "023176" in calls:
+                # The driver still invokes the setter after the second
+                # timeout. Check its inputs independently of the Rust trace.
+                field = [(op, value) for op, reg, value in d.io if reg == 0x619498]
+                require(field == [("r", evo[2]), ("r", evo[2]), ("w", evo[2] & ~0x8000)],
+                        "Champ VGA 0x17 de fermeture différent du profil")
+                counts["stops"] += 1
+                counts["timeouts"] += expected[0] == 0x65
+            if mode != "class":
+                require(all(value == sampled[reg] for op, reg, value in d.io
+                            if op == "r" and reg in sampled), "Entrée EVO remplacée")
             require(not d.reads and trace(d) == io and not f.state["case"]["check"]
                     and (",".join(f.state["events"]) or "-") == log,
                     f"Divergence {mode} {args} {trace(d)} / {io} {f.state['events']} / {log}")
             counts[mode] += 1
-    require((counts["owner"], counts["close"], counts["return"]) == (24, 384, 408)
+    require((counts["stops"], counts["timeouts"], counts["field"]) == (180, 49, 64)
+            and (counts["owner"], counts["close"], counts["return"]) == (24, 384, 408)
             and (counts["reuse"], counts["short"], counts["skipped"]) == (33, 15, 120)
             and (counts["class"], counts["cycle"], counts["masked"], counts["other"], counts["partial"])
             == (6, 25, 3, 20, 3)
             and tuple(counts[k] for k in ("peer", "noop", "late", "lost", "busy", "different"))
             == (144, 84, 48, 30, 68, 384),
             "Couverture du retour Core incomplète")
+    print(f"VGA_17_580_RUST=PASS MOT_AVANT_ACK={evo[2]:08x} TETES_BRUT={evo[1]:08x} "
+          f"FERMETURES_SIMULEES={counts['stops']} DONT_EXPIRATIONS={counts['timeouts']} "
+          "APRES_ACK=NON_MESURE")
+    print(f"VGA_RETOUR_580_RUST=PASS CAS={counts['return']} VARIANTES_CHAMPS={counts['field']} "
+          f"VGA_2E_AVANT={frame[0x619480]:08x} VGA_2E_DEMANDE_SIMULEE={frame[0x619480] | 0x4000:08x} "
+          f"VGA_2E_DIFFERENT={counts['changed_2e']} MASQUE_ET_VGA_2E_IDENTIQUES={counts['both_match']}")
     print("REOUVERTURE_CORE_580_RUST=PASS CYCLES=33 TABLES_INCOMPLETES=15 PAIRES_OMISES=120 "
           "CONTEXTE_LOGICIEL=CONSERVE REPONSES_MATERIELLES=SIMULEES")
     print(f"CLASSE_EVO_580_RUST=PASS CAS={counts['class']} EXPIRATIONS_MASQUEES={counts['masked']} "
@@ -405,5 +464,5 @@ def verify(frame, words):
           f"REFUS_AUTRE_CANAL={counts['peer']} SUCCES_SANS_ACTION={counts['noop']} "
           f"TIMEOUT_FICHE_EFFACEE={counts['late']} SUCCES_TABLE_PLEINE={counts['lost']}")
     print(f"RETOUR_CONSOLE_580_RUST=PASS CAS={counts['return']} SELECTEUR_DIFFERENT={counts['different']} "
-          f"OCCUPE_APRES_RESTITUTION={counts['busy']} VRAM_REFUS={len(rows)} "
+          f"OCCUPE_APRES_RESTITUTION={counts['busy']} VRAM_REFUS={len(rows)-counts['field']} "
           "PROPRIETAIRES_ET_TABLES=SIMULES RESTAURATION_PHYSIQUE=NON_TESTEE")

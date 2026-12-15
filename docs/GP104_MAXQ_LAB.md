@@ -10,33 +10,39 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Essai EVO du 15 décembre 2026 à effectuer une seule fois
+### Collecte EVO du 15 décembre 2026 terminée
 
-L’essai doit déterminer si le sélecteur de classe, les canaux et leurs
-ports correspondent aux hypothèses utilisées pour fermer le Core et
-rétablir la console. L’ancien relevé SOR1 ne contient pas ces données.
-La fermeture et la restauration restent limitées à l’émulation.
+**Ne pas relancer EVO.** Le rapport `run-hrfXf9md` du module
+`ca3d41b7` a passé les 36 contrôles. Les deux sorties valent zéro.
+`~/tmp/gp104-evo bilan` consulte les résultats et
+`~/tmp/gp104-evo rejouer` les vérifie hors ligne.
 
-1. Enregistrer le travail en cours et choisir manuellement l’entrée texte
-   **NVDRIVER Laboratory**. Utiliser le compte habituel et le clavier
-   local. Aucun changement de GRUB ou de montage n’est prévu.
-2. Lancer `~/tmp/gp104-evo essai`. Le contrôle 36 charge et retire le
-   module avec une cible PCI vide. La suite peut couper l’écran et
-   rendre la carte indisponible jusqu’à un redémarrage manuel qui
-   peut se bloquer.
-3. Si deux allumages sont bien visibles sur le même voyant et si le
-   risque est accepté, saisir `OUI EVO` à la question affichée.
-   Entrée seule annule. Ne rien saisir à l’aveugle.
-4. Attendre les deux paires d’allumages séparées de quatre secondes.
-   Elles indiquent la fin de la collecte, sans en garantir le succès.
-   Après retour manuel au démarrage normal, lire `~/tmp/gp104-evo bilan`.
-   Conserver le rapport même si le signal est incomplet ou le test
-   s’interrompt. Ne pas relancer.
+**Mesures sur le portable.** La tête 0 continue de balayer sur SOR 1
+après le retrait du framebuffer et la vidange PCI. Les deux captures
+concordent. Les 17 contrôles ont leur bit 0 à zéro et les neuf ports
+valent zéro. Le sélecteur vaut 0280 pour une IP 0208. La propriété
+du canal et des listes reste inconnue. La collecte n’a commandé
+aucune fermeture, restauration, écriture VRAM ou activation du PMU.
 
-La reprise retire le framebuffer et désactive la maîtrise du bus PCI.
-Le nouveau bloc ajoute uniquement des lectures sur le profil SOR1 reconnu.
-Il n’envoie aucune méthode, ne change pas la classe et ne touche ni aux
-tables de méthodes ni à la VRAM. Aucun démarrage de firmware.
+**[D/E] Écart VGA_17.** Le rapport conserve la comparaison avec le
+banc initial qui supposait le bit 15 à un. Les quatre lectures de
+0x619498 valent zéro. Le banc de fermeture utilise maintenant les mots
+complets des deux passages, dont 0x00021a04 pour 0x612018 sur le chemin
+qui consulte ce registre. Les anciens rapports sans extension EVO ne
+fournissent pas ces entrées. Le rejeu du retour les exige toutes.
+
+Dans le profil émulé, `_nv023176rm` appelle les deux accesseurs
+0x17 et 0x2e même après la dernière expiration. Les deux lectures du
+mot peuvent différer. L’octet modifié vient de la première et les
+autres octets de la seconde. La comparaison englobe 64 variantes
+synthétiques et 180 fermetures dont 49 expirations finales.
+
+Dans les 408 scénarios de retour isolé, `_nv023679rm` demande
+0x1fdc4100 pour le mot 0x619480, mesuré à 0x1fdc0100 avant
+acquittement. Le bit 14 est à un dans la demande. Le chemin PRE de
+`_nv057599rm` demande séparément sa remise à zéro. L’ordre réel,
+les réponses après acquittement et le retour visible de la console
+restent à établir. Ces cas simulés ne permettent aucune libération de VRAM.
 
 Chaque passage conserve les 310 mots SOR1 puis ajoute 32 mots.
 Les 17 contrôles et les neuf ports sont encadrés par le sélecteur de

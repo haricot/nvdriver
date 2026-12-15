@@ -1,4 +1,4 @@
-//! CPU-only 0208 fixtures. Nine sampled controls, 21 software records.
+//! CPU-only 0208 fixtures. Pre-ACK EVO words and 21 synthetic software records.
 //! No address from a report is used as a pointer, command or allocation.
 mod sor1_denial;
 use nv_rs_core::mmu::gp10x_reservations::Evidence;
@@ -16,6 +16,15 @@ const MASKS: [(u32, u32); 8] = [
     (0x6100b0, 0x307),
     (0x6100d0, 0xf00ff),
 ];
+
+// A frozen-input hypothesis, not a measurement of a post-ACK state.
+#[derive(Clone, Copy)]
+struct Evo {
+    class: u32,
+    heads: u32,
+    vga17: u32,
+    vga2e: u32,
+}
 
 #[derive(Default)]
 struct Trace {
@@ -80,9 +89,22 @@ impl Trace {
         self.service("irq");
     }
 
+    // _nv060431rm edits byte 0x99 or 0x81. _nv060423rm reads the enclosing
+    // word again. The rest of that byte still comes from the FIRST read.
+    fn vga_field(&mut self, field: u32, first: u32, second: u32, set: bool) {
+        let (reg, mask) = match field {
+            0x17 => (0x619498, 0x8000),
+            0x2e => (0x619480, 0x4000),
+            _ => unreachable!(),
+        };
+        let byte = (first & 0xff00 & !mask) | if set { mask } else { 0 };
+        self.read(reg, first);
+        self.change(reg, second, (second & !0xff00) | byte);
+    }
+
     // _nv023176rm after a hypothetical VGA acknowledgement, no pending
     // supervisor event. A synthetic newly created Core also needs a pre-wait.
-    fn stop(&mut self, raw: u32, vga: u32, failures: u32) -> u32 {
+    fn stop(&mut self, raw: u32, evo: Evo, failures: u32) -> u32 {
         let opened = raw & 2 != 0;
         for (reg, mask) in MASKS {
             let initial = if opened { mask } else { 0 };
@@ -125,11 +147,9 @@ impl Trace {
                 self.log.push("e:e126bc6:d0b1100".into());
             }
         }
-        // Both VGA selectors are cleared even on the final timeout.
-        for (reg, value, bit) in [(0x619498, 0x8000, 15), (0x619480, vga, 14)] {
-            self.read(reg, value);
-            self.change(reg, value, value & !(1 << bit));
-        }
+        // Both setters run even on final timeout and when the bit was clear.
+        self.vga_field(0x17, evo.vga17, evo.vga17, false);
+        self.vga_field(0x2e, evo.vga2e, evo.vga2e, false);
         for r in [0xe2f0, 0xe2f4] {
             self.change(r, 0, 0x0800_0040);
         }
@@ -142,14 +162,14 @@ impl Trace {
     }
 
     // _nv024726rm -> _nv023975rm -> _nv025106rm. One matching slot.
-    fn remove_slot(&mut self, full: bool, slot: u32) -> bool {
+    fn remove_slot(&mut self, full: bool, slot: u32, heads: u32) -> bool {
         if full {
             self.log
                 .extend(["e:efb0da6:9880000", "e:e9ee97e:8b0000", "A:8b"].map(String::from));
             return false;
         }
         self.service("heads");
-        self.read(0x612018, 4);
+        self.read(0x612018, heads);
         self.write(0x610340 + 8 * slot, 0);
         self.write(0x610344 + 8 * slot, 0);
         true
@@ -208,7 +228,7 @@ fn select_class() {
 // Keep the constructor's real software records for the matching destructor.
 // The prepared memory descriptor, callbacks, pending state and timer responses
 // are artificial. No laptop address is supplied to the constructor.
-fn cycles(raw: u32, vga: u32) {
+fn cycles(raw: u32, evo: Evo) {
     let active = 0xa0003;
     // Independent constructions, then one persistent context. The first
     // matching type-6 entry wins even when there is a lower free slot.
@@ -219,9 +239,9 @@ fn cycles(raw: u32, vga: u32) {
     for (peer, failures, iteration) in independent.chain((0..33).map(|i| (0, 0, Some(i)))) {
         let mut t = Trace::default();
         if iteration.unwrap_or(0) == 0 {
-            t.read(0x61000c, 0x280);
+            t.read(0x61000c, evo.class);
         }
-        t.read(0x61000c, 0x280);
+        t.read(0x61000c, evo.class);
         if failures == 4 {
             t.log.push("e:e303887:891100".into());
             t.emit("cycle", &[peer, failures], &[0xffff], Evidence::Refused);
@@ -260,7 +280,7 @@ fn cycles(raw: u32, vga: u32) {
         }
         t.write(0x627010, 0x50);
         t.service("heads");
-        t.read(0x612018, 4);
+        t.read(0x612018, evo.heads);
         let start = if iteration.is_some() {
             slots.iter().position(|v| *v).unwrap_or(0) as u32
         } else {
@@ -286,8 +306,8 @@ fn cycles(raw: u32, vga: u32) {
             t.log.push("e:e126bc6:d711000".into());
             0xffff
         } else {
-            let rc = t.stop(active, vga, failures);
-            assert!(t.remove_slot(false, start));
+            let rc = t.stop(active, evo, failures);
+            assert!(t.remove_slot(false, start, evo.heads));
             rc
         };
         if let Some(i) = iteration {
@@ -338,7 +358,7 @@ fn ownership(raw: u32) {
 
 // _nv023172rm, class 987d. +0x50 non-null selects a different path.
 // IDs are synthetic. Absence, wrong IDs, peer and timeout are distinct.
-fn close(raw: u32, vga: u32) {
+fn close(raw: u32, evo: Evo) {
     for (active, peer, linked) in [
         (0, 0, 0),
         (1, 1, 0),
@@ -368,14 +388,14 @@ fn close(raw: u32, vga: u32) {
                                     t.log.push("e:e126bc6:d711000".into());
                                 } else if linked == 1 {
                                     if wrong == 0 {
-                                        dropped = t.remove_slot(full != 0, 0);
+                                        dropped = t.remove_slot(full != 0, 0, evo.heads);
                                         cleared = true;
                                         t.read(CORE, raw);
                                     }
                                 } else {
-                                    rc = t.stop(raw, vga, errors);
+                                    rc = t.stop(raw, evo, errors);
                                     if wrong & 1 == 0 {
-                                        dropped = t.remove_slot(full != 0, 0);
+                                        dropped = t.remove_slot(full != 0, 0, evo.heads);
                                     }
                                     remaining = t.release(0, refs, 0x531 | (busy << 31));
                                     cleared = true;
@@ -485,8 +505,7 @@ fn restore(words: &[u32], vga: u32, channels: &[u32]) {
                 if mapped != 0 {
                     t.service("type");
                 }
-                t.read(0x619480, vga);
-                t.change(0x619480, vga, vga | 0x4000);
+                t.vga_field(0x2e, vga, vga, true);
                 for h in 0..4 {
                     t.service("lookup");
                     t.io.push(format!("bus:{:x}:0", 0x610798 + h * 0x800));
@@ -511,16 +530,44 @@ fn main() {
         .skip(1)
         .map(|w| u32::from_str_radix(&w, 16).unwrap())
         .collect();
-    assert_eq!(args.len(), 22);
-    let (raw, vga) = (args[0], args[9]);
-    let heads = &args[10..];
+    assert_eq!(args.len(), 25);
+    let raw = args[0];
+    let evo = Evo {
+        vga2e: args[9],
+        class: args[10],
+        heads: args[11],
+        vga17: args[12],
+    };
+    let heads = &args[13..];
+    assert_eq!(evo.class, 0x280);
+    assert_eq!(evo.heads & 15, 4);
     assert_eq!(&args[1..9], &[0x4000_0088; 8]);
     assert_eq!(raw, 0x4807_0088);
     assert_eq!(heads[1] & 0xffff, 1);
     assert!([4, 7, 10].iter().all(|i| heads[*i] & 0xffff == 0));
     ownership(raw);
-    close(raw, vga);
-    restore(heads, vga, &args[..9]);
+    close(raw, evo);
+    restore(heads, evo.vga2e, &args[..9]);
     select_class();
-    cycles(raw, vga);
+    cycles(raw, evo);
+    // Deliberately vary both the selected byte and the neighbouring bytes.
+    // These are isolated setter cases, not extra samples from the laptop.
+    for (field, word, bit) in [(0x17, evo.vga17, 0x8000), (0x2e, evo.vga2e, 0x4000)] {
+        for delta in [0, bit, 0x1234_5678, 0xffff_ffff] {
+            let first = word ^ delta;
+            for change in [0, bit, 0xff00 ^ bit, 0xffff_00ff] {
+                let second = first ^ change;
+                for set in [0, 1] {
+                    let mut t = Trace::default();
+                    t.vga_field(field, first, second, set != 0);
+                    t.emit(
+                        "field",
+                        &[field, first, second, set],
+                        &[0],
+                        Evidence::Refused,
+                    );
+                }
+            }
+        }
+    }
 }
