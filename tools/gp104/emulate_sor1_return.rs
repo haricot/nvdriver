@@ -1,0 +1,482 @@
+//! CPU-only 0208 fixtures. Nine sampled controls, 21 software records.
+//! No address from a report is used as a pointer, command or allocation.
+mod sor1_denial;
+use nv_rs_core::mmu::gp10x_reservations::Evidence;
+
+const CORE: u32 = 0x610490;
+const METHOD: u32 = 0x611700;
+const TIMEOUT: u32 = 0x65;
+const MASKS: [(u32, u32); 8] = [
+    (0x610090, 1),
+    (0x6100a0, 1),
+    (0x6100c0, 0x40),
+    (0x6108c0, 0x40),
+    (0x6110c0, 0x40),
+    (0x6118c0, 0x40),
+    (0x6100b0, 0x307),
+    (0x6100d0, 0xf00ff),
+];
+
+#[derive(Default)]
+struct Trace {
+    io: Vec<String>,
+    log: Vec<String>,
+}
+
+impl Trace {
+    fn read(&mut self, r: u32, v: u32) {
+        self.io.push(format!("r:{r:x}:{v:x}"));
+    }
+
+    fn write(&mut self, r: u32, v: u32) {
+        self.io.push(format!("w:{r:x}:{v:x}"));
+    }
+
+    fn change(&mut self, r: u32, old: u32, new: u32) {
+        self.read(r, old);
+        self.write(r, new);
+    }
+
+    fn service(&mut self, name: &str) {
+        self.io.push(name.into());
+    }
+
+    fn emit(&self, name: &str, input: &[u32], output: &[u32], evidence: Evidence) {
+        fn numbers(values: &[u32]) -> String {
+            values
+                .iter()
+                .map(|n| format!("{n:x}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+        fn join(v: &[String]) -> String {
+            if v.is_empty() {
+                "-".into()
+            } else {
+                v.join(",")
+            }
+        }
+        sor1_denial::check(evidence);
+        println!(
+            "{name} {} {} {} {}",
+            numbers(input),
+            numbers(output),
+            join(&self.io),
+            join(&self.log)
+        );
+    }
+
+    // _nv023011rm. Only the last release writes. It preserves bit 31.
+    fn release(&mut self, channel: u32, count: u32, word: u32) -> u32 {
+        if count == 1 {
+            self.change(METHOD + 8 * channel, word, word & !1);
+        }
+        count.saturating_sub(1)
+    }
+
+    fn supervisor(&mut self) {
+        self.service("irq");
+        self.read(0x6100ac, 0);
+        self.service("irq");
+    }
+
+    // _nv023176rm after a hypothetical VGA acknowledgement, no pending
+    // supervisor event. A synthetic newly created Core also needs a pre-wait.
+    fn stop(&mut self, raw: u32, vga: u32, failures: u32) -> u32 {
+        let opened = raw & 2 != 0;
+        for (reg, mask) in MASKS {
+            let initial = if opened { mask } else { 0 };
+            self.change(
+                reg,
+                initial,
+                if reg == 0x6100d0 {
+                    initial & 0x800f0
+                } else {
+                    0
+                },
+            );
+        }
+        self.change(CORE, raw, raw & !0x10);
+        self.supervisor();
+        self.read(CORE, raw & !0x10);
+        if opened {
+            self.log.extend(["ts:0:0", "tc:89b:0"].map(String::from));
+            self.read(0x6194e8, 0x800);
+            self.read(CORE, raw);
+        }
+        let cleared = raw & !0x13;
+        self.change(CORE, raw & !0x10, cleared);
+        for attempt in 0..=1 {
+            self.log.push("ts:0:0".into());
+            self.read(0x6194e8, 0x800);
+            if failures == attempt {
+                self.read(CORE, cleared & !0x1f0000);
+                self.log.push("tc:9f6:0".into());
+                break;
+            }
+            self.read(CORE, raw);
+            self.log.push("tc:9f6:65".into());
+            self.log.push("e:e126bc6:9fc1000".into());
+            if attempt == 0 {
+                self.log.push("e:e126bc6:cf41100".into());
+                self.write(CORE, (cleared & !0xe010) | 0x4b00);
+                self.supervisor();
+            } else {
+                self.log.push("e:e126bc6:d0b1100".into());
+            }
+        }
+        // Both VGA selectors are cleared even on the final timeout.
+        for (reg, value, bit) in [(0x619498, 0x8000, 15), (0x619480, vga, 14)] {
+            self.read(reg, value);
+            self.change(reg, value, value & !(1 << bit));
+        }
+        for r in [0xe2f0, 0xe2f4] {
+            self.change(r, 0, 0x0800_0040);
+        }
+        self.change(0xe600, 0, 0);
+        if failures == 2 {
+            TIMEOUT
+        } else {
+            0
+        }
+    }
+
+    // _nv024726rm -> _nv023975rm -> _nv025106rm. One matching slot.
+    fn remove_slot(&mut self, full: bool) -> bool {
+        if full {
+            self.log
+                .extend(["e:efb0da6:9880000", "e:e9ee97e:8b0000", "A:8b"].map(String::from));
+            return false;
+        }
+        self.service("heads");
+        self.read(0x612018, 4);
+        self.write(0x610340, 0);
+        self.write(0x610344, 0);
+        true
+    }
+}
+
+// _nv040153rm maps 9870 to 0280. +1e0 calls _nv024775rm. A timeout
+// at the first wait is logged and execution continues. The second can
+// return 65 while still setting +64. The caller discards the inner result.
+fn select_class() {
+    for (current, supported, first, last) in [
+        (0x280, 0, false, false),
+        (0x280, 1, false, false),
+        (0x80000270, 1, false, false),
+        (0x270, 1, true, false),
+        (0x81000280, 1, false, true),
+        (0x270, 1, true, true),
+    ] {
+        let mut t = Trace::default();
+        if supported == 0 {
+            t.log.push("e:efb0da6:46d0000".into());
+        } else {
+            t.read(0x61000c, current);
+            if current & 0x0100_ffff != 0x280 {
+                t.log.push("ts:0:0".into());
+                t.read(0x61000c, current);
+                if first {
+                    t.log
+                        .extend(["tc:111:65", "e:efb0da6:41f1000"].map(String::from));
+                }
+                let request = (current & 0xbeff0000) | 0x40000280;
+                t.write(0x61000c, request);
+                t.log.push("ts:0:0".into());
+                if last {
+                    t.read(0x61000c, request);
+                    t.log
+                        .extend(["tc:111:65", "e:efb0da6:4471000"].map(String::from));
+                    t.read(0x61000c, request);
+                } else {
+                    t.read(0x61000c, request & !0x40000000);
+                }
+            }
+        }
+        t.emit(
+            "class",
+            &[current, supported, first as u32, last as u32],
+            &[
+                if supported == 0 { 0xffff } else { 0 },
+                if last { TIMEOUT } else { 0 },
+            ],
+            Evidence::Refused,
+        );
+    }
+}
+
+// Keep the constructor's real software records for the matching destructor.
+// The prepared memory descriptor, callbacks, pending state and timer responses
+// are artificial. No laptop address is supplied to the constructor.
+fn cycles(raw: u32, vga: u32) {
+    let active = 0xa0003;
+    for (peer, failures) in (1..21).map(|p| (p, 0)).chain((0..=4).map(|n| (0, n))) {
+        let mut t = Trace::default();
+        t.read(0x61000c, 0x280);
+        t.read(0x61000c, 0x280);
+        if failures == 4 {
+            t.emit("cycle", &[peer, failures], &[0xffff], Evidence::Refused);
+            continue;
+        }
+        t.read(CORE, raw);
+        t.write(0x611494, 0x456781);
+        t.release(0, 1, 0x531);
+        t.write(0x611498, 0x10000);
+        t.write(0x61149c, 77);
+        t.change(CORE, raw, raw | 0x10);
+        t.change(0x640000, 0, 0x18);
+        t.write(CORE, 0x01000013);
+        t.log.push("ts:0:0".into());
+        t.read(0x6194e8, 0x800);
+        if failures == 3 {
+            t.read(CORE, raw);
+            t.log
+                .extend(["tc:89b:65", "e:e126bc6:8a11110", "e:e126bc6:33d0000"].map(String::from));
+            t.emit("cycle", &[peer, failures], &[TIMEOUT], Evidence::Refused);
+            continue;
+        }
+        t.read(CORE, active);
+        t.log.push("tc:89b:0".into());
+        t.service("setup");
+        t.change(0x6100b8, 0, 7);
+        for (reg, mask) in MASKS {
+            t.change(reg, 0, mask);
+        }
+        t.write(0x627010, 0x50);
+        t.service("heads");
+        t.read(0x612018, 4);
+        for h in 0..4 {
+            for sor in 0..4 {
+                let entry = 0x610340 + 8 * (4 * h + sor);
+                t.write(entry + 4, (sor << 21) | (h << 13) | 10);
+                t.write(entry, 0xc0000080);
+            }
+        }
+        let rc = if peer != 0 {
+            t.log.push("e:e126bc6:d711000".into());
+            0xffff
+        } else {
+            let rc = t.stop(active, vga, failures);
+            assert!(t.remove_slot(false));
+            rc
+        };
+        t.emit("cycle", &[peer, failures], &[rc], Evidence::Refused);
+    }
+}
+
+// _nv023150rm tests the channel via _nv023824rm. On this profile a
+// software active byte of 1 contradicts the captured control bit 0.
+// An inactive record skips even the comparison of the requester's ID.
+fn ownership(raw: u32) {
+    for active in [0, 1] {
+        for foreign in [0, 1] {
+            for flags in [0, 1, 2, 4, 8, 0x10] {
+                let mut t = Trace::default();
+                let mut rc = 0;
+                if active == 1 {
+                    t.read(CORE, raw);
+                    t.log
+                        .extend(["e:e126bc6:5510000", "A:551"].map(String::from));
+                    if flags & 12 != 0 {
+                        rc = 0x40;
+                    } else if foreign == 1 {
+                        rc = 0x39;
+                    } else {
+                        t.change(CORE, raw, raw & !16);
+                        t.read(CORE, raw & !16);
+                    }
+                }
+                t.emit("owner", &[active, foreign, flags], &[rc], Evidence::Refused);
+            }
+        }
+    }
+}
+
+// _nv023172rm, class 987d. +0x50 non-null selects a different path.
+// IDs are synthetic. Absence, wrong IDs, peer and timeout are distinct.
+fn close(raw: u32, vga: u32) {
+    for (active, peer, linked) in [
+        (0, 0, 0),
+        (1, 1, 0),
+        (1, 5, 1),
+        (1, 8, 0),
+        (1, 0, 1),
+        (1, 0, 0),
+    ] {
+        for wrong in 0..4 {
+            for full in [0, 1] {
+                for refs in 0..=2 {
+                    for busy in [0, 1] {
+                        for errors in 0..=if active == 1 && peer == 0 && linked == 0 {
+                            2
+                        } else {
+                            0
+                        } {
+                            let mut t = Trace::default();
+                            let mut rc = 0;
+                            let mut remaining = refs;
+                            let mut dropped = false;
+                            let mut cleared = false;
+                            let mut released = false;
+                            if active == 1 {
+                                if peer != 0 {
+                                    rc = 0xffff;
+                                    t.log.push("e:e126bc6:d711000".into());
+                                } else if linked == 1 {
+                                    if wrong == 0 {
+                                        dropped = t.remove_slot(full != 0);
+                                        cleared = true;
+                                        t.read(CORE, raw);
+                                    }
+                                } else {
+                                    rc = t.stop(raw, vga, errors);
+                                    if wrong & 1 == 0 {
+                                        dropped = t.remove_slot(full != 0);
+                                    }
+                                    remaining = t.release(0, refs, 0x531 | (busy << 31));
+                                    cleared = true;
+                                    released = true;
+                                }
+                            }
+                            // The physical stop, ownership of runlists and memory
+                            // inventory are never provided by this CPU fixture.
+                            let candidate = released
+                                && wrong == 0
+                                && refs == 1
+                                && busy == 0
+                                && errors == 0
+                                && dropped
+                                && rc == 0;
+                            t.emit(
+                                "close",
+                                &[active, peer, linked, wrong, full, refs, busy, errors],
+                                &[
+                                    rc,
+                                    remaining,
+                                    cleared as u32,
+                                    released as u32,
+                                    dropped as u32,
+                                ],
+                                if candidate {
+                                    Evidence::Unknown
+                                } else {
+                                    Evidence::Refused
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// _nv024007rm with deferred release, one Base or Overlay per head.
+fn defer(t: &mut Trace, index: u32, raw: u32) {
+    let ctrl = CORE + 16 * index;
+    t.change(METHOD + 8 * index, 0, 1);
+    t.read(ctrl, raw);
+    t.change(ctrl, raw, raw | 0x100);
+    t.change(ctrl, raw | 0x100, raw | 0x200100);
+    t.change(ctrl, raw | 0x200100, raw | 0x200000);
+}
+
+// _nv023679rm consumes a constructed _nv025057rm context. Test all
+// 16 output bit positions and an empty table (16), with the same input.
+// Only the single-bit case with a nonzero saved low byte is modeled.
+fn restore(words: &[u32], vga: u32, channels: &[u32]) {
+    for index in 0..=16 {
+        for head in 0..4 {
+            for (refs, mark, busy) in [
+                (0, 1, 0),
+                (1, 1, 0),
+                (1, 1, 1),
+                (2, 1, 1),
+                (1, 0, 0),
+                (1, 2, 0),
+            ] {
+                let mut t = Trace::default();
+                let layers = [head + 1, head + 5];
+                for channel in layers {
+                    defer(&mut t, channel, channels[channel as usize]);
+                }
+                t.log.push("ts:0:0".into());
+                for _ in 0..3 {
+                    t.service("lookup");
+                }
+                let remaining = if mark == 1 {
+                    t.release(0, refs, 0x531 | (busy << 31))
+                } else {
+                    refs
+                };
+                for channel in layers {
+                    let raw = channels[channel as usize];
+                    t.change(CORE + 16 * channel, raw | 0x200000, raw);
+                    t.release(channel, 1, 1);
+                }
+                let mapped = (1u32 << index) & 0xffff;
+                for h in 0..4 {
+                    let r = 0x619e08 + 16 * h;
+                    let off = 3 * h as usize;
+                    let src = words[off + 1];
+                    let mut dst = words[off + 2];
+                    for mask in [255, 0xff00] {
+                        t.read(r, src);
+                        let next = (dst & !mask) | (src & mask);
+                        t.change(r + 4, dst, next);
+                        dst = next;
+                    }
+                    let value = if h == 0 { mapped } else { 0 };
+                    let low = (src & !255) | (value & 255);
+                    t.change(r, src, low);
+                    t.change(r, low, (low & !0xff00) | (value & 0xff00));
+                }
+                t.read(0x619e0c, (words[2] & 0xffff0000) | (words[1] & 0xffff));
+                for h in 0..4 {
+                    let r = 0x619e04 + 16 * h;
+                    let word = words[3 * h as usize];
+                    t.read(r, word);
+                    t.change(r, word, (word & !1) | u32::from(h == 0));
+                }
+                if mapped != 0 {
+                    t.service("type");
+                }
+                t.read(0x619480, vga);
+                t.change(0x619480, vga, vga | 0x4000);
+                for h in 0..4 {
+                    t.service("lookup");
+                    t.io.push(format!("bus:{:x}:0", 0x610798 + h * 0x800));
+                }
+                t.service("sub_b8");
+                t.service("sub_278");
+                // Last call _nv024002rm leaves 56 in EAX. Its caller
+                // does not test this value as a completion status.
+                t.emit(
+                    "return",
+                    &[index, head, refs, mark, busy],
+                    &[0x56, remaining, mapped],
+                    Evidence::Refused,
+                );
+            }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<u32> = std::env::args()
+        .skip(1)
+        .map(|w| u32::from_str_radix(&w, 16).unwrap())
+        .collect();
+    assert_eq!(args.len(), 22);
+    let (raw, vga) = (args[0], args[9]);
+    let heads = &args[10..];
+    assert_eq!(&args[1..9], &[0x4000_0088; 8]);
+    assert_eq!(raw, 0x4807_0088);
+    assert_eq!(heads[1] & 0xffff, 1);
+    assert!([4, 7, 10].iter().all(|i| heads[*i] & 0xffff == 0));
+    ownership(raw);
+    close(raw, vga);
+    restore(heads, vga, &args[..9]);
+    select_class();
+    cycles(raw, vga);
+}

@@ -54,6 +54,32 @@ scénarios, aucune des quatre attentes n’expire, mais la sortie ne peut
 ne prouve ni la restauration physique de la console, ni la propriété
 du canal ou des listes d’exécution.
 
+**[D/E] Propriété du canal et retour de console.** Le rejeu SOR1
+vérifie aussi les deux séries de neuf contrôles, Core à 0x48070088,
+quatre Base et quatre Overlay à 0x40000088. Si un mot manque ou change,
+le banc de retour ne s’exécute pas. Les 847 cas de
+`tools/gp104/emulate_sor1_return.py` comparent les instructions x86
+de 580.178.04 et le modèle Rust. Les mesures précèdent l’acquittement.
+Les objets, les identifiants, les états ultérieurs et les services de
+plateforme sont simulés. Les groupes du banc sont indépendants.
+
+| Chemin émulé | Résultat et limite |
+|---|---|
+| Sélection de classe, 6 cas | Pour 9870, `_nv040153rm` sélectionne 0280 parmi les valeurs proposées. Dans trois cas, une attente de `_nv024775rm` expire alors que le contexte est marqué prêt et que l’appelant rend zéro. La valeur de 0x61000c est simulée. |
+| Construction et fermeture, 25 cas | `_nv023747rm` initialise 21 fiches et 32 entrées. Après une création Core 987d par `_nv022648rm`, chacun des 20 autres canaux marqué actif isolément bloque la fermeture. Deux cas échouent à la création. Dans les trois cas sans autre canal actif, la fermeture isolée laisse 15 des 16 entrées logicielles créées, y compris si elle rend zéro. |
+| Contrôle d’identité, 24 cas | `_nv023150rm` peut ignorer une fiche inactive. Sur une fiche active, certains drapeaux donnent 0x40 avant la comparaison de l’identifiant, qui peut donner 0x39. Une référence au port de méthode ne prouve pas cette identité. |
+| Fermeture isolée, 384 cas | Sur une table réduite à une entrée, les cas négatifs couvrent les deux identifiants, un lien artificiel, les références et les délais. Dans 48 cas, `_nv023172rm` efface la fiche après une expiration finale de `_nv023176rm`. Dans 30 autres, le retour vaut zéro malgré une table pleine. |
+| Retour VGA, 408 cas | Le banc prépare les deux couches, puis exécute `_nv023679rm` directement avec les sélecteurs de `_nv025057rm`. Pour 16 positions de bit et une table vide, 384 cas sur 408 redonnent un sélecteur différent du relevé. Dans 68 cas, le bit occupé du port subsiste après la restitution de sa dernière référence. |
+
+Ces nombres décrivent le choix des scénarios. Ils ne mesurent aucune
+fréquence de panne sur le portable. Les 15 entrées restantes dans ce
+chemin isolé ne prouvent pas que le matériel utilise encore ces entrées.
+Il faut suivre leur durée de vie dans l’appelant et vérifier quel objet
+de sortie le firmware a réellement choisi. Le banc exerce pour chaque
+cas le refus du planificateur de VRAM sur le critère de détachement de
+l’affichage, avec un témoin positif fictif distinct. Aucun chemin
+d’écriture sur le portable n’a été ajouté.
+
 **Entrées de récupération.** Pour chaque passage, le module vérifie
 le profil 0208 à quatre têtes, la paire de mots 0x901 et le contrôle
 du canal à zéro. Si ces conditions tiennent, il ajoute 310 lectures.

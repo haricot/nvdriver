@@ -134,6 +134,21 @@ class DisplayReplay(unittest.TestCase):
 
 
 class Scan(unittest.TestCase):
+    def test_return_requires_all_nine_controls_in_both_samples(self):
+        from emulate_sor1_return import controls
+        rows = {b+8: 0x48070088 for b in (0x700, 0x800)}
+        for b in (0x700, 0x800):
+            for h in range(4):
+                rows[b+0x24+32*h] = rows[b+0x2c+32*h] = 0x40000088
+        self.assertEqual(controls(rows), [0x48070088]+[0x40000088]*8)
+        for reg, raw in rows.items():
+            partial = rows.copy()
+            del partial[reg]
+            self.assertIsNone(controls(partial))
+            for mask in (1, 2, 0x10000, 0x80000000):
+                self.assertIsNone(controls({**rows, reg: raw ^ mask}))
+        self.assertIsNone(controls(dict.fromkeys(rows, 0)))
+
     def test_sor1_dcb_fixture_requires_one_selector_and_power_one(self):
         from emulate_sor1_dcb import supported
         words = {0x61c804: 1, 0x619e08: 0x12340001, 0x619e18: 0, 0x619e28: 0, 0x619e38: 0}

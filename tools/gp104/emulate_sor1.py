@@ -129,6 +129,9 @@ def replay(rows):
     profiles = dcb.scenarios(frame) if dcb.supported(frame) else None
     for enabled in (False, True):
         compare(frame, enabled, profiles=profiles)
+    if profiles:
+        import emulate_sor1_return
+        emulate_sor1_return.verify(frame, words)
 
 
 def compare(frame=None, enabled=True, *, profiles=None):
