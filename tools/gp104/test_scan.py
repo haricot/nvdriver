@@ -33,6 +33,8 @@ def surfaces(count=32, heads=9, moving=True, version=0x209):
         if version == 0x208:
             legacy = [0x105, 2, 0x01ff0409, 0x01fffb09, 0x80, 0x300, 0x100, 0x400, 0x2000, 0x4000]
             rows.extend(enumerate(legacy, base+9))
+            routes = [0x2101, 0x1001, 2, 2, 0, 0, 4, 4, 8, 8, 0, 0, 3, 3, 0x80000001, 0]
+            rows.extend(enumerate(routes, base+0xb0))
         for h in range(4):
             if heads & (1 << h):
                 line = 33*phase if h == 0 and moving else 0
@@ -41,6 +43,7 @@ def surfaces(count=32, heads=9, moving=True, version=0x209):
                         0x30000, 0xbabe, 0x20000, 0x00f00140, 0x01000500, 0xcf00, line]
                 rows.extend(enumerate(data, base + 0x20 + h*32))
         if version == 0x208:
+            rows.extend(enumerate(routes, base+0xc0))
             rows.extend(enumerate(legacy, base+0x14))
         rows.extend(enumerate(reversed(pre[:8]), base + 0xa0))
         rows.extend([(base + 0xf1, 0x90003), (base + 0xff, 0)])
@@ -173,7 +176,7 @@ class Scan(unittest.TestCase):
 
     def test_crtc_pre_ack_never_grants_memory(self):
         values = dict(surfaces(count=4096, heads=15, version=0x208))
-        self.assertEqual(len(values), 232)
+        self.assertEqual(len(values), 296)
         prefix = fifo() + scan(count=4096, heads=15, active=False)
         for gate, event, ctrl, path in ((0x40, 0x100, 0x803, "DIRECT"), (0xc0, 0x100, 0x803, "RAPPEL"),
                                         (0x80, 0x101, 0x803, "HORS_SCENARIO"),

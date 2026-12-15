@@ -7,10 +7,14 @@ def trace(words, base, windows, controls):
     regs = [0, 0x100ce0, 0x200, 0x2008, 0x612004, 0x610018, 0x610010, 0x610014]
     reads = [(reg, words[base+i]) for i, reg in enumerate(regs + [controls[3, 0]])]
     legacy = ()
+    routes = ()
     if words[base+5] >> 16 == 0x208:
         legacy = (0x6100ac, 0x6194e8, 0x619f00, 0x619f04, 0x619494, 0x61949c,
                   0x619e00, 0x619e10, 0x619e20, 0x619e30)
+        routes = [window+method for method in (0x200, 0x220, 0x240, 0x260, 0x300, 0x320, 0x340)
+                  for window in (0x660000, 0x640000)] + [0x611700, 0x610088]
     reads += [(reg, words[base+9+i]) for i, reg in enumerate(legacy)]
+    reads += [(reg, words[base+0xb0+i]) for i, reg in enumerate(routes)]
     for h in range(4):
         if not words[base+4] & (1 << h):
             continue
@@ -21,6 +25,7 @@ def trace(words, base, windows, controls):
                      *(primary+m for m in (0xc0, 0xc4, 0x400, 0x404, 0x408, 0x40c, 0x410)),
                      controls[4, h], *(overlay+m for m in (0xc0, 0x400, 0x408, 0x40c, 0x410)), raster]
         reads += [(reg, words[base+0x20+32*h+i]) for i, reg in enumerate(addresses)]
+    reads += [(reg, words[base+0xc0+i]) for i, reg in enumerate(routes)]
     reads += [(reg, words[base+0x14+i]) for i, reg in enumerate(legacy)]
     return reads + [(reg, words[base+0xa0+i]) for i, reg in enumerate(reversed(regs))]
 

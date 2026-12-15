@@ -458,6 +458,29 @@ def vga_snapshot(words):
             vga_pointer(screen, False), vga_pointer(workspace, True))
 
 
+def output_routes(snapshots):
+    """Compare head masks in both raw return values of the 0208 getters."""
+    if len(snapshots) != 4 or any(len(row) != 16 for row in snapshots):
+        raise ValueError("OUTPUT_COUNT")
+    result = {}
+    masks = []
+    for i, row in enumerate(snapshots, 1):
+        first, second = (tuple(word & 15 for word in row[start:14:2]) for start in (0, 1))
+        masks.append((first, second))
+        result[f"ROUTES_{i}"] = " ".join(f"{a:x}/{b:x}" for a, b in zip(first, second))
+        result[f"ROUTES_CANAL_{i}"] = (f"CTRL={row[14]:08x} BIT_0={row[14] & 1} "
+                                     f"BIT_31={row[14] >> 31} INTR={row[15]:08x}")
+    stable = len(set(masks)) == 1
+    result["ROUTES_MASQUES"] = "STABLES" if stable else "VARIABLES"
+    result["ROUTES_MOTS"] = "STABLES" if len({s[:14] for s in snapshots}) == 1 else "VARIABLES"
+    result["ROUTES_VUES"] = "IDENTIQUES" if all(a == b for a, b in masks) else "DIVERGENTES"
+    for family, words in zip(("660", "640"), masks[0]):
+        mask = sum((word & 1) << index for index, word in enumerate(words))
+        result[f"ROUTES_TETE_0_{family}"] = f"{mask:02x}" if stable else "INDETERMINE"
+    result["ROUTES_TRANSITION"] = "NON_TESTEE"
+    return result
+
+
 def crtc_fields(words):
     gate, global_word, *heads = words
     if len(heads) != 4:
@@ -510,6 +533,7 @@ def surface_details(notes, scan, pci, aperture, geometry):
     masks = profile[-1] & 15
     snapshots = []
     legacy = []
+    routes = []
     positions = {}
     for index, base in enumerate((0x700, 0x800), 1):
         check(word(0xf0) == pci, "SURFACE_PCI_BEFORE")
@@ -521,6 +545,7 @@ def surface_details(notes, scan, pci, aperture, geometry):
         state = [caps, cfg, addr, ctrl]
         if caps >> 16 == 0x208:
             legacy.append(tuple(word(i) for i in range(9, 19)))
+            routes.append(tuple(word(i) for i in range(0xb0, 0xc0)))
         for h in range(4):
             if not masks & (1 << h):
                 continue
@@ -545,6 +570,7 @@ def surface_details(notes, scan, pci, aperture, geometry):
                 result[f"{key}_{plane}_{index}"] = plane_description(data, overlay)
         snapshots.append(state)
         if caps >> 16 == 0x208:
+            routes.append(tuple(word(i) for i in range(0xc0, 0xd0)))
             legacy.append(tuple(word(i) for i in range(0x14, 0x1e)))
         check([word(i) for i in range(0xa0, 0xa8)] == [addr, cfg, caps, *reversed(profile)],
               "SURFACE_TAIL")
@@ -552,6 +578,7 @@ def surface_details(notes, scan, pci, aperture, geometry):
     check(next(stream, None) is None, "SURFACE_EXTRA")
     if legacy:
         check(len(legacy) == 4, "VGA_VERSION_VARIABLE")
+        result.update(output_routes(routes))
         for i, sample in enumerate(legacy, 1):
             event, screen, workspace = vga_snapshot(sample[:4])
             gate, global_bits, heads = crtc_fields(sample[4:])

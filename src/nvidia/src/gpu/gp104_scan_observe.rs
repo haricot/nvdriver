@@ -203,9 +203,21 @@ pub fn surfaces(
         0x6100ac, 0x6194e8, 0x619f00, 0x619f04, 0x619494, 0x61949c, 0x619e00, 0x619e10, 0x619e20,
         0x619e30,
     ];
+    // 580.178.04 _nv024408rm and _nv024405rm. Channel zero, raw view,
+    // selector zero. Read both returned words for each of the 4+3 objects
+    // (_nv024244rm / _nv024241rm). The +e8 path tests only the first.
+    // _nv023356rm and _nv013144rm supply the final two addresses.
+    // No method submission, channel acquisition, polling or interrupt ACK.
+    let routes = [
+        0x660200, 0x640200, 0x660220, 0x640220, 0x660240, 0x640240, 0x660260, 0x640260, 0x660300,
+        0x640300, 0x660320, 0x640320, 0x660340, 0x640340, 0x611700, 0x610088,
+    ];
     if legacy {
         for (i, reg) in legacy_regs.into_iter().enumerate() {
             sample(reg, 9 + i as u32)?;
+        }
+        for (i, reg) in routes.into_iter().enumerate() {
+            sample(reg, 0xb0 + i as u32)?;
         }
     }
     for head in 0..4 {
@@ -242,6 +254,9 @@ pub fn surfaces(
         sample(raster, code + 18)?;
     }
     if legacy {
+        for (i, reg) in routes.into_iter().enumerate() {
+            sample(reg, 0xc0 + i as u32)?;
+        }
         for (i, reg) in legacy_regs.into_iter().enumerate() {
             sample(reg, 0x14 + i as u32)?;
         }
@@ -349,6 +364,7 @@ mod tests {
             for pass in 0..2 {
                 let mut n = 0;
                 let mut rasters = 0;
+                let mut routes = 0;
                 surfaces(
                     s,
                     pass,
@@ -358,6 +374,25 @@ mod tests {
                         }
                         if r == 0x616340 {
                             rasters += 1;
+                        }
+                        if (0x660200..=0x660340).contains(&r)
+                            || (0x640200..=0x640340).contains(&r)
+                            || matches!(r, 0x611700 | 0x610088)
+                        {
+                            assert_eq!(version, 0x208);
+                            assert_eq!(rasters, if routes < 16 { 0 } else { 2 });
+                            let i = routes % 16;
+                            let expected = match i {
+                                14 => 0x611700,
+                                15 => 0x610088,
+                                _ => {
+                                    let window = if i % 2 == 0 { 0x660000 } else { 0x640000 };
+                                    let offset = if i < 8 { 0x200 } else { 0x280 };
+                                    window + offset + 0x20 * (i / 2)
+                                }
+                            };
+                            assert_eq!(r, expected);
+                            routes += 1;
                         }
                         let regs = [
                             0x6100ac, 0x6194e8, 0x619f00, 0x619f04, 0x619494, 0x61949c, 0x619e00,
@@ -375,6 +410,7 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(n, if version == 0x208 { 20 } else { 0 });
+                assert_eq!(routes, if version == 0x208 { 32 } else { 0 });
             }
         }
     }

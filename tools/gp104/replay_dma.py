@@ -87,7 +87,7 @@ def parse(text, receipt, boot, *, scan=None, surface=False):
     if surface:
         require(scan is not None, "Relevé de canaux absent")
         items = get("SURFACE_RAW").split()
-        require(0 < len(items) <= 232 and all(re.fullmatch("[78][0-9a-f]{2}=[0-9a-f]{8}", s)
+        require(0 < len(items) <= 296 and all(re.fullmatch("[78][0-9a-f]{2}=[0-9a-f]{8}", s)
                                               for s in items), "Notes des surfaces invalides")
         extra = [(int(s[:3], 16), int(s[4:], 16)) for s in items]
         findings.update(report.surface_details(extra, dict(rows_scan), dict(notes)[0x404],
@@ -141,7 +141,7 @@ def saved():
     surface = "MODE=surface-observe" in launch
     scan = {} if surface or "MODE=scan-observe" in launch else None
     if surface:
-        mode, token = "surface-observe", "CRTC"
+        mode, token = "surface-observe", "ROUTES"
     else:
         mode, token = ("scan-observe", "ECRAN") if scan is not None else ("dma-observe", "DMA")
     require([line for line in launch if line.startswith("MODE=")] == [f"MODE={mode}"],
