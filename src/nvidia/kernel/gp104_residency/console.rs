@@ -337,30 +337,33 @@ impl<S: Services + Handler> Session<S> {
         &mut self,
         guard: &mut LockedGpuRegisters,
     ) -> Result<(), Failure> {
-        self.handoff(guard, |_, _| Ok(()))
+        self.handoff(guard, false, |_, _| Ok(()))
     }
 
     fn handoff(
         &mut self,
         guard: &mut LockedGpuRegisters,
+        probe: bool,
         cycle: impl FnOnce(&mut Backend<'_, S>, u32) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         self.validate(guard)?;
         let (slot, io) = guard.gp104_residency_io();
         let id = self.id;
-        slot.finish_display_save_with(
-            &self.ticket,
-            &mut Backend {
-                io,
-                bios: &mut self.bios,
-                services: &mut self.services,
-            },
-            |b| {
-                self.events
-                    .begin(id, b.io, b.services, b.services.poll_limit())?;
-                cycle(b, self.events.saved_clock()?)
-            },
-        )
+        let mut backend = Backend {
+            io,
+            bios: &mut self.bios,
+            services: &mut self.services,
+        };
+        let handoff = |b: &mut Backend<'_, S>| {
+            self.events
+                .begin(id, b.io, b.services, b.services.poll_limit())?;
+            cycle(b, self.events.saved_clock()?)
+        };
+        if probe {
+            slot.probe_display_with(&self.ticket, &mut backend, handoff)
+        } else {
+            slot.finish_display_save_with(&self.ticket, &mut backend, handoff)
+        }
     }
 
     /// # Safety
@@ -409,8 +412,56 @@ impl<S: Services + Authority> Session<S> {
         self.validate(guard)?;
         page.check(&self.gpu, self.id)?;
         let client = self.services.core_client(self.id)?;
-        self.handoff(guard, |b, saved| {
-            page.cycle(b.io, b.services, client, saved, b.services.poll_limit())
+        self.handoff(guard, false, |b, saved| {
+            page.cycle(
+                b.io,
+                b.services,
+                client,
+                saved,
+                b.services.poll_limit(),
+                |_, _, _| {},
+            )
+        })
+    }
+}
+
+use super::channel::notify::{ContextOwner, Report};
+
+impl<S: Services + ContextOwner> Session<S> {
+    /// # Safety
+    /// As for finish_save_with_core. Both fresh pages are dedicated to this
+    /// transaction. The caller holds the direct system-memory channel lease
+    /// and keeps both pages pinned on any uncertain teardown.
+    pub(crate) unsafe fn check_core_reply(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        page: &mut Page,
+        reply: &mut Page,
+    ) -> Result<Report, Failure> {
+        self.validate(guard)?;
+        page.check(&self.gpu, self.id)?;
+        if !self.services.may_sleep() {
+            return Err(Failure::Sequence);
+        }
+        let client = self.services.core_client(self.id)?;
+        let request = page.request(reply, client)?;
+        page.prepare_prefix()?;
+        let mut notification = None;
+        self.handoff(guard, true, |b, saved| {
+            let limit = b.services.poll_limit();
+            page.cycle(b.io, b.services, client, saved, limit, |page, io, owner| {
+                // A notification failure is not a close failure. Preserve
+                // the former and always run the bounded close on this owner.
+                notification = Some(page.submit(reply, request, io, owner, limit));
+            })?;
+            b.services.retire(request)?;
+            Ok(())
+        })?;
+        // No release or retry on a lost response. Immediately begin the
+        // usual supervisor return, including its late completion path.
+        Ok(Report {
+            notification: notification.ok_or(Failure::Sequence)?,
+            restoration: unsafe { self.resume(guard) },
         })
     }
 }

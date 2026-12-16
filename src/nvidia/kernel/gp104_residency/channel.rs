@@ -1,12 +1,16 @@
 //! GP104 EVO 0208 single-Core lifecycle, selected 0280, four heads,
 //! one GPU at physical index zero, no peers and an initially empty table.
-//! The sole supported queue is empty. No UPDATE or scanout stop is implied.
+//! The default cycle stays empty. An explicit, separately owned reply
+//! context is required for the one-shot notification path. No scanout
+//! stop or firmware grant follows from either.
+#[path = "notify.rs"]
+pub(crate) mod notify;
 use super::supervisor::{change, expect, read, restore_clocks, Handler};
 use crate::{dma::LinuxDma, gpu::GpuLease};
 use core::num::NonZeroU32;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
-    dma::{Constraints, Error, Manager},
+    dma::{Constraints, Error, Handle, Manager},
     gpu::{
         gp10x_secure_transport::residency::display::Failure, registers::RegisterIo, timer::delay,
     },
@@ -56,6 +60,7 @@ pub(crate) struct Page {
     gpu: GpuLease,
     id: CaptureId,
     memory: Manager<LinuxDma, 1>,
+    handle: Handle,
     word: u32,
     state: State,
     #[cfg(test)]
@@ -70,7 +75,7 @@ fn errno(e: Error) -> i32 {
     }
 }
 
-fn prepare(memory: &mut Manager<LinuxDma, 1>) -> Result<u32, Error> {
+fn prepare(memory: &mut Manager<LinuxDma, 1>) -> Result<(Handle, u32), Error> {
     let h = memory.allocate(BYTES, BYTES).map_err(|e| e.error)?;
     let info = memory.info(h)?;
     let addr = info.mapping.ok_or(Error::NotMapped)?.address;
@@ -81,7 +86,7 @@ fn prepare(memory: &mut Manager<LinuxDma, 1>) -> Result<u32, Error> {
     memory.sync_for_device(h, 0, BYTES)?;
     // _nv022648rm +25c, descriptor aperture 2. Manager verified the
     // alignment and the inclusive end of the actual DMA mapping.
-    Ok((((addr >> 12) as u32) << 4) | 1)
+    Ok((h, (((addr >> 12) as u32) << 4) | 1))
 }
 
 // The device owner holds a 32-bit context throughout the probe.
@@ -95,7 +100,7 @@ const PROBE_DMA_BITS: u8 = 32;
 unsafe fn allocate_memory(
     pci: *mut core::ffi::c_void,
     width: u8,
-) -> Result<(Manager<LinuxDma, 1>, u32), i32> {
+) -> Result<(Manager<LinuxDma, 1>, Handle, u32), i32> {
     if width != PROBE_DMA_BITS && !(cfg!(test) && width == 40) {
         return Err(-22);
     }
@@ -114,28 +119,74 @@ unsafe fn allocate_memory(
             return Err(errno(error));
         }
     };
-    let word = match prepare(&mut memory) {
+    let (handle, word) = match prepare(&mut memory) {
         Ok(word) => word,
         Err(error) => {
             cleanup(&mut memory)?;
             return Err(errno(error));
         }
     };
-    Ok((memory, word))
+    Ok((memory, handle, word))
 }
 
-/// Check the actual Linux mapping while another owner holds the mask.
-/// This never publishes the DMA address or accesses a display register.
+/// Exercise both real coherent Linux mappings under an existing PCI lease.
+/// The EDU guest gets no addresses. Values below are CPU test patterns.
 ///
 /// # Safety
 /// Requires a live, exclusively held guest PCI device and a DMA owner.
-pub(crate) unsafe fn check_unpublished_page(pci: *mut core::ffi::c_void) -> Result<(), i32> {
-    let (mut memory, word) = unsafe { allocate_memory(pci, PROBE_DMA_BITS) }?;
-    cleanup(&mut memory)?;
-    if word & 15 != 1 || word >> 24 != 0 || word == 1 {
-        return Err(-34);
-    }
-    Ok(())
+pub(crate) unsafe fn check_unpublished_pair(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+    let (mut queue, q, first) = unsafe { allocate_memory(pci, PROBE_DMA_BITS) }?;
+    let result = (|| {
+        let (mut reply, r, second) = unsafe { allocate_memory(pci, PROBE_DMA_BITS) }?;
+        let verified = (|| {
+            if first == second
+                || [first, second]
+                    .iter()
+                    .any(|w| w & 15 != 1 || w >> 24 != 0 || *w == 1)
+            {
+                return Err(-34);
+            }
+            let qi = queue.info(q).map_err(errno)?;
+            let ri = reply.info(r).map_err(errno)?;
+            let qm = qi.mapping.ok_or(-5)?;
+            let rm = ri.mapping.ok_or(-5)?;
+            // Each allocation is still private. Test the same single-word
+            // and barrier operations used by the direct transport.
+            unsafe {
+                queue
+                    .backend()
+                    .write_shared_word(&qi.backing, &qm, 0, 0x13572468)
+                    .map_err(|e| e.0)?;
+                reply
+                    .backend()
+                    .write_shared_word(&ri.backing, &rm, 0, 0x24681357)
+                    .map_err(|e| e.0)?;
+            }
+            queue.sync_for_device(q, 0, BYTES).map_err(errno)?;
+            reply.sync_for_device(r, 0, BYTES).map_err(errno)?;
+            let pair = unsafe {
+                (
+                    queue
+                        .backend()
+                        .read_shared_word(&qi.backing, &qm, 0)
+                        .map_err(|e| e.0)?,
+                    reply
+                        .backend()
+                        .read_shared_word(&ri.backing, &rm, 0)
+                        .map_err(|e| e.0)?,
+                )
+            };
+            reply.sync_for_cpu(r, 0, 4).map_err(errno)?;
+            if pair != (0x13572468, 0x24681357) {
+                return Err(-5);
+            }
+            Ok(())
+        })();
+        cleanup(&mut reply)?;
+        verified
+    })();
+    cleanup(&mut queue)?;
+    result
 }
 
 fn cleanup(memory: &mut Manager<LinuxDma, 1>) -> Result<(), i32> {
@@ -170,11 +221,12 @@ impl Page {
             return Err(-19);
         }
         let gpu = lease.try_clone()?;
-        let (memory, word) = unsafe { allocate_memory(gpu.pci_token(), width) }?;
+        let (memory, handle, word) = unsafe { allocate_memory(gpu.pci_token(), width) }?;
         Ok(Self {
             gpu,
             id,
             memory,
+            handle,
             word,
             state: State::Fresh,
             #[cfg(test)]
@@ -219,14 +271,15 @@ impl Page {
     }
 
     /// _nv040067rm -> _nv022648rm, followed by _nv040147rm.
-    /// No submission between construction and destruction in this profile.
-    pub(super) fn cycle(
+    /// The callback runs under the same owner before any teardown.
+    pub(super) fn cycle<I: RegisterIo, A: Authority>(
         &mut self,
-        io: &mut impl RegisterIo,
-        owner: &mut impl Authority,
+        io: &mut I,
+        owner: &mut A,
         client: NonZeroU32,
         saved: u32,
         limit: NonZeroU32,
+        submit: impl FnOnce(&mut Self, &mut I, &mut A),
     ) -> Result<(), Failure> {
         if self.state != State::Fresh || owner.core_client(self.id)? != client {
             return Err(Failure::Foreign);
@@ -273,6 +326,10 @@ impl Page {
                 io.write32(entry, 0xc0000080)?;
             }
         }
+        if owner.core_client(self.id)? != client {
+            return Err(Failure::Foreign);
+        }
+        submit(self, io, owner);
         if owner.core_client(self.id)? != client {
             return Err(Failure::Foreign);
         }

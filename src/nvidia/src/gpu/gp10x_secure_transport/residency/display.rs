@@ -225,6 +225,20 @@ impl Residency {
         Ok(())
     }
 
+    /// A notification check must return the display even if the notification
+    /// was lost. Finish closing the channel first. Never expose a firmware
+    /// grant between that close and supervisor delivery.
+    pub fn probe_display_with<I: Console>(
+        &mut self,
+        ticket: &Ticket,
+        io: &mut I,
+        cycle: impl FnOnce(&mut I) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        self.finish_display_save_with(ticket, io, cycle)?;
+        self.display.as_mut().ok_or(Failure::Sequence)?.phase = Phase::Waiting;
+        Ok(())
+    }
+
     /// One bounded decision per supervisor delivery, no poll or retry loop.
     /// The caller retains power and the same serialized owner across waits.
     pub fn return_display(

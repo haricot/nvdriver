@@ -1,9 +1,26 @@
 //! Single direct GP104 EVO Core 987d, reference 580.178.04.
-//! Pure encoding and offline transport contract. No production transport
-//! until a real owner can reserve and isolate both DMA objects.
+//! No implicit mapping or submission. Only an exclusive channel owner can
+//! provide the context and both backing objects.
 //! Never reuse a page, infer display stop or grant VRAM from this result.
-use nv_rs_core::gpu::display::nvdisp_pushbuf::PushBuf;
+use super::nvdisp_pushbuf::PushBuf;
 
+/// Initial free words in _nv000750kms. A fresh channel never uses the
+/// nominal last words of its 4 KiB page or attempts ring wrap.
+pub const INITIAL_FREE: usize = 0x3f2;
+
+/// Class slot +e8, _nv000215kms, Core bit alone and four heads. The
+/// constructor appends eight words without advancing the user PUT.
+pub fn initial_words() -> [u32; 8] {
+    use super::nvdisp_pushbuf::inc_method_hdr;
+    let mut prefix = [0; 8];
+    for head in 0..4 {
+        prefix[2 * head] = inc_method_hdr(0x42c + 0x300 * head as u32, 1);
+    }
+    prefix
+}
+
+/// Isolated UPDATE comparison, including synthetic cursor positions.
+/// This does not grant room on a live channel.
 pub fn encode(heads: u8, put: usize, available: usize) -> Option<([u32; 2], usize)> {
     // _nv000385kms tests for *more* than two free words. Do not silently
     // use the final pair, or assume a successful MakeRoom or a wrap.
@@ -41,9 +58,9 @@ pub fn notifier(handle: u32, slot: u32, enable: bool, awaken: bool) -> Option<[u
 
 /// A single idle 4 KiB command page and a distinct, exclusively reserved,
 /// CPU-visible notifier page. Slot 0 and subdevice 0 as in _nv002923kms.
-/// The model must keep both allocations even on an error after posting.
+/// The owner must keep both allocations even on an error after posting.
 /// Records are little-endian. Updates from a previous use are excluded.
-pub trait Model {
+pub trait Transport {
     type Error;
     fn clear_slot(&mut self) -> Result<(), Self::Error>;
     /// Copy the complete packet, fence and only then advance PUT in bytes.
@@ -72,11 +89,32 @@ pub enum Completion {
 /// Only slot bit 0 matters. The 580 fallback may log and *write* 1 when
 /// GET == PUT. Abort before that store and before any cleanup submission.
 /// For a still-busy queue bound the number of reads even if time is frozen.
-pub fn run<M: Model>(
+pub fn run<M: Transport>(
     model: &mut M,
     handle: u32,
     profile: u32,
     polls: core::num::NonZeroU32,
+) -> Result<Completion, M::Error> {
+    run_at(model, handle, profile, polls, 0)
+}
+
+/// First synchronous UPDATE after the constructor. The prefix must already
+/// be in the command page and the reply context bound to this channel.
+pub fn first<M: Transport>(
+    model: &mut M,
+    handle: u32,
+    profile: u32,
+    polls: core::num::NonZeroU32,
+) -> Result<Completion, M::Error> {
+    run_at(model, handle, profile, polls, 32)
+}
+
+fn run_at<M: Transport>(
+    model: &mut M,
+    handle: u32,
+    profile: u32,
+    polls: core::num::NonZeroU32,
+    prefix: u32,
 ) -> Result<Completion, M::Error> {
     let Some(packet) = notifier(handle, 0, true, true) else {
         return Ok(Completion::InvalidContext);
@@ -89,12 +127,12 @@ pub fn run<M: Model>(
         _ => 300_000_000,
     };
     model.clear_slot()?;
-    model.publish(&packet, 24)?;
+    model.publish(&packet, prefix + 24)?;
     let mut start = None;
     for _ in 0..polls.get() {
         if model.read_slot()? & 1 != 0 {
             // The trailing disable is a separate publication with no UPDATE.
-            model.publish(&off[..4], 40)?;
+            model.publish(&off[..4], prefix + 40)?;
             return Ok(Completion::Observed);
         }
         let now = model.usec()?;
@@ -102,7 +140,7 @@ pub fn run<M: Model>(
             let Some(elapsed) = now.checked_sub(first) else {
                 return Ok(Completion::ClockReversed);
             };
-            if elapsed > limit && model.read_get()? == 24 {
+            if elapsed > limit && model.read_get()? == prefix + 24 {
                 return Ok(Completion::Lost);
             }
         } else if now != 0 {

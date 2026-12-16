@@ -1,8 +1,8 @@
 //! Host-only EVO 987d encoding. Inputs stand for one device, the direct
 //! pushbuffer path, no implicit additional heads and no pending wrap.
 //! No ownership, MMIO or live submission is available to this program.
-mod core_987d;
-use core_987d::{encode, notifier, Completion, Model};
+use core_987d::{encode, notifier, Completion, Transport};
+use nv_rs_core::gpu::display::core_987d;
 
 fn main() {
     sync();
@@ -61,7 +61,7 @@ impl Trace {
     }
 }
 
-impl Model for Trace {
+impl Transport for Trace {
     type Error = usize;
     fn clear_slot(&mut self) -> Result<(), usize> {
         self.step("cpu0")?;

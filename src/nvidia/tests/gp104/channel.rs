@@ -336,9 +336,15 @@ fn live_probe_width_cannot_be_widened_by_an_evo_descriptor() {
     configure(1 << 32, "");
     assert_eq!(unsafe { Page::allocate(&g.gpu, id.get()) }.err(), Some(-34));
     configure(0xfffff000, "");
-    unsafe { crate::gp104_residency::channel::check_unpublished_page(g.gpu.pci_token()) }.unwrap();
+    unsafe { Page::allocate(&g.gpu, id.get()) }
+        .unwrap()
+        .release()
+        .unwrap();
     assert_eq!(
         DMA.take().calls.join(" "),
         "context allocate map sync unmap release close"
     );
 }
+
+#[path = "notify.rs"]
+mod notify;

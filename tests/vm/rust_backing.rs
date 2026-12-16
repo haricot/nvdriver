@@ -731,8 +731,8 @@ pub unsafe extern "C" fn vm_rust_backing(pci: *mut c_void, storage: *mut u8, byt
             return status;
         }
         // The first manager still owns a 32-bit context. Check the same
-        // Linux coherent allocation as GP104, without publishing it to EDU.
-        if let Err(error) = gp104_residency::channel::check_unpublished_page(pci) {
+        // two coherent GP104 allocations without publishing either to EDU.
+        if let Err(error) = gp104_residency::channel::check_unpublished_pair(pci) {
             return error;
         }
         let status = initialize_root(w);

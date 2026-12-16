@@ -7,6 +7,8 @@
 //! per-architecture `NV*70` display class and channel classes below.
 use crate::gpu::chip_arch::ArchFamily;
 
+#[path = "core_987d.rs"]
+pub mod core_987d;
 #[path = "display_channels.rs"]
 pub mod display_channels;
 #[path = "nvdisp_pushbuf.rs"]
