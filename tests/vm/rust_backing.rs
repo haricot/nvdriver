@@ -17,6 +17,10 @@ mod dma;
 mod fifo_bringup;
 #[path = "../../src/nvidia/kernel/firmware_pack.rs"]
 mod firmware_pack;
+#[path = "../../src/nvidia/kernel/gp104_gr.rs"]
+mod gp104_gr;
+#[path = "../../src/nvidia/kernel/gp104_residency.rs"]
+mod gp104_residency;
 #[path = "../../src/nvidia/kernel/gp10x_secure.rs"]
 mod gp10x_secure;
 #[path = "../../src/nvidia/kernel/gp10x_reservation_provider.rs"]
