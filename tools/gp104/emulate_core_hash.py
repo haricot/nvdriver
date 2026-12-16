@@ -30,18 +30,27 @@ def tables(d):
     return table
 
 
-def replay(table, client, name, ch, unit, bus, kind, write, cache, tag, used, fault):
+def replay(table, client, name, ch, unit, bus, kind, write, cache, tag, used, fault, active=None):
     """Use a fresh software mirror, a single synthetic page and one channel."""
     d = Display(f)
     gpu, mirror = f.GPU, f.q(table+0xc0)
     ctx, channel, obj, resource, root = (f.allocate(0x300) for _ in range(5))
-    mem, disp, mm, alloc, image = (f.allocate(n) for n in (256, 0x300, 0x300, 32, 32768))
-    f.wq(gpu+0x1f58, disp)
-    f.wq(gpu+0x1ed0, mm)
+    mem, image = f.allocate(256), f.allocate(32768)
+    if active is None:
+        disp, mm, alloc, backing = (f.allocate(n) for n in (0x300, 0x300, 32, 256))
+        f.wq(gpu+0x1f58, disp)
+        f.wq(gpu+0x1ed0, mm)
+        f.wq(table+0xc8, alloc)
+        f.wq(table+0xa8, backing)
+        f.wq(alloc+8, f.STOP+0x510)
+        f.wq(alloc+16, f.STOP+0x520)
+    else:
+        # Keep the original table, backing, software mirror and allocator.
+        disp, mm = f.q(gpu+0x1f58), f.q(gpu+0x1ed0)
+        alloc, backing = f.q(table+0xc8), f.q(table+0xa8)
+        require(alloc and backing and not used and fault == "none" and f.q(disp+0x220) == table
+                and not any(f.cpu.mem_read(mirror, 512*16)), "fresh installed instance")
     f.wq(disp+0x268, f.allocate(16))
-    f.wq(table+0xc8, alloc)
-    backing = f.allocate(256)
-    f.wq(table+0xa8, backing)
     f.wq(ctx+0xe8, obj)
     f.wq(obj+0x48, resource)
     f.wq(resource, root)
@@ -52,19 +61,19 @@ def replay(table, client, name, ch, unit, bus, kind, write, cache, tag, used, fa
     f.wb(ctx+0x120, write)
     f.wd(ctx+0x124, cache)
     f.wq(disp+0x128, f.STOP+0x500)
-    f.wq(alloc+8, f.STOP+0x510)
-    f.wq(alloc+16, f.STOP+0x520)
     f.wq(mm+0x280, f.STOP+0x530)
 
-    # Occupied entries have distinct, foreign owners. No address is dereferenced.
+    # Occupied entries have a foreign owner. No address is dereferenced.
     require(f.call(f.q(table+0x68), gpu, table, client, name, ch, d.out) == 0, "hash")
     first = f.d(d.out)
-    f.cpu.mem_write(mirror, bytes(512*16))
+    if active is None:
+        f.cpu.mem_write(mirror, bytes(512*16))
     require(first < 512 and 0 <= used <= 512, "collision")
     for n in range(used):
         f.wq(mirror+16*((first+n) % 512), root)
     saved = bytes(f.cpu.mem_read(mirror, 512*16))
-    f.cpu.mem_write(image, bytes([0xa5])*32768)
+    if active is None:
+        f.cpu.mem_write(image, bytes([0xa5])*32768)
     events = []
 
     def reserve(o, label, flags, offset, count, alignment):
@@ -110,12 +119,17 @@ def replay(table, client, name, ch, unit, bus, kind, write, cache, tag, used, fa
         return 0
 
     with Display(f) as hooks:
-        for i, handler in enumerate((lookup, reserve, release, lambda *_: 0)):
-            hooks.hook(f.STOP+0x500+16*i, handler)
+        hooks.hook(f.STOP+0x500, lookup)
+        if active is None:
+            hooks.hook(f.STOP+0x510, reserve)
+            hooks.hook(f.STOP+0x520, release)
+        hooks.hook(f.STOP+0x530, lambda *_: 0)
         for symbol, handler in (("043717", lambda *_: mem), ("043721", lambda *_: bus),
                                 ("043705", lambda *_: kind), ("043728", lambda *_: tag),
                                 ("044025", descriptor), ("044031", unmap), ("044058", transfer)):
             hooks.hook(f.by_name["_nv"+symbol+"rm"], handler)
+        if active is not None:
+            f.cpu.ctl_flush_tb()
         args = (gpu, table, ctx, channel)
         status = f.call("_nv037460rm", *args) & 0xffffffff
         copy = bytearray(saved)
@@ -126,7 +140,11 @@ def replay(table, client, name, ch, unit, bus, kind, write, cache, tag, used, fa
         require(f.d(ctx+0x238) == int(status == 0), "reference count")
         before = bytes(f.cpu.mem_read(image, 32768))
         if not status:
-            require(f.call("_nv037460rm", *args) == 0x63, "duplicate")
+            if active is None:
+                require(f.call("_nv037460rm", *args) == 0x63, "duplicate")
+            else:
+                require(f.d(ctx+0x218) == unit, "original allocation")
+                active(before, first)
             require(f.call("_nv037490rm", *args) == 0, "remove")
             require(f.call("_nv037490rm", *args) == 0x40, "second removal")
             copy = saved

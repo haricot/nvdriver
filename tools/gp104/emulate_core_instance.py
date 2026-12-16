@@ -16,7 +16,7 @@ from replay_vga import Legacy, require
 from emulate_vga_release import bind
 
 
-def scenario(d, disp, placement, page, fault=""):
+def scenario(d, disp, placement, page, fault="", exercise=None):
     gpu = f.GPU
     kd, table, mm, node, ctx, user, resource = (
         f.allocate(n) for n in (0x400, 0x100, 0x500, 0x20, 0x80, 0x200, 0x100))
@@ -96,16 +96,26 @@ def scenario(d, disp, placement, page, fault=""):
         require(f.call("_nv057604rm", user, d.out) == 0, "display service")
         word = (address >> 8) | (9, 11, 10, 9)[placement]
         require(d.io == [("w", 0x610010, word)], "instance register")
-        # Two 16-byte units, alignment two, same request as _nv037460rm.
-        arena = f.q(table+0xc8)
-        f.cpu.mem_write(d.out, bytes(24))
-        f.wq(d.out+16, 2)
-        require(f.call(f.q(arena+8), arena, 0x696e7374, d.out, d.out+8, d.out+16, 2,
-                       stack=(2, 0, 0, 0)) == 0 and f.q(d.out+8) == 0x102, "first region")
+        if exercise is not None:
+            require(not fault, "unqualified placement")
+            exercise(table, word)
+        else:
+            # Two 16-byte units, alignment two, same request as _nv037460rm.
+            arena = f.q(table+0xc8)
+            f.cpu.mem_write(d.out, bytes(24))
+            f.wq(d.out+16, 2)
+            require(f.call(f.q(arena+8), arena, 0x696e7374, d.out, d.out+8, d.out+16, 2,
+                           stack=(2, 0, 0, 0)) == 0 and f.q(d.out+8) == 0x102, "first region")
         # A misaligned parent trips the 043698 diagnostic even though
         # 037486 then carves an aligned suballocation. Do not rely on this.
         expected = ["e:e0a8aea:a2c0000", "A:a2c"] if fault == "alignment" else []
         require(f.state["events"] == expected, f"diagnostic {f.state['events']}")
+        # Only the local instance destructor, not a full display shutdown.
+        # It releases the software table, never writes the saved base.
+        f.call("_nv037485rm", gpu, table)
+        require(not any(f.q(table+off) for off in (0xa0, 0xa8, 0xc0, 0xc8)), "destructor")
+        require(d.io == [("w", 0x610010, word)] and f.state["events"] == expected,
+                "unexpected display service")
         return word
 
 

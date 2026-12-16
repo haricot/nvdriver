@@ -71,7 +71,7 @@ def prepare(path):
     return cpu, [TEXT+addr(k) for k in ("003154", "002923", "003149")]
 
 
-def cycle(cpu, entries, base, reject=False):
+def cycle(cpu, entries, base, reject=False, resolve=None):
     def w(at, val, fmt="<I"):
         cpu.mem_write(at, struct.pack(fmt, val))
 
@@ -154,7 +154,12 @@ def cycle(cpu, entries, base, reject=False):
         require(not reject and size == 4, "Publication non autorisée")
         puts.append(value)
         if len(puts) == 1:
-            w(RECORDS, 1)  # simulated response, not an instruction of the CPU under test
+            # A modeled response. Optionally require the submitted name
+            # and offset to resolve through an installed RM instance first.
+            if resolve is not None:
+                require(value == 56, "Position initiale inattendue")
+                resolve(bytes(cpu.mem_read(PAGES, value)))
+            w(RECORDS, 1)
 
     hooks = [cpu.hook_add(UC_HOOK_CODE, external, begin=HOST, end=HOST+8*len(EXTERNAL)-1),
              cpu.hook_add(UC_HOOK_MEM_WRITE, publish, begin=PORTS, end=PORTS+3)]
