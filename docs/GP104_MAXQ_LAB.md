@@ -13,7 +13,7 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 ### Prochain essai · routage des liens de la dalle
 
 Sur le GX501VIK préparé, depuis le compte habituel de la console texte
-locale **NVDRIVER Laboratory**, lancer `~/tmp/gp104-liens essai` sans sudo.
+locale **NVDRIVER Laboratory**, lancer `~/tmp/gp104-liens essai-v2` sans sudo.
 Confirmer par `OUI LIENS` à l’invite visible si le risque est accepté.
 Entrée seule annule. Le mot de passe sudo peut ensuite être demandé.
 
@@ -27,7 +27,20 @@ relit le dernier résultat même depuis la session normale.
 Chaque essai confirmé dispose de son propre dossier sous
 `~/.local/share/nvdriver-gp104/liens/`.
 
-Le lanceur vérifie le reçu EVO et le 36/36 archivé pour le module inchangé.
+La première version du lecteur cherchait la version EVO dans le
+sélecteur de classe à 0x61000c. L’essai initial s’est arrêté avant le
+relevé des liens et n’a enregistré aucune valeur de profil. Le rejet
+a été reproduit dans QEMU à partir des entrées EVO archivées. La commande
+`essai` est retirée. Le lecteur v2 conserve les trois contrôles et les
+seuils d’origine. Il vérifie la version à 0x610018 (HW_SYS_CAP). En cas
+de divergence, le bilan précise la passe, l’adresse, la valeur attendue
+et la valeur lue. Le premier écart arrête la collecte.
+
+`~/tmp/gp104-liens check` vérifie hors ligne le reçu EVO et le 36/36
+archivé pour le module inchangé. Le lanceur compare aussi les adresses
+et valeurs du lecteur compilé aux deux passes du rapport EVO précédent
+avant de demander la confirmation. Le résultat attendu contient
+`REVISION=2 PROFIL_EVO=2/2`.
 Il ne charge aucun module. Après vérification du mode texte, de la carte
 sans pilote lié, de D0, de la console et du décodage mémoire PCI, sudo
 ouvre uniquement `resource0` en lecture seule. Le processus abandonne ses
@@ -70,6 +83,9 @@ l’allocateur et deux initialisations de classe sont simulés. Le banc
 s’arrête avant `_nv022442rm` pour chaque ligne et saute la fin de la
 première. Il ne prouve pas l’initialisation complète des objets sur carte.
 
+Le banc vérifie d’abord les adresses lues par les méthodes GP104
+`_nv024198rm` (HW_SYS_CAP), `_nv023865rm` (classe) et `_nv024220rm`
+(SYS_CAP), avec un service de plateforme simulé.
 Le HAL GP104 `_nv024235rm` renvoie sept liens. `_nv024560rm` relève
 leurs sélecteurs à partir de 0x612308 par pas de 0x80. Le banc compare
 le lecteur Rust à `_nv024877rm`, `_nv024921rm`, `_nv023486rm` et

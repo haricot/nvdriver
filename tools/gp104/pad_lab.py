@@ -37,6 +37,16 @@ os.execve(sys.argv[1], [sys.argv[1], '--lab-fd3'], {'PATH':'/usr/bin', 'LC_ALL':
 """
 
 
+def verify_profile(surface, profile):
+    # Independent mapping from the EVO kernel sampler in gp104_scan_observe.rs.
+    # Tags +0, +5 and +4 are BOOT0, HW_SYS_CAP and SYS_CAP respectively.
+    words = dict(surface)
+    for base in (0x700, 0x800):
+        expected = [f"{reg:06x}={words[base+offset]:08x}"
+                    for reg, offset in ((0, 0), (0x610018, 5), (0x612004, 4))]
+        require(profile == expected, "Profil du lecteur différent du relevé EVO archivé")
+
+
 def offline():
     # Historical 36/36 for the unchanged EVO module only. No live command.
     receipt = (STATE / "receipt").read_text()
@@ -44,14 +54,17 @@ def offline():
     require(kernel == "7.3.8-1-MANJARO", "Reçu hors profil")
     gates.offline(STATE, digest)
     evo = STATE / "last"
+    scan = {}
     replay_dma.parse((evo / "result.log").read_text(), receipt,
-                     (evo / "boot").read_text().strip(), scan={}, surface=True)
+                     (evo / "boot").read_text().strip(), scan=scan, surface=True)
+    profile = subprocess.check_output([READER, "--profile"], timeout=5, text=True)
+    verify_profile(scan["surface"], profile.splitlines())
     launch = (evo / "launch.log").read_text().splitlines()
     for line in (f"HORS_LIGNE=35/35 BUILD={head}", "CONFIRMATION_EVO=ACCEPTEE", "LAUNCH_EXIT=0"):
         require(launch.count(line) == 1, "Reçu EVO manquant")
     vectors = subprocess.check_output([READER, "--vectors"], timeout=5).splitlines()
     require(len(vectors) == 448, "Lecteur incomplet")
-    return "CONTROLE_EVO_ARCHIVE=36/36 LECTEUR_LIENS=OK"
+    return "CONTROLE_EVO_ARCHIVE=36/36 LECTEUR_LIENS=OK REVISION=2 PROFIL_EVO=2/2"
 
 
 def check_bar(resource, config):
@@ -103,7 +116,7 @@ def attempt():
         boot = BOOT.read_text().strip()
         require(boot and not any(p.read_text().strip() == boot for p in REPORTS.glob("run-*/boot")),
                 "Essai déjà enregistré pour ce démarrage. Utilisez ~/tmp/gp104-liens bilan")
-        print("GP104. Deux relevés en lecture seule de BAR0. Aucun retrait de console ni chargement de module.")
+        print("GP104, lecteur corrigé v2. Deux relevés en lecture seule de BAR0. Aucun retrait de console ni chargement de module.")
         print("Une lecture matérielle peut bloquer la machine et imposer un redémarrage manuel qui peut aussi se bloquer.")
         print("Aucun redémarrage automatique. Aucun clignotement attendu. Ne pas relancer si blocage ou refus.")
         if input("Tapez OUI LIENS pour accepter ou Entrée pour annuler. ") != "OUI LIENS":
@@ -145,10 +158,10 @@ def main():
             print(result.read_text(), end="")
     elif sys.argv[1:] == ["check"]:
         print(offline())
-    elif sys.argv[1:] == ["essai"]:
+    elif sys.argv[1:] == ["essai-v2"]:
         attempt()
     else:
-        sys.exit("Utilisez ~/tmp/gp104-liens avec check, essai ou bilan")
+        sys.exit("Utilisez ~/tmp/gp104-liens avec check, essai-v2 ou bilan")
 
 
 if __name__ == "__main__":

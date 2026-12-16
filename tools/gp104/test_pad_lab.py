@@ -12,6 +12,25 @@ import pad_lab as lab
 
 
 class Guards(unittest.TestCase):
+    def test_reader_profile_must_match_both_evo_frames(self):
+        surface = [(base+tag, word) for base in (0x700, 0x800)
+                   for tag, word in ((0, 0x134000a1), (4, 0x30700f0f), (5, 0x02080000))]
+        profile = ["000000=134000a1", "610018=02080000", "612004=30700f0f"]
+        lab.verify_profile(surface, profile)
+        for wrong in [profile[:-1], profile[::-1], profile+profile[:1],
+                      [profile[0], "61000c=02080000", profile[2]]]:
+            with self.assertRaises(ValueError):
+                lab.verify_profile(surface, wrong)
+        for i, (tag, value) in enumerate(surface):
+            with self.assertRaises(ValueError):
+                lab.verify_profile(surface[:i]+[(tag, value ^ 1)]+surface[i+1:], profile)
+
+    def test_retired_command_never_launches(self):
+        with patch.object(sys, "argv", ["pad_lab.py", "essai"]), self.assertRaises(SystemExit):
+            lab.main()
+        self.run.assert_not_called()
+        self.guard.assert_not_called()
+
     def test_bar(self):
         bar = "0xc2000000 0xc2ffffff 0x40200"
         data = bytearray(64)

@@ -7,7 +7,9 @@ const SELECTORS: [usize; 7] = [
 ];
 const PROFILE: [(usize, u32); 3] = [
     (0, 0x134000a1),
-    (0x61000c, 0x02080000),
+    // _nv024198rm reads HW_SYS_CAP. 0x61000c is the independent class
+    // selector (_nv023865rm), which was 0x280 in both archived captures.
+    (0x610018, 0x02080000),
     (0x612004, 0x30700f0f),
 ];
 type Result<T> = io::Result<T>;
@@ -94,10 +96,12 @@ impl Frame {
 
 fn snapshot(mut read: impl FnMut(usize) -> Result<u32>) -> Result<Frame> {
     for (reg, expected) in PROFILE {
-        ensure(
-            read(reg)? == expected,
-            "GP104, EVO ou capacités hors profil",
-        )?;
+        let actual = read(reg)?;
+        if actual != expected {
+            return Err(io::Error::other(format!(
+                "PROFIL_REFUSE REG={reg:06x} ATTENDU={expected:08x} LU={actual:08x}"
+            )));
+        }
     }
     let mut pads = [0; 7];
     for (word, reg) in pads.iter_mut().zip(SELECTORS) {
@@ -224,7 +228,11 @@ mod bar {
         assert!(pages.read(0x661000).is_err());
         for v in [u32::MAX, 0xbadf0000] {
             file.write_all_at(&v.to_le_bytes(), 0x612488)?;
-            assert!(snapshot(|reg| pages.read(reg)).is_err());
+            let err = snapshot(|reg| pages.read(reg)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("MMIO_INVALIDE REG=612488 LU={v:08x}")
+            );
         }
         Ok(())
     }
@@ -268,10 +276,11 @@ mod bar {
             // SAFETY: fixed aligned offsets within this live read-only page.
             // One x86 little-endian 32-bit volatile load per requested word.
             let value = unsafe { ptr::read_volatile(page.byte_add(reg & 4095).cast::<u32>()) };
-            ensure(
-                value != u32::MAX && value >> 16 != 0xbadf,
-                "Réponse MMIO invalide",
-            )?;
+            if value == u32::MAX || value >> 16 == 0xbadf {
+                return Err(io::Error::other(format!(
+                    "MMIO_INVALIDE REG={reg:06x} LU={value:08x}"
+                )));
+            }
             Ok(value)
         }
     }
@@ -279,6 +288,14 @@ mod bar {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["--profile"] {
+        // Compare the compiled-in addresses and expected words to both
+        // archived EVO passes before opening BAR0. No user-defined offsets.
+        for (reg, expected) in PROFILE {
+            println!("{reg:06x}={expected:08x}");
+        }
+        return Ok(());
+    }
     if args == ["--vectors"] {
         // CPU-only input for the Unicorn comparison.
         for (index, reg) in SELECTORS.iter().enumerate() {
@@ -297,6 +314,8 @@ fn main() -> Result<()> {
     let pages = bar::Pages::open()?;
     let capture = |n| {
         bar::check()?;
+        println!("PASSE_LIENS={n}");
+        io::stdout().flush()?;
         let frame = snapshot(|reg| pages.read(reg))?;
         frame.print(n);
         io::stdout().flush()?;
@@ -317,7 +336,8 @@ mod tests {
     pub(super) fn sample(reg: usize) -> u32 {
         match reg {
             0 => 0x134000a1,
-            0x61000c => 0x02080000,
+            0x61000c => 0x00000280,
+            0x610018 => 0x02080000,
             0x612004 => 0x30700f0f,
             0x612488 => 0x12,
             0x660220 | 0x640220 => 0x901,
@@ -325,6 +345,32 @@ mod tests {
             0x61c984 => 3,
             0x61c980 => 0x1abc,
             _ => 0,
+        }
+    }
+
+    #[test]
+    fn class_never_substitutes_for_hardware_caps() {
+        // The previous synthetic BAR accidentally stored the expected
+        // HW_SYS_CAP at the class address. Reject that image before pads.
+        let mut reads = Vec::new();
+        let err = snapshot(|reg| {
+            reads.push(reg);
+            Ok(match reg {
+                0x61000c => 0x02080000,
+                0x610018 => 0,
+                _ => sample(reg),
+            })
+        })
+        .unwrap_err();
+        assert_eq!(reads, [0, 0x610018]);
+        assert_eq!(
+            err.to_string(),
+            "PROFIL_REFUSE REG=610018 ATTENDU=02080000 LU=00000000"
+        );
+        for class in [0x280, 0, u32::MAX] {
+            let frame =
+                snapshot(|reg| Ok(if reg == 0x61000c { class } else { sample(reg) })).unwrap();
+            assert_eq!(frame.verdict(), "D_VERS_SOR1_B_TETE0");
         }
     }
 
@@ -339,7 +385,7 @@ mod tests {
         assert_eq!(
             reads,
             [
-                0, 0x61000c, 0x612004, 0x612308, 0x612388, 0x612408, 0x612488, 0x612508, 0x612588,
+                0, 0x610018, 0x612004, 0x612308, 0x612388, 0x612408, 0x612488, 0x612508, 0x612588,
                 0x612608, 0x660200, 0x660220, 0x660240, 0x660260, 0x640200, 0x640220, 0x640240,
                 0x640260, 0x619e08, 0x619e18, 0x619e28, 0x619e38, 0x61c804, 0x61c984, 0x61c980
             ]
@@ -362,11 +408,18 @@ mod tests {
         }
         for (reg, _) in PROFILE {
             let mut last = None;
-            assert!(snapshot(|r| {
+            let err = snapshot(|r| {
                 last = Some(r);
                 Ok(if r == reg { 0 } else { sample(r) })
             })
-            .is_err());
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "PROFIL_REFUSE REG={reg:06x} ATTENDU={:08x} LU=00000000",
+                    sample(reg)
+                )
+            );
             assert_eq!(last, Some(reg));
         }
     }

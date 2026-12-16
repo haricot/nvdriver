@@ -16,6 +16,50 @@ HERE = Path(__file__).resolve().parent
 READER = HERE.parents[1] / "target/gp104-laboratory/evidence/liens/pad-links"
 
 
+def verify_profile(d, disp, ctx):
+    """Distinguish the class selector and both capability words via the GP104 HAL."""
+    for slot, name in ((0x1170, "024198"), (0x1f8, "023865"), (0x458, "024220")):
+        require(f.q(disp+slot) == f.by_name["_nv"+name+"rm"], "Liaison HAL de profil")
+    # Simulate the platform service queried by _nv024198rm. The HAL itself
+    # decides whether to perform the read. No physical service is available.
+    service = f.allocate(0x200)
+    f.wq(f.GPU+0x1e78, service)
+    f.wq(service+0x150, f.STOP+0x720)
+
+    def platform(gpu, owner, out, *_):
+        require((gpu, owner) == (f.GPU, service), "Service de plateforme")
+        f.wb(out, enabled)
+        return status
+
+    d.hook(f.STOP+0x720, platform)
+    f.cpu.ctl_flush_tb()
+    f.wd(ctx+0x54, 0x280)
+    f.wd(ctx+0x60, 1)
+    # Archived words replayed as data. The addresses must come from the
+    # instructions under test before comparison to the compiled reader.
+    def observe(slot, value):
+        d.io.clear()
+        d.reads = [value] if value is not None else []
+        result = f.call(f.q(disp+slot), f.GPU, disp) & 0xffffffff
+        require(not d.reads and [(op, raw) for op, _, raw in d.io] ==
+                ([] if value is None else [("r", value)]), "Accès de profil EVO")
+        return result, d.io[0][1] if d.io else None
+
+    for status, enabled in ((0, 0), (1, 0), (0, 1)):
+        value = 0x02080000 if enabled or status else None
+        result, hardware = observe(0x1170, value)
+        require((result, hardware) == ((value, 0x610018) if value else (0xffffffff, None)),
+                "Lecture HW_SYS_CAP")
+    result, selector = observe(0x1f8, 0x280)
+    require(result & 255 == 1 and selector == 0x61000c, "Lecture du sélecteur de classe")
+    _, system = observe(0x458, 0x30700f0f)
+    require(system == 0x612004, "Lecture SYS_CAP")
+    profile = subprocess.check_output([READER, "--profile"], text=True, timeout=5).splitlines()
+    require(profile == ["000000=134000a1", f"{hardware:06x}=02080000", f"{system:06x}=30700f0f"],
+            "Adresses ou valeurs du lecteur de liens")
+    print(f"PROFIL_580_RUST=PASS CLASSE={selector:06x} HW_SYS_CAP={hardware:06x} SYS_CAP={system:06x}")
+
+
 def selectors(d, disp, layout):
     slots = {0x5b0: "024560", 0x600: "024877", 0x608: "024921", 0x5a8: "023486",
              0x5c8: "023297", 0x1378: "024235"}
@@ -177,4 +221,5 @@ if __name__ == "__main__":
                     "Copie vidéo différente")
             board(driver, display, topology, data, 0xf00 if args.occupied else 0)
         else:
+            verify_profile(driver, display, context)
             selectors(driver, display, topology)
