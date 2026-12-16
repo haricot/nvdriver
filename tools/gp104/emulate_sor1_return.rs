@@ -29,6 +29,7 @@ struct Evo {
     masks: [u32; 8],
     b8: Option<u32>,
     words: [u32; 4],
+    saved: Option<u32>,
     // Model which additional bits set by _nv023114rm are read back.
     // The effect of writes on the laptop is unknown.
     readback_d0: u32,
@@ -205,7 +206,15 @@ impl Trace {
         // Both setters run even on final timeout and when the bit was clear.
         self.vga_field(0x17, evo.vga17, evo.vga17, false);
         self.vga_field(0x2e, evo.vga2e, evo.vga2e, false);
-        let words = core_words::model(evo.words);
+        let mut words = core_words::model(evo.words);
+        // _nv023736rm stores one 3-bit field from E2F4. _nv013160rm
+        // consumes that same field twice, even if E2F0 differed.
+        if let Some(value) = evo.saved {
+            assert!(value < 8);
+            for w in &mut words[1..3] {
+                *w |= value << 24;
+            }
+        }
         for (i, &reg) in core_words::REGS.iter().enumerate().skip(1) {
             self.change(reg as u32, evo.words[i], words[i]);
         }
@@ -346,7 +355,13 @@ fn cycles(raw: u32, evo: Evo, from_report: bool) {
                 .map(String::from),
             );
             t.emit(
-                if managed { "pmc_cycle" } else { "cycle" },
+                if evo.saved.is_some() {
+                    "saved_cycle"
+                } else if managed {
+                    "pmc_cycle"
+                } else {
+                    "cycle"
+                },
                 &[peer, failures],
                 &[TIMEOUT],
                 Evidence::Refused,
@@ -401,7 +416,13 @@ fn cycles(raw: u32, evo: Evo, from_report: bool) {
         };
         if from_report {
             t.emit(
-                if managed { "pmc_readback" } else { "readback" },
+                if evo.saved.is_some() {
+                    "saved_readback"
+                } else if managed {
+                    "pmc_readback"
+                } else {
+                    "readback"
+                },
                 &[peer, failures, b8, readback_d0],
                 &[rc],
                 Evidence::Refused,
@@ -889,6 +910,7 @@ fn main() {
     let evo = Evo {
         b8: args.get(36).copied(),
         words: [0; 4],
+        saved: None,
         readback_d0: u32::MAX,
         supervisor: Supervisor::Legacy,
         vga2e: args[9],
@@ -940,6 +962,18 @@ fn main() {
                         }
                     };
                     let supervisor = Supervisor::NoGlobal(pair.try_into().unwrap());
+                    if i == 0 && args.len() == 61 {
+                        cycles(
+                            raw,
+                            Evo {
+                                supervisor,
+                                words,
+                                saved: Some(words[2] >> 24 & 7),
+                                ..after_save
+                            },
+                            true,
+                        );
+                    }
                     cycles(
                         raw,
                         Evo {

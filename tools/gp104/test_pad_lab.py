@@ -218,6 +218,63 @@ class Guards(unittest.TestCase):
         self.assertIn("RETOUR_PHYSIQUE=NON_TENTE\nRETOUR_EXIT=0", result.read_text())
         self.assertEqual(self.pci.call_count, 2)
 
+    def test_classe_confirmation_timeout_and_no_retry(self):
+        self.answer.return_value = "OUI CORE"
+        with patch.object(lab, "CLASSE_REPORTS", self.reports):
+            lab.attempt(classe=True)
+            self.run.assert_not_called()
+            self.pci.assert_not_called()
+            self.answer.return_value = "OUI CLASSE"
+            self.run.side_effect = [None, subprocess.TimeoutExpired([], 8, b"PASSE_CLASSE=1")]
+            with self.assertRaises(SystemExit):
+                lab.attempt(classe=True)
+            with self.assertRaisesRegex(ValueError, "déjà enregistré"):
+                lab.attempt(classe=True)
+        result, = self.reports.glob("run-*/result.log")
+        self.assertIn("PASSE_CLASSE=1\nCLASSE_EXIT=1 STOP", result.read_text())
+        self.assertEqual(self.run.call_count, 2)
+        self.assertEqual(self.run.call_args.args[0][-2:], [lab.CLASSE_BROKER, str(lab.CLASSE_READER)])
+        self.assertIn("--classe-fd3", lab.CLASSE_BROKER)
+
+    def test_classe_broker_and_report(self):
+        import classe_capture as c
+        lab.offline.return_value = c.RECEIPT
+        self.answer.return_value = "OUI CLASSE"
+        words = [0x12340000, 0x270, 0x43210280, *c.METHODS]
+        lines = [c.HEADER]
+        for n in (1, 2):
+            lines += [f"PASSE_CLASSE={n}", f"CLASSE_BRUT_{n}={c.render(words)}"]
+        lines += ["LISTE_16=[0270, 0280] PRESENT_0280=1", c.DENIAL]
+        self.run.side_effect = [None, subprocess.CompletedProcess([], 0, stdout="\n".join(lines).encode())]
+        with patch.object(lab, "CLASSE_REPORTS", self.reports), patch.object(lab.os, "uname",
+                return_value=Mock(release="7.3.9-1-MANJARO")):
+            lab.attempt(classe=True)
+        result, = self.reports.glob("run-*/result.log")
+        text = result.read_text()
+        self.assertEqual(list(c.parse_report(text).values()), words)
+        self.assertEqual(self.pci.call_count, 2)
+        for old, new in (("CLASSE_EXIT=0", "CLASSE_EXIT=1"), ("610004", "61000c"), ("PRESENT_0280=1", "PRESENT_0280=0"),
+                         ("00640e30", "00640e31"), ("CLASSE_BRUT_2", "CLASSE_BRUT_1"), ("ACCEPTEE", "EN_ATTENTE"),
+                         ("7.3.9", "7.4.0"), ("ECRITURES_MATERIELLES=NON", "ECRITURES_MATERIELLES=OUI")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                c.parse_report(text.replace(old, new, 1))
+        for bad in ("ffffffff", "badf0041"):
+            with self.assertRaisesRegex(ValueError, "invalide"):
+                c.parse_report(text.replace("00640e30", bad))
+        for n in range(len(text.splitlines())):
+            with self.assertRaises(ValueError):
+                c.parse_report("\n".join(text.splitlines()[:n]))
+        missing = text.replace("43210280", "43210271").replace("0280]", "0271]").replace("PRESENT_0280=1", "PRESENT_0280=0")
+        self.assertEqual(c.parse_report(missing)[0x610008], 0x43210271)
+
+    def test_classe_vectors(self):
+        import classe_capture as c
+        self.assertEqual(len(set(c.REGS)), 19)
+        self.assertEqual(c.ids([0x2800000, 0x80000280, 0x280]), [0x280, 0x280])
+        self.assertEqual(c.summary([0, 0, 0, 0x280]), "LISTE_16=[] PRESENT_0280=0")
+        with self.assertRaises(ValueError):
+            c.vectors(c.HEADER)
+
     def test_core_confirmation_timeout_and_no_retry(self):
         self.answer.return_value = "OUI PMC"
         with patch.object(lab, "CORE_REPORTS", self.reports):

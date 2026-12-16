@@ -10,51 +10,82 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Quatre mots du canal Core · prochain contrôle manuel
+### Classes du canal et méthodes des quatre têtes · prochain contrôle manuel
 
-Les relevés PMC et antérieurs sont terminés. Le seul test à faire est
-**Core**. Il permet de calculer quels bits le modèle changerait sur le
-portable. Les anciennes simulations commençaient avec quatre zéros.
-La mesure ne suffit pas à autoriser une écriture ni à identifier le
-propriétaire de la mémoire vidéo.
+Les relevés jusqu’à **Core** sont terminés. Le sélecteur lu à 0x61000c
+contient 0x0280. Le pilote consulte séparément les classes annoncées.
+Le prochain relevé vérifie si 0x0280 figure dans cette liste et quelles
+valeurs le superviseur trouverait dans les deux banques avant transition.
 
-Sur la console texte locale du démarrage Laboratory, avec le compte
-habituel, lancer `~/tmp/gp104-core essai` sans sudo devant la commande.
-Lire les conditions puis confirmer par `OUI CORE` ou annuler par Entrée.
-Même une lecture peut bloquer la machine et imposer un redémarrage
-manuel qui peut aussi se bloquer. Ne pas relancer après un refus, une
-interruption ou un blocage. Conserver le répertoire du rapport.
-Relire avec `~/tmp/gp104-core bilan`. Le contrôle `~/tmp/gp104-core check`
-fonctionne hors ligne. Le reçu EVO 36/36 est historique.
+Sur le portable, dans une console texte locale active du démarrage
+Laboratory, lancer `~/tmp/gp104-classe essai` avec le compte habituel.
+Lire les conditions et confirmer par `OUI CLASSE` ou annuler par Entrée.
+Une lecture peut bloquer la machine et imposer un redémarrage manuel
+qui peut lui aussi se bloquer. **Ne pas relancer après refus ou blocage.**
+Conserver le dossier. Relire le résultat avec `~/tmp/gp104-classe bilan`.
+Le contrôle `~/tmp/gp104-classe check` fonctionne hors ligne. Les lanceurs
+locaux et leurs archives privées ne sont pas distribués avec les sources.
 
 Le courtier ouvre uniquement BAR0 en lecture seule et abandonne ses
 privilèges avant le lecteur Rust. simpledrm reste attaché. Aucun module
 chargé, aucune écriture de registre ou de VRAM, aucun acquittement,
 clignotement ou redémarrage automatique. Deux passes espacées de 50 ms
-doivent concorder. Chaque passe vérifie avant et après les quatre mots
-le profil PMC, les têtes, le routage, la classe Core et les champs VGA.
+doivent concorder. Chacune vérifie le profil Core complet avant et après
+les 19 lectures supplémentaires. Les pages sont celles du lecteur Core.
 Les lectures successives ne forment pas un instantané atomique.
 
-| Adresse | Utilisation par 580.178.04 dans le scénario simulé |
+| Mots | Interprétation et décision hors ligne |
 | --- | --- |
-| 0x640000 | À l’ouverture, `_nv040099rm` fournit la base du canal 0. `_nv022648rm` remplace les bits 2 à 11 avec le paramètre simulé 0x18. |
-| 0x00e2f0 et 0x00e2f4 | À la fermeture, `_nv022776rm` appelle `_nv024801rm`. Avec DISP +0x1984 et contexte +0x49f4 nuls, `_nv013160rm` remplace les bits 24 à 26 et positionne les bits 27 et 6. |
-| 0x00e600 | Dans le même cas avec DISP +0x1966 nul, `_nv024804rm` appelle deux fois `_nv023468rm`. Le modèle efface les bits 5 à 7 et 21 à 23. |
+| 0x610000, 0x610004, 0x610008 | `_nv022703rm` conserve les 16 bits bas non nuls, dans l’ordre et avec les doublons. Avec la classe 0x9870, `_nv040153rm` refuse une liste vide ou sans 0x0280 avant de consulter le sélecteur. |
+| 0x52c et 0x530 dans les vues 0x660000 et 0x640000, pas de 0x300 par tête | Pour le canal 0 et les quatre têtes du banc, `_nv024350rm` copie 16 mots si DISP +0x1914 vaut zéro. Si cet octet vaut un, il conserve uniquement les huit lectures de la vue 0x660000. |
 
-`ECART_XOR_MODELE_SIMULE` indique les bits qui différeraient de la
-lecture de départ, dans cet ordre. Ces hypothèses dépendent des objets
-logiciels simulés. Même quatre écarts nuls ne prouvent ni la restitution
-de la console ni la possibilité de reprendre le canal. `CORE_EXIT=0`
-confirme uniquement la collecte. Pour le rejeu hors ligne, ajouter
-`--pmc <rapport-PMC> --core <rapport-Core>` aux options de
-`emulate_pad_links.py` utilisées pour IRQ. Sans rapport Core, le mode
-PMC emploie deux motifs complémentaires et les indique comme simulés.
+`CLASSE_EXIT=0` indique une collecte cohérente. `PRESENT_0280=0` est une
+réponse valide qui interdit la suite du rejeu de ce profil. Une valeur
+de 1 permet de tester la sélection dans le contexte reconstruit. Elle
+ne prouve ni la propriété du canal ni la stabilité après transition.
+Pour le rejeu privé, ajouter `--classe <rapport-classe>` à
+`emulate_pad_links.py` après les options allant jusqu’à `--core`.
+Sans ce rapport, les classes et les paires par tête sont simulées.
 
-**[QEMU TCG]** Le lecteur et le courtier ont été exécutés sous
-7.3.9-1-MANJARO sur fichier, sans carte transmise à l’invité. Deux
-relevés identiques de quatre mots non nuls ont alimenté le rejeu.
-Une lecture 0xffffffff à 0x00e600 et un changement de l’interruption
-globale ont été refusés séparément.
+**[QEMU TCG]** Sur fichier dans un invité 7.3.9-1-MANJARO sans périphérique
+transmis, le lecteur et le courtier ont distingué une liste avec 0x0280
+et une autre sans cette classe. Ils ont refusé séparément un écart sur
+0x00e600 et une lecture 0xffffffff au dernier mot de la tête 3.
+
+### Quatre mots du canal Core · collecte terminée le 16 décembre 2026
+
+**[Portable, utilisateur]** Deux passes identiques sous 7.3.9-1-MANJARO.
+Le XOR imprimé par Core décrivait un contexte logiciel initialisé à zéro.
+Le rejeu avec sauvegarde utilise les quatre têtes déjà mesurées par EVO.
+
+| Adresse | Valeur lue | XOR du premier modèle | XOR avec sauvegarde |
+| --- | --- | --- | --- |
+| 0x640000 | 00000000 | 00000018 | 00000018 |
+| 0x00e2f0 | 0caa0540 | 04000000 | 00000000 |
+| 0x00e2f4 | 0caa0540 | 04000000 | 00000000 |
+| 0x00e600 | a060a060 | 00600060 | 00600060 |
+
+**[D/E]** Le banc exécute des blocs distincts de `_nv024895rm` dans
+580.178.04. Avec 0x48070088 à 0x610490, `_nv023820rm` mène à la demande
+VGA par +0x1360 avant la lecture des classes. Une expiration 0x65
+interrompt ce chemin avant la liste. Une fois la demande simulée
+terminée, `_nv023736rm` traite les quatre têtes puis sauvegarde les
+bits 24 à 26 de 0x00e2f4 dans le contexte +0x49f4. La valeur obtenue
+est 4. Avec DISP +0x1984 nul, `_nv013160rm` réemploie le même champ
+pour les deux mots en fermeture. Les 64 combinaisons de ces deux champs
+et le cas archivé concordent. Les 194 cycles supplémentaires par banque
+DCB incluent 192 fermetures et deux échecs de construction. Les lectures
+après écriture et les délais sont simulés.
+
+Le paramètre 0x18 de `_nv040067rm` est celui du banc. Pour 0x00e600,
+`_nv023771rm` traite une option logicielle. Sur échec de lecture il garde
+l’octet DISP +0x1966 antérieur. Sur succès, seule la valeur 1 le
+positionne. Lors de la fermeture, `_nv024804rm` et `_nv023468rm`
+produisent 0xa000a000 avec l’octet nul et réécrivent 0xa060a060 avec
+l’octet à un. Les deux colonnes du tableau supposent cet octet nul.
+Les dix cas du banc ne déterminent pas la configuration du portable.
+La restitution physique, la libération de VRAM et le démarrage du PMU
+restent à établir.
 
 ### Interruption globale d’affichage · collecte terminée le 16 décembre 2026
 
@@ -108,8 +139,17 @@ les services OS et l’état actif du canal sont simulés.
 5. Les deux autres cas injectent l’événement 0 (0x101) et le sélecteur
    0x800. Avec DISP +0x1982 à 1 et GPU +0x69e4 à 4, le préfixe
    `_nv023682rm` → `_nv024019rm` → `_nv023677rm` positionne +0x192e.
-   Avec GPU +0x69e4 à zéro, le banc s’arrête juste avant la mise en
-   file OS du rappel `_nv013136rm`. La suite reste à vérifier.
+   Avec GPU +0x69e4 à zéro, le banc vérifie l’objet mis en file et
+   reprend dans `_nv013136rm` après les contrôles OS supposés réussis.
+   Les deux chemins atteignent la capture +0x9a0 avec le paramètre zéro,
+   puis +0x9a8. Le service du pair à +0xb0 est simulé. Le rejeu s’arrête
+   au retour de la capture. L’ordonnanceur et la fin restent à vérifier.
+6. Séparément, 24 cas de `_nv024937rm` vérifient la priorité des bits
+   0, 1 puis 2 de 0x6100ac, les deux états VGA et la disparition du
+   bit entre sélection et acquittement. Dans ce dernier cas, le binaire
+   signale l’écart puis tente encore l’acquittement du bit choisi.
+   Les trois entrées sont vérifiées séparément. La succession complète
+   des trois événements sur la machine reste inconnue.
 
 Indépendamment, 194 cycles par passe et par banque partent d’une
 demande déjà active. Lors des 192 fermetures, le délai de retour peut

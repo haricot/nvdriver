@@ -16,7 +16,7 @@ const VGA: [(usize, u32); 7] = [
     (0x619e30, 0),
 ];
 
-fn sample(mut read: impl FnMut(usize) -> Result<u32>) -> Result<[u32; 4]> {
+pub(super) fn sample(mut read: impl FnMut(usize) -> Result<u32>) -> Result<[u32; 4]> {
     irq::check_pmc(&mut read)?;
     for (r, v) in VGA {
         ensure(
@@ -71,9 +71,9 @@ pub fn capture() -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    fn value(r: usize) -> u32 {
+    pub(crate) fn value(r: usize) -> u32 {
         match r {
             0x612488 => 0x732,
             r if super::super::SELECTORS.contains(&r) => 0x800,

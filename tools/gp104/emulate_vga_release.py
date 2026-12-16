@@ -92,7 +92,10 @@ def bind(d, detailed=False, *, capture=False, topology=False):
             def observe(cpu, *_, label=name):
                 if label == "apply":
                     ctx = f.q(f.q(disp+0x19d8)+8)
-                    require([cpu.reg_read(reg) for reg in f.ARGS[:4]] == [f.GPU, disp, ctx+0xb70, 1],
+                    # _nv023677rm uses flag 0 for the full supervisor snapshot.
+                    ret = f.q(cpu.reg_read(f.UC_X86_REG_RSP))
+                    full = ret == f.by_name["_nv023677rm"]+0x1b1
+                    require([cpu.reg_read(reg) for reg in f.ARGS[:4]] == [f.GPU, disp, ctx+0xb70, int(not full)],
                             "Contexte de capture incohérent")
                 d.io.append((label, None, None))
 

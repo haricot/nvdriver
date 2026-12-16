@@ -114,9 +114,23 @@ def software(d, disp, kd, frame, pairs, word, aggressive):
 
 
 @patch.dict(f.HANDLERS, {"os_get_current_thread": None})
-def verify_pmc(d, disp, ctx, record, calls, frame, rows, single, owner, steps, sub, reset, samples):
+def verify_pmc(d, disp, ctx, record, calls, frame, rows, single, owner, steps, sub, reset, samples, saved):
     from emulate_core_vga import integrated
     with intr.observe(d, disp) as manage, thread(d):
+        def setup(log, errors):
+            if errors == 3:
+                require("r:100:" not in log, "Interruption avant ouverture")
+                return
+            manage(log)
+            kd = kdisp(d, disp, False)
+            require(not f.d(kd+0x304) and log.count("r:100:0") == (5 if errors else 3),
+                    "Nombre de contrôles globaux")
+
+        if saved:
+            from emulate_core_init import verify, prepare
+            verify(d, disp, ctx, calls, frame, steps, reset)
+            verify_cycle(d, disp, ctx, record, calls, frame, saved, single,
+                         owner, steps, sub, reset, manage=setup, prepare=prepare)
         integrated(d, disp, ctx, record, calls, frame, rows, owner, steps, sub, reset, manage, kdisp)
         for n, (_, pairs, _) in enumerate(samples):
             for aggressive in (False, True):
@@ -130,15 +144,6 @@ def verify_pmc(d, disp, ctx, record, calls, frame, rows, single, owner, steps, s
                     rc = f.call(f.q(controller+0x1d8), f.GPU, controller, 2, 0xffffffff, 0) & 255
                     require(rc == bool(mask) and f.state["events"] == ["r:100:0"]
                             and f.d(kd+0x304) == mask, "Sélection après l'impulsion simulée")
-
-            def setup(log, errors):
-                if errors == 3:
-                    require("r:100:" not in log, "Interruption avant ouverture")
-                    return
-                manage(log)
-                kd = kdisp(d, disp, False)
-                require(not f.d(kd+0x304) and log.count("r:100:0") == (5 if errors else 3),
-                        "Nombre de contrôles globaux")
 
             print(f"PMC_VBLANK_580=4/4 PASSE={n+1} SANS_FRONT=0 IMPULSION_SIMULEE=0,f")
             verify_cycle(d, disp, ctx, record, calls, frame, rows[97*n:97*n+97], single,

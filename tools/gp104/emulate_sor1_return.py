@@ -231,7 +231,7 @@ def caller(d, disp):
     return owner
 
 
-def initialize(f, disp, ctx, mode, args, expected, calls, counts):
+def initialize(f, disp, ctx, mode, args, expected, calls, counts, ids):
     # _nv023747rm supplies the channel count and the real sentinel.
     # Poison the entire table before each call, including its spare half.
     f.cpu.mem_write(ctx+0x44e0, b"\xab"*(32*20))
@@ -239,8 +239,12 @@ def initialize(f, disp, ctx, mode, args, expected, calls, counts):
 
     require([f.d(ctx+i) for i in (0x48, 0x4c, 0x50)] == [21, 13, 32]
             and not f.b(ctx+0x64) and occupancy(f, ctx) == 0, "Initialisation du contexte 0208")
-    f.wd(ctx+0x54, 0x280)
-    f.wd(ctx+0x60, args[1] if mode == "class" else 1)
+    if ids is None:
+        f.wd(ctx+0x54, 0x280)
+        f.wd(ctx+0x60, args[1] if mode == "class" else 1)
+    else:
+        require(mode == "cycle" and 0x280 in ids and f.d(ctx+0x60) == len(ids)
+                and [f.d(ctx+0x54+4*i) for i in range(len(ids))] == ids, "Liste des classes avant ouverture")
     kd = f.q(f.GPU+0x1f58)
     rc = f.call(f.q(kd+0x120), f.GPU, kd, 0x9870) & 0xffffffff
     if mode == "class":
@@ -265,10 +269,10 @@ def occupancy(f, ctx):
     return mask
 
 
-def lifecycle(f, disp, ctx, record, owner, mode, args, expected, calls, counts, *, opening=()):
+def lifecycle(f, disp, ctx, record, owner, mode, args, expected, calls, counts, *, opening=(), ids=None):
     reuse = mode == "reuse"
     if not reuse or args == (0,):
-        initialize(f, disp, ctx, mode, args, expected, calls, counts)
+        initialize(f, disp, ctx, mode, args, expected, calls, counts, ids)
     if mode == "class":
         return
     peer, errors = (0, 0) if reuse else args

@@ -1,6 +1,7 @@
 //! ASUS GX501VIK only. Unprivileged reader of an inherited read-only PCI BAR0.
 //! No address, length, file or value can be supplied on the command line.
 use std::io::{self, Write};
+mod class_sample;
 mod core_masks;
 mod core_sample;
 mod core_words;
@@ -388,6 +389,13 @@ fn main() -> Result<()> {
     }
     if args == ["--irq-fd3"] {
         return irq::capture(false);
+    }
+    if args == ["--classe-vectors"] {
+        class_sample::vectors();
+        return Ok(());
+    }
+    if args == ["--classe-fd3"] {
+        return class_sample::capture();
     }
     if args == ["--core-vectors"] {
         core_sample::vectors();

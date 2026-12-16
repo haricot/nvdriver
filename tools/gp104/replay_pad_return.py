@@ -10,7 +10,7 @@ import replay_dma
 import report
 
 
-def archived_evo(retour=None, links=None, repli=None, irq_report=None, pmc_report=None, core_report=None):
+def archived_evo(retour=None, links=None, repli=None, irq_report=None, pmc_report=None, core_report=None, classe_report=None):
     state = Path(__file__).resolve().parents[2] / "target/gp104-laboratory"
     scan = {}
     replay_dma.parse((state/"last/result.log").read_text(), (state/"receipt").read_text(),
@@ -80,10 +80,20 @@ def archived_evo(retour=None, links=None, repli=None, irq_report=None, pmc_repor
         require(global_samples, "Collecte PMC requise pour le modèle Core")
         with core_report.open("rb") as source:
             operands = parse_report(source.read(4097).decode("ascii"))
+        from emulate_core_init import archived
+        frame.update(archived(scan, operands))
+        frame[0x610490] = channels[0]
         args.extend(operands)
         print(f"ENTREES_CORE=ARCHIVE ECART_XOR_SIMULE={render(delta(operands))} RESTAURATION=NON_PROUVEE")
     elif global_samples:
         print("ENTREES_CORE=SIMULEES MOTIFS_COMPLEMENTAIRES=2")
+    if classe_report is not None:
+        import classe_capture
+        require(core_report is not None and operands == classe_capture.CORE, "Profil Core requis pour les classes")
+        with classe_report.open("rb") as source:
+            methods = classe_capture.parse_report(source.read(4097).decode("ascii"))
+        require(frame.keys().isdisjoint(methods), "Adresse de classe déjà présente dans EVO")
+        frame.update(methods)
     closes = []
     rows = rust_check("emulate_sor1_return.rs", args).decode().splitlines()
     cycle = None
@@ -93,8 +103,10 @@ def archived_evo(retour=None, links=None, repli=None, irq_report=None, pmc_repor
         irq = [line.split() for line in rows if line.startswith("irq_")]
         managed = [line.removeprefix("pmc_").split() for line in rows if line.startswith("pmc_")]
         require(len(managed) == (194 if global_samples else 0), "Cycles de fermeture avec PMC")
-        cycle = ([line.split() for line in rows if line.startswith(labels)], single, irq, samples, managed)
-        rows = [line for line in rows if not line.startswith((*labels, "solo_", "irq_", "pmc_"))]
+        saved = [line.removeprefix("saved_").split() for line in rows if line.startswith("saved_")]
+        require(len(saved) == (97 if core_report else 0), "Cycles avec sauvegarde Core")
+        cycle = ([line.split() for line in rows if line.startswith(labels)], single, irq, samples, managed, saved)
+        rows = [line for line in rows if not line.startswith((*labels, "solo_", "irq_", "pmc_", "saved_"))]
     if retour is None:
         cases = [line.split() for line in rows if line.startswith("return 0,")]
         require(len(cases) == 24, "Matrice des références Core")
@@ -223,12 +235,12 @@ def return_cases(d, disp, ctx, record, calls, frame, cases, reader):
           f"PORT_OCCUPE={busy} VGA_2E={frame[0x619480]:08x}->{frame[0x619480] | 0x4000:08x}")
 
 
-def replay(d, disp, layout, devices, ids, path, reader, retour=None, repli=None, irq_report=None, pmc_report=None, core_report=None):
+def replay(d, disp, layout, devices, ids, path, reader, retour=None, repli=None, irq_report=None, pmc_report=None, core_report=None, classe_report=None):
     with path.open("rb") as source:
         raw = source.read(4097)
         require(len(raw) <= 4096, "Rapport trop long")
         passes = parse_links(raw.decode("ascii"))
-    frame, cases, closes, cycle = archived_evo(retour, passes, repli, irq_report, pmc_report, core_report)
+    frame, cases, closes, cycle = archived_evo(retour, passes, repli, irq_report, pmc_report, core_report, classe_report)
     if pmc_report:
         require(passes[0] == passes[1], "PAD variables")
         require(all(frame[r] == v for r, v in passes[0].items() if r in frame),

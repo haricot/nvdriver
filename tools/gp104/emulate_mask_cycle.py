@@ -47,7 +47,7 @@ def event_only(d, disp, ctx, record, calls, bank, steps, row):
     apply_vga(bank, d.io)
 
 
-def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, sub, reset, *, manage=None):
+def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, sub, reset, *, manage=None, prepare=None):
     from emulate_return_sequence import console, apply_vga, VGA
     from emulate_recovery import request_vga
     for offset, name in ((0x2a0, "023114"), (0x2c0, "023103"), (0x298, "023025")):
@@ -80,7 +80,11 @@ def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, 
             bank = data.copy()
             for post in (False, True):
                 console(d, steps, sub, disp, data, bank, True, post)
-            request_vga(d, disp, steps, data)
+            if prepare:
+                ids = prepare(d, disp, steps, data)
+            else:
+                ids = None
+                request_vga(d, disp, steps, data)
             if manage:
                 manage(log, errors)
             d.io.clear()
@@ -89,7 +93,8 @@ def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, 
             f.state["checks"] = 0
             f.state["case"]["check"] = [int(x.split(":")[2], 16) for x in log.split(",") if x.startswith("tc:")]
             writes.clear()
-            core.lifecycle(f, disp, ctx, record, owner, "cycle", (0, errors), (int(out, 16),), calls, counts)
+            core.lifecycle(f, disp, ctx, record, owner, "cycle", (0, errors), (int(out, 16),),
+                           calls, counts, ids=ids)
             require(writes == [(refs, 4, 9), (refs, 4, 1)] and f.d(refs) == 1,
                     f"Référence temporaire du canal {i} {writes}")
             require(not d.reads and core.trace(d) == trace and not f.state["case"]["check"]
@@ -130,6 +135,8 @@ def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, 
     equal = sum(all(bank[r] == data[r] for r in MASKS) for bank in results.values())
     source = f"{data[0x6100b8]:08x}" if 0x6100b8 in data else "SIMULE"
     label = "CYCLE_CORE_PMC_580_RUST" if manage else "CYCLE_CORE_580_RUST"
+    if prepare:
+        label = "CYCLE_CORE_INITIALISE_580_RUST"
     print(f"{label}=194/194 SANS_COUCHES_AJOUTEES=192 LECTURES_SIMULEES=32 RETOURS_IDENTIQUES={equal} "
           f"B0={data[0x6100b0]:08x}->{results[0xf00ff][0x6100b0]:08x} "
           f"D0={data[0x6100d0]:08x}->{data[0x6100d0] | 0xf00ff:08x} "
