@@ -447,9 +447,63 @@ fn defer(t: &mut Trace, index: u32, raw: u32) {
 
 // _nv023679rm consumes a constructed _nv025057rm context. Test all
 // 16 output bit positions and an empty table (16), with the same input.
-// Only the single-bit case with a nonzero saved low byte is modeled.
-fn restore(words: &[u32], vga: u32, channels: &[u32]) {
-    for index in 0..=16 {
+// The connected fixture injects event 2, one enabled software head,
+// zero interrupt detail and a cleared VGA gate. Neither this transition
+// nor the software references were observed on the laptop.
+#[derive(Clone, Copy)]
+struct Event {
+    clock: u32,
+    caps: u32,
+    vga3c: u32,
+    prepared: bool,
+    first: u32,
+    second: u32,
+}
+
+impl Event {
+    fn dispatch(self, t: &mut Trace) {
+        t.read(0x6100ac, 0x104);
+        t.change(0x6100ac, 0x104, 4);
+        t.read(0x6101d0, 0);
+        for h in 0..4 {
+            t.read(0x6101d4 + 0x800 * h, 0);
+        }
+        t.read(0x6194e8, 0x800);
+        t.service("lookup");
+        t.service("lookup");
+        t.read(0x612b00, self.clock);
+        t.read(0x612b00, self.clock);
+        t.read(0x612004, 0x30700f0f);
+        t.read(0x61c800, self.caps);
+        t.service("lookup");
+    }
+
+    // _nv024342rm samples bits 0, 4 and 8. With bit 4 set,
+    // _nv025177rm preserves all OTHER bits from a fresh read.
+    fn head(self, t: &mut Trace) {
+        t.read(0x616308, self.first);
+        if self.first & 16 != 0 {
+            t.log.push("e:ea2b7ac:de31000".into());
+            t.read(0x616308, self.second);
+            if self.second & 16 != 0 {
+                t.log.push("e:efb0da6:a221000".into());
+            }
+            t.write(0x616308, (self.second & !0x111) | (self.first & 0x111));
+        }
+    }
+
+    fn finish(self, t: &mut Trace) {
+        t.write(0x6101d4, 0);
+        t.write(0x6101d0, 0x80000000);
+        t.read(0x6194e8, 0x800);
+        t.read(0x619494, self.vga3c);
+        t.change(0x619494, self.vga3c, self.vga3c | 8);
+    }
+}
+
+fn restore(words: &[u32], vga: u32, channels: &[u32], event: Option<Event>) {
+    let last = if event.is_some() { 0 } else { 16 };
+    for index in 0..=last {
         for head in 0..4 {
             for (refs, mark, busy) in [
                 (0, 1, 0),
@@ -465,11 +519,21 @@ fn restore(words: &[u32], vga: u32, channels: &[u32]) {
                     defer(&mut t, channel, channels[channel as usize]);
                 }
                 t.log.push("ts:0:0".into());
-                for _ in 0..3 {
-                    t.service("lookup");
-                }
+                let port = if let Some(e) = event {
+                    e.dispatch(&mut t);
+                    if busy == 0 {
+                        0
+                    } else {
+                        0x80000531
+                    }
+                } else {
+                    for _ in 0..3 {
+                        t.service("lookup");
+                    }
+                    0x531 | (busy << 31)
+                };
                 let remaining = if mark == 1 {
-                    t.release(0, refs, 0x531 | (busy << 31))
+                    t.release(0, refs, port)
                 } else {
                     refs
                 };
@@ -495,14 +559,26 @@ fn restore(words: &[u32], vga: u32, channels: &[u32]) {
                     t.change(r, src, low);
                     t.change(r, low, (low & !0xff00) | (value & 0xff00));
                 }
-                t.read(0x619e0c, (words[2] & 0xffff0000) | (words[1] & 0xffff));
+                // _nv025028rm scans the saved low bytes. When PRE
+                // already cleared them all, the enabled head is used.
+                for h in 0..4 {
+                    let i = 3 * h;
+                    let saved = (words[i + 2] & 0xffff0000) | (words[i + 1] & 0xffff);
+                    t.read(0x619e0c + 16 * h as u32, saved);
+                    if saved & 255 != 0 {
+                        break;
+                    }
+                }
                 for h in 0..4 {
                     let r = 0x619e04 + 16 * h;
                     let word = words[3 * h as usize];
                     t.read(r, word);
                     t.change(r, word, (word & !1) | u32::from(h == 0));
                 }
-                if mapped != 0 {
+                if let Some(e) = event {
+                    t.read(0x61c804, 1);
+                    e.head(&mut t);
+                } else if mapped != 0 {
                     t.service("type");
                 }
                 t.vga_field(0x2e, vga, vga, true);
@@ -512,11 +588,23 @@ fn restore(words: &[u32], vga: u32, channels: &[u32]) {
                 }
                 t.service("sub_b8");
                 t.service("sub_278");
+                let mut inputs = vec![index, head, refs, mark, busy];
+                let label = if let Some(e) = event {
+                    inputs.extend([e.first, e.second]);
+                    e.finish(&mut t);
+                    if e.prepared {
+                        "pre_event"
+                    } else {
+                        "event_pre"
+                    }
+                } else {
+                    "return"
+                };
                 // Last call _nv024002rm leaves 56 in EAX. Its caller
                 // does not test this value as a completion status.
                 t.emit(
-                    "return",
-                    &[index, head, refs, mark, busy],
+                    label,
+                    &inputs,
                     &[0x56, remaining, mapped],
                     Evidence::Refused,
                 );
@@ -530,7 +618,7 @@ fn main() {
         .skip(1)
         .map(|w| u32::from_str_radix(&w, 16).unwrap())
         .collect();
-    assert_eq!(args.len(), 25);
+    assert!(matches!(args.len(), 25 | 28));
     let raw = args[0];
     let evo = Evo {
         vga2e: args[9],
@@ -538,16 +626,45 @@ fn main() {
         heads: args[11],
         vga17: args[12],
     };
-    let heads = &args[13..];
+    let heads = &args[13..25];
     assert_eq!(evo.class, 0x280);
     assert_eq!(evo.heads & 15, 4);
     assert_eq!(&args[1..9], &[0x4000_0088; 8]);
     assert_eq!(raw, 0x4807_0088);
     assert_eq!(heads[1] & 0xffff, 1);
     assert!([4, 7, 10].iter().all(|i| heads[*i] & 0xffff == 0));
+    if let [clock, caps, vga3c] = args[25..] {
+        // _nv024085rm copies the saved mask into the other slot
+        // and clears both VGA selectors before returning to PRE.
+        let mut prepared = heads.to_vec();
+        for head in prepared.chunks_exact_mut(3) {
+            head[2] = (head[2] & !0xffff) | (head[1] & 0xffff);
+            head[1] &= !0xffff;
+        }
+        for (is_prepared, words, vga, selector) in [
+            (false, heads, evo.vga2e, vga3c),
+            (true, prepared.as_slice(), evo.vga2e & !0x4000, vga3c & !8),
+        ] {
+            for bits in [0, 1, 0x100, 0x101] {
+                for (first, second) in [(bits, 0), (bits | 16, 0xa5a50202), (bits | 16, 0x5a5a0111)]
+                {
+                    let event = Event {
+                        clock,
+                        caps,
+                        vga3c: selector,
+                        prepared: is_prepared,
+                        first,
+                        second,
+                    };
+                    restore(words, vga, &args[..9], Some(event));
+                }
+            }
+        }
+        return;
+    }
     ownership(raw);
     close(raw, evo);
-    restore(heads, evo.vga2e, &args[..9]);
+    restore(heads, evo.vga2e, &args[..9], None);
     select_class();
     cycles(raw, evo);
     // Deliberately vary both the selected byte and the neighbouring bytes.

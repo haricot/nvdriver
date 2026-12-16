@@ -10,7 +10,7 @@ import replay_dma
 import report
 
 
-def archived_evo():
+def archived_evo(retour=None, links=None):
     state = Path(__file__).resolve().parents[2] / "target/gp104-laboratory"
     scan = {}
     replay_dma.parse((state/"last/result.log").read_text(), (state/"receipt").read_text(),
@@ -25,10 +25,27 @@ def archived_evo():
     channels = core.controls(words)
     evo = core.evo_inputs(words, channels) if channels else None
     require(frames[0] == frames[1] and evo and frame[0x612004] == 0x30700f0f, "Profil EVO")
+    # The IRQ decision and the selector 0x17 come from the separate
+    # CRTC and EVO sections of the same archive, never from defaults.
+    crtc = [tuple(words[base+i] for i in range(10)) for base in (0x709, 0x714, 0x809, 0x814)]
+    require(len(set(crtc)) == 1 and crtc[0][:4] == (0x100, 0x803, frame[0x619f00], frame[0x619f04]),
+            "Profil CRTC variable ou inattendu")
+    frame.update({0x6100ac: crtc[0][0], 0x6194e8: crtc[0][1], 0x619494: crtc[0][4], 0x619498: evo[2]})
     heads = [frame[0x619e00+16*h+off] for h in range(4) for off in (4, 8, 12)]
-    rows = rust_check("emulate_sor1_return.rs", [*channels, frame[0x619480], *evo, *heads])
-    cases = [line.split() for line in rows.decode().splitlines() if line.startswith("return 0,")]
-    require(len(cases) == 24, "Matrice des références Core")
+    args = [*channels, frame[0x619480], *evo, *heads]
+    if retour is not None:
+        from return_report import compare_report
+        with retour.open("rb") as source:
+            frame.update(compare_report(source.read(4097).decode("ascii"), links, frame))
+        args.extend([frame[0x612b00], frame[0x61c800], frame[0x619494]])
+    rows = rust_check("emulate_sor1_return.rs", args).decode().splitlines()
+    if retour is None:
+        cases = [line.split() for line in rows if line.startswith("return 0,")]
+        require(len(cases) == 24, "Matrice des références Core")
+    else:
+        cases = [line.split() for line in rows]
+        require([row[0] for row in cases] == ["event_pre"]*288 + ["pre_event"]*288,
+                "Matrice des ordres de retour")
     return frame, cases
 
 
@@ -141,12 +158,12 @@ def return_cases(d, disp, ctx, record, calls, frame, cases, reader):
           f"PORT_OCCUPE={busy} VGA_2E={frame[0x619480]:08x}->{frame[0x619480] | 0x4000:08x}")
 
 
-def replay(d, disp, layout, devices, ids, path, reader):
+def replay(d, disp, layout, devices, ids, path, reader, retour=None):
     with path.open("rb") as source:
         raw = source.read(4097)
         require(len(raw) <= 4096, "Rapport trop long")
         passes = parse_links(raw.decode("ascii"))
-    frame, cases = archived_evo()
+    frame, cases = archived_evo(retour, passes)
     for slot, function in ((0x5b0, "024560"), (0x5b8, "024499"), (0x5c0, "025025"),
                            (0x5e0, "025055"), (0x940, "025068")):
         require(f.q(disp+slot) == f.by_name["_nv"+function+"rm"], "HAL de routage")
@@ -192,5 +209,9 @@ def replay(d, disp, layout, devices, ids, path, reader):
     verify_sor1(ctx, frame)
     for offset in (0x1914, 0x192e, 0x1932, 0x2be0):
         f.wb(disp+offset, 1)
-    return_cases(d, disp, ctx, record, calls, frame, cases, reader)
-    print("ENTREES_SIMULEES=612b00,61c800 VRAM_REUSE=REFUSEE PMU_START=NON_ATTEINT")
+    if retour is None:
+        return_cases(d, disp, ctx, record, calls, frame, cases, reader)
+        print("ENTREES_SIMULEES=612b00,61c800 VRAM_REUSE=REFUSEE PMU_START=NON_ATTEINT")
+    else:
+        from emulate_return_sequence import verify
+        verify(d, disp, ctx, record, calls, frame, cases)

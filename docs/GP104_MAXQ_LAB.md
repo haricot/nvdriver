@@ -10,44 +10,79 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Prochain essai · entrées du retour SOR1 en lecture seule
+### Entrées du retour SOR1 · collecte terminée le 16 décembre 2026
 
-**Ne pas refaire les essais DCB, EVO ou liens.** Sur le GX501VIK préparé,
-depuis le compte habituel de la console texte locale **Manjaro - NVDRIVER
-GP104 Laboratory**, lancer `~/tmp/gp104-retour essai` sans sudo. Si le risque
-est accepté, taper `OUI RETOUR` à l’invite visible. Entrée seule annule.
-Le mot de passe sudo peut ensuite être demandé.
+**Ne pas relancer DCB, EVO, liens ou retour.** Le résultat se consulte
+avec `~/tmp/gp104-retour bilan` depuis la session normale. Garder les
+archives de chaque démarrage. Aucun essai de restitution physique
+n’est prêt. La propriété du canal et l’arrêt du balayage restent à prouver.
 
-La console simpledrm reste attachée. Aucun clignotement attendu.
-Une lecture MMIO peut bloquer la machine et imposer un redémarrage
-manuel qui peut lui-même se bloquer. Le délai logiciel ne peut pas
-interrompre un accès matériel bloqué. Aucun redémarrage automatique.
-En cas de refus, de blocage ou de résultat incomplet, ne pas relancer.
-Conserver le rapport et les protections du noyau. `~/tmp/gp104-retour bilan`
-relit le dernier résultat même depuis la session normale.
-Chaque essai confirmé dispose de son propre dossier sous
-`~/.local/share/nvdriver-gp104/retour/`.
+**Mesures sur le portable.** La lecture autonome sous 7.3.9-1-MANJARO
+se termine avec `RETOUR_EXIT=0`. La console simpledrm reste attachée.
+Les deux passes de 14 mots complémentaires concordent. Les 21 adresses
+communes avec les liens v2 et les 24 communes avec EVO concordent aussi.
+Ces ensembles se recoupent. Les collectes ont eu lieu sur des démarrages
+distincts. Le 36/36 est celui du module EVO archivé sous 7.3.8-1.
+Le lecteur n’a besoin d’aucun module. Ne pas charger cet ancien module
+sur le nouveau noyau.
 
-Le lecteur autonome est prévu pour les noyaux Manjaro 7.3.8-1 et
-7.3.9-1. Le 36/36 appartient au module EVO archivé sous 7.3.8-1.
-Le lecteur ne charge aucun module. `~/tmp/gp104-retour check` vérifie
-hors ligne le reçu, les deux anciens profils EVO, les deux passes de
-liens v2 et la liste fixe des lectures. Les commandes de collecte
-précédentes du lecteur de liens sont retirées.
+Les quatre lectures de 0x612b00 donnent 0x03d10040. Les deux lectures de
+0x61c800 donnent 0x0b000b00. Pour le protocole 9, le champ 17:16 vaut 1
+et le champ 25:24 vaut 3, donc la comparaison de `_nv025068rm` attend 1.
+Le résultat `SANS_ASSERTION` dépend du maintien de ces entrées après
+acquittement. Toutes les valeurs mesurées précèdent cet acquittement.
 
-Le programme vérifie le profil, le routage complet et la branche
-0x61c984 avant les 14 lectures complémentaires. Seules deux adresses
-sont nouvelles. Il conserve les deux lectures de 0x612b00, vérifie
-0x612004, relève 0x61c800 et regroupe les sélecteurs et les données des
-quatre têtes VGA. Les deux passes doivent être complètes et identiques.
-Toute divergence arrête le diagnostic. La procédure ne commande ni
-arrêt, ni restauration, ni écriture VRAM.
+**[QEMU TCG]** Le lecteur et son courtier sous 7.3.9-1, sur un fichier
+sans accès PCI hôte, reproduisent à l’identique les 23 lignes de la
+collecte, de `PASSE_LIENS=1` à `RETOUR_PHYSIQUE=NON_TENTE`.
 
-- `HYPOTHESE_025068` prédit une seule comparaison du pilote si les
-  entrées restent inchangées après acquittement. `SANS_ASSERTION`,
-  `ASSERTION_60` et `ASSERTION_72` ne sont pas des états matériels.
-- `RETOUR_EXIT=0` indique une collecte complète. La propriété du canal,
-  le retour visible de la console et l’arrêt du balayage restent à prouver.
+### Rejeu du retour avec les mesures SOR1
+
+**[D/E]** L’option `--retour` de `emulate_pad_links.py` rapproche les
+archives et refuse les entrées absentes, contradictoires ou menant à une
+assertion SOR1. Le banc exécute la sauvegarde et la restitution console
+sans VBE (`_nv057599rm`, `_nv057598rm`) autour de deux ordres possibles
+pour PRE et le traitement de l’événement 2. Les étapes partagent les
+mêmes mots VGA. Le banc vérifie chaque lecture et chaque écriture et
+suit les états logiciels 0 → 2 → 3 → 1 → 0.
+
+Sur l’ELF 580.178.04, `_nv024937rm` attend l’événement.
+`_nv024292rm`, `_nv023682rm`, `_nv024491rm`, `_nv024208rm`,
+`_nv023679rm` et `_nv024932rm` exécutent les branches sélectionnées
+dans Unicorn. L’événement 0x104 au lieu du 0x100 initial, le passage du
+contrôle 0x6194e8 de 0x803 à 0x800, les détails d’interruption nuls,
+la tête logicielle 0 active et les références sont des hypothèses.
+Les services de plateforme, de temps, de notification et de bus sont
+simulés. Aucune valeur après acquittement n’a été lue sur la carte.
+
+| Ordre simulé | Écarts finaux parmi les 15 mots VGA suivis |
+| --- | --- |
+| Événement puis PRE | 0x619494 passe de 0x00f30008 à 0x00f30000 et 0x619e08 de 1 à 0 |
+| PRE puis événement | 0x619480 passe de 0x1fdc0100 à 0x1fdc4100 et 0x619e0c de 1 à 0 |
+
+Les deux ordres donnent chacun 288 traces d’événement concordantes entre
+Rust et le binaire, dans chacune des deux banques d’identifiants DCB.
+Par ordre, les 24 variantes Core sont croisées avec 12 scénarios pour
+0x616308. `_nv024342rm` examine les bits 0, 4 et 8. Si le bit 4 est posé,
+`_nv025177rm` les conserve depuis la première lecture et reprend les
+autres bits de la seconde. Les 192 écritures correspondantes par ordre
+sont simulées. Aucune hypothèse sur ce mot ne résout les deux écarts VGA.
+
+Le dernier abandon de référence dans `_nv023011rm` efface uniquement le
+bit 0 du port. Sur 48 écritures le mot initial nul reste nul. Sur 48
+autres le bit 31 injecté reste posé. Les neuf ports mesurés dans EVO
+valaient zéro. Les cas « occupé » du banc historique provenaient de
+ses entrées synthétiques.
+
+**Contrôles négatifs.** Sans événement, avec ou sans tour d’attente
+supplémentaire, ou avec l’événement et 0x803 maintenu, l’expiration
+0x65 renvoie zéro à l’appelant et laisse la demande +0x192e active.
+Dans la branche +0x1f10, la demande peut être effacée sans entrée dans
+`_nv023679rm`. Ce dernier test s’arrête juste après l’effacement.
+Le banc vérifie donc l’entrée, les accès, la sortie et les états finaux.
+L’ordre effectif, la transition du contrôle VGA et la récupération de
+la console restent à établir avant un essai d’arrêt. La réutilisation
+de VRAM et le démarrage du PMU restent bloqués.
 
 ### Routage des liens v2 · collecte terminée
 
@@ -162,7 +197,9 @@ pilote d’origine donnerait zéro.
 Pour reproduire le contrôle hors ligne, depuis la racine du dépôt et
 dans l’environnement des oracles 580, utiliser les commandes suivantes.
 Le rejeu DCB exige la copie vidéo privée, son empreinte connue,
-le rapport liens v2 dans `$LIENS` et l’archive EVO du banc.
+le rapport liens v2 dans `$LIENS` et l’archive EVO du banc. Pour les
+deux dernières commandes, `$RETOUR` désigne le fichier `result.log`
+privé du lecteur de retour.
 
 ```sh
 out=target/gp104-laboratory/evidence/retour
@@ -174,6 +211,9 @@ rustc --edition 2024 -Dwarnings -C target-feature=+crt-static -C opt-level=2 too
 test -n "$ROM" && test -n "$SHA256" && test -n "$LIENS"
 "$REA_PYTHON" -EsB tools/gp104/emulate_pad_links.py --rom "$ROM" --sha256 "$SHA256" --liens "$LIENS"
 "$REA_PYTHON" -EsB tools/gp104/emulate_pad_links.py --rom "$ROM" --sha256 "$SHA256" --liens "$LIENS" --occupied
+test -n "$RETOUR"
+"$REA_PYTHON" -EsB tools/gp104/emulate_pad_links.py --rom "$ROM" --sha256 "$SHA256" --liens "$LIENS" --retour "$RETOUR"
+"$REA_PYTHON" -EsB tools/gp104/emulate_pad_links.py --rom "$ROM" --sha256 "$SHA256" --liens "$LIENS" --retour "$RETOUR" --occupied
 ```
 
 ### Rappel de la collecte DCB passée, à ne pas répéter

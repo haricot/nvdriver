@@ -228,7 +228,10 @@ if __name__ == "__main__":
     parser.add_argument("--sha256")
     parser.add_argument("--occupied", action="store_true")
     parser.add_argument("--liens", type=Path, help="result.log de la collecte de liens v2")
+    parser.add_argument("--retour", type=Path, help="result.log de la collecte de retour SOR1")
     args = parser.parse_args()
+    if args.retour and not args.liens:
+        parser.error("--retour exige --liens")
     if (args.liens or args.occupied or args.sha256) and not args.rom:
         parser.error("--rom et --sha256 requis")
     construct(0, 0, 0)
@@ -243,7 +246,7 @@ if __name__ == "__main__":
             devices, ids = board(driver, display, topology, data, 0xf00 if args.occupied else 0)
             if args.liens:
                 from replay_pad_return import replay
-                replay(driver, display, topology, devices, ids, args.liens, READER)
+                replay(driver, display, topology, devices, ids, args.liens, READER, args.retour)
         else:
             verify_profile(driver, display, context)
             selectors(driver, display, topology)

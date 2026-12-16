@@ -167,7 +167,7 @@ def close(f, disp, record, ctx, link, args, expected, calls):
     return rc
 
 
-def restore(f, disp, record, ctx, args, expected, calls, *, output_type=3):
+def restore(f, disp, record, ctx, args, expected, calls, *, output_type=3, dispatch=None):
     index, head, refs, mark, _ = args
     tail, remaining, mapped = expected
     require([f.d(ctx+0x2110+4*h) for h in range(4)] == [mapped, 0, 0, 0], "Masque DCB avant retour")
@@ -183,10 +183,9 @@ def restore(f, disp, record, ctx, args, expected, calls, *, output_type=3):
     if mark == 1:
         route.append("023011")
     route.extend(["023166", "023011"]*2+["025028", "025040", "024002"])
-    # Direct call to the stage-2 handler, not an IRQ injection. In this
-    # profile +45998 is zero, so it never consumes the optional arguments.
+    # The direct fixture and the event-driven one both leave +45998 clear.
     require(f.d(disp+0x45998) == 0, "Mode de restauration inconnu")
-    eax = f.call(f.q(disp+0x13c0), f.GPU, disp, 0, 0) & 0xffffffff
+    eax = (f.call(f.q(disp+0x13c0), f.GPU, disp, 0, 0) if dispatch is None else dispatch()) & 0xffffffff
     require(eax == tail and calls == route and not any(f.b(disp+i) for i in (0x1914, 0x192e, 0x2be0))
             and [f.d(disp+0x2a10+4*h) for h in range(4)] == [output_type if index < 16 else 1, 1, 1, 1],
             f"Retour des têtes {args} {calls}")
