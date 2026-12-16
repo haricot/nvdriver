@@ -375,7 +375,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args == ["--irq-fd3"] {
-        return irq::capture();
+        return irq::capture(false);
+    }
+    if args == ["--pmc-vectors"] {
+        irq::pmc_vectors();
+        return Ok(());
+    }
+    if args == ["--pmc-fd3"] {
+        return irq::capture(true);
     }
     if args == ["--repli-layout"] {
         repli::layout();

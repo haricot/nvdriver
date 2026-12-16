@@ -10,47 +10,94 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Interruptions des quatre têtes · contrôle manuel du 16 décembre 2026
+### Interruption globale d’affichage · prochain contrôle manuel
 
-**Prochain essai unique sur ce portable.** Sur la console texte locale
-du démarrage Laboratory, avec le compte habituel et sans sudo devant
-la commande, lancer `~/tmp/gp104-irq essai`. Lire les conditions et
-confirmer par `OUI IRQ` ou annuler par Entrée. Une lecture matérielle
-peut bloquer la machine et imposer un redémarrage manuel qui peut aussi
-se bloquer. Ne pas relancer après un refus, une interruption ou un blocage.
-Relire le rapport avec `~/tmp/gp104-irq bilan` depuis la session normale.
+Seul le contrôle **PMC** reste à faire. Ne pas relancer IRQ ni les
+collectes antérieures. Le registre global 0x000100 détermine si le
+gestionnaire peut sélectionner le moteur d’affichage en l’absence de
+demande logicielle. La mesure FIFO_PMC des archives vient de 0x000200.
+La valeur 0x100 à 0x6100ac est un état local du superviseur.
 
-L’outil autonome garde simpledrm attaché. Le courtier ouvre uniquement
-BAR0 en lecture seule et abandonne les privilèges avant le lecteur Rust.
-Pas de modification de GRUB, de chargement de module, d’acquittement,
-d’écriture de registre ou de VRAM, de clignotement ni de redémarrage
-automatique. Chaque essai confirmé dispose de son propre répertoire.
-Le contrôle hors ligne `~/tmp/gp104-irq check` vérifie le reçu EVO
-historique, les archives et les vecteurs du lecteur.
+Sur la console texte locale du démarrage Laboratory, avec le compte
+habituel, lancer `~/tmp/gp104-pmc essai` sans sudo devant la commande.
+Lire les conditions et confirmer par `OUI PMC` ou annuler par Entrée.
+Une lecture peut bloquer la machine et imposer un redémarrage manuel
+qui peut aussi se bloquer. Ne pas relancer après un refus, une
+interruption ou un blocage. Le rapport se relit avec `~/tmp/gp104-pmc bilan`.
+Le contrôle `~/tmp/gp104-pmc check` fonctionne hors ligne. Le reçu EVO
+36/36 est historique et concerne le module de la collecte EVO.
 
-**Pourquoi ces lectures sont utiles.** Les quatre relevés EVO donnent
-0x0f100000 à 0x610088. Dans le chemin direct de `_nv024675rm`, les bits
-24 à 27 font lire les quatre états de tête avant la branche VGA. Le bit
-20 sélectionne cette branche. Les deux passes, espacées de 50 ms,
-vérifient le routage, les valeurs du rapport repli et les contrôles du
-canal. Elles lisent deux fois par tête 0x6100bc + 0x800 × indice.
-`_nv035358rm` traduit neuf bits du premier mot. `_nv035360rm` ajoute
-le bit 6 du résultat à partir du bit 26 du second mot. Les variations
-sont conservées. Aucune valeur issue du rapport ne sert d’adresse.
+Le courtier ouvre uniquement BAR0 en lecture seule et abandonne ses
+privilèges avant le lecteur Rust. simpledrm reste attaché. Aucun module
+chargé, aucune écriture de registre ou de VRAM, aucun acquittement,
+clignotement ou redémarrage automatique. Les gardes du routage, de la
+console et des masques restent actives. Deux passes espacées de 50 ms
+encadrent chacune les lectures du résumé et des quatre têtes par deux
+lectures de 0x000100. Ces mesures successives ne sont pas atomiques.
 
-| Résultat | Interprétation |
+| Résultat de DISP_SI_KDISP_NUL | Interprétation pour les deux lectures de la passe |
 | --- | --- |
-| `DRAPEAUX_SI_KDISP_NUL_1`, `_2` | Un mot non nul sélectionnerait `_nv035233rm` pour la tête correspondante avant le traitement VGA. Un bit logiciel à KDISP +0x304 peut aussi imposer ce service. |
-| `DRAPEAUX_ENTRE_PASSES` | Si le décodage varie, conserver les deux jeux de données pour le rejeu. |
-| `BITS_AJOUTES_SI_OUVERTURE_B8` | Bits du masque 0x6100b8 qui seraient ajoutés par le chemin d’ouverture étudié. |
-| `IRQ_EXIT=0` | Collecte cohérente avant acquittement. L’état après écriture, la propriété du canal et la restitution physique restent inconnus. |
+| [1, 1] | Le bit 26 global sélectionne le moteur 2 aux deux instants observés. |
+| [0, 0] | La voie globale seule ne demande pas le service aux instants observés. |
+| [0, 1] ou [1, 0] | Le bit varie pendant la passe. Conserver les deux valeurs. |
 
-**[D/E]** `emulate_irq_heads.py` compare 268 vecteurs du lecteur aux
-instructions 580.178.04, puis accepte en option `--report <result.log>`
-pour vérifier les huit paires recueillies. Le banc suppose un masque
-logiciel KDISP nul. **[QEMU TCG]** Sur un fichier simulant BAR0 sous
-7.3.9-1-MANJARO, les profils synthétiques sans et avec drapeaux actifs
-sont distingués. Le résumé 0x0e100000 provoque un refus en première passe.
+Comparer aussi les deux passes. Un `PMC_EXIT=0` indique une collecte
+complète. Le rapport ne mesure ni les champs logiciels de KDISP ni
+la livraison d’un événement après acquittement.
+
+**[D/E]** `emulate_managed_irq.py` vérifie les 1 152 vecteurs du lecteur
+contre le binaire 580.178.04. L’option `--report <result.log>` rejoue
+également les quatre mesures globales et les huit paires de tête.
+Le banc utilise les 13 entrées fixes GP104 de `_nv037646rm`, un GPU
+et un fournisseur d’affichage installé. `_nv037675rm` combine la lecture
+de 0x000100 par `_nv037628rm` et les sources logicielles. Dans ce modèle,
+KDISP +0x304 non nul sélectionne aussi le moteur 2 quand +0x21b vaut
+zéro. Sinon, cette demande logicielle est dirigée vers 0xb1.
+
+**[QEMU TCG]** Dans l’invité 7.3.9-1-MANJARO sur fichier simulant
+BAR0, 0x00000020 et 0x04000020 donnent les deux sélections attendues.
+0xffffffff entraîne un refus à la première lecture globale.
+
+### Interruptions des quatre têtes · collecte terminée le 16 décembre 2026
+
+**[Portable, lecture seule]** Les deux passes sous 7.3.9-1-MANJARO
+donnent 0x0f100000 à 0x610088 et 0xb0000307 à 0x6100b8.
+Les deux lectures de la tête 0 valent 0x02000001. Chaque autre tête
+donne deux fois 1. Les drapeaux calculés sans demande logicielle valent
+9, 1, 1, 1. Le OU avec 7 à l’ouverture laisse le masque B8 inchangé.
+Aucune opération d’arrêt ni de restauration physique n’a eu lieu.
+**[QEMU TCG]** Les onze lignes du lecteur ont été reproduites à
+l’identique sur fichier avec les mots du rapport.
+
+**[D/E]** `emulate_irq_heads.py` vérifie 268 vecteurs. Le rejeu complet
+avec `emulate_pad_links.py` prend `--irq <result.log>` en complément
+de `--repli`, `--retour`, `--liens`, `--rom` et `--sha256`.
+Les deux banques d’identifiants DCB simulées donnent les mêmes résultats.
+Le masque B8 de l’archive est conservé sur 32 bits. Les réponses après
+écriture, les objets logiciels, le temps et les files de rappels vides
+restent des hypothèses distinctes des mots lus sur le portable.
+
+- `_nv024675rm` examine les quatre têtes sous le verrou KDISP +0x32c
+  avant la branche VGA. Dans `_nv035233rm`, le traitement du bit 0
+  via `_nv035249rm` appelle une première fois `_nv035394rm` avec 9.
+  Les compteurs sont mis à jour avant le second appel, qui utilise les
+  drapeaux de la tête. Dans la trace émulée, la première valeur écrite
+  est 0x02333f81 pour toutes. La seconde vaut 0x02333f81 pour la tête 0
+  et 0x00333f81 pour les trois autres.
+- Par passe et par banque, 128 préfixes directs couvrent les 16 masques
+  logiciels, deux modes de compteur, avec et sans miroir, et les deux
+  valeurs du paramètre de service. Ils s’arrêtent au retour de +0x1360
+  dans `_nv024537rm`, avant la suite de la reconfiguration.
+  Vingt scénarios distincts traitent les délais après un acquittement
+  supposé. Les 148 traces concordent avec Rust.
+- Pour le chemin géré, `_nv024662rm` passe par `_nv037740rm`,
+  `_nv037731rm` et le fournisseur KDISP `_nv040159rm` avant
+  `_nv024675rm` si le moteur 2 est sélectionné. Les 28 scénarios
+  par passe et par banque donnent 16 traitements et 12 demandes
+  encore actives. Le bit global est simulé. Une expiration 0x65
+  supprime le dernier passage du service. Un statut zéro peut aussi
+  laisser la demande intacte si le bit global ou le bit 20 du résumé
+  manque au passage final. Le statut seul ne valide pas la restitution.
 
 ### Masques de fermeture du canal Core · collecte terminée
 
@@ -87,18 +134,6 @@ Le premier et le dernier utilisateur de cet objet restent hors scénario.
   de type 6 demeurent occupées. Aucune couche Base ou Overlay n’est
   ajoutée. Les deux écarts VGA de chaque ordre persistent. La demande
   reste en attente après l’échec précoce sans événement injecté.
-
-**[D/E]** `emulate_irq_return.py` exécute la route directe
-`_nv024662rm` → `_nv024675rm` en supposant l’absence du gestionnaire
-GPU +0x2110 et des états individuels de tête nuls. Le chemin par
-`_nv037740rm` reste distinct. Deux préfixes s’arrêtent au retour de
-+0x1360 dans `_nv024537rm`. Dans cinq essais séparés de `_nv022816rm`,
-le bit 8 initial est supposé acquitté. Trois livraisons de l’événement 2
-atteignent `_nv023679rm`. À la dernière lecture, une expiration 0x65
-supprime le dernier passage du service. Sans bit 20 au passage final,
-le statut vaut zéro avec la demande encore active. Ces deux cas imposent
-de vérifier l’effet du traitement au-delà du statut.
-
 
 ### Restitution du canal et délais dans 580.178.04
 

@@ -10,7 +10,7 @@ import replay_dma
 import report
 
 
-def archived_evo(retour=None, links=None, repli=None):
+def archived_evo(retour=None, links=None, repli=None, irq_report=None):
     state = Path(__file__).resolve().parents[2] / "target/gp104-laboratory"
     scan = {}
     replay_dma.parse((state/"last/result.log").read_text(), (state/"receipt").read_text(),
@@ -50,6 +50,22 @@ def archived_evo(retour=None, links=None, repli=None):
         args.extend(data[r] for r in MASKS)
         print(f"MASQUES_AVANT_ACQUITTEMENT=8 TETE0_BIT4={data[DETAIL[-1]] >> 4 & 1} "
               f"DETAIL_NON_NUL={int(any(data[r] for r in DETAIL[:-1]))} EVENEMENT=SIMULE")
+    samples = None
+    if irq_report is not None:
+        from irq_capture import parse_report
+        from repli_capture import MASKS, DETAIL
+        require(repli is not None and [frame[r] for r in MASKS + DETAIL] == [0]*6+[0x80000000]+[0]*7,
+                "État avant IRQ incompatible avec repli")
+        with irq_report.open("rb") as source:
+            samples = parse_report(source.read(4097).decode("ascii"))
+        # Restrict the full dispatch oracle to the observed callbacks. The
+        # independent decoder still accepts the other profiles for analysis.
+        require(all(masks == [9, 1, 1, 1] for _, _, masks in samples),
+                "Autre chemin de service IRQ, analyser avec emulate_irq_heads.py")
+        frame[0x6100b8] = samples[0][0]
+        args.append(frame[0x6100b8])
+        for _, pairs, _ in samples:
+            args.extend(pairs)
     closes = []
     rows = rust_check("emulate_sor1_return.rs", args).decode().splitlines()
     cycle = None
@@ -57,7 +73,7 @@ def archived_evo(retour=None, links=None, repli=None):
         single = [line.split() for line in rows if line.startswith("solo_")]
         labels = ("readback ", "cycle ")
         irq = [line.split() for line in rows if line.startswith("irq_")]
-        cycle = ([line.split() for line in rows if line.startswith(labels)], single, irq)
+        cycle = ([line.split() for line in rows if line.startswith(labels)], single, irq, samples)
         rows = [line for line in rows if not line.startswith((*labels, "solo_", "irq_"))]
     if retour is None:
         cases = [line.split() for line in rows if line.startswith("return 0,")]
@@ -187,12 +203,12 @@ def return_cases(d, disp, ctx, record, calls, frame, cases, reader):
           f"PORT_OCCUPE={busy} VGA_2E={frame[0x619480]:08x}->{frame[0x619480] | 0x4000:08x}")
 
 
-def replay(d, disp, layout, devices, ids, path, reader, retour=None, repli=None):
+def replay(d, disp, layout, devices, ids, path, reader, retour=None, repli=None, irq_report=None):
     with path.open("rb") as source:
         raw = source.read(4097)
         require(len(raw) <= 4096, "Rapport trop long")
         passes = parse_links(raw.decode("ascii"))
-    frame, cases, closes, cycle = archived_evo(retour, passes, repli)
+    frame, cases, closes, cycle = archived_evo(retour, passes, repli, irq_report)
     for slot, function in ((0x5b0, "024560"), (0x5b8, "024499"), (0x5c0, "025025"),
                            (0x5e0, "025055"), (0x940, "025068")):
         require(f.q(disp+slot) == f.by_name["_nv"+function+"rm"], "HAL de routage")

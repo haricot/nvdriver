@@ -1,6 +1,7 @@
 //! Read-only GP104 inputs to the head dispatch before the VGA branch.
 use super::{bar, ensure, io, repli, Result, Write};
 
+const GLOBAL: usize = 0x100;
 const SUMMARY: usize = 0x610088;
 const EXTRA: usize = 0x6100b8;
 const HEADS: [usize; 4] = [0x6100bc, 0x6108bc, 0x6110bc, 0x6118bc];
@@ -36,18 +37,44 @@ pub fn vectors() {
     }
 }
 
+// _nv037675rm, fixed GP104 table from _nv037646rm. The single GPU
+// model has no extra sources. Neither KDISP field is a BAR0 register.
+fn selected(pending: u32, software: u32, split: bool) -> bool {
+    pending & (1 << 26) != 0 || (software != 0 && !split)
+}
+
+pub fn pmc_vectors() {
+    println!("PMC={GLOBAL:06x} MOTEUR=2");
+    for split in [false, true] {
+        for mask in 0..16 {
+            for word in [0, u32::MAX, 0xfbffffff, 0x0f100000]
+                .into_iter()
+                .chain((0..32).map(|i| 1 << i))
+            {
+                println!(
+                    "{} {mask:x} {word:x} {}",
+                    u8::from(split),
+                    u8::from(selected(word, mask, split))
+                );
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Inputs {
+    global: Option<[u32; 2]>,
     extra: u32,
     pairs: [u32; 8],
 }
 
-fn sample(mut read: impl FnMut(usize) -> Result<u32>) -> Result<Inputs> {
+fn sample(pmc: bool, mut read: impl FnMut(usize) -> Result<u32>) -> Result<Inputs> {
     let (masks, detail) = repli::sample(&mut read)?;
     ensure(
         masks == [0, 0, 0, 0, 0, 0, 0x80000000, 0] && detail == [0; 6],
         "État de repli modifié",
     )?;
+    let before = pmc.then(|| read(GLOBAL)).transpose()?;
     ensure(read(SUMMARY)? == 0x0f100000, "Résumé IRQ hors profil")?;
     let extra = read(EXTRA)?;
     let mut pairs = [0; 8];
@@ -59,6 +86,10 @@ fn sample(mut read: impl FnMut(usize) -> Result<u32>) -> Result<Inputs> {
         read(EXTRA)? == extra && read(SUMMARY)? == 0x0f100000,
         "Masque complémentaire ou résumé IRQ variable",
     )?;
+    let global = match before {
+        Some(word) => Some([word, read(GLOBAL)?]),
+        None => None,
+    };
     ensure(
         read(0x6100ac)? == 0x100
             && read(0x6194e8)? == 0x803
@@ -66,7 +97,11 @@ fn sample(mut read: impl FnMut(usize) -> Result<u32>) -> Result<Inputs> {
             && read(0x611700)? == 0,
         "État du canal ou de VGA modifié",
     )?;
-    Ok(Inputs { extra, pairs })
+    Ok(Inputs {
+        global,
+        extra,
+        pairs,
+    })
 }
 
 impl Inputs {
@@ -75,14 +110,19 @@ impl Inputs {
     }
 }
 
-pub fn capture() -> Result<()> {
+pub fn capture(pmc: bool) -> Result<()> {
+    let mode = if pmc { "PMC" } else { "IRQ" };
     let pages = bar::Pages::open_repli()?;
     let pass = |n| {
         bar::check()?;
-        println!("PASSE_IRQ={n}");
+        println!("PASSE_{mode}={n}");
         io::stdout().flush()?;
-        let data = sample(|reg| pages.read(reg))?;
+        let data = sample(pmc, |reg| pages.read(reg))?;
         bar::check()?;
+        if let Some(words) = data.global {
+            let bits = words.map(|w| u8::from(selected(w, 0, false)));
+            println!("GLOBAL_{n}={words:08x?} DISP_SI_KDISP_NUL_{n}={bits:?}");
+        }
         println!("RESUME_{n}=0f100000 MASQUE_B8_{n}={:08x}", data.extra);
         println!("PAIRES_{n}={:08x?}", data.pairs);
         println!("DRAPEAUX_SI_KDISP_NUL_{n}={:08x?}", data.flags());
@@ -129,7 +169,7 @@ mod tests {
     #[test]
     fn guarded_pairs() {
         let mut regs = Vec::new();
-        let data = sample(|r| {
+        let data = sample(false, |r| {
             regs.push(r);
             Ok(if HEADS.contains(&r) {
                 if regs.len() % 2 == 1 {
@@ -155,7 +195,7 @@ mod tests {
             0x6100d0, 0x616308, SUMMARY, 0x6100ac, 0x6194e8, 0x610490, 0x611700,
         ] {
             let mut seen = Vec::new();
-            assert!(sample(|r| {
+            assert!(sample(false, |r| {
                 seen.push(r);
                 Ok(value(r) ^ u32::from(r == bad))
             })
@@ -164,7 +204,7 @@ mod tests {
         }
         for i in 46..regs.len() {
             let mut n = 0;
-            assert!(sample(|r| {
+            assert!(sample(false, |r| {
                 n += 1;
                 ensure(n != i + 1, "error")?;
                 Ok(value(r))
@@ -172,6 +212,42 @@ mod tests {
             .is_err());
             assert_eq!(n, i + 1);
         }
+    }
+    #[test]
+    fn global_brackets_summary_after_guards() {
+        let mut regs = Vec::new();
+        let data = sample(true, |r| {
+            regs.push(r);
+            Ok(if r == GLOBAL {
+                if regs.len() == 47 {
+                    1 << 26
+                } else {
+                    0
+                }
+            } else {
+                value(r)
+            })
+        })
+        .unwrap();
+        assert_eq!(data.global, Some([1 << 26, 0]));
+        assert_eq!(&regs[46..48], &[GLOBAL, SUMMARY]);
+        assert_eq!(&regs[58..61], &[SUMMARY, GLOBAL, 0x6100ac]);
+        assert_eq!(regs.iter().filter(|&&r| r == GLOBAL).count(), 2);
+        for stop in [47, 60] {
+            let mut n = 0;
+            assert!(sample(true, |r| {
+                n += 1;
+                ensure(n != stop, "interruption")?;
+                Ok(value(r))
+            })
+            .is_err());
+            assert_eq!(n, stop);
+        }
+        assert!(sample(true, |r| {
+            assert_ne!(r, GLOBAL);
+            Ok(value(r) ^ u32::from(r == 0x6100d0))
+        })
+        .is_err());
     }
     #[test]
     fn independent_samples() {

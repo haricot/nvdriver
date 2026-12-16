@@ -230,7 +230,10 @@ if __name__ == "__main__":
     parser.add_argument("--liens", type=Path, help="result.log de la collecte de liens v2")
     parser.add_argument("--retour", type=Path, help="result.log de la collecte de retour SOR1")
     parser.add_argument("--repli", type=Path, help="result.log des masques avant fermeture")
+    parser.add_argument("--irq", type=Path, help="result.log des quatre têtes avant acquittement")
     args = parser.parse_args()
+    if args.irq and not args.repli:
+        parser.error("--irq exige --repli")
     if args.repli and not args.retour:
         parser.error("--repli exige --retour")
     if args.retour and not args.liens:
@@ -249,7 +252,8 @@ if __name__ == "__main__":
             devices, ids = board(driver, display, topology, data, 0xf00 if args.occupied else 0)
             if args.liens:
                 from replay_pad_return import replay
-                replay(driver, display, topology, devices, ids, args.liens, READER, args.retour, args.repli)
+                replay(driver, display, topology, devices, ids, args.liens, READER,
+                       args.retour, args.repli, args.irq)
         else:
             verify_profile(driver, display, context)
             selectors(driver, display, topology)

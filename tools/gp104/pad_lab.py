@@ -20,6 +20,8 @@ REPLI_READER = STATE / "evidence/repli/reader"
 REPLI_REPORTS = ARCHIVE.parent / "repli"
 IRQ_READER = STATE / "evidence/irq/reader"
 IRQ_REPORTS = ARCHIVE.parent / "irq"
+PMC_READER = STATE / "evidence/pmc/reader"
+PMC_REPORTS = ARCHIVE.parent / "pmc"
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 # No shell, no user-supplied address or output path. The privileged part
 # opens one fixed resource read-only. Drop all groups and all three IDs
@@ -44,6 +46,7 @@ os.execve(sys.argv[1], [sys.argv[1], '--retour-fd3'], {'PATH':'/usr/bin', 'LC_AL
 
 
 REPLI_BROKER = BROKER.replace("--retour-fd3", "--repli-fd3")
+PMC_BROKER = BROKER.replace("--retour-fd3", "--pmc-fd3")
 IRQ_BROKER = BROKER.replace("--retour-fd3", "--irq-fd3")
 
 
@@ -57,7 +60,7 @@ def verify_profile(surface, profile):
         require(profile == expected, "Profil du lecteur différent du relevé EVO archivé")
 
 
-def offline(repli=False, *, irq=False):
+def offline(repli=False, *, irq=False, pmc=False):
     # Historical 36/36 for the unchanged EVO module only. No live command.
     receipt = (STATE / "receipt").read_text()
     head, kernel, digest = receipt.split()
@@ -82,7 +85,7 @@ def offline(repli=False, *, irq=False):
     require(len(rows) == 17 and rows[0] == "[" + ", ".join(f"{r:06x}" for r in RETURN_REGS) + "]",
             "Adresses du contrôle SOR1")
     receipt = "CONTROLE_EVO_ARCHIVE=36/36 PROFIL_EVO=2/2 LIENS_V2=2/2 LECTEUR_RETOUR=OK"
-    if repli or irq:
+    if repli or irq or pmc:
         from repli_capture import check_inputs
         last = max(REPORTS.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
         require(last is not None, "Rapport de retour absent")
@@ -91,7 +94,7 @@ def offline(repli=False, *, irq=False):
         layout = subprocess.check_output([REPLI_READER, "--repli-layout"], timeout=5, text=True)
         check_inputs(layout, scan["surface"], links, last.read_text())
         receipt += " RETOUR=2/2 LECTEUR_REPLI=OK"
-    if irq:
+    if irq or pmc:
         from irq_capture import vectors, RECEIPT
         from repli_capture import parse_report, MASKS, DETAIL
         last = max(REPLI_REPORTS.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
@@ -106,6 +109,17 @@ def offline(repli=False, *, irq=False):
         vectors(subprocess.check_output([IRQ_READER, "--irq-vectors"], timeout=5, text=True))
         receipt += " REPLI=2/2 LECTEUR_IRQ=OK"
         require(receipt == RECEIPT, "Reçu de la collecte IRQ")
+    if pmc:
+        import pmc_capture
+        last = max(IRQ_REPORTS.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
+        require(last is not None, "Rapport IRQ absent")
+        pmc_capture.archive(last.read_text())
+        require(subprocess.check_output([PMC_READER, "--profile"], timeout=5, text=True) == profile,
+                "Profil PMC différent")
+        vectors(subprocess.check_output([PMC_READER, "--irq-vectors"], timeout=5, text=True))
+        pmc_capture.vectors(subprocess.check_output([PMC_READER, "--pmc-vectors"], timeout=5, text=True))
+        receipt += " IRQ=2/2 LECTEUR_PMC=OK"
+        require(receipt == pmc_capture.RECEIPT, "Reçu de la collecte PMC")
     return receipt
 
 
@@ -134,8 +148,10 @@ def guard():
         return check_bar((PCI / "resource").read_text(), cfg.read(64))
 
 
-def capture(log, repli=False, *, irq=False):
-    if irq:
+def capture(log, repli=False, *, irq=False, pmc=False):
+    if pmc:
+        broker, reader = PMC_BROKER, PMC_READER
+    elif irq:
         broker, reader = IRQ_BROKER, IRQ_READER
     else:
         broker, reader = (REPLI_BROKER, REPLI_READER) if repli else (BROKER, READER)
@@ -150,7 +166,10 @@ def capture(log, repli=False, *, irq=False):
     if text:
         log(text)
     require(result.returncode == 0, f"Lecture interrompue (code {result.returncode}). Ne pas relancer.")
-    if irq:
+    if pmc:
+        from pmc_capture import parse_pmc
+        parse_pmc(text)
+    elif irq:
         from irq_capture import parse_irq
         parse_irq(text)
     elif repli:
@@ -160,14 +179,16 @@ def capture(log, repli=False, *, irq=False):
         parse_return(text)
 
 
-def attempt(repli=False, *, irq=False):
+def attempt(repli=False, *, irq=False, pmc=False):
     mode, directory, title = (("repli", REPLI_REPORTS, "masques de fermeture du canal Core")
                               if repli else ("retour", REPORTS, "contrôle du retour SOR1"))
-    if irq:
+    if pmc:
+        mode, directory, title = "pmc", PMC_REPORTS, "interruption globale avant et après le résumé d’affichage"
+    elif irq:
         mode, directory, title = "irq", IRQ_REPORTS, "interruptions des quatre têtes avant acquittement"
     token = mode.upper()
     dcb_lab.guard(pad_return=True)
-    receipt = offline(repli, irq=irq)
+    receipt = offline(repli, irq=irq, pmc=pmc)
     with (STATE / "prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         boot = BOOT.read_text().strip()
@@ -196,7 +217,7 @@ def attempt(repli=False, *, irq=False):
             log("ARRET_AFFICHAGE=NON_TENTE PROPRIETE_SORTIE=NON_ETABLIE VRAM_REUSE=REFUSEE PMU_START=NON_ATTEINT")
             log(f"CONFIRMATION_{token}=ACCEPTEE")
             try:
-                capture(log, repli, irq=irq)
+                capture(log, repli, irq=irq, pmc=pmc)
                 require(guard() == before, "Configuration PCI modifiée")
             except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
                 log(f"{token}_EXIT=1 STOP {exc or 'Interruption'}")
@@ -207,8 +228,9 @@ def attempt(repli=False, *, irq=False):
 def main():
     os.umask(0o077)
     require(os.geteuid() != 0, "Lancez sans sudo")
-    if sys.argv[1:] in (["status"], ["bilan"], ["bilan-liens"], ["bilan-repli"], ["bilan-irq"]):
-        directory = {"bilan-irq": IRQ_REPORTS, "bilan-liens": ARCHIVE, "bilan-repli": REPLI_REPORTS}.get(sys.argv[1], REPORTS)
+    if sys.argv[1:] in (["status"], ["bilan"], ["bilan-liens"], ["bilan-repli"], ["bilan-irq"], ["bilan-pmc"]):
+        directory = {"bilan-pmc": PMC_REPORTS, "bilan-irq": IRQ_REPORTS,
+                      "bilan-liens": ARCHIVE, "bilan-repli": REPLI_REPORTS}.get(sys.argv[1], REPORTS)
         result = max(directory.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
         if result is None:
             print("Aucun rapport enregistré.")
@@ -217,6 +239,10 @@ def main():
             print(result.read_text(), end="")
     elif sys.argv[1:] == ["check"]:
         print(offline())
+    elif sys.argv[1:] == ["check-pmc"]:
+        print(offline(pmc=True))
+    elif sys.argv[1:] == ["essai-pmc"]:
+        attempt(pmc=True)
     elif sys.argv[1:] == ["check-irq"]:
         print(offline(irq=True))
     elif sys.argv[1:] == ["essai-irq"]:
@@ -228,7 +254,7 @@ def main():
     elif sys.argv[1:] == ["essai-retour"]:
         attempt()
     else:
-        sys.exit("Utilisez ~/tmp/gp104-irq avec check, essai ou bilan")
+        sys.exit("Utilisez ~/tmp/gp104-pmc avec check, essai ou bilan")
 
 
 if __name__ == "__main__":

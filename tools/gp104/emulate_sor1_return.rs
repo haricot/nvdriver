@@ -26,6 +26,7 @@ struct Evo {
     vga17: u32,
     vga2e: u32,
     masks: [u32; 8],
+    b8: Option<u32>,
     // Model which additional bits set by _nv023114rm are read back.
     // The effect of writes on the laptop is unknown.
     readback_d0: u32,
@@ -276,13 +277,13 @@ fn cycles(raw: u32, evo: Evo, from_report: bool) {
     let legacy = independent
         .chain((0..33).map(|i| (0, 0, Some(i))))
         .map(|(peer, failures, i)| (peer, failures, i, 0, u32::MAX));
-    // 0x6100b8 is a separate, unsampled input. The first 8 cases vary
-    // all its low-bit combinations. The final case fails before setup.
+    // Preserve all 32 bits of 0x6100b8 if the IRQ report is present.
+    // Without that input, vary the low bits. The final case fails before setup.
     let samples = (0..32)
         .flat_map(|i| {
             (0..=2).map(move |n| {
                 let extra = (i & 15) << 4 | (i & 16) << 15;
-                (0, n, None, i & 7, 0x7000f | extra)
+                (0, n, None, evo.b8.unwrap_or(i & 7), 0x7000f | extra)
             })
         })
         .chain([(0, 3, None, 0, 0)]);
@@ -526,6 +527,7 @@ struct Event {
     clock: u32,
     caps: u32,
     vga3c: u32,
+    irq: Option<[[u32; 8]; 2]>,
     prepared: bool,
     first: u32,
     second: u32,
@@ -677,7 +679,13 @@ fn restore(words: &[u32], vga: u32, channels: &[u32], event: Option<Event>, core
                         if e.prepared {
                             "solo_pre_event"
                         } else {
-                            irq_timing(&t, e.vga3c);
+                            irq_timing(&t, e.vga3c, None, false);
+                            if let Some(passes) = e.irq {
+                                for pairs in passes {
+                                    irq_timing(&t, e.vga3c, Some(pairs), false);
+                                    irq_timing(&t, e.vga3c, Some(pairs), true);
+                                }
+                            }
                             "solo_event_pre"
                         }
                     } else if e.prepared {
@@ -701,27 +709,44 @@ fn restore(words: &[u32], vga: u32, channels: &[u32], event: Option<Event>, core
     }
 }
 
-// Direct +280 service when there is no interrupt manager. The four head
-// status words are synthetic zeros. The summary before ACK is from EVO.
-// No claim that this is the interrupt route used on the laptop.
+// Direct +280 service without the interrupt manager. IRQ samples are
+// pre-ACK only. Reusing them after ACK is a separate timing hypothesis.
+// _nv035233rm services bit 0 via _nv035249rm before its final +1e0.
+// The synthetic callback lists at +e0 and +e8 are empty.
 const SUMMARY: u32 = 0x0f100000;
 
 impl Trace {
-    fn irq_sources(&mut self, summary: u32) {
+    fn irq_sources(&mut self, summary: u32, pairs: Option<[u32; 8]>) {
         self.read(0x610088, summary);
         for head in 0..4 {
-            let reg = 0x6100bc + 0x800 * head;
-            if summary & (1 << (24 + head)) != 0 {
+            let reg = 0x6100bc + 0x800 * head as u32;
+            if summary & (1 << (24 + head)) == 0 {
                 self.read(reg, 0);
+                continue;
             }
-            self.read(reg, 0);
+            let Some(words) = pairs else {
+                self.read(reg, 0);
+                self.read(reg, 0);
+                continue;
+            };
+            let (first, second) = (words[2 * head], words[2 * head + 1]);
+            // Accept only flags 9,1,1,1 here. Unrelated bits need not
+            // match one another or be zero. Bit 26 is from read two.
+            let expected = if head == 0 { 0x0200_0001 } else { 1 };
+            assert_eq!(first & 0xeb00_0045, expected);
+            assert_eq!(second & 0x0400_0000, 0);
+            self.read(reg, first);
+            self.read(reg, second);
+            self.write(reg, 0x0233_3f81);
+            self.read(reg + 4, 0); // _nv041495rm, four masks from repli
+            self.write(reg, 0x0033_3f80 | expected);
         }
         self.read(0x610088, summary);
         self.read(0x610088, summary);
     }
 
-    fn direct_irq(&mut self, event: Option<&Trace>) {
-        self.irq_sources(if event.is_some() { SUMMARY } else { 0 });
+    fn direct_irq(&mut self, event: Option<&Trace>, pairs: Option<[u32; 8]>) {
+        self.irq_sources(if event.is_some() { SUMMARY } else { 0 }, pairs);
         if let Some(body) = event {
             // In these cases only event 2 remains after the initial ACK.
             // _nv024675rm uses a saved sample and +318 rereads it.
@@ -736,12 +761,12 @@ impl Trace {
     }
 }
 
-fn irq_timing(body: &Trace, vga3c: u32) {
+fn irq_prefix(vga3c: u32, pairs: Option<[u32; 8]>) {
     // Execute the first service up to the return of +1360. The remaining
     // display reconfiguration is outside this prefix.
     for flag in 0..=1 {
         let mut t = Trace::default();
-        t.irq_sources(SUMMARY);
+        t.irq_sources(SUMMARY, pairs);
         t.read(0x6100ac, 0x100);
         t.change(0x6100ac, 0x100, 0x100);
         t.log.push("e:ea2b7ac:121b0000".into());
@@ -756,12 +781,31 @@ fn irq_timing(body: &Trace, vga3c: u32) {
         t.read(0x6194e8, 0x800);
         t.emit("irq_prefix", &[flag], &[1], Evidence::Refused);
     }
+}
 
+fn irq_timing(body: &Trace, vga3c: u32, pairs: Option<[u32; 8]>, managed: bool) {
+    if !managed {
+        irq_prefix(vga3c, pairs);
+    }
     // _nv022816rm, event at entry, first poll, last poll, last poll with
     // timeout, or present at the poll without a matching interrupt summary.
-    for case in 0..5 {
+    // Managed case 5 keeps the event visible but drops the global bit.
+    // Case 6 only asserts the global bit at the last service.
+    for case in 0..if managed { 7 } else { 5 } {
         let mut t = Trace::default();
-        t.direct_irq((case == 0).then_some(body));
+        let service = |t: &mut Trace, event: bool| {
+            if managed {
+                let pending = case != 5 && (case != 6 || event);
+                t.log.push("r:0:134000a1".into());
+                t.log
+                    .push(format!("r:100:{:x}", if pending { 1 << 26 } else { 0 }));
+                if !pending {
+                    return;
+                }
+            }
+            t.direct_irq(event.then_some(body), pairs);
+        };
+        service(&mut t, case == 0);
         let waits = matches!(case, 2 | 3);
         t.read(
             0x6100ac,
@@ -777,7 +821,7 @@ fn irq_timing(body: &Trace, vga3c: u32) {
             t.log.push("ts:0:0".into());
         }
         if waits {
-            t.direct_irq(None);
+            service(&mut t, false);
             t.service("delay");
             t.read(0x6100ac, 4);
             if case == 3 {
@@ -788,13 +832,13 @@ fn irq_timing(body: &Trace, vga3c: u32) {
             }
         }
         if case != 3 {
-            t.direct_irq(matches!(case, 1 | 2).then_some(body));
+            service(&mut t, matches!(case, 1 | 2 | 5 | 6));
         }
         let status = if case == 3 { TIMEOUT } else { 0 };
         t.emit(
-            "irq_timing",
+            if managed { "irq_intr" } else { "irq_timing" },
             &[case],
-            &[status, u32::from(case >= 3)],
+            &[status, u32::from(matches!(case, 3..=5))],
             Evidence::Refused,
         );
     }
@@ -805,17 +849,18 @@ fn main() {
         .skip(1)
         .map(|w| u32::from_str_radix(&w, 16).unwrap())
         .collect();
-    assert!(matches!(args.len(), 25 | 28 | 36));
+    assert!(matches!(args.len(), 25 | 28 | 36 | 53));
     let raw = args[0];
     let evo = Evo {
+        b8: args.get(36).copied(),
         readback_d0: u32::MAX,
         supervisor: Supervisor::Legacy,
         vga2e: args[9],
         class: args[10],
         heads: args[11],
         vga17: args[12],
-        masks: if args.len() == 36 {
-            args[28..].try_into().unwrap()
+        masks: if args.len() >= 36 {
+            args[28..36].try_into().unwrap()
         } else {
             [0; 8]
         },
@@ -831,11 +876,18 @@ fn main() {
         // Save POST calls _nv021766rm. With the synthetic zero policy
         // _nv021778rm clears field 13 and _nv060348rm clears 0d and
         // 0f, then sets 17. Feed the resulting word into close.
+        let irq = (args.len() == 53).then(|| {
+            assert_eq!(evo.masks, [0, 0, 0, 0, 0, 0, 0x80000000, 0]);
+            [
+                args[37..45].try_into().unwrap(),
+                args[45..53].try_into().unwrap(),
+            ]
+        });
         let after_save = Evo {
             vga17: (evo.vga17 & !0x814) | 0x8000,
             ..evo
         };
-        if args.len() == 36 {
+        if args.len() >= 36 {
             cycles(raw, after_save, true);
         }
         let (clock, caps, vga3c) = (args[25], args[26], args[27]);
@@ -867,11 +919,12 @@ fn main() {
                         clock,
                         caps,
                         vga3c: selector,
+                        irq,
                         prepared: is_prepared,
                         first,
                         second,
                     };
-                    if args.len() == 36 && first == 0 && second == 0 {
+                    if args.len() >= 36 && first == 0 && second == 0 {
                         restore(words, vga, &args[..9], Some(event), true);
                     }
                     restore(words, vga, &args[..9], Some(event), false);

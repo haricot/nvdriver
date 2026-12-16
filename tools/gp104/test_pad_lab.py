@@ -218,6 +218,53 @@ class Guards(unittest.TestCase):
         self.assertIn("RETOUR_PHYSIQUE=NON_TENTE\nRETOUR_EXIT=0", result.read_text())
         self.assertEqual(self.pci.call_count, 2)
 
+    def test_pmc_refuses_old_confirmation_and_repeat(self):
+        self.answer.return_value = "OUI IRQ"
+        with patch.object(lab, "PMC_REPORTS", self.reports):
+            lab.attempt(pmc=True)
+            self.run.assert_not_called()
+            self.pci.assert_not_called()
+            self.answer.return_value = "OUI PMC"
+            self.run.side_effect = [None, subprocess.TimeoutExpired([], 8, b"PASSE_PMC=1")]
+            with self.assertRaises(SystemExit):
+                lab.attempt(pmc=True)
+            with self.assertRaisesRegex(ValueError, "déjà enregistré"):
+                lab.attempt(pmc=True)
+        result, = self.reports.glob("run-*/result.log")
+        self.assertIn("PASSE_PMC=1\nPMC_EXIT=1 STOP", result.read_text())
+        self.assertEqual(self.run.call_count, 2)
+        self.assertEqual(self.run.call_args.args[0][-2:], [lab.PMC_BROKER, str(lab.PMC_READER)])
+        self.assertIn("--pmc-fd3", lab.PMC_BROKER)
+
+    def test_pmc_keeps_transitions_and_checks_both_passes(self):
+        from irq_capture import DENIAL
+        from pmc_capture import RECEIPT, parse_report
+        lab.offline.return_value = RECEIPT
+        self.answer.return_value = "OUI PMC"
+        lines = []
+        for n in (1, 2):
+            values = "04000000, 00000001" if n == 1 else "04000004, 04000000"
+            selected = "1, 0" if n == 1 else "1, 1"
+            lines += [f"PASSE_PMC={n}", f"GLOBAL_{n}=[{values}] DISP_SI_KDISP_NUL_{n}=[{selected}]",
+                      f"RESUME_{n}=0f100000 MASQUE_B8_{n}=b0000307",
+                      f"PAIRES_{n}=[02000001, 02000001, 00000001, 00000001, 00000001, 00000001, 00000001, 00000001]",
+                      f"DRAPEAUX_SI_KDISP_NUL_{n}=[00000009, 00000001, 00000001, 00000001]"]
+        lines += ["BITS_AJOUTES_SI_OUVERTURE_B8=00000000", "DRAPEAUX_ENTRE_PASSES=IDENTIQUES", DENIAL]
+        self.run.side_effect = [None, subprocess.CompletedProcess([], 0, stdout="\n".join(lines).encode())]
+        with patch.object(lab, "PMC_REPORTS", self.reports), patch.object(lab.os, "uname",
+                return_value=Mock(release="7.3.9-1-MANJARO")):
+            lab.attempt(pmc=True)
+        result, = self.reports.glob("run-*/result.log")
+        text = result.read_text()
+        self.assertEqual([row[0] for row in parse_report(text)], [(1 << 26, 1), (0x4000004, 1 << 26)])
+        self.assertEqual(self.pci.call_count, 2)
+        for old, new in (("PMC_EXIT=0", "PMC_EXIT=1"), ("0f100000", "00100000"), ("b0000307", "00000307"),
+                         ("00000009", "00000001"), ("[1, 0]", "[1, 1]"), ("GLOBAL_2", "GLOBAL_1"),
+                         ("04000000", "00000001"), ("04000004", "ffffffff"), ("00000001", "badf0001"),
+                         ("PASSE_PMC=1", "PASSE_IRQ=1"), ("ACCEPTEE", "EN_ATTENTE"), ("IRQ=2/2", "IRQ=0/2")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                parse_report(text.replace(old, new, 1))
+
     def test_irq_distinct_confirmation(self):
         self.answer.return_value = "OUI REPLI"
         with patch.object(lab, "IRQ_REPORTS", self.reports):

@@ -1,7 +1,7 @@
 """Private report + 580.178.04 Core constructor/destructor in Unicorn.
 
-Only the initial eight masks are from the laptop. All active-channel
-responses, 0x6100b8 and hardware readback are simulated.
+Eight initial masks and optionally 0x6100b8 come from the laptop.
+All active-channel responses and hardware readback are simulated.
 """
 from collections import Counter
 
@@ -72,7 +72,7 @@ def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, 
                 errors = 3
             else:
                 selector, errors = divmod(i, 3)
-                b8 = selector & 7
+                b8 = data.get(0x6100b8, selector & 7)
                 accepted = 0x7000f | ((selector & 15) << 4) | ((selector >> 4) << 19)
                 require((mode, fields, out) == ("readback", f"0,{errors:x},{b8:x},{accepted:x}",
                                                 "65" if errors == 2 else "0"), "Ordre des cycles Core")
@@ -116,9 +116,10 @@ def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, 
     require(len(rows) == 97 and len(results) == 32 and counts["partial"] == 192,
             "Couverture des masques après ouverture")
     equal = sum(all(bank[r] == data[r] for r in MASKS) for bank in results.values())
+    source = f"{data[0x6100b8]:08x}" if 0x6100b8 in data else "SIMULE"
     print(f"CYCLE_CORE_580_RUST=194/194 SANS_COUCHES_AJOUTEES=192 LECTURES_SIMULEES=32 RETOURS_IDENTIQUES={equal} "
           f"B0={data[0x6100b0]:08x}->{results[0xf00ff][0x6100b0]:08x} "
           f"D0={data[0x6100d0]:08x}->{data[0x6100d0] | 0xf00ff:08x} "
           f"D0_SI_RELU_INTEGRALEMENT={results[0xf00ff][0x6100d0]:08x} "
           f"D0_SI_5_BITS_NON_RETENUS={results[0x7000f][0x6100d0]:08x} "
-          "B8=SIMULE ECRITURES_MATERIELLES=NON VRAM=REFUSEE")
+          f"B8={source} ECRITURES_MATERIELLES=NON VRAM=REFUSEE")

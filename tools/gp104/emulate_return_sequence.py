@@ -290,8 +290,8 @@ def verify(d, disp, ctx, record, calls, frame, cases, closes, cycle):
     policy_cases(d, disp, frame, steps, sub, reset)
     if cycle:
         from emulate_irq_return import verify_irq
-        loops, single, irq = cycle
-        verify_irq(d, disp, calls, frame, irq, steps, sub, reset)
+        loops, single, irq, samples = cycle
+        verify_irq(d, disp, calls, frame, irq, steps, sub, reset, samples)
         core.mock_irq(d, disp)
         from emulate_mask_cycle import verify_cycle
         verify_cycle(d, disp, ctx, record, calls, frame, loops, single, owner, steps, sub, reset)
