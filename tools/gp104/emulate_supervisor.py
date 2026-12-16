@@ -63,12 +63,12 @@ def services(d, disp, events):
     f.cpu.ctl_flush_tb()
 
 
-def seed(d, disp, ctx, record, calls, frame, row, owner, steps, sub, manage):
+def seed(d, disp, ctx, record, calls, frame, row, owner, steps, sub, manage, trace):
     bank = frame.copy()
     f.wb(disp+0x192e, 0)
     for post in (False, True):
         console(d, steps, sub, disp, frame, bank, True, post)
-    ids = prepare(d, disp, steps, frame)
+    ids = prepare(d, disp, steps, frame, trace)
     _, _, result, io, log = row
     manage(log, 0)
     begin(d, steps, (int(x.split(":")[2], 16) for x in io.split(",") if x.startswith("r:")),
@@ -209,16 +209,18 @@ def replay(d, disp, ctx, record, calls, frame, saved, owner, steps, sub, reset, 
                     continue
                 reset()
                 events.clear()
-                bank = seed(d, disp, ctx, record, calls, frame, saved[0], owner, steps, sub, manage)
-                bank.update(zip(REGS, words, strict=True))
-                if changed:
-                    # Independent hypothesis: the SOR method reached the first view.
-                    bank[0x660220] &= ~1
                 # delay=2 deliberately executes an unsafe early VT_PRE in the
                 # reference. It is not a valid input for the Rust dispatcher.
                 trace = trace_io if delay != 2 and os.environ.get("NV_RS_GP104_TRACE_SUPERVISOR") == "1" else None
                 if trace:
                     print("SV START", queued, int(extended), int(changed), delay)
+                bank = seed(d, disp, ctx, record, calls, frame, saved[0], owner, steps, sub, manage, trace)
+                if trace:
+                    print("SV EVENTS")
+                bank.update(zip(REGS, words, strict=True))
+                if changed:
+                    # Independent hypothesis: the SOR method reached the first view.
+                    bank[0x660220] &= ~1
                 phase_zero(d, disp, ctx, steps, bank, queued, extended, events, trace)
                 if queued != 2:
                     finish(d, disp, ctx, steps, bank, frame, sub, extended, events, calls, delay=delay, trace=trace)

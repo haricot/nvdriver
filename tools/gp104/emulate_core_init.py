@@ -68,8 +68,10 @@ def save(d, disp, steps, data):
             "Sauvegarde du champ commun")
 
 
-def prepare(d, disp, steps, data):
+def prepare(d, disp, steps, data, trace=None):
     request(d, disp, steps, data, False)
+    if trace:
+        trace(d.io)
     ids = None
     if CLASSES[0] in data:
         raw = [data[r] for r in CLASSES]
@@ -78,7 +80,11 @@ def prepare(d, disp, steps, data):
         require(not d.reads and not steps and not f.state["events"]
                 and d.io == [("r", r, data[r]) for r in CLASSES], "Lecture des classes avant sauvegarde")
         ids = decode(raw)
+        if trace:
+            trace(d.io)
     save(d, disp, steps, data)
+    if trace:
+        trace(d.io)
     return ids
 
 

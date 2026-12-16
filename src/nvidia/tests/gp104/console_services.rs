@@ -162,13 +162,13 @@ fn same_owner_required_across_delivery_and_all_service_failures_are_terminal() {
         id.set(other);
         let original = guard.io.clone();
         assert_eq!(
-            unsafe { txn.finish_save(&mut guard) },
+            unsafe { txn.finish_save_leaf(&mut guard) },
             Err(Failure::Foreign)
         );
         assert_eq!(guard.io, original);
         id.set(f.owner.id);
         let failed = Err(Failure::Io(NvStatus::STATE_IN_USE));
-        let finish = unsafe { txn.finish_save(&mut guard) };
+        let finish = unsafe { txn.finish_save_leaf(&mut guard) };
         if fault == "switch" {
             assert_eq!(finish, Err(Failure::Io(NvStatus::STATE_IN_USE)));
         } else {
@@ -314,7 +314,7 @@ fn compare_all_four_vga_phases_with_580() {
         let mut txn =
             unsafe { Session::capture(&lease, &mut guard, id.get(), bios, services) }.unwrap();
         TRACE.with_borrow(|t| assert_eq!(t.as_ref().unwrap().len(), 12));
-        unsafe { txn.finish_save(&mut guard) }.unwrap();
+        unsafe { txn.finish_save_leaf(&mut guard) }.unwrap();
         TRACE.with_borrow(|t| assert_eq!(t.as_ref().unwrap().len(), 25));
         let result = unsafe { txn.resume_leaf(&mut guard, status.get()) };
         let mut actual = TRACE.take().unwrap();
@@ -373,7 +373,7 @@ fn head_clock_delay_is_conditional_bounded_and_checked_before_the_next_head() {
         guard.io.timer_step = if fault == "stuck" { 0 } else { 1280 };
         let mut txn =
             unsafe { Session::capture(&lease, &mut guard, id.get(), bios, services) }.unwrap();
-        unsafe { txn.finish_save(&mut guard) }.unwrap();
+        unsafe { txn.finish_save_leaf(&mut guard) }.unwrap();
         TRACE.set(Some(Vec::new()));
         let result = unsafe { txn.resume_leaf(&mut guard, status.get()) };
         let trace = TRACE.take().unwrap();
@@ -466,6 +466,7 @@ fn shared_lease_orders_console_firmware_retirement_and_late_completion() {
         }
     };
     assert!(matches!(acquire(&mut guard, 2), Err(-16)));
+    channel(&mut guard.io);
     unsafe { txn.finish_save(&mut guard) }.unwrap();
     assert!(matches!(acquire(&mut guard, 1), Err(-116)));
     let mut reservation = acquire(&mut guard, 2).ok().unwrap();
@@ -485,7 +486,6 @@ fn shared_lease_orders_console_firmware_retirement_and_late_completion() {
     assert_eq!(guard.io, before);
     unsafe { reservation.retire(&mut guard) }.unwrap();
     assert!(reservation.firmware().is_none());
-    channel(&mut guard.io);
     assert_eq!(unsafe { txn.resume(&mut guard) }, Ok(Outcome::Waiting));
     assert_eq!(guard.io.events.len(), 2);
     assert_eq!(guard.io.registers[&0x619e08], 0xaabb0102);
@@ -504,7 +504,6 @@ fn shared_lease_orders_console_firmware_retirement_and_late_completion() {
 struct Control {
     deferred: bool,
     extended: bool,
-    saved_e2f4: u32,
     keep_e600: bool,
     expire: Cell<bool>,
     remaining: Cell<bool>,
@@ -513,6 +512,9 @@ struct Control {
 }
 
 fn channel(io: &mut super::gpu::GpuRegisters) {
+    io.vga.extend([0x803, 0x802, 0x800]);
+    io.registers
+        .extend([(0x610490, 0x48070088), (0x610000, 0x987d0280)]);
     io.events.extend([0x101, 0x101, 0x102, 0x102, 0x104, 0x104]);
     io.registers.extend([
         (0x612004, 0x30700f0f),
@@ -523,13 +525,24 @@ fn channel(io: &mut super::gpu::GpuRegisters) {
 }
 
 impl Handler for Owner<'_> {
+    fn request_timer(&mut self, id: CaptureId) -> Result<(), NvStatus> {
+        assert_eq!(id, self.id.get());
+        self.check("request")
+    }
+    fn request_relax(&mut self) -> Result<(), NvStatus> {
+        self.check("yield")
+    }
+    fn configure_core(&mut self, id: CaptureId, classes: &[u16]) -> Result<(), NvStatus> {
+        assert_eq!(id, self.id.get());
+        assert_eq!(classes, [0x280]);
+        self.check("config")
+    }
     fn profile(&self, id: CaptureId) -> Result<Profile, NvStatus> {
         assert_eq!(id, self.id.get());
         self.check("profile")?;
         Ok(Profile {
             extended: self.control.extended,
             deferred: self.control.deferred,
-            saved_e2f4: self.control.saved_e2f4,
             keep_e600: self.control.keep_e600,
         })
     }
@@ -572,6 +585,9 @@ impl Handler for Owner<'_> {
         self.fault != "atomic"
     }
     fn timer_status(&mut self, site: u32) -> Result<u32, NvStatus> {
+        if site == 0xef {
+            return Ok(if self.fault == "deadline" { 0x65 } else { 0 });
+        }
         assert_eq!(site, 0x13d4);
         self.check("timer")?;
         Ok(if self.control.expire.replace(false) {

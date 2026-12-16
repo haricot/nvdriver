@@ -196,6 +196,17 @@ impl Residency {
         ticket: &Ticket,
         io: &mut impl Console,
     ) -> Result<(), Failure> {
+        self.finish_display_save_with(ticket, io, |_| Ok(()))
+    }
+
+    /// Keep grants closed across a board-specific handoff. A failed
+    /// request cannot be retried by issuing the same VGA writes again.
+    pub fn finish_display_save_with<I: Console>(
+        &mut self,
+        ticket: &Ticket,
+        io: &mut I,
+        handoff: impl FnOnce(&mut I) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         let p = self
             .display
             .as_mut()
@@ -209,6 +220,7 @@ impl Residency {
         for mask in [0x800, 4, 16, 0x8000] {
             field(io, 0x619498, mask, mask & 0x8000, true)?;
         }
+        handoff(io)?;
         p.phase = Phase::Saved;
         Ok(())
     }

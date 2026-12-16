@@ -99,6 +99,7 @@ mod gpu {
         pub fail_pramin_readback: bool,
         pub starts: usize,
         pub timer_step: u32,
+        pub vga: std::collections::VecDeque<u32>,
         pub events: std::collections::VecDeque<u32>,
         pub wpr: Option<[u32; 8]>,
         pub wpr_selector: u32,
@@ -211,7 +212,11 @@ mod gpu {
                     *self.memory.get(&address).unwrap_or(&0) ^ u32::from(self.fail_pramin_readback)
                 );
             }
-            let word = if offset == 0x6100ac && !self.events.is_empty() {
+            let word = if offset == 0x6194e8 && !self.vga.is_empty() {
+                let v = self.vga.pop_front().unwrap();
+                self.registers.insert(offset, v);
+                v
+            } else if offset == 0x6100ac && !self.events.is_empty() {
                 self.events.pop_front().unwrap()
             } else {
                 *self.registers.get(&offset).unwrap_or(&0)

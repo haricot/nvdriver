@@ -278,7 +278,8 @@ impl<S: Services> Session<S> {
     /// # Safety
     /// Requires capture's invariants and permission to switch VGA. This
     /// neither stops scanout nor supplies physical memory ownership.
-    pub(crate) unsafe fn finish_save(
+    #[cfg(test)]
+    pub(crate) unsafe fn finish_save_leaf(
         &mut self,
         guard: &mut LockedGpuRegisters,
     ) -> Result<(), Failure> {
@@ -325,6 +326,32 @@ impl<S: Services> Session<S> {
 }
 
 impl<S: Services + Handler> Session<S> {
+    /// # Safety
+    /// Requires capture's invariants and permission for both the VGA
+    /// switch and the direct 0208 initialization blocks. The caller must
+    /// own the channel, its timeouts and all intermediate HAL operations.
+    /// No part of this call certifies a scanout stop or releases VRAM.
+    pub(crate) unsafe fn finish_save(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+    ) -> Result<(), Failure> {
+        self.validate(guard)?;
+        let (slot, io) = guard.gp104_residency_io();
+        let id = self.id;
+        slot.finish_display_save_with(
+            &self.ticket,
+            &mut Backend {
+                io,
+                bios: &mut self.bios,
+                services: &mut self.services,
+            },
+            |b| {
+                self.events
+                    .begin(id, b.io, b.services, b.services.poll_limit())
+            },
+        )
+    }
+
     /// # Safety
     /// Require the same powered, serialized channel owner as capture, with
     /// explicit authority over the pending direct 0208 event and its ACK.

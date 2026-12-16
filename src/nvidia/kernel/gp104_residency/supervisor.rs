@@ -21,9 +21,6 @@ const VGA: u32 = 0x619494;
 pub(crate) struct Profile {
     pub extended: bool,
     pub deferred: bool,
-    /// Original Core capture, before the transition. _nv013160rm uses
-    /// context +49f4 for both fields. No constant from a particular boot.
-    pub saved_e2f4: u32,
     /// Display +1966 on the empty-mask path, _nv024804rm.
     pub keep_e600: bool,
 }
@@ -41,6 +38,13 @@ pub(crate) enum Call {
 /// The display object supplies OS and HAL operations. None of these may
 /// assert event completion. Fail closed on any unimplemented service.
 pub(crate) trait Handler {
+    /// Validate power, serialization and authority for this direct path.
+    /// Request timer includes the _nv059492rm OS policy boundary.
+    fn request_timer(&mut self, id: CaptureId) -> Result<(), NvStatus>;
+    fn request_relax(&mut self) -> Result<(), NvStatus>;
+    /// Handle the configuration services between _nv022703rm and
+    /// _nv023736rm. No substitutions for missing HAL state.
+    fn configure_core(&mut self, id: CaptureId, classes: &[u16]) -> Result<(), NvStatus>;
     /// Verify the unique pending transition, direct class and OS ownership.
     /// Must exclude other MMIO users and the alternate +1f10 path.
     fn profile(&self, id: CaptureId) -> Result<Profile, NvStatus>;
@@ -75,6 +79,7 @@ enum Phase {
 pub(super) struct Dispatcher {
     phase: Phase,
     profile: Option<Profile>,
+    saved_field: Option<u32>,
 }
 
 impl Dispatcher {
@@ -82,7 +87,70 @@ impl Dispatcher {
         Self {
             phase: Phase::Zero,
             profile: None,
+            saved_field: None,
         }
+    }
+
+    // _nv024895rm calls _nv023820rm, then _nv023613rm with a null
+    // output pointer. Only this specific branch is authorized here.
+    pub(super) fn begin(
+        &mut self,
+        id: CaptureId,
+        io: &mut impl RegisterIo,
+        owner: &mut impl Handler,
+        limit: NonZeroU32,
+    ) -> Result<(), Failure> {
+        if self.saved_field.is_some() || self.phase != Phase::Zero {
+            return Err(Failure::Sequence);
+        }
+        expect(io, 0x610490, 0x48070088)?;
+        owner.request_timer(id)?;
+        expect(io, 0x6194e8, 0x803)?;
+        io.write32(0x6194e8, 0)?;
+        // _nv024698rm checks the timer even on the last matching
+        // read. It yields before testing bit 1. Treat the diagnostic
+        // for inconsistent bit 0 as a refusal on this board.
+        let mut complete = false;
+        for _ in 0..limit.get() {
+            let v = read(io, 0x6194e8)?;
+            if owner.timer_status(0xef)? == 0x65 {
+                return Err(Failure::Wait(0x65));
+            }
+            owner.request_relax()?;
+            if v & 2 == 0 {
+                if v != 0x800 {
+                    return Err(Failure::Readback);
+                }
+                complete = true;
+                break;
+            }
+        }
+        if !complete {
+            return Err(Failure::Clock(
+                nv_rs_core::gpu::timer::delay::Error::SafetyLimit,
+            ));
+        }
+
+        let mut classes = [0u16; 3];
+        let mut count = 0;
+        for address in [0x610000, 0x610004, 0x610008] {
+            let class = read(io, address)? as u16;
+            if class != 0 {
+                classes[count] = class;
+                count += 1;
+            }
+        }
+        if classes[..count] != [0x280] {
+            return Err(Failure::Sequence);
+        }
+        owner.configure_core(id, &classes[..count])?;
+        for h in 0..4 {
+            change(io, 0x610038 + 0x800 * h, 0x00ffffff, 0x78, false)?;
+        }
+        // _nv023736rm saves bits 26:24 at context +49f4 for both
+        // _nv013160rm calls. Never substitute the photographed value.
+        self.saved_field = Some(read(io, 0xe2f4)? & 0x07000000);
+        Ok(())
     }
 
     pub(super) fn queued(&self) -> bool {
@@ -90,6 +158,9 @@ impl Dispatcher {
     }
 
     fn check(&mut self, id: CaptureId, owner: &impl Handler) -> Result<Profile, Failure> {
+        if self.saved_field.is_none() {
+            return Err(Failure::Sequence);
+        }
         let p = owner.profile(id)?;
         if *self.profile.get_or_insert(p) != p {
             return Err(Failure::Foreign);
@@ -171,7 +242,7 @@ impl Dispatcher {
             };
             if header(io, bit)? {
                 if bit == 2 {
-                    one(io, owner, p)?;
+                    one(io, owner, p, self.saved_field.ok_or(Failure::Sequence)?)?;
                     owner.call(Call::Notify(35))?;
                     self.phase = Phase::Two;
                 } else {
@@ -314,7 +385,12 @@ fn zero(io: &mut impl RegisterIo, owner: &mut impl Handler, extended: bool) -> R
 
 // _nv023682rm, _nv023770rm and _nv023768rm. Paired reads precede
 // paired writes. The last two head passes are interleaved by head.
-fn one(io: &mut impl RegisterIo, owner: &mut impl Handler, p: Profile) -> Result<(), Failure> {
+fn one(
+    io: &mut impl RegisterIo,
+    owner: &mut impl Handler,
+    p: Profile,
+    saved_field: u32,
+) -> Result<(), Failure> {
     owner.call(Call::Lookup)?;
     owner.call(Call::Lookup)?;
     for _ in 0..5 {
@@ -330,13 +406,7 @@ fn one(io: &mut impl RegisterIo, owner: &mut impl Handler, p: Profile) -> Result
     owner.call(Call::Lookup)?;
     change(io, 0xe1b8, 0x01800000, 0, false)?;
     for reg in [0xe2f0, 0xe2f4] {
-        change(
-            io,
-            reg,
-            0x07000000,
-            (p.saved_e2f4 & 0x07000000) | 0x08000040,
-            false,
-        )?;
+        change(io, reg, 0x07000000, saved_field | 0x08000040, false)?;
     }
     change(
         io,

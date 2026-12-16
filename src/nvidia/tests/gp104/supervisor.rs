@@ -3,7 +3,7 @@
 use super::super::gpu::{GpuRegisters, LockedGpuRegisters};
 use super::*;
 
-fn saved<'a>(
+fn capture<'a>(
     guard: &mut LockedGpuRegisters,
     id: &'a Cell<CaptureId>,
     control: &'a Control,
@@ -23,7 +23,16 @@ fn saved<'a>(
         selector: 0xff,
     };
     let lease = guard.gpu;
-    let mut txn = unsafe { Session::capture(&lease, guard, id.get(), bios, services) }.unwrap();
+    unsafe { Session::capture(&lease, guard, id.get(), bios, services) }.unwrap()
+}
+
+fn saved<'a>(
+    guard: &mut LockedGpuRegisters,
+    id: &'a Cell<CaptureId>,
+    control: &'a Control,
+    fault: &'static str,
+) -> Session<Owner<'a>> {
+    let mut txn = capture(guard, id, control, fault);
     unsafe { txn.finish_save(guard) }.unwrap();
     txn
 }
@@ -225,14 +234,17 @@ fn bounded_wait_cannot_certify_a_missing_irq() {
 fn reference_case(fields: [u8; 4], events: &[(&str, u32, u32)]) {
     let [queue, extended, changed, delay] = fields;
     let (mut g, id) = setup();
+    let (init, events) = events.split_at(17);
     // Only the first value of each register seeds the bank. Subsequent
     // values must result from Rust writes. IRQ arrival is a device input.
     g.io = GpuRegisters::default();
-    for &(op, reg, value) in events {
+    for &(op, reg, value) in init.iter().chain(events) {
         if op != "r" {
             continue;
         }
-        if reg == 0x6100ac {
+        if reg == 0x6194e8 && g.io.vga.len() < 3 {
+            g.io.vga.push_back(value);
+        } else if reg == 0x6100ac {
             g.io.events.push_back(value);
         } else {
             g.io.registers.entry(reg).or_insert(value);
@@ -244,16 +256,20 @@ fn reference_case(fields: [u8; 4], events: &[(&str, u32, u32)]) {
     let control = Control {
         deferred: queue != 0,
         extended: extended != 0,
-        saved_e2f4: 0x0caa0540,
         expire: Cell::new(delay != 0),
         ..Control::default()
     };
+    TRACE.set(Some(Vec::new()));
     let mut txn = saved(
         &mut g,
         &id,
         &control,
         if queue == 2 { "submit" } else { "" },
     );
+    let setup_trace = TRACE.take().unwrap();
+    // Exactly 12 PRE reads and 13 POST entries before the Core blocks.
+    assert_eq!(&setup_trace[25..], init);
+    assert!(g.io.vga.is_empty());
     TRACE.set(Some(Vec::new()));
     let mut result = unsafe { txn.resume(&mut g) };
     if queue == 1 {
@@ -347,6 +363,10 @@ fn paired_register_updates_and_optional_580_replay() {
         let mut events = vec![];
         loop {
             let line = lines.next().unwrap();
+            if line == "SV EVENTS" {
+                assert_eq!(events.len(), 17);
+                continue;
+            }
             if line == "SV END" {
                 break;
             }
@@ -365,7 +385,7 @@ fn paired_register_updates_and_optional_580_replay() {
         reference_case(fields, &events);
     }
     assert_eq!(counts, [2; 18]);
-    assert_eq!(totals, [16552, 1576, 1184]);
+    assert_eq!(totals, [16984, 1756, 1184]);
     eprintln!(
         "GP104_SUPERVISOR_580=36/36 READS={} WRITES={} SERVICES={}",
         totals[0], totals[1], totals[2]
@@ -379,16 +399,16 @@ fn restored_core_uses_the_captured_field_and_reads_back_the_destination() {
             let (mut g, id) = setup();
             let keep = old & 1 != 0;
             let control = Control {
-                saved_e2f4: saved_field << 24,
                 keep_e600: keep,
                 ..Control::default()
             };
             g.io.registers.extend([
                 (0xe2f0, (old << 24) | 0x234),
-                (0xe2f4, 0x76543210),
+                (0xe2f4, saved_field << 24),
                 (0xe600, 0x12e000e1),
             ]);
             let mut txn = saved(&mut g, &id, &control, "");
+            g.io.registers.insert(0xe2f4, 0x76543210);
             TRACE.set(Some(Vec::new()));
             assert_eq!(unsafe { txn.resume(&mut g) }, Ok(Outcome::Returned));
             let t = TRACE.take().unwrap();
@@ -408,5 +428,57 @@ fn restored_core_uses_the_captured_field_and_reads_back_the_destination() {
                 if keep { 0x12e000e1 } else { 0x12000001 }
             );
         }
+    }
+}
+
+#[test]
+fn vga_timeout_even_on_the_final_sample_never_reissues_the_request() {
+    for fault in [
+        "busy", "request", "gate", "deadline", "yield", "mismatch", "stuck", "extra", "config",
+        "field",
+    ] {
+        let (mut g, id) = setup();
+        let control = Control::default();
+        let mut txn = capture(&mut g, &id, &control, fault);
+        match fault {
+            "busy" => {
+                g.io.registers.insert(0x610490, 0x48070089);
+            }
+            "gate" => g.io.vga[0] = 0x801,
+            "deadline" => g.io.vga = [0x803, 0x800].into(),
+            "mismatch" => g.io.vga[2] = 0x801,
+            "stuck" => g.io.vga = [0x803, 0x802, 0x802, 0x802, 0x802].into(),
+            "extra" => {
+                g.io.registers.insert(0x610008, 0x987d0002);
+            }
+            "field" => {
+                g.io.registers.insert(0xe2f4, u32::MAX);
+            }
+            _ => {}
+        }
+        TRACE.set(Some(Vec::new()));
+        let result = unsafe { txn.finish_save(&mut g) };
+        let events = TRACE.take().unwrap();
+        assert!(result.is_err(), "{fault}");
+        if fault == "deadline" {
+            assert_eq!(result, Err(Failure::Wait(0x65)));
+        }
+        if fault == "stuck" {
+            assert_eq!(result, Err(Failure::Clock(delay::Error::SafetyLimit)));
+        }
+        let issued = !matches!(fault, "busy" | "request" | "gate");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.0 == "w" && e.1 == 0x6194e8)
+                .count(),
+            usize::from(issued)
+        );
+        assert!(g.slot.display_return_pending());
+        assert!(acks(&events).is_empty());
+        let before = g.io.clone();
+        assert_eq!(unsafe { txn.finish_save(&mut g) }, Err(Failure::Sequence));
+        assert_eq!(unsafe { txn.resume(&mut g) }, Err(Failure::Interrupted));
+        assert_eq!(before, g.io);
     }
 }
