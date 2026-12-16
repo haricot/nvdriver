@@ -536,7 +536,7 @@ struct nv_rs_rmapi_gpu_node {
     bool userd_runtime_live;
     bool userd_pm_lost;
     unsigned int generation;
-    /* Register access of the GPU (nv_rs_rmapi_node_gpu_reader); NULL without one. */
+    /* Reader supplied in the GPU registration descriptor; NULL without one. */
     int (*read32)(void *cookie, u64 offset, u32 *value);
     void (*release)(void *cookie);
     void *cookie;
@@ -3783,12 +3783,46 @@ static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *node,
  * then listed as attached and device objects can be made on it, but only the controls that
  * need no engine state answer (see the implementation notes). The original runs the whole
  * adapter initialization here and fails the open without it. */
+/* Enter and leave with the inventory mutex held. Pin the owner while
+ * running the sleeping first open, then revalidate this exact probe. */
+static int nv_rs_rmapi_open_minor_locked(struct nv_rs_rmapi_gpu_node *node,
+                                         u32 minor, bool display)
+{
+    struct nv_rs_gpu_owner *owner = node->owner;
+    unsigned int generation = node->generation;
+    int result;
+
+    if (!node->live)
+        return -ENODEV;
+    /* A Max-Q inventory or explicit diagnostic handoff does not give KMS
+     * the console. No display open until a physical return path exists.
+     * This also covers runtime_engines=0, which skips runtime_start. */
+    if (display && node->pdev && node->pdev->vendor == 0x10de &&
+        node->device_id == 0x1be0)
+        return -EOPNOTSUPP;
+    if (owner && nv_rs_runtime_engines()) {
+        atomic_inc(&node->runtime_start_users);
+        mutex_unlock(&nv_rs_rmapi_lock);
+        result = nv_rs_gpu_owner_runtime_start(owner);
+        if (atomic_dec_and_test(&node->runtime_start_users))
+            wake_up_all(&nv_rs_rmapi_owner_wq);
+        mutex_lock(&nv_rs_rmapi_lock);
+        if (result)
+            return result;
+        if (!node->live || node->generation != generation || node->owner != owner)
+            return -ENODEV;
+    }
+    result = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, minor);
+    if (!result)
+        nv_rs_rmapi_read_attach_registers(node, minor);
+    return result;
+}
+
 static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_gpu_node *node;
     int gpu;
     struct nv_rs_rmapi_file *context;
-    struct nv_rs_gpu_owner *owner = NULL;
     int result;
     if (imajor(inode) == NV_RS_COMPAT_MAJOR) {
         gpu = iminor(inode);
@@ -3804,28 +3838,8 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
     if (!context)
         return -ENOMEM;
     mutex_lock(&nv_rs_rmapi_lock);
-    if (node->live && node->owner) {
-        owner = node->owner;
-        atomic_inc(&node->runtime_start_users);
-    }
-    mutex_unlock(&nv_rs_rmapi_lock);
-    if (owner && nv_rs_runtime_engines()) {
-        result = nv_rs_gpu_owner_runtime_start(owner);
-        if (atomic_dec_and_test(&node->runtime_start_users))
-            wake_up_all(&nv_rs_rmapi_owner_wq);
-        if (result) {
-            kfree(context);
-            return result;
-        }
-    } else if (owner) {
-        if (atomic_dec_and_test(&node->runtime_start_users))
-            wake_up_all(&nv_rs_rmapi_owner_wq);
-    }
-    mutex_lock(&nv_rs_rmapi_lock);
-    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu) : -ENODEV;
+    result = nv_rs_rmapi_open_minor_locked(node, gpu, false);
     context->generation = node->generation;
-    if (!result)
-        nv_rs_rmapi_read_attach_registers(node, gpu);
     mutex_unlock(&nv_rs_rmapi_lock);
     if (result) {
         kfree(context);
@@ -5049,6 +5063,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
                                                    gpu.bar0, gpu.bar0_size,
                                                    gpu.bar1, gpu.bar1_size);
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+        node->owner = desc->owner;
         node->dev = desc->dev;
         node->pdev = pdev;
         node->gpu_id = gpu_id;
@@ -5081,6 +5096,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->cookie = NULL;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->live = false;
+        node->owner = NULL;
         node->userd_runtime_live = false;
         node->dev = NULL;
         node->pdev = NULL;
@@ -5088,6 +5104,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->generation = nv_rs_gpu_slot_deactivate((u32)minor);
         nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu.domain, gpu.bus, gpu.slot);
         mutex_unlock(&nv_rs_rmapi_lock);
+        /* A compatibility open can race even a failed misc_register. */
+        wait_event(nv_rs_rmapi_owner_wq, !atomic_read(&node->runtime_start_users));
         return result;
     }
     if (nv_rs_compat_gpu_registered && nv_rs_compat_class) {
@@ -5180,10 +5198,17 @@ void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
-int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
+int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0,
+                             struct nv_rs_gpu_owner *owner,
+                             int (*read32)(void *, u64, u32 *),
+                             void (*release)(void *), void *cookie)
 {
     struct nv_rs_rmapi_gpu_desc desc = {
         .dev = &pdev->dev,
+        .owner = owner,
+        .read32 = read32,
+        .release = release,
+        .cookie = cookie,
         .domain = pci_domain_nr(pdev->bus),
         .bus = pdev->bus->number,
         .slot = PCI_SLOT(pdev->devfn),
@@ -5219,37 +5244,6 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
         nv_rs_rmapi_gpu_nodes[minor].read32 = read32;
         nv_rs_rmapi_gpu_nodes[minor].release = release;
         nv_rs_rmapi_gpu_nodes[minor].cookie = cookie;
-        minor = 0;
-    } else {
-        minor = -ENOENT;
-    }
-    mutex_unlock(&nv_rs_rmapi_lock);
-    return minor;
-}
-
-int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
-                                int (*read32)(void *cookie, u64 offset, u32 *value),
-                                void (*release)(void *cookie), void *cookie)
-{
-    return nv_rs_rmapi_node_gpu_reader_by_bdf(pci_domain_nr(pdev->bus),
-                                              pdev->bus->number,
-                                              PCI_SLOT(pdev->devfn),
-                                              read32, release, cookie);
-}
-
-int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
-{
-    int minor;
-    if (!nv_rs_rmapi_state)
-        return -ENODEV;
-    mutex_lock(&nv_rs_rmapi_lock);
-    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
-                                  pdev->bus->number, PCI_SLOT(pdev->devfn));
-    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
-        unsigned long flags;
-        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
-        nv_rs_rmapi_gpu_nodes[minor].owner = owner;
-        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         minor = 0;
     } else {
         minor = -ENOENT;
@@ -5381,39 +5375,14 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     u32 domain = (gpu_id >> 16) & 0xffffU;
     u8 bus = (u8)((gpu_id >> 8) & 0xffU);
     u8 slot = (u8)(gpu_id & 0xffU);
-    struct nv_rs_gpu_owner *owner = NULL;
-    struct nv_rs_rmapi_gpu_node *node;
-    int minor, result;
+    int minor, result = -ENODEV;
 
     if (!nv_rs_rmapi_state)
         return -ENODEV;
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
-    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
-        owner = nv_rs_rmapi_gpu_nodes[minor].owner;
-        if (owner)
-            atomic_inc(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users);
-    } else {
-        minor = -ENODEV;
-    }
-    mutex_unlock(&nv_rs_rmapi_lock);
-    if (minor < 0)
-        return minor;
-    if (owner && nv_rs_runtime_engines()) {
-        result = nv_rs_gpu_owner_runtime_start(owner);
-        if (atomic_dec_and_test(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users))
-            wake_up_all(&nv_rs_rmapi_owner_wq);
-        if (result)
-            return result;
-    } else if (owner) {
-        if (atomic_dec_and_test(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users))
-            wake_up_all(&nv_rs_rmapi_owner_wq);
-    }
-    mutex_lock(&nv_rs_rmapi_lock);
-    node = &nv_rs_rmapi_gpu_nodes[minor];
-    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor) : -ENODEV;
-    if (!result)
-        nv_rs_rmapi_read_attach_registers(node, (u32)minor);
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS)
+        result = nv_rs_rmapi_open_minor_locked(&nv_rs_rmapi_gpu_nodes[minor], minor, true);
     mutex_unlock(&nv_rs_rmapi_lock);
     return result;
 }

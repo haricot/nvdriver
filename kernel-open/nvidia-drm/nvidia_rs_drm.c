@@ -2920,14 +2920,14 @@ static struct drm_driver nv_rs_drm_driver = {
  * Multi-GPU Registration, Boot Aperture Handoff & KMS Callbacks
  * ========================================================================= */
 
-static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev)
+static int nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev)
 {
-	if (!pdev)
-		return;
 #ifdef NV_RS_HAVE_LINUX_APERTURE_H
-	aperture_remove_conflicting_pci_devices(pdev, nv_rs_drm_driver.name);
+	return aperture_remove_conflicting_pci_devices(pdev, nv_rs_drm_driver.name);
 #elif defined(NV_RS_HAVE_DRM_APERTURE_H)
-	drm_aperture_remove_conflicting_pci_framebuffers(pdev, &nv_rs_drm_driver);
+	return drm_aperture_remove_conflicting_pci_framebuffers(pdev, &nv_rs_drm_driver);
+#else
+	return -EOPNOTSUPP;
 #endif
 }
 
@@ -2944,7 +2944,7 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 #endif
 }
 
-static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
+static int nv_rs_drm_register_gpu(u32 gpu_id)
 {
 	struct nv_rs_drm_device *nv_dev;
 	struct device *parent_dev = NULL;
@@ -2984,9 +2984,6 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 		parent_dev = (struct device *)nv_dev->caps.os_device_ptr;
 		if (parent_dev->bus == &pci_bus_type)
 			nv_dev->pdev = pci_dev_get(to_pci_dev(parent_dev));
-	} else if (fallback_pdev) {
-		nv_dev->pdev = pci_dev_get(fallback_pdev);
-		parent_dev = &nv_dev->pdev->dev;
 	} else {
 		nv_dev->plat_dev = platform_device_register_simple("nvidia-rs-drm", -1, NULL, 0);
 		if (IS_ERR(nv_dev->plat_dev)) {
@@ -3011,8 +3008,11 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 			goto err_drm_put;
 		/* Hand off simpledrm/efifb/vesafb only after KMS setup succeeds and before
 		 * drm_dev_register so failed KMS init leaves the firmware framebuffer intact. */
-		if (nv_dev->pdev && nv_dev->caps.display_present)
-			nv_rs_drm_remove_conflicting_fb(nv_dev->pdev);
+		if (nv_dev->pdev && nv_dev->caps.display_present) {
+			ret = nv_rs_drm_remove_conflicting_fb(nv_dev->pdev);
+			if (ret)
+				goto err_drm_put;
+		}
 	}
 
 	ret = drm_dev_register(nv_dev->dev, 0);
@@ -3073,7 +3073,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 
 static void nv_rs_drm_cb_gpu_probe(u32 gpu_id)
 {
-	int ret = nv_rs_drm_register_gpu(gpu_id, NULL);
+	int ret = nv_rs_drm_register_gpu(gpu_id);
 
 	if (ret && ret != -ENODEV)
 		pr_warn("nvidia_rs_drm: failed to register probed gpu_id=0x%x: %d\n",
@@ -3157,17 +3157,6 @@ static const struct nv_rs_kms_drm_callbacks nv_rs_drm_kms_callbacks = {
 	.vblank      = nv_rs_drm_cb_vblank,
 };
 
-static struct pci_dev *nv_rs_drm_find_gpu_pci(void)
-{
-    struct pci_dev *pdev = NULL;
-
-    while ((pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, pdev)) != NULL) {
-        if ((pdev->class >> 16) == PCI_BASE_CLASS_DISPLAY)
-            return pdev;
-    }
-    return NULL;
-}
-
 static int __init nv_rs_drm_init(void)
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
@@ -3192,25 +3181,16 @@ static int __init nv_rs_drm_init(void)
 
 	count = nv_kms.enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
 	for (i = 0; i < count; i++) {
-		ret = nv_rs_drm_register_gpu(gpu_ids[i], NULL);
+		ret = nv_rs_drm_register_gpu(gpu_ids[i]);
 		if (ret)
 			pr_warn("nvidia_rs_drm: failed to register gpu_id=0x%x: %d\n",
 				gpu_ids[i], ret);
 	}
 
-	/* If nvidia_rs has not bound any GPU yet (e.g. headless/EDU VM), bind a PCI or platform node. */
+	/* An empty RM inventory grants no rights over an unbound PCI
+	 * framebuffer. The headless/EDU fallback has no physical parent. */
 	if (count == 0) {
-		struct pci_dev *pdev = nv_rs_drm_find_gpu_pci();
-		u32 fallback_id = 0;
-
-		if (pdev) {
-			fallback_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffU) << 16) |
-				      ((u32)pdev->bus->number << 8) |
-				      (u32)PCI_SLOT(pdev->devfn);
-		}
-		ret = nv_rs_drm_register_gpu(fallback_id, pdev);
-		if (pdev)
-			pci_dev_put(pdev);
+		ret = nv_rs_drm_register_gpu(0);
 		if (ret) {
 			nv_kms.set_drm_callbacks(NULL);
 			destroy_workqueue(nv_rs_fence_wq);

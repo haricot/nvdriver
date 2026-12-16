@@ -231,15 +231,16 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     pci_set_drvdata(pdev, owner);
     /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
-    error = nv_rs_rmapi_node_gpu_add(pdev, info.boot0);
+    if (!nv_rs_pci_get(lease)) {
+        error = -ENODEV;
+    } else {
+        error = nv_rs_rmapi_node_gpu_add(pdev, info.boot0, owner, nv_rs_rmapi_read32,
+                                         nv_rs_rmapi_release, lease);
+        if (error < 0)
+            nv_rs_pci_put(lease);
+    }
     if (error < 0)
         dev_warn(&pdev->dev, "not listed on the RM API control node (%d)\n", error);
-    else {
-        if (nv_rs_pci_get(lease) &&
-            nv_rs_rmapi_node_gpu_reader(pdev, nv_rs_rmapi_read32, nv_rs_rmapi_release, lease))
-            nv_rs_pci_put(lease);
-        nv_rs_rmapi_node_gpu_runtime(pdev, owner);
-    }
     if (nv_rs_hwmon_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     dev_info(&pdev->dev,

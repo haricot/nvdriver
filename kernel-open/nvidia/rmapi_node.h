@@ -8,6 +8,7 @@ struct nv_rs_gpu_owner;
 /* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */
 struct nv_rs_rmapi_gpu_desc {
     struct device *dev;
+    struct nv_rs_gpu_owner *owner;
     u32 domain;
     u8 bus;
     u8 slot;
@@ -40,20 +41,17 @@ void nv_rs_rmapi_node_exit(void);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */
-int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0);
-/* Register access for the listed GPU: `read32(cookie, offset, &value)` reads one BAR0
- * register. It is called under the node lock, only at the first open of the GPU's device
- * node, for the read-only registers the Rust side names (the Jtag word 0x1373a0 and the
- * display fuse word 0x21c04 of a GV100). `release(cookie)` is called once, outside the lock,
- * when the GPU leaves the node (nv_rs_rmapi_node_gpu_remove or node exit). */
-int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
-                                int (*read32)(void *cookie, u64 offset, u32 *value),
-                                void (*release)(void *cookie), void *cookie);
+/* Publish owner and register reader together, before the first callback.
+ * Only success transfers the reader reference to the node. The PCI driver
+ * retains the owner until node removal has joined runtime_start users. */
+int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0,
+                             struct nv_rs_gpu_owner *owner,
+                             int (*read32)(void *, u64, u32 *),
+                             void (*release)(void *), void *cookie);
 int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc);
 int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
                                        int (*read32)(void *cookie, u64 offset, u32 *value),
                                        void (*release)(void *cookie), void *cookie);
-int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);

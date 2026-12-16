@@ -933,6 +933,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	if (!out_dev)
 		return -EINVAL;
 
+	*out_dev = NULL;
 	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
 	if (!dev)
 		return -ENOMEM;
@@ -950,22 +951,14 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 
 	if (gpu_id != 0) {
 		rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
-		if (rc == 0) {
-			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
-				dev->rm_open = true;
-				kms_init_rm_display_session(dev);
-			}
-		} else {
-			/* Fallback defaults for non-registered / synthetic PCI device. */
-			dev->caps.gpu_id = gpu_id;
-			dev->caps.display_present = 1;
-			dev->caps.max_heads = 2;
-			dev->caps.max_sors = 4;
-			dev->caps.max_windows = 4;
-			dev->caps.generic_page_kind = 0x06;
-			dev->caps.page_kind_generation = 2;
-			dev->caps.sector_layout = 1;
+		if (!rc)
+			rc = nv_rs_modeset_open_gpu(gpu_id, NULL);
+		if (rc) {
+			kfree(dev);
+			return rc;
 		}
+		dev->rm_open = true;
+		kms_init_rm_display_session(dev);
 	} else {
 		/* Headless / QEMU platform fallback device. */
 		dev->caps.gpu_id = 0;

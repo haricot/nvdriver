@@ -643,9 +643,8 @@ static int rmapi_start(void)
  if(e)return e;
  rmapi_gpu=pci_get_device(0x1234,0x11e8,NULL);
  if(!rmapi_gpu){nv_rs_rmapi_node_exit();return -ENODEV;}
- e=nv_rs_rmapi_node_gpu_add(rmapi_gpu,0x140000a1);
+ e=nv_rs_rmapi_node_gpu_add(rmapi_gpu,0x140000a1,NULL,rmapi_read32,NULL,NULL);
  if(e!=0){pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e<0?e:-EINVAL;}
- e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,rmapi_read32,NULL,NULL);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,0);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,2);
  if(!e)e=rmapi_user_pages_check();
