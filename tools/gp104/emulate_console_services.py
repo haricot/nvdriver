@@ -1,0 +1,157 @@
+"""Generate offline GP104 VGA save/return records for gp104_first_open_inputs.
+
+Run from the repository root with NV_RS_580_BINARY and Unicorn. Keep registers
+in one synthetic bank for all four calls. The table, clock services, panel
+and interrupts are synthetic. Neither a driver nor a real device is opened.
+"""
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import check_gpu_memory_placement_binary as o
+
+
+def replay():
+    if not __debug__:
+        raise RuntimeError("Assertions required for the binary oracle")
+    o.TEMPLATE = o.build_template(0x1f, 0x134000a1, 0x134a1000)
+    o.reset(dict(registers={}, registry={}, sizes={}))
+    disp, bios, vga, rm, policy = map(o.allocate, (0x60000, 0x1000, 0x400, 0x200, 0x30))
+    control, res, args = map(o.allocate, (0x200, 0x100, 4))
+    owner, peer, table, element = map(o.allocate, (0x2000, 0x400, 0x200, 0x80))
+    device, interface, methods = map(o.allocate, (0x100, 0x100, 0x100))
+    o.cpu.mem_write(rm, bytes(o.cpu.mem_read(o.RM, 0x12)))
+    o.call("_nv006053rm", rm+0x12, 0x208 << 16)
+    o.call("_nv006018rm", bios, o.CHIP)
+    o.call("_nv006019rm", vga, o.CHIP, rm)
+    for binder in ("005960", "005816"):
+        o.call("_nv"+binder+"rm", disp, rm, o.CHIP)
+    for obj, slot, name in [(bios, 0x238, "060173"), (bios, 0x240, "060210"),
+                            (vga, 0x48, "060343"), (vga, 0x50, "060357"),
+                            (vga, 0x58, "060423"), (disp, 0x1338, "024085")]:
+        assert o.q(obj+slot) == o.by_name["_nv"+name+"rm"]
+    for offset, obj in [(0x1f70, disp), (0x2058, owner), (0x20c8, bios), (0x6b48, policy)]:
+        o.wq(o.GPU+offset, obj)
+    o.wq(control+0x158, res)
+    o.wq(res+0xe0, o.GPU)
+    o.wq(disp+0x1a70, vga)
+    o.wd(disp+0x1a20, 4)
+    o.call(o.q(vga+0x48), vga)
+    assert o.d(vga+0x14c) == 16
+    o.wq(disp+0x3d38, device)
+    o.wq(device+0x50, interface)
+    o.wq(interface, methods)
+    o.wq(owner+0x14b8, table)
+    o.wb(table+0x170, 1)
+    events = []
+    bank = {}
+
+    def record(op, x=0, y=0):
+        events.append((op, x, y))
+        return 0
+
+    def read(address):
+        record("r", address, bank[address])
+        return bank[address]
+
+    def write(address, value):
+        assert address in bank
+        bank[address] = value & 0xffffffff
+        return record("w", address, bank[address])
+
+    def indexed(a):
+        assert a[:2] == [table, 0]
+        record("index")
+        return element
+
+    def check(a, op, result):
+        assert a[:3] == [o.GPU, owner, element]
+        record(op)
+        return result
+
+    def lookup(a):
+        assert a[:2] == [o.GPU, peer]
+        record("query", *a[2:4])
+        o.wd(a[4], field)
+        return status
+
+    def commit(a):
+        assert a[:2] == [o.GPU, peer]
+        return record("apply", a[2])
+
+    def send(a):
+        assert a[:2] == [o.GPU, peer]
+        for i in range(66):
+            record("word", a[2], o.d(a[3]+4*i))
+        return 0
+
+    def finish(a):
+        assert a[:2] == [o.GPU, peer]
+        return record("finish", a[2])
+
+    def route(a):
+        assert a[:2] == [o.GPU, owner] and a[4] == 0
+        return record("route", *a[2:4])
+
+    def crtc(a, store):
+        assert a[0] == interface
+        return write(a[1], a[2]) if store else read(a[1])
+
+    callbacks = [(methods+0x28, lambda a: crtc(a, False)),
+                 (methods+0x40, lambda a: crtc(a, True)),
+                 (table+0x38, indexed),
+                 (element+0x60, lambda a: check(a, "veto", veto)),
+                 (element+0x70, lambda a: check(a, "enabled", enabled)),
+                 (peer+0x2f8, commit), (owner+0x6e0, route)]
+    for index, (slot, handler) in enumerate(callbacks):
+        hook = o.STOP+0x800+16*index
+        o.install(hook, handler, replace=True)
+        o.wq(slot, hook)
+    for name, handler in [("053907", lambda a: read(a[3] & 0xffffffff)),
+                          ("053912", lambda a: write(a[3] & 0xffffffff, a[4])),
+                          ("047867", lambda a: record("event", *a[:2])),
+                          ("050428", lookup), ("050510", send), ("050526", finish)]:
+        o.install(o.by_name["_nv"+name+"rm"], handler, replace=True)
+    o.cpu.ctl_flush_tb()
+    for case in range(256):
+        mask = case & 15
+        mode = case >> 4
+        present, found, veto, enabled = mode != 0, mode != 1, mode == 2, mode != 3
+        status = 0x3f if mode & 1 else 0
+        minimum = [0, 7, 0, 0x80000001][mode % 4]
+        field = [0, 5, 0xfffffffe, 13][(mode+mask) % 4]
+        option = (mask ^ mode) & 1
+        selector = [0xff, 0, 1, 0x32, 0x31][(case+mode) % 5]
+        store, capture = (mode >> 1) & 1, int(mode % 4 != 2)
+        o.wq(o.GPU+0x2068, peer if present else 0)
+        o.wb(element+0x34, 7 if found else 1)
+        o.wd(owner+0x1eac, minimum)
+        o.wb(bios+0x65c, selector)
+        for offset, value in [(0x909, store), (0x90a, capture), (0x929, 0),
+                              (0x970, option), (0x96f, 1)]:
+            o.wb(o.GPU+offset, value)
+        o.wd(disp+0x43e0c, 0)
+        events.clear()
+        bank = {0x619498: 0x45008814, 0x619494: 0x12345678, 0x619480: 0x4001,
+                0x61949c: 0x42000409, 0x1580: 0x12345600+mask}
+        for h in range(4):
+            b = 0x619e00+16*h
+            bank[b+4] = 0x420 | ((mask >> h) & 1)
+            bank[b+8] = 0xabcd0123+case+17*h
+            bank[b+12] = 0x173eaa55
+        print("START", case, int(present), int(found), int(veto), int(enabled),
+              status, minimum, field, option, selector, store, capture)
+        for save, post, phase in [(1, 0, 2), (1, 1, 3), (0, 0, 1), (0, 1, 0)]:
+            o.wd(args, save)
+            result = o.call("_nv057598rm" if post else "_nv057599rm", control, args) & 0xffffffff
+            refused = not save and post and not store and (mask & 1)
+            assert result == (0x56 if refused else 0), (case, phase, result)
+            assert o.d(disp+0x43e0c) == (1 if refused else phase)
+            assert o.cpu.mem_read(o.GPU+0x96f, 1)[0] == int(not save and post and not refused)
+            record("stage", phase, result)
+        for entry in events:
+            print(*entry)
+
+
+if __name__ == "__main__":
+    replay()

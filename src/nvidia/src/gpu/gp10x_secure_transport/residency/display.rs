@@ -1,7 +1,7 @@
 //! GP104 four-head VGA return, no VBE and default VGA policy only.
 //! _nv057599rm / _nv021767rm / _nv060431rm (580.178.04).
 //! This transaction does not detach a display or establish engine ownership.
-//! No physical Console implementation is provided.
+//! A successful register transfer alone cannot confirm scanout or panel power.
 use super::{Error, Residency, NEXT};
 use crate::gpu::registers::RegisterIo;
 use core::{num::NonZeroU64, sync::atomic::Ordering};
@@ -12,10 +12,15 @@ const HEADS: [u32; 4] = [0x619e00, 0x619e10, 0x619e20, 0x619e30];
 /// OS/HAL boundaries for this specific path. The provider serializes all
 /// events and register users, including through the final readback.
 pub trait Console: RegisterIo {
+    /// _nv021766rm / _nv021767rm notification and policy switch.
+    fn switch_vga(&mut self, saving: bool) -> Result<(), NvStatus>;
     /// _nv050971rm after the VGA switch.
     fn before_heads(&mut self) -> Result<(), NvStatus>;
-    /// _nv059906rm and the display +1338 callback.
+    /// _nv059906rm before the display +1338 callback.
     fn after_heads(&mut self) -> Result<(), NvStatus>;
+    /// _nv024085rm with NULL arguments, owner +6e0, immediately after
+    /// reading each enabled head. The argument is the service index.
+    fn route_head(&mut self, index: u32) -> Result<(), NvStatus>;
     /// Complete _nv057598rm and confirm independent console restoration.
     fn post_and_verify(&mut self) -> Result<(), NvStatus>;
 }
@@ -42,6 +47,7 @@ pub enum Outcome {
 pub enum Failure {
     Foreign,
     Resident,
+    Sequence,
     Interrupted,
     Wait(u32),
     Io(NvStatus),
@@ -60,6 +66,7 @@ pub struct Ticket(u64);
 
 #[derive(PartialEq, Eq)]
 enum Phase {
+    Captured,
     Saved,
     Waiting,
     Interrupted,
@@ -98,6 +105,7 @@ fn field(
 
 impl Pending {
     fn restore(&self, io: &mut impl Console) -> Result<(), Failure> {
+        io.switch_vga(false)?;
         for mask in [0x800, 0x8000] {
             field(io, 0x619498, mask, 0, true)?;
         }
@@ -114,9 +122,12 @@ impl Pending {
         field(io, 0x619480, 0x4000, 0, true)?;
         field(io, 0x619494, 8, 0, true)?;
         io.after_heads()?;
-        for (base, (enable, _)) in HEADS.into_iter().zip(self.saved) {
+        for (index, (base, (enable, _))) in (4..).zip(HEADS.into_iter().zip(self.saved)) {
             if read(io, base + 4)? & 1 != enable {
                 return Err(Failure::Readback);
+            }
+            if enable != 0 {
+                io.route_head(index)?;
             }
         }
         io.post_and_verify()?;
@@ -171,9 +182,34 @@ impl Residency {
         self.display = Some(Pending {
             id,
             saved,
-            phase: Phase::Saved,
+            phase: Phase::Captured,
         });
         Ok(Ticket(id))
+    }
+
+    /// _nv057598rm with save=1, no VBE. Only a separate, independently
+    /// authorized grant may follow a completed switch. In particular a
+    /// partially written 619498 must not leave the grant path open.
+    pub fn finish_display_save(
+        &mut self,
+        ticket: &Ticket,
+        io: &mut impl Console,
+    ) -> Result<(), Failure> {
+        let p = self
+            .display
+            .as_mut()
+            .filter(|p| p.id == ticket.0)
+            .ok_or(Failure::Foreign)?;
+        if p.phase != Phase::Captured {
+            return Err(Failure::Sequence);
+        }
+        p.phase = Phase::Interrupted;
+        io.switch_vga(true)?;
+        for mask in [0x800, 4, 16, 0x8000] {
+            field(io, 0x619498, mask, mask & 0x8000, true)?;
+        }
+        p.phase = Phase::Saved;
+        Ok(())
     }
 
     /// One bounded decision per supervisor delivery, no poll or retry loop.
@@ -189,6 +225,9 @@ impl Residency {
             .as_mut()
             .filter(|p| p.id == ticket.0)
             .ok_or(Failure::Foreign)?;
+        if pending.phase == Phase::Captured {
+            return Err(Failure::Sequence);
+        }
         if pending.phase == Phase::Interrupted {
             return Err(Failure::Interrupted);
         }

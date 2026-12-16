@@ -1,5 +1,7 @@
 //! One secure firmware reservation per retained GP104 probe.
 #![allow(dead_code)]
+#[path = "gp104_residency/console.rs"]
+pub(crate) mod console;
 use crate::{
     gp10x_secure::{self, PreparedSecure, SignatureModes},
     gpu::{GpuLease, GpuRegisters, LockedGpuRegisters},

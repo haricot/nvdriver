@@ -1,0 +1,305 @@
+//! Run the Linux transaction with the same fake PCI lease as the secure
+//! loader. One ordered trace includes MMIO, clock methods and dispatch.
+use super::{
+    gp104_residency::console::{Bios, Services, Session},
+    posted_gp104, CaptureId, Loader,
+};
+use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::gp10x_secure_transport::residency::display::{Failure, Outcome, Supervisor};
+use std::cell::{Cell, RefCell};
+
+type Event = (&'static str, u32, u32);
+thread_local! {
+    static TRACE: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
+}
+pub(super) fn log(op: &'static str, x: u32, y: u32) {
+    TRACE.with_borrow_mut(|out| {
+        if let Some(trace) = out {
+            trace.push((op, x, y));
+        }
+    });
+}
+
+struct Owner<'a> {
+    id: &'a Cell<CaptureId>,
+    status: &'a Cell<Supervisor>,
+    cases: [u32; 7],
+    fault: &'static str,
+}
+
+impl Services for Owner<'_> {
+    fn capture(&self) -> CaptureId {
+        self.id.get()
+    }
+    fn supervisor(&self) -> Supervisor {
+        self.status.get()
+    }
+    fn switch(&mut self, code: u32, arg: u32) -> Result<(), NvStatus> {
+        log("event", code, arg);
+        self.check("switch")
+    }
+    fn entries(&self) -> Result<Option<u8>, NvStatus> {
+        Ok((self.cases[0] != 0).then_some(1))
+    }
+    fn entry_key(&mut self, index: u8) -> Result<u8, NvStatus> {
+        log("index", index.into(), 0);
+        self.check("index")?;
+        Ok(if self.cases[1] != 0 { 7 } else { 1 })
+    }
+    fn veto(&mut self, index: u8) -> Result<bool, NvStatus> {
+        log("veto", index.into(), 0);
+        self.check("veto")?;
+        Ok(self.cases[2] != 0)
+    }
+    fn enabled(&mut self, index: u8) -> Result<bool, NvStatus> {
+        log("enabled", index.into(), 0);
+        self.check("enabled")?;
+        Ok(self.cases[3] != 0)
+    }
+    fn query(&mut self, key: u32, attr: u32) -> Result<Option<u32>, NvStatus> {
+        log("query", key, attr);
+        self.check("query")?;
+        Ok((self.cases[4] == 0).then_some(self.cases[6]))
+    }
+    fn minimum(&self) -> u32 {
+        self.cases[5]
+    }
+    fn apply(&mut self, v: u32) -> Result<(), NvStatus> {
+        log("apply", v, 0);
+        self.check("apply")
+    }
+    fn send(&mut self, key: u32, d: &[u32; 66]) -> Result<(), NvStatus> {
+        for word in d {
+            log("word", key, *word);
+        }
+        self.check("send")
+    }
+    fn finish(&mut self, arg: u32) -> Result<(), NvStatus> {
+        log("finish", arg, 0);
+        self.check("finish")
+    }
+    fn route(&mut self, index: u32, enable: u32, extra: u32) -> Result<(), NvStatus> {
+        assert_eq!(extra, 0);
+        log("route", index, enable);
+        self.check("route")
+    }
+    fn post_and_verify(&mut self) -> Result<(), NvStatus> {
+        self.check("panel")
+    }
+}
+impl Owner<'_> {
+    fn check(&self, op: &str) -> Result<(), NvStatus> {
+        if self.fault == op {
+            Err(NvStatus::STATE_IN_USE)
+        } else {
+            Ok(())
+        }
+    }
+}
+fn loader() -> Loader {
+    Loader {
+        calls: 0,
+        fail_at: None,
+        corrupt_method: false,
+        malformed: None,
+    }
+}
+fn done() -> Supervisor {
+    Supervisor {
+        event_two_completed: true,
+        ..Supervisor::default()
+    }
+}
+
+#[test]
+fn same_owner_required_across_delivery_and_all_service_failures_are_terminal() {
+    for fault in [
+        "switch", "index", "veto", "enabled", "query", "apply", "send", "finish", "route", "panel",
+        "",
+    ] {
+        let mut loader = loader();
+        let f = posted_gp104(&mut loader);
+        let id = Cell::new(f.owner.id);
+        let status = Cell::new(Supervisor::default());
+        let services = Owner {
+            id: &id,
+            status: &status,
+            cases: [1, 1, 0, 1, 0, 0, 7],
+            fault,
+        };
+        let bios = Bios {
+            restore_bit: false,
+            record_bit: true,
+            blocked: false,
+            option: true,
+            selector: 0,
+        };
+        let mut guard = f.guard;
+        guard.io.registers.insert(0x619e04, 1);
+        let lease = guard.gpu;
+        let mut txn =
+            unsafe { Session::capture(&lease, &mut guard, id.get(), bios, services) }.unwrap();
+        assert_eq!(unsafe { txn.resume(&mut guard) }, Err(Failure::Sequence));
+        let other = CaptureId {
+            generation: 2.try_into().unwrap(),
+            ..id.get()
+        };
+        id.set(other);
+        let original = guard.io.clone();
+        assert_eq!(
+            unsafe { txn.finish_save(&mut guard) },
+            Err(Failure::Foreign)
+        );
+        assert_eq!(guard.io, original);
+        id.set(f.owner.id);
+        let failed = Err(Failure::Io(NvStatus::STATE_IN_USE));
+        let finish = unsafe { txn.finish_save(&mut guard) };
+        if fault == "switch" {
+            assert_eq!(finish, Err(Failure::Io(NvStatus::STATE_IN_USE)));
+        } else {
+            finish.unwrap();
+            assert_eq!(unsafe { txn.resume(&mut guard) }, Ok(Outcome::Waiting));
+            assert!(guard.slot.display_return_pending());
+            let mut other_loader = super::Loader {
+                calls: 0,
+                fail_at: None,
+                corrupt_method: false,
+                malformed: None,
+            };
+            let mut peer = posted_gp104(&mut other_loader).guard;
+            status.set(done());
+            let before = peer.io.clone();
+            assert_eq!(unsafe { txn.resume(&mut peer) }, Err(Failure::Foreign));
+            assert_eq!(peer.io, before);
+            id.set(other);
+            let before = guard.io.clone();
+            assert_eq!(unsafe { txn.resume(&mut guard) }, Err(Failure::Foreign));
+            assert_eq!(guard.io, before);
+            id.set(f.owner.id);
+            let result = unsafe { txn.resume(&mut guard) };
+            if fault.is_empty() {
+                assert_eq!(result, Ok(Outcome::Returned));
+                assert!(!guard.slot.display_return_pending());
+                assert_eq!(unsafe { txn.resume(&mut guard) }, Err(Failure::Foreign));
+                continue;
+            }
+            assert_eq!(result, failed, "{fault}");
+        }
+        let before = guard.io.clone();
+        assert!(guard.slot.display_return_pending());
+        assert_eq!(unsafe { txn.resume(&mut guard) }, Err(Failure::Interrupted));
+        assert_eq!(guard.io, before);
+    }
+}
+
+#[test]
+fn unavailable_scratch_policy_or_blocked_owner_refuses_capture_without_reads() {
+    let mut loader = loader();
+    let f = posted_gp104(&mut loader);
+    let id = Cell::new(f.owner.id);
+    let status = Cell::new(done());
+    let mut guard = f.guard;
+    let lease = guard.gpu;
+    TRACE.set(Some(Vec::new()));
+    for blocked in [false, true] {
+        let bios = Bios {
+            restore_bit: blocked,
+            record_bit: blocked,
+            blocked,
+            option: true,
+            selector: 2,
+        };
+        let s = Owner {
+            id: &id,
+            status: &status,
+            cases: [0; 7],
+            fault: "",
+        };
+        assert!(unsafe { Session::capture(&lease, &mut guard, id.get(), bios, s) }.is_err());
+    }
+    assert!(TRACE.take().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires records from tools/gp104/emulate_console_services.py"]
+fn compare_all_four_vga_phases_with_580() {
+    let data =
+        std::fs::read_to_string(std::env::var_os("NV_RS_GP104_CONSOLE_ORACLE").unwrap()).unwrap();
+    let mut cases = 0;
+    let mut refused = 0;
+    for case in data.split("START ").skip(1) {
+        let mut lines = case.lines();
+        let fields: Vec<u32> = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(fields.len(), 12);
+        assert_eq!(fields[0], cases);
+        let mut loader = loader();
+        let f = posted_gp104(&mut loader);
+        let mut guard = f.guard;
+        let lease = guard.gpu;
+        let id = Cell::new(f.owner.id);
+        let status = Cell::new(done());
+        let services = Owner {
+            id: &id,
+            status: &status,
+            cases: fields[1..8].try_into().unwrap(),
+            fault: "",
+        };
+        let bios = Bios {
+            option: fields[8] != 0,
+            selector: fields[9].try_into().unwrap(),
+            restore_bit: fields[10] != 0,
+            record_bit: fields[11] != 0,
+            blocked: false,
+        };
+        let mut expected = vec![];
+        let mut phases = vec![];
+        for line in lines {
+            let mut cols = line.split_whitespace();
+            let op = cols.next().unwrap();
+            let x: u32 = cols.next().unwrap().parse().unwrap();
+            let y: u32 = cols.next().unwrap().parse().unwrap();
+            assert!(cols.next().is_none());
+            if op == "stage" {
+                phases.push((x, y, expected.len()));
+                continue;
+            }
+            if op == "r" {
+                guard.io.registers.entry(x).or_insert(y);
+            }
+            expected.push((op, x, y));
+        }
+        assert_eq!(phases.len(), 4);
+        assert_eq!(phases[..2], [(2, 0, 12), (3, 0, 25)]);
+        assert_eq!(phases[2], (1, 0, expected.len()));
+        TRACE.set(Some(Vec::new()));
+        let mut txn =
+            unsafe { Session::capture(&lease, &mut guard, id.get(), bios, services) }.unwrap();
+        TRACE.with_borrow(|t| assert_eq!(t.as_ref().unwrap().len(), 12));
+        unsafe { txn.finish_save(&mut guard) }.unwrap();
+        TRACE.with_borrow(|t| assert_eq!(t.as_ref().unwrap().len(), 25));
+        let result = unsafe { txn.resume(&mut guard) };
+        let mut actual = TRACE.take().unwrap();
+        let code = phases[3].1;
+        assert_eq!(phases[3], (0, code, expected.len()));
+        if code == 0 {
+            assert_eq!(result, Ok(Outcome::Returned));
+            // Additional Rust readback is outside the ELF comparison.
+            let extra = actual.split_off(expected.len());
+            assert_eq!(extra.len(), 12);
+            assert!(extra.iter().all(|e| e.0 == "r"));
+        } else {
+            assert_eq!(code, 0x56);
+            assert_eq!(result, Err(Failure::Io(NvStatus(code))));
+            assert!(guard.slot.display_return_pending());
+            refused += 1;
+        }
+        assert_eq!(actual, expected, "case {cases}");
+        cases += 1;
+    }
+    assert_eq!((cases, refused), (256, 64));
+}

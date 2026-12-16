@@ -16,6 +16,7 @@ struct Bank {
     words: BTreeMap<u32, u32>,
     trace: Vec<(char, u32, u32)>,
     services: Vec<usize>,
+    routes: Vec<(usize, u32)>,
     fail_at: Option<usize>,
     corrupt_post: bool,
 }
@@ -45,6 +46,13 @@ impl RegisterIo for Bank {
     }
 }
 impl Console for Bank {
+    fn switch_vga(&mut self, _: bool) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn route_head(&mut self, index: u32) -> Result<(), NvStatus> {
+        self.routes.push((self.trace.len(), index));
+        Ok(())
+    }
     fn before_heads(&mut self) -> Result<(), NvStatus> {
         self.step('s', 0, 0)
     }
@@ -64,6 +72,11 @@ fn save(owner: &mut Residency, bank: &mut Bank) -> Ticket {
     let ticket = owner.save_display(1.try_into().unwrap(), bank).unwrap();
     assert_eq!(bank.trace.len(), 12);
     assert!(bank.trace.iter().all(|(op, _, _)| *op == 'r'));
+    bank.trace.clear();
+    assert!(owner.display_return_pending());
+    owner.finish_display_save(&ticket, bank).unwrap();
+    assert!(!owner.display_return_pending());
+    assert_eq!(bank.trace.len(), 12);
     bank.trace.clear();
     ticket
 }
@@ -152,6 +165,7 @@ fn zero_after_timeout_cannot_advance_return_or_release_memory() {
     assert!(!slot.display_return_pending());
     assert_eq!(io.services, [6, 56, 60]);
     assert_eq!(io.trace.len(), 72);
+    assert_eq!(io.routes, [(57, 4)]);
     for h in 0..4 {
         assert_eq!(io.words[&(HEAD + 4 + 16 * h)], 0x200 + u32::from(h == 0));
         assert_eq!(io.words[&(HEAD + 8 + 16 * h)], 0xabcd_0000);
@@ -251,4 +265,34 @@ fn compare_original_vt_pre_accesses() {
         count += 1;
     }
     assert_eq!(count, 48);
+}
+
+#[test]
+fn incomplete_save_excludes_grants_and_cannot_be_replayed() {
+    for index in 0..12 {
+        let mut io = Bank::default();
+        io.words.insert(0x619498, 0x7fff_ffff);
+        let mut slot = Residency::new();
+        let ticket = slot.save_display(1.try_into().unwrap(), &mut io).unwrap();
+        assert_eq!(
+            slot.return_display(&ticket, complete(), &mut io),
+            Err(Failure::Sequence)
+        );
+        io.trace.clear();
+        io.fail_at = Some(index);
+        assert!(matches!(
+            slot.finish_display_save(&ticket, &mut io),
+            Err(Failure::Io(_))
+        ));
+        assert!(slot.display_return_pending());
+        assert_eq!(
+            slot.finish_display_save(&ticket, &mut io),
+            Err(Failure::Sequence)
+        );
+        assert_eq!(
+            slot.return_display(&ticket, complete(), &mut io),
+            Err(Failure::Interrupted)
+        );
+        assert_eq!(io.trace.len(), index);
+    }
 }

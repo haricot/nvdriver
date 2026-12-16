@@ -1,0 +1,249 @@
+//! GP104 0208, four heads, no VBE, default VGA policy. No automatic entry.
+//! The service owner must provide the actual display supervisor, clock
+//! methods and independent panel verification. A register bank is insufficient.
+use crate::gpu::{GpuLease, GpuRegisters, LockedGpuRegisters};
+use nv_rs_abi::NvStatus;
+use nv_rs_core::{
+    gpu::{
+        acr_inputs,
+        gp10x_secure_transport::residency::{
+            display::{Console, Failure, Outcome, Supervisor, Ticket},
+            Error,
+        },
+        registers::RegisterIo,
+    },
+    mmu::gp10x_reservations::CaptureId,
+};
+
+/// Software fields, not board defaults or values to infer from a VGA dump.
+#[derive(Clone, Copy)]
+pub(crate) struct Bios {
+    pub restore_bit: bool, // GPU +909
+    pub record_bit: bool,  // GPU +90a
+    pub blocked: bool,     // GPU +929
+    pub option: bool,      // GPU +970
+    pub selector: u8,      // VBIOS +65c
+}
+
+/// All methods run under the same owner lock. Do not reacquire that lock.
+/// The identification and supervisor methods only sample software state.
+/// Absent objects in a known configuration differ from unavailable evidence.
+pub(crate) trait Services {
+    fn capture(&self) -> CaptureId;
+    fn supervisor(&self) -> Supervisor;
+    fn switch(&mut self, event: u32, argument: u32) -> Result<(), NvStatus>;
+    /// None means no +2068 object. The table length is a byte at +170.
+    fn entries(&self) -> Result<Option<u8>, NvStatus>;
+    fn entry_key(&mut self, index: u8) -> Result<u8, NvStatus>;
+    fn veto(&mut self, index: u8) -> Result<bool, NvStatus>;
+    fn enabled(&mut self, index: u8) -> Result<bool, NvStatus>;
+    /// A nonzero RM lookup status becomes None. Err is a transport failure.
+    fn query(&mut self, key: u32, attr: u32) -> Result<Option<u32>, NvStatus>;
+    fn minimum(&self) -> u32;
+    fn apply(&mut self, value: u32) -> Result<(), NvStatus>;
+    fn send(&mut self, key: u32, descriptor: &[u32; 66]) -> Result<(), NvStatus>;
+    fn finish(&mut self, argument: u32) -> Result<(), NvStatus>;
+    fn route(&mut self, index: u32, enable: u32, extra: u32) -> Result<(), NvStatus>;
+    /// Complete the software POST and independently check the output.
+    fn post_and_verify(&mut self) -> Result<(), NvStatus>;
+}
+
+// _nv050971rm / _nv019952rm. The second indexed lookup fetches the
+// selected element. Require a stable table under the operation lock.
+fn update_owner(s: &mut impl Services) -> Result<(), NvStatus> {
+    let Some(count) = s.entries()? else {
+        return Ok(());
+    };
+    for index in 0..count {
+        if s.entry_key(index)? != 7 {
+            continue;
+        }
+        if s.entry_key(index)? != 7 {
+            return Err(NvStatus::INVALID_LOCK_STATE);
+        }
+        if s.veto(index)? || !s.enabled(index)? {
+            return Ok(());
+        }
+        let value = s.query(0x56, 0x40)?.unwrap_or(0).max(s.minimum());
+        if value != 0 {
+            s.apply(value)?;
+            let mut descriptor = [0; 66];
+            descriptor[0] = value;
+            descriptor[0xec / 4] = 0x40;
+            descriptor[0xf0 / 4] = 0x2043;
+            descriptor[0x104 / 4] = 2;
+            s.send(0x56, &descriptor)?;
+            s.finish(0)?;
+        }
+        break;
+    }
+    Ok(())
+}
+
+struct Backend<'a, S> {
+    io: &'a mut GpuRegisters,
+    bios: &'a mut Bios,
+    services: &'a mut S,
+}
+
+impl<S> RegisterIo for Backend<'_, S> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let v = self.io.read32(offset)?;
+        if v == u32::MAX || v >> 20 == 0xbad {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        Ok(v)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.io.write32(offset, value)
+    }
+}
+
+impl<S: Services> Console for Backend<'_, S> {
+    fn switch_vga(&mut self, saving: bool) -> Result<(), NvStatus> {
+        self.services
+            .switch(0x0e00_e664, if saving { 0x3f0000 } else { 0x720000 })
+    }
+    fn before_heads(&mut self) -> Result<(), NvStatus> {
+        update_owner(self.services)
+    }
+    fn after_heads(&mut self) -> Result<(), NvStatus> {
+        // _nv059906rm, VGA field 0x4f through _nv060431rm.
+        let selector = self.bios.selector;
+        if self.bios.option && selector != 0xff {
+            let old = self.read32(0x61949c)?;
+            if self.read32(0x61949c)? != old {
+                return Err(NvStatus::INVALID_LOCK_STATE);
+            }
+            self.write32(0x61949c, (old & !0x400) | (u32::from(selector & 1) << 10))?;
+        }
+        // _nv060200rm. An unsupported mode is rejected before save as well.
+        let word = acr_inputs::vbios_slot_238(self, 0)?;
+        if self.bios.restore_bit {
+            let value = (word & !1) | u32::from(self.bios.blocked);
+            acr_inputs::vbios_slot_240(self, 0, value)?;
+        } else if self.bios.record_bit {
+            self.bios.blocked = word & 1 != 0;
+        } else {
+            return Err(NvStatus(0x3f));
+        }
+        Ok(())
+    }
+    fn route_head(&mut self, index: u32) -> Result<(), NvStatus> {
+        self.services.route(index, 1, 0)
+    }
+    fn post_and_verify(&mut self) -> Result<(), NvStatus> {
+        // _nv057598rm tests +929 again, *after* the route dispatch.
+        if self.bios.blocked {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        self.services.post_and_verify()
+    }
+}
+
+/// No register access on drop. The per-probe residency slot, not the
+/// temporary Linux guard, owns the exclusion and the saved words.
+#[must_use]
+pub(crate) struct Session<S> {
+    gpu: GpuLease,
+    ticket: Ticket,
+    id: CaptureId,
+    bios: Bios,
+    services: S,
+}
+
+fn check(lease: &GpuLease, guard: &LockedGpuRegisters, id: CaptureId) -> Result<(), Failure> {
+    if !guard.matches_gpu(lease)
+        || lease.identity() != Ok((0x13, 4))
+        || lease.device() != Ok(0x1be0)
+        || !lease
+            .pci_identity()
+            .is_ok_and(|pci| !pci.is_virtfn && pci.gpu_id() == id.gpu_id)
+    {
+        return Err(Failure::Foreign);
+    }
+    if guard.gp10x_recovery_required() {
+        return Err(Failure::Interrupted);
+    }
+    Ok(())
+}
+
+impl<S: Services> Session<S> {
+    /// # Safety
+    /// Retain power and serialize removal, PM, supervisor delivery and
+    /// register users for the whole transaction. Validate the board, HAL,
+    /// software fields, VGA policy, service ownership and access rights
+    /// before entering. The first call only captures the original image.
+    pub(crate) unsafe fn capture(
+        lease: &GpuLease,
+        guard: &mut LockedGpuRegisters,
+        id: CaptureId,
+        bios: Bios,
+        services: S,
+    ) -> Result<Self, Error> {
+        check(lease, guard, id).map_err(Error::Display)?;
+        if services.capture() != id {
+            return Err(Error::StaleCapture);
+        }
+        if bios.blocked || !(bios.restore_bit || bios.record_bit) {
+            return Err(Error::Display(Failure::Io(NvStatus::NOT_SUPPORTED)));
+        }
+        let gpu = lease.try_clone().map_err(|_| Error::Foreign)?;
+        let (slot, io) = guard.gp104_residency_io();
+        let ticket = slot.save_display(id.generation, io)?;
+        Ok(Self {
+            gpu,
+            ticket,
+            id,
+            bios,
+            services,
+        })
+    }
+
+    fn validate(&self, guard: &LockedGpuRegisters) -> Result<(), Failure> {
+        check(&self.gpu, guard, self.id)?;
+        if self.services.capture() != self.id {
+            return Err(Failure::Foreign);
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// Requires capture's invariants and permission to switch VGA. This
+    /// neither stops scanout nor supplies physical memory ownership.
+    pub(crate) unsafe fn finish_save(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+    ) -> Result<(), Failure> {
+        self.validate(guard)?;
+        let (slot, io) = guard.gp104_residency_io();
+        slot.finish_display_save(
+            &self.ticket,
+            &mut Backend {
+                io,
+                bios: &mut self.bios,
+                services: &mut self.services,
+            },
+        )
+    }
+
+    /// # Safety
+    /// Requires capture's invariants. The same owner must serialize the
+    /// event snapshot through POST and all final readbacks.
+    pub(crate) unsafe fn resume(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+    ) -> Result<Outcome, Failure> {
+        self.validate(guard)?;
+        let (slot, io) = guard.gp104_residency_io();
+        slot.return_display(
+            &self.ticket,
+            self.services.supervisor(),
+            &mut Backend {
+                io,
+                bios: &mut self.bios,
+                services: &mut self.services,
+            },
+        )
+    }
+}

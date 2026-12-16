@@ -1,6 +1,8 @@
 //! Run the kernel firmware validation with a userspace implementation of the
 //! two Linux firmware-loader calls. No register or GPU access is available.
 #![allow(dead_code)]
+#[path = "gp104/console_services.rs"]
+mod console_services;
 #[path = "../kernel/firmware_pack.rs"]
 mod firmware_pack;
 #[path = "../kernel/gp104_gr.rs"]
@@ -59,6 +61,9 @@ mod gpu {
     #[derive(Clone, Copy)]
     pub struct GpuLease(pub *mut c_void);
     impl GpuLease {
+        pub fn device(&self) -> Result<u16, i32> {
+            Ok(0x1be0)
+        }
         pub fn identity(&self) -> Result<(u32, u32), i32> {
             Ok((0x13, 4))
         }
@@ -98,6 +103,12 @@ mod gpu {
         pub wpr_restore_fails: bool,
     }
     impl nv_rs_core::gpu::gp10x_secure_transport::residency::display::Console for GpuRegisters {
+        fn switch_vga(&mut self, _: bool) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn route_head(&mut self, _: u32) -> Result<(), NvStatus> {
+            panic!("failed service")
+        }
         fn before_heads(&mut self) -> Result<(), NvStatus> {
             Err(NvStatus::INVALID_ARGUMENT)
         }
@@ -197,7 +208,9 @@ mod gpu {
                     *self.memory.get(&address).unwrap_or(&0) ^ u32::from(self.fail_pramin_readback)
                 );
             }
-            Ok(*self.registers.get(&offset).unwrap_or(&0))
+            let word = *self.registers.get(&offset).unwrap_or(&0);
+            super::console_services::log("r", offset, word);
+            Ok(word)
         }
         fn write32(&mut self, offset: u32, word: u32) -> Result<(), NvStatus> {
             const SEC2: u32 = nv_rs_core::gpu::gp106_sec2_boot::BASE;
@@ -210,6 +223,7 @@ mod gpu {
                 self.memory.insert(address, word);
                 return Ok(());
             }
+            super::console_services::log("w", offset, word);
             self.registers.insert(offset, word);
             if offset == SEC2 + 0x58 {
                 self.registers.insert(SEC2 + 0xdc, 0);
@@ -993,6 +1007,7 @@ fn pending_or_failed_display_return_excludes_kernel_grants() {
         .slot
         .save_display(owner.id.generation, &mut guard.io)
         .unwrap();
+    guard.slot.finish_display_save(&key, &mut guard.io).unwrap();
     let mut status = Supervisor {
         request_pending: true,
         ..Supervisor::default()
