@@ -11,6 +11,8 @@ use crate::gpu::chip_arch::ArchFamily;
 pub mod core_987d;
 #[path = "display_channels.rs"]
 pub mod display_channels;
+#[path = "evo_context.rs"]
+pub mod evo_context;
 #[path = "nvdisp_pushbuf.rs"]
 pub mod nvdisp_pushbuf;
 

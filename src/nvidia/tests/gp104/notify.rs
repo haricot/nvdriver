@@ -1,8 +1,9 @@
 //! Execute the kernel path with the actual DMA adapter ABI and a fake
 //! subdevice. No CPU store of 1 is allowed to satisfy a notification.
 use super::*;
-use crate::gp104_residency::channel::notify::{ContextOwner, Fault, Request};
+use crate::gp104_residency::channel::notify::{ContextOwner, Fault, Request, Slot};
 use nv_rs_core::gpu::display::core_987d::Completion;
+use nv_rs_core::gpu::display::evo_context::{Object, Record};
 
 const QUEUE: u64 = 0x12345000;
 const REPLY: u64 = 0x45678000;
@@ -16,6 +17,8 @@ struct Memory {
     ticks: u64,
     request: Option<Request>,
     retired: bool,
+    slot: Option<Slot>,
+    record: Option<Record>,
     mode: &'static str,
 }
 
@@ -86,7 +89,36 @@ extern "C" fn nv_rs_dma_sync_cpu(
 }
 
 unsafe impl ContextOwner for Owner<'_> {
-    fn bind_reply(&mut self, req: Request) -> Result<NonZeroU32, NvStatus> {
+    fn plan_reply(&self, _: Request) -> Result<Object, NvStatus> {
+        Ok(MEM.with_borrow(|m| Object {
+            name: m.base + 1,
+            unit: 0x102,
+            kind: 1,
+            tag: 0,
+            flag_120: false,
+            flag_124: false,
+        }))
+    }
+    fn slot(&mut self, index: usize) -> Result<Slot, NvStatus> {
+        Ok(MEM.with_borrow(|m| {
+            if m.base == 0x210 {
+                assert_eq!(index, 93);
+            }
+            m.slot.unwrap_or(Slot::EMPTY)
+        }))
+    }
+    fn descriptor(&mut self, offset: u32) -> Result<[u32; 6], NvStatus> {
+        assert_eq!(offset, 0x1020);
+        Ok(MEM.with_borrow(|m| {
+            let mut words = m.record.unwrap().words;
+            assert_eq!(words, [0x4a, 0x456780, 0x45678f, 0, 0, 0]);
+            if m.mode == "wrong_page" {
+                words[1] ^= 16;
+            }
+            words
+        }))
+    }
+    fn bind_reply(&mut self, req: Request, record: &Record) -> Result<(), NvStatus> {
         assert_eq!(
             (req.queue, req.response, req.id, req.client.get()),
             (QUEUE, REPLY, self.id.get(), 77)
@@ -103,7 +135,24 @@ unsafe impl ContextOwner for Owner<'_> {
             );
             log("bind", m.base + 1, m.base + 4);
             self.check("bind")?;
-            Ok((m.base + 1).try_into().unwrap())
+            assert_eq!(record.entry, [m.base + 1, 0x20404d]);
+            m.record = Some(*record);
+            let mut slot = Slot {
+                owner: Some((req, m.base + 1)),
+                words: record.entry,
+            };
+            match m.mode {
+                "other" => slot.owner = None,
+                "wrong_slot" => slot.words[1] ^= 1,
+                "rejected" => {
+                    slot.words = [0; 2];
+                    m.slot = Some(slot);
+                    return Err(NvStatus::STATE_IN_USE);
+                }
+                _ => {}
+            }
+            m.slot = Some(slot);
+            Ok(())
         })
     }
     fn retire(&mut self, req: Request) -> Result<(), NvStatus> {
@@ -113,6 +162,11 @@ unsafe impl ContextOwner for Owner<'_> {
             assert_eq!(m.request, Some(req));
             assert!(!m.retired);
             m.retired = true;
+            match m.mode {
+                "missed_clear" => m.slot.as_mut().unwrap().owner = None,
+                "rejected" => {}
+                _ => m.slot = None,
+            }
         });
         log("retire", 0, 0);
         Ok(())
@@ -173,7 +227,15 @@ fn check(base: u32, mode: &'static str, fault: &'static str) -> [u32; 18] {
     assert_eq!(page.release(), Err(-16));
     assert_eq!(response.release(), Err(-16));
     assert!(g.slot.occupied().is_none());
-    if fault == "retire" || mode == "close" {
+    if matches!(mode, "missed_clear" | "rejected") {
+        assert_eq!(rc.unwrap_err(), Failure::Readback);
+        assert!(memory.retired && memory.slot.is_some());
+        if mode == "rejected" {
+            assert_eq!(puts, vec![0]);
+        }
+        assert!(g.slot.display_return_pending());
+        assert_eq!(unsafe { session.resume(&mut g) }, Err(Failure::Interrupted));
+    } else if fault == "retire" || mode == "close" {
         assert!(rc.is_err());
         assert!(!memory.retired);
         assert!(g.slot.display_return_pending());
@@ -186,7 +248,9 @@ fn check(base: u32, mode: &'static str, fault: &'static str) -> [u32; 18] {
                 report.notification,
                 Err(Fault::Owner(NvStatus::STATE_IN_USE))
             ),
-            ("stale" | "bad", _) => assert_eq!(report.notification, Err(Fault::Invalid)),
+            ("stale" | "bad" | "wrong_page" | "wrong_slot" | "other", _) => {
+                assert_eq!(report.notification, Err(Fault::Invalid))
+            }
             ("word" | "fault", _) => assert_eq!(report.notification, Err(Fault::Dma(-5))),
             ("lost", _) => assert_eq!(report.notification, Ok(Completion::Lost)),
             ("busy_get", _) => assert_eq!(report.notification, Ok(Completion::Exhausted)),
@@ -209,7 +273,11 @@ fn check(base: u32, mode: &'static str, fault: &'static str) -> [u32; 18] {
                 assert!(!g.slot.display_return_pending());
             }
         }
-        let expected = if fault == "bind" || matches!(mode, "stale" | "word") {
+        let expected = if fault == "bind"
+            || matches!(
+                mode,
+                "stale" | "word" | "wrong_page" | "wrong_slot" | "other"
+            ) {
             vec![0]
         } else if report.notification == Ok(Completion::Observed) {
             vec![0, 56, 72]
@@ -253,6 +321,11 @@ fn kernel_transport_distinguishes_reply_from_recovery() {
         "stale",
         "close",
         "delayed_irq",
+        "wrong_page",
+        "wrong_slot",
+        "other",
+        "missed_clear",
+        "rejected",
     ] {
         check(0x210, mode, "");
     }
@@ -301,4 +374,69 @@ fn compare_580_core_construction_and_sync() {
     }
     assert_eq!(count, 6);
     eprintln!("BIND_580=6/6");
+}
+
+#[test]
+fn existing_slot_is_untouched_before_handoff() {
+    let (mut g, id) = setup();
+    let control = Control::default();
+    let mut session = capture(&mut g, &id, &control, "");
+    for hardware in [false, true] {
+        let (mut page, mut reply) = pair(&g, id.get(), REPLY);
+        let req = page.request(&reply, NonZeroU32::new(77).unwrap()).unwrap();
+        let slot = if hardware {
+            Slot {
+                owner: None,
+                words: [0x211, 0x20404d],
+            }
+        } else {
+            Slot {
+                owner: Some((req, 0x211)),
+                words: [0; 2],
+            }
+        };
+        MEM.set(Memory {
+            base: 0x210,
+            slot: Some(slot),
+            ..Memory::default()
+        });
+        TRACE.set(Some(Vec::new()));
+        assert_eq!(
+            unsafe { session.check_core_reply(&mut g, &mut page, &mut reply) }.unwrap_err(),
+            Failure::Foreign
+        );
+        assert!(TRACE.take().unwrap().is_empty());
+        let m = MEM.take();
+        assert_eq!(m.slot, Some(slot));
+        assert!(m.request.is_none() && !m.retired);
+        page.release().unwrap();
+        reply.release().unwrap();
+    }
+}
+
+#[test]
+fn descriptor_never_truncates_a_bus_address_or_instance() {
+    let object = Object {
+        name: 0x211,
+        unit: 0x102,
+        kind: 1,
+        tag: 0,
+        flag_120: false,
+        flag_124: false,
+    };
+    for unit in [0, 0xfe, 0x101, 0x7ff, 0x800, 0xffff_8102] {
+        assert!(Object { unit, ..object }.record(77, 0, REPLY).is_none());
+    }
+    for bus in [0, 1, REPLY + 1, 0x1_0000_0000, u64::MAX] {
+        assert!(object.record(77, 0, bus).is_none());
+    }
+    for kind in [0, 4, u8::MAX] {
+        assert!(Object { kind, ..object }.record(77, 0, REPLY).is_none());
+    }
+    assert!(object.record(77, 32, REPLY).is_none());
+    assert!(Object { name: 0, ..object }.record(77, 0, REPLY).is_none());
+    assert_eq!(
+        object.record(77, 0, 0xffff_f000).unwrap().words[2],
+        0xff_ffff
+    );
 }

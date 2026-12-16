@@ -9,6 +9,7 @@ use nv_rs_core::{
     gpu::display::{
         core_987d::{self, Completion, Transport},
         display_channels::evo_user_area,
+        evo_context::{Object, Record},
     },
     mmu::gp10x_reservations::CaptureId,
 };
@@ -38,17 +39,36 @@ impl Request {
     }
 }
 
+/// Independent reads of the software owner and the device-visible pair.
+/// Only the original, exclusive, empty table is supported here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Slot {
+    pub owner: Option<(Request, u32)>,
+    pub words: [u32; 2],
+}
+
+impl Slot {
+    pub const EMPTY: Self = Self {
+        owner: None,
+        words: [0; 2],
+    };
+}
+
 /// # Safety
-/// Sleepable, single direct 987d owner, subdevice zero. Retain power and
-/// serialize all users. bind_reply must verify both 4 KiB mappings, the
-/// exclusive channel, and the reply object's actual display hash entry
-/// (_nv002681kms, control 0x20102, parameter = channel handle). No other
-/// writer can signal slot 0. No delayed work from a previous generation.
-/// retire must also handle a partially failed bind and must not report
-/// success before unbinding, invalidation and independent DMA drain.
-/// Never free exposed memory on failure. There is no default implementation.
+/// Sleepable single 987d owner, physical channel zero. Retain power and
+/// serialize all users. plan_reply describes an existing exclusive lease
+/// without changing hardware or publishing an address. Verify the direct
+/// system-memory properties, the dedicated instance and both mappings.
+/// bind_reply must use that exact lease and slot (control 0x20102). No
+/// other writers or delayed work. Reads must observe the actual table
+/// after barriers, never the values passed to bind_reply. retire handles
+/// partial binds too. Keep the instance alive until the final readback.
+/// Require invalidation and independent DMA drain before releasing pages.
 pub(crate) unsafe trait ContextOwner: Authority {
-    fn bind_reply(&mut self, request: Request) -> Result<NonZeroU32, NvStatus>;
+    fn plan_reply(&self, request: Request) -> Result<Object, NvStatus>;
+    fn slot(&mut self, index: usize) -> Result<Slot, NvStatus>;
+    fn descriptor(&mut self, offset: u32) -> Result<[u32; 6], NvStatus>;
+    fn bind_reply(&mut self, request: Request, record: &Record) -> Result<(), NvStatus>;
     fn retire(&mut self, request: Request) -> Result<(), NvStatus>;
     fn clock_profile(&self) -> u32;
     fn time_usec(&mut self) -> Result<u64, NvStatus>;
@@ -144,14 +164,25 @@ impl Page {
     pub(crate) fn submit(
         &mut self,
         reply: &mut Page,
-        request: Request,
+        binding: &Binding,
         io: &mut impl RegisterIo,
         owner: &mut impl ContextOwner,
         limit: NonZeroU32,
     ) -> Result<Completion, Fault> {
+        let Binding { request, record } = *binding;
         // Even a failed bind may already have exposed the reply object.
         reply.state = State::Exposed;
-        let handle = owner.bind_reply(request).map_err(Fault::Owner)?;
+        owner.bind_reply(request, &record).map_err(Fault::Owner)?;
+        let handle = record.entry[0];
+        let bound = Slot {
+            owner: Some((request, handle)),
+            words: record.entry,
+        };
+        if owner.slot(record.first).map_err(Fault::Owner)? != bound
+            || owner.descriptor(record.offset).map_err(Fault::Owner)? != record.words
+        {
+            return Err(Fault::Invalid);
+        }
         let profile = owner.clock_profile();
         let mut transport = Direct {
             page: self,
@@ -161,7 +192,38 @@ impl Page {
             request,
             cursor: 8,
         };
-        core_987d::first(&mut transport, handle.get(), profile, limit)
+        core_987d::first(&mut transport, handle, profile, limit)
+    }
+}
+
+pub(crate) struct Binding {
+    request: Request,
+    record: Record,
+}
+
+impl Binding {
+    pub(crate) fn prepare(
+        owner: &mut impl ContextOwner,
+        request: Request,
+    ) -> Result<Self, Failure> {
+        let object = owner.plan_reply(request)?;
+        let record = object
+            .record(request.client.get(), 0, request.response)
+            .ok_or(Failure::Sequence)?;
+        if owner.slot(record.first)? != Slot::EMPTY {
+            return Err(Failure::Foreign);
+        }
+        Ok(Self { request, record })
+    }
+
+    pub(crate) fn retire(self, owner: &mut impl ContextOwner) -> Result<(), Failure> {
+        owner.retire(self.request)?;
+        // _nv037490rm ignores a failed zero write in _nv013835rm.
+        // _nv037460rm can leave a software owner after failed publication.
+        if owner.slot(self.record.first)? != Slot::EMPTY {
+            return Err(Failure::Readback);
+        }
+        Ok(())
     }
 }
 

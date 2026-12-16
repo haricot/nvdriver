@@ -425,7 +425,7 @@ impl<S: Services + Authority> Session<S> {
     }
 }
 
-use super::channel::notify::{ContextOwner, Report};
+use super::channel::notify::{Binding, ContextOwner, Report};
 
 impl<S: Services + ContextOwner> Session<S> {
     /// # Safety
@@ -445,6 +445,7 @@ impl<S: Services + ContextOwner> Session<S> {
         }
         let client = self.services.core_client(self.id)?;
         let request = page.request(reply, client)?;
+        let binding = Binding::prepare(&mut self.services, request)?;
         page.prepare_prefix()?;
         let mut notification = None;
         self.handoff(guard, true, |b, saved| {
@@ -452,9 +453,9 @@ impl<S: Services + ContextOwner> Session<S> {
             page.cycle(b.io, b.services, client, saved, limit, |page, io, owner| {
                 // A notification failure is not a close failure. Preserve
                 // the former and always run the bounded close on this owner.
-                notification = Some(page.submit(reply, request, io, owner, limit));
+                notification = Some(page.submit(reply, &binding, io, owner, limit));
             })?;
-            b.services.retire(request)?;
+            binding.retire(b.services)?;
             Ok(())
         })?;
         // No release or retry on a lost response. Immediately begin the
