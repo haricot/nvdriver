@@ -26,6 +26,23 @@ par NVIDIA.
 
 [Ouvrir le schéma avec ses liens vers le code](GP104_PARCOURS.svg)
 
+### Pourquoi Nouveau sait reprendre l’écran
+
+[Nouveau](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/nouveau_drm.c#L894)
+et [notre pilote](../kernel-open/nvidia/pci_adapter.c#L520) demandent tous
+deux à [Linux](https://docs.kernel.org/driver-api/aperture.html) de retirer
+le pilote qui utilise la zone d’affichage de démarrage. Sur la Max-Q, les
+essais précédents ont réussi cette étape et récupéré les deux plages PCI.
+La dalle a continué à lire l’image après le retrait de `simpledrm`.
+
+Pour afficher sa propre image, Nouveau [réserve une page de réponse et
+crée le canal Core](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/dispnv50/disp.c#L2855-L2864).
+Il dispose déjà d’un gestionnaire de mémoire vidéo. Notre branche doit
+encore donner à la carte une table qui relie chaque identifiant de commande
+à la bonne page. Si la tentative échoue, rendre cette table et rétablir
+l’image sont deux opérations distinctes. Retirer le module ne réinstalle
+pas automatiquement la console de démarrage.
+
 ### Ce qui a changé dans le pilote
 
 - **Ouverture Linux.** Le [nœud de la carte](../kernel-open/nvidia/rmapi_node.c)
@@ -35,11 +52,13 @@ par NVIDIA.
   mappage. L’ouverture automatique de l’affichage reste interdite pour
   `10de:1be0`, même si les moteurs sont désactivés.
 - **Canal de commandes.** Le [canal Core](../src/nvidia/kernel/gp104_residency/channel.rs)
-  peut préparer une page DMA de 4 Kio avec le masque PCI de 32 bits déjà
-  détenu. En émulation, il ouvre et ferme une file vide. Sa fermeture
-  retire une seule des seize entrées créées. Le pilote garde les autres
-  réservées et exige une preuve séparée de fin des transferts avant de
-  libérer la page exposée. Aucun appel automatique sur le portable.
+  et sa [page de réponse](../src/nvidia/kernel/gp104_residency/notify.rs)
+  utilisent deux pages DMA cohérentes de 4 Kio, distinctes et liées à la
+  même carte. Le masque PCI reste limité à 32 bits. Le pilote contrôle
+  l’adresse relue avant l’envoi et refuse une réponse ancienne. La
+  fermeture ne retire que la première des seize entrées de configuration
+  du canal. Les quinze autres restent réservées. Une preuve indépendante
+  de fin des transferts reste obligatoire pour libérer une page exposée.
 - **Mémoire du PMU.** Le [gestionnaire de réservations](../src/nvidia/kernel/gp104_residency.rs)
   arbitre désormais entre deux images. Celle de la première ouverture
   occupe 256 Kio en mémoire système pour FECS, GPCCS et SEC2. Le
@@ -55,14 +74,22 @@ par NVIDIA.
 **[D/E, NVIDIA 580.178.04]** Le code de la classe Core Pascal `987d`
 utilise la méthode `UPDATE` à `0x80`. Seul le format des paquets est
 commun avec l’encodeur NvDisplay du projet. Dans le chemin synchrone
-étudié, le processeur efface d’abord l’ancienne réponse, publie 24 octets
-et attend le bit 0 dans une zone distincte. Après la réponse, il publie
+isolé, le processeur efface l’ancienne réponse, publie 24 octets et
+attend le bit 0 dans une zone distincte. Après la réponse, il publie
 16 octets supplémentaires pour désactiver la notification.
+
+Sur un canal neuf, le [constructeur 580](../tools/gp104/emulate_core_bind.py)
+prépare déjà quatre commandes, une par tête, soit 32 octets sans envoi.
+La première synchronisation publie donc 56 octets au total et porte
+ensuite la position à 72 octets. Les positions 24 et 40 du test isolé
+ne conviennent pas dans ce cas. Le test compare les 18 mots de la file
+Rust et de la file NVIDIA pour trois identifiants, avec acceptation ou
+refus de la liaison par un service simulé. Un refus ne publie rien.
 
 Quand le délai expire et que les positions de lecture et d’écriture
 coïncident, la fonction NVIDIA `_nv000172kms` peut signaler une réponse
 perdue et écrire elle-même la valeur 1. Cette dernière lecture ne permet
-donc plus de savoir si le GPU a répondu. Le [modèle Rust](../tools/gp104/core_987d.rs)
+donc plus de savoir si le GPU a répondu. Le [modèle Rust](../src/nvidia/src/gpu/core_987d.rs)
 s’arrête avant cette écriture. Il refuse aussi un recul d’horloge et borne
 l’attente si la file ne se vide jamais. Ces refus sont délibérés.
 
@@ -74,12 +101,61 @@ aussi 768 mises à jour, trois cas de place insuffisante et 4 096 encodages
 de notification. Le banc simule la mémoire, l’horloge et les réponses.
 Le module ne publie aucune de ces commandes sur la Max-Q.
 
-**Prochain essai utile.** Il faut d’abord relier un canal et une zone
-de réponse au même propriétaire, puis vérifier le retour de la console
-après une réponse manquante. Une notification, même authentique, ne
-prouve ni l’arrêt du balayage ni la disponibilité de la VRAM. Il faudra
-contrôler séparément l’affichage, les listes d’exécution, les moteurs,
-les transferts et les plages protégées avant tout chargement.
+### Comment la carte trouve la page de réponse
+
+**[Portable]** Le rapport EVO contient deux lectures de `0x610010` à
+`0x00000001`. Cette valeur diffère de toutes les configurations publiées
+par le chemin 580 étudié ci-dessous. Elle ne fournit ni une adresse libre
+ni un droit d’utiliser la table héritée. Aucune nouvelle lecture physique.
+
+**[D/E, 580.178.04]** Le [banc de placement](../tools/gp104/emulate_core_instance.py)
+exécute le choix de mémoire, l’initialisation et le service appelé par la
+commande interne `0x20800a49`. Avec deux des quatre réglages synthétiques,
+le pilote demande 92 Kio en mémoire système et y place une zone de 32 Kio
+alignée sur 64 Kio. Les deux autres demandent de la mémoire vidéo. Le banc
+contrôle 64 placements alignés, 30 diagnostics de mauvais alignement et
+deux échecs de traduction d’adresse. Les services mémoire, les propriétés
+de la carte et les accès aux registres sont simulés. Rien n’établit
+encore quel choix est utilisable sur ce portable.
+
+**[D/E, Rust]** Dans cette zone, le [format Pascal](../src/nvidia/src/gpu/evo_context.rs)
+réserve les 4 premiers Kio aux 512 entrées de la table. Le premier objet
+du banc commence à `0x1020`. La comparaison avec les instructions NVIDIA
+porte sur les 32 Kio avant et après le retrait, sur 384 scénarios.
+Le [banc de comparaison](../tools/gp104/emulate_core_hash.py) couvre les
+collisions et les retours au début de la table. Le pilote limite son
+propre essai à une table initialement vide dont il a l’usage exclusif.
+
+Le [banc combiné](../tools/gp104/emulate_core_chain.py) reprend
+l’allocateur 580, sa table et les commandes de la première synchronisation.
+Dans douze cas, il retrouve la page attendue, refuse cinq substitutions
+par cas et ne retrouve plus la page après le retrait. Le banc relie les
+deux programmes émulés par leurs identifiants. Il simule la réponse du GPU.
+La seule destruction de la table par `_nv037485rm` ne réécrit pas le
+réglage initial de l’affichage dans ces essais.
+
+Deux échecs injectés montrent pourquoi il faut relire les deux copies.
+
+- Si l’écriture initiale échoue, la copie logicielle peut encore contenir
+  le propriétaire alors que la table de la carte ne le contient pas.
+- Si l’effacement échoue, la fonction de retrait `_nv037490rm` peut
+  renvoyer zéro après avoir vidé la copie logicielle. La table de la carte
+  garde alors l’ancienne adresse dans les 64 cas de panne correspondants.
+
+Le [test Rust](../src/nvidia/tests/gp104/notify.rs) refuse une entrée déjà
+occupée avant la reprise. Il vérifie ensuite le propriétaire, les deux mots
+de l’entrée et les six mots du descripteur avant l’envoi. En cas de perte
+de réponse, la [session](../src/nvidia/kernel/gp104_residency/console.rs)
+tente de fermer le canal et de retirer la liaison. Elle vérifie les deux
+copies avant de commencer la restitution. Une fermeture incertaine, une
+entrée résiduelle ou un échec du contrôle de la dalle bloque toute
+réutilisation. La session ne redémarre jamais la machine.
+
+**Limite actuelle.** Seul le banc implémente `ContextOwner`. Il reste
+à attribuer et à installer la table sur le GPU avec le propriétaire PCI,
+à garantir la fin des transferts et à vérifier la restitution de l’image
+sur la dalle. Le module n’active pas ce chemin. Même une réponse reçue
+ne prouverait pas l’arrêt de la lecture des surfaces ou des autres moteurs.
 
 ### Refaire la comparaison sans carte
 
@@ -93,14 +169,36 @@ répertoire voisin. Le banc contrôle son empreinte avant l’émulation.
 ```sh
 python3 -IB tests/offline/test_gp104_display_owner.py
 python3 -B tools/gp104/emulate_core_update.py
+python3 -B tools/gp104/emulate_core_instance.py
+python3 -B tools/gp104/emulate_core_hash.py
+python3 -B tools/gp104/emulate_core_chain.py
+(
+    set -eu
+    sortie=$(mktemp)
+    trap 'rm -f -- "$sortie"' EXIT
+    python3 -B tools/gp104/emulate_core_bind.py > "$sortie"
+    NV_RS_GP104_BIND_ORACLE="$sortie" cargo test --locked --offline \
+        -p nv-rs-core --test gp104_first_open_inputs -- --ignored \
+        compare_580_core_construction_and_sync
+)
 ```
 
-Le premier test utilise un modèle C. Le second s’exécute en mémoire et
-vérifie 60 scénarios synchrones, 4 096 notifications, 768 mises à jour et
-trois refus avant une demande de place. Il ne demande aucun privilège.
-La validation générale sur le noyau 7.3.9-1-MANJARO a réussi les 35
-contrôles hors ligne. Les 42 tests GP104 ciblés ont aussi réussi sur
-l’hôte et dans QEMU. Le contrôle sur le GPU reste à faire.
+Ces tests n’ouvrent aucun périphérique et ne demandent aucun privilège.
+Le dernier compare la séquence de création et la première synchronisation.
+La suite ciblée étendue utilise aussi des archives de validation privées.
+Les 47 tests GP104 ciblés ont réussi sur l’hôte et dans QEMU. La
+validation du code du pilote à `51c7cfe5` a réussi les 35 contrôles hors
+ligne sur le noyau 7.3.9-1-MANJARO, avec 1 850 tests Rust réussis.
+Le contrôle sur le GPU reste à faire.
+
+**[QEMU, Linux]** Le module de test EDU alloue les deux pages de 4 Kio.
+Dans une variante locale du test, le même propriétaire PCI a aussi
+obtenu le bloc de 92 Kio aligné sur 64 Kio. Le test a écrit puis relu
+les six mots du descripteur et les deux mots de l’entrée. Il a vérifié
+que retirer l’entrée préservait le descripteur. Ces essais passent
+avec et sans IOMMU. Aucune adresse de ces trois zones n’a été transmise
+au périphérique. La variante à trois zones reste distincte du module
+de production et des 35 contrôles.
 
 ### Comprendre le passage de la console au pilote
 

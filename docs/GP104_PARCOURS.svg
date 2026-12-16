@@ -30,21 +30,21 @@
   <path class="fleche" d="M910 500 V543"/>
   <path class="fleche" d="M620 706 V751" stroke-dasharray="5 5"/>
   <path class="fleche" d="M620 860 V885" stroke-dasharray="5 5"/>
-  <a xlink:href="https://github.com/haricot/nvdriver/blob/b0eac316b6d407d27c63eeaee0b9660202ec86dc/docs/GP104_MAXQ_LAB.md" tabindex="0">
+  <a xlink:href="https://github.com/haricot/nvdriver/blob/51c7cfe50e08ff3f087cb7a86fc4ca7300c621ad/docs/GP104_MAXQ_LAB.md" tabindex="0">
     <rect x="50" y="146" width="1140" height="120" rx="14" fill="#e1f3eb" stroke="#90c7b1"/>
     <text x="76" y="175" class="repere mesure">OBSERVÉ SUR LE PORTABLE</text>
     <text x="76" y="209" class="etape">La dalle affiche déjà une image quand Linux démarre.</text>
     <text x="76" y="240" class="ligne">Le balayage reste actif après le retrait de la console Linux. On ignore quelle zone de mémoire il utilise.</text>
   </a>
-  <a xlink:href="https://github.com/haricot/nvdriver/blob/b0eac316b6d407d27c63eeaee0b9660202ec86dc/src/nvidia/kernel/gp104_residency/channel.rs" tabindex="0">
+  <a xlink:href="https://github.com/haricot/nvdriver/blob/51c7cfe50e08ff3f087cb7a86fc4ca7300c621ad/src/nvidia/kernel/gp104_residency/notify.rs" tabindex="0">
     <rect class="cadre" x="50" y="316" width="554" height="184" rx="14"/>
     <text x="76" y="347" class="repere essai">TESTÉ EN ÉMULATION   /   AFFICHAGE</text>
     <text x="76" y="383" class="etape">Piloter le canal d’affichage</text>
-    <text x="76" y="420" class="ligne">Le pilote ouvre et ferme une file vide. Il sait</text>
-    <text x="76" y="447" class="ligne">aussi repérer une réponse perdue. L’arrêt réel</text>
-    <text x="76" y="474" class="ligne">et le retour de l’image restent à vérifier.</text>
+    <text x="76" y="420" class="ligne">Deux pages séparent commandes et réponses.</text>
+    <text x="76" y="447" class="ligne">Si la réponse manque, le pilote tente le retour.</text>
+    <text x="76" y="474" class="ligne">L’image sur la dalle reste à vérifier.</text>
   </a>
-  <a xlink:href="https://github.com/haricot/nvdriver/blob/b0eac316b6d407d27c63eeaee0b9660202ec86dc/src/nvidia/src/gpu/gp10x_secure_transport/residency/pmu.rs" tabindex="0">
+  <a xlink:href="https://github.com/haricot/nvdriver/blob/51c7cfe50e08ff3f087cb7a86fc4ca7300c621ad/src/nvidia/src/gpu/gp10x_secure_transport/residency/pmu.rs" tabindex="0">
     <rect class="cadre" x="636" y="316" width="554" height="184" rx="14"/>
     <text x="662" y="347" class="repere essai">TESTÉ EN MÉMOIRE   /   MICROPROGRAMMES</text>
     <text x="662" y="383" class="etape">Préparer le code signé</text>
@@ -52,20 +52,20 @@
     <text x="662" y="447" class="ligne">Les 811 008 octets concordent avec la référence.</text>
     <text x="662" y="474" class="ligne">La carte doit encore les authentifier.</text>
   </a>
-  <a xlink:href="https://github.com/haricot/nvdriver/blob/b0eac316b6d407d27c63eeaee0b9660202ec86dc/src/nvidia/kernel/adapter_start.rs#L2487-L2554" tabindex="0">
+  <a xlink:href="https://github.com/haricot/nvdriver/blob/51c7cfe50e08ff3f087cb7a86fc4ca7300c621ad/src/nvidia/kernel/adapter_start.rs#L2487-L2554" tabindex="0">
     <rect x="50" y="548" width="1140" height="158" rx="14" fill="#fff0d9" stroke="#d7a163" stroke-width="2"/>
     <text x="76" y="580" class="repere arret">ARRÊT ACTUEL DU PILOTE   /   ERREUR −95 À LA PREMIÈRE OUVERTURE</text>
     <text x="76" y="616" class="etape">Qui utilise encore la mémoire de la carte ?</text>
     <text x="76" y="653" class="ligne">Il faut prouver dans la même session que l’affichage et les moteurs sont arrêtés, que les transferts sont finis</text>
     <text x="76" y="681" class="ligne">et que le pilote a l’usage exclusif des zones visées. Si un contrôle échoue, le pilote doit pouvoir rendre l’écran.</text>
   </a>
-  <a xlink:href="https://github.com/haricot/nvdriver/blob/b0eac316b6d407d27c63eeaee0b9660202ec86dc/src/nvidia/kernel/gp104_residency.rs" tabindex="0">
+  <a xlink:href="https://github.com/haricot/nvdriver/blob/51c7cfe50e08ff3f087cb7a86fc4ca7300c621ad/src/nvidia/kernel/gp104_residency.rs" tabindex="0">
     <rect class="cadre" x="50" y="756" width="1140" height="104" rx="14"/>
     <text x="76" y="789" class="repere suite">À RELIER AU MATÉRIEL   /   CHARGEMENT AUTHENTIFIÉ</text>
     <text x="76" y="821" class="etape">Réserver la mémoire → lancer le chargeur signé via SEC2 → vérifier la protection</text>
     <text x="76" y="846" class="ligne">SEC2 intervient ici pour le chargement. Son service permanent vient plus tard.</text>
   </a>
-  <a xlink:href="https://github.com/haricot/nvdriver/blob/b0eac316b6d407d27c63eeaee0b9660202ec86dc/src/nvidia/src/gpu/pmu_ls_start.rs" tabindex="0">
+  <a xlink:href="https://github.com/haricot/nvdriver/blob/51c7cfe50e08ff3f087cb7a86fc4ca7300c621ad/src/nvidia/src/gpu/pmu_ls_start.rs" tabindex="0">
     <rect class="cadre" x="50" y="890" width="1140" height="108" rx="14"/>
     <text x="76" y="923" class="repere suite">À DÉMONTRER SUR LA MAX-Q   /   EXÉCUTION</text>
     <text x="76" y="955" class="etape">Réponse du PMU → moteurs graphiques → premier calcul CUDA vérifié</text>
