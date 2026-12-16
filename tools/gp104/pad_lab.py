@@ -16,6 +16,8 @@ from dcb_lab import PCI, STATE, require
 READER = STATE / "evidence/retour/pad-links"
 ARCHIVE = Path.home() / ".local/share/nvdriver-gp104/liens"
 REPORTS = ARCHIVE.parent / "retour"
+REPLI_READER = STATE / "evidence/repli/reader"
+REPLI_REPORTS = ARCHIVE.parent / "repli"
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 # No shell, no user-supplied address or output path. The privileged part
 # opens one fixed resource read-only. Drop all groups and all three IDs
@@ -39,6 +41,9 @@ os.execve(sys.argv[1], [sys.argv[1], '--retour-fd3'], {'PATH':'/usr/bin', 'LC_AL
 """
 
 
+REPLI_BROKER = BROKER.replace("--retour-fd3", "--repli-fd3")
+
+
 def verify_profile(surface, profile):
     # Independent mapping from the EVO kernel sampler in gp104_scan_observe.rs.
     # Tags +0, +5 and +4 are BOOT0, HW_SYS_CAP and SYS_CAP respectively.
@@ -49,7 +54,7 @@ def verify_profile(surface, profile):
         require(profile == expected, "Profil du lecteur différent du relevé EVO archivé")
 
 
-def offline():
+def offline(repli=False):
     # Historical 36/36 for the unchanged EVO module only. No live command.
     receipt = (STATE / "receipt").read_text()
     head, kernel, digest = receipt.split()
@@ -73,7 +78,17 @@ def offline():
     rows = subprocess.check_output([READER, "--return-vectors"], timeout=5, text=True).splitlines()
     require(len(rows) == 17 and rows[0] == "[" + ", ".join(f"{r:06x}" for r in RETURN_REGS) + "]",
             "Adresses du contrôle SOR1")
-    return "CONTROLE_EVO_ARCHIVE=36/36 PROFIL_EVO=2/2 LIENS_V2=2/2 LECTEUR_RETOUR=OK"
+    receipt = "CONTROLE_EVO_ARCHIVE=36/36 PROFIL_EVO=2/2 LIENS_V2=2/2 LECTEUR_RETOUR=OK"
+    if repli:
+        from repli_capture import check_inputs
+        last = max(REPORTS.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
+        require(last is not None, "Rapport de retour absent")
+        require(subprocess.check_output([REPLI_READER, "--profile"], timeout=5, text=True) == profile,
+                "Profil repli différent du lecteur de retour")
+        layout = subprocess.check_output([REPLI_READER, "--repli-layout"], timeout=5, text=True)
+        check_inputs(layout, scan["surface"], links, last.read_text())
+        receipt += " RETOUR=2/2 LECTEUR_REPLI=OK"
+    return receipt
 
 
 def check_bar(resource, config):
@@ -101,8 +116,9 @@ def guard():
         return check_bar((PCI / "resource").read_text(), cfg.read(64))
 
 
-def capture(log):
-    command = [*dcb_lab.SUDO, "/usr/bin/python3", "-ISB", "-c", BROKER, str(READER)]
+def capture(log, repli=False):
+    broker, reader = (REPLI_BROKER, REPLI_READER) if repli else (BROKER, READER)
+    command = [*dcb_lab.SUDO, "/usr/bin/python3", "-ISB", "-c", broker, str(reader)]
     try:
         result = subprocess.run(command, timeout=8, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     except subprocess.TimeoutExpired as exc:
@@ -113,28 +129,35 @@ def capture(log):
     if text:
         log(text)
     require(result.returncode == 0, f"Lecture interrompue (code {result.returncode}). Ne pas relancer.")
-    parse_return(text)
+    if repli:
+        from repli_capture import parse_repli
+        parse_repli(text)
+    else:
+        parse_return(text)
 
 
-def attempt():
+def attempt(repli=False):
+    mode, directory, title = (("repli", REPLI_REPORTS, "masques de fermeture du canal Core")
+                              if repli else ("retour", REPORTS, "contrôle du retour SOR1"))
+    token = mode.upper()
     dcb_lab.guard(pad_return=True)
-    receipt = offline()
+    receipt = offline(repli)
     with (STATE / "prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         boot = BOOT.read_text().strip()
-        require(boot and not any(p.read_text().strip() == boot for p in REPORTS.glob("run-*/boot")),
-                "Essai déjà enregistré pour ce démarrage. Utilisez ~/tmp/gp104-retour bilan")
-        print("GP104, contrôle du retour SOR1. Deux relevés de BAR0 en lecture seule.")
+        require(boot and not any(p.read_text().strip() == boot for p in directory.glob("run-*/boot")),
+                f"Essai déjà enregistré pour ce démarrage. Utilisez ~/tmp/gp104-{mode} bilan")
+        print(f"GP104, {title}. Deux relevés de BAR0 en lecture seule.")
         print("Aucun arrêt, aucune restauration, aucun retrait de console ni chargement de module.")
         print("Une lecture matérielle peut bloquer la machine et imposer un redémarrage manuel qui peut aussi se bloquer.")
         print("Aucun redémarrage automatique. Aucun clignotement attendu. Ne pas relancer si blocage ou refus.")
-        if input("Tapez OUI RETOUR pour accepter ou Entrée pour annuler. ") != "OUI RETOUR":
+        if input(f"Tapez OUI {token} pour accepter ou Entrée pour annuler. ") != f"OUI {token}":
             print("Annulé avant ouverture de BAR0.")
             return
         subprocess.run(["/usr/bin/sudo", "-v"], check=True)
         before = guard()
-        REPORTS.mkdir(mode=0o700, parents=True, exist_ok=True)
-        directory = Path(tempfile.mkdtemp(prefix="run-", dir=REPORTS))
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="run-", dir=directory))
         print(f"RAPPORT={directory}", flush=True)
         (directory / "boot").write_text(boot+"\n")
         with (directory / "result.log").open("x") as stream:
@@ -142,24 +165,24 @@ def attempt():
                 print(msg, file=stream, flush=True)
                 os.fsync(stream.fileno())
                 print(msg, flush=True)
-            log("MODE=retour KERNEL="+os.uname().release)
+            log(f"MODE={mode} KERNEL="+os.uname().release)
             log(receipt)
             log("ARRET_AFFICHAGE=NON_TENTE PROPRIETE_SORTIE=NON_ETABLIE VRAM_REUSE=REFUSEE PMU_START=NON_ATTEINT")
-            log("CONFIRMATION_RETOUR=ACCEPTEE")
+            log(f"CONFIRMATION_{token}=ACCEPTEE")
             try:
-                capture(log)
+                capture(log, repli)
                 require(guard() == before, "Configuration PCI modifiée")
             except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
-                log(f"RETOUR_EXIT=1 STOP {exc or 'Interruption'}")
+                log(f"{token}_EXIT=1 STOP {exc or 'Interruption'}")
                 raise SystemExit(1) from None
-            log("RETOUR_EXIT=0")
+            log(f"{token}_EXIT=0")
 
 
 def main():
     os.umask(0o077)
     require(os.geteuid() != 0, "Lancez sans sudo")
-    if sys.argv[1:] in (["status"], ["bilan"], ["bilan-liens"]):
-        directory = ARCHIVE if sys.argv[1] == "bilan-liens" else REPORTS
+    if sys.argv[1:] in (["status"], ["bilan"], ["bilan-liens"], ["bilan-repli"]):
+        directory = {"bilan-liens": ARCHIVE, "bilan-repli": REPLI_REPORTS}.get(sys.argv[1], REPORTS)
         result = max(directory.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
         if result is None:
             print("Aucun rapport enregistré.")
@@ -168,10 +191,14 @@ def main():
             print(result.read_text(), end="")
     elif sys.argv[1:] == ["check"]:
         print(offline())
+    elif sys.argv[1:] == ["check-repli"]:
+        print(offline(True))
+    elif sys.argv[1:] == ["essai-repli"]:
+        attempt(True)
     elif sys.argv[1:] == ["essai-retour"]:
         attempt()
     else:
-        sys.exit("Utilisez ~/tmp/gp104-retour avec check, essai-retour ou bilan")
+        sys.exit("Utilisez ~/tmp/gp104-repli ou ~/tmp/gp104-retour avec check, essai ou bilan")
 
 
 if __name__ == "__main__":

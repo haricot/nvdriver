@@ -269,7 +269,13 @@ def vt_switch():
                     require(rc == 0 and log == expected and f.d(priv+0x40) == mode,
                             f"VT_SWITCH {case} {fault:x} {save_state} {log}")
                     count += 1
-    print(f"VT_SWITCH_580=PASS APPELS={count} VBE=SIMULE RESTAURATION_PHYSIQUE=NON_ETABLIE")
+            # KMS suspend releases the reference without a console switch.
+            log = []
+            f.wd(d.out, 3)
+            rc = f.call("_nv022255rm", dev, d.out) & 0xffffffff
+            require(rc == 0 and log == [("ref", 1)] and f.d(priv+0x40) == mode,
+                    f"VT_SWITCH suspend {case} {log}")
+    print(f"VT_SWITCH_580=PASS APPELS={count} SUSPENSION=32 VBE=SIMULE RESTAURATION_PHYSIQUE=NON_ETABLIE")
 
 
 def console_region():

@@ -10,6 +10,104 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
+### Masques de fermeture du canal Core · contrôle manuel du 16 décembre 2026
+
+**Prochain essai sur ce portable** — une collecte avant acquittement.
+Sur la console texte locale du démarrage Laboratory, avec le compte habituel
+et sans préfixer la commande par sudo, lancer une seule fois
+`~/tmp/gp104-repli essai`. Lire les conditions puis confirmer avec
+`OUI REPLI` ou annuler par Entrée. Le mot de passe peut être demandé
+après confirmation. Une lecture matérielle peut bloquer la machine et
+nécessiter un redémarrage manuel qui peut aussi se bloquer. Aucune
+relance après un refus, une interruption ou un blocage. Conserver le
+rapport. `~/tmp/gp104-repli bilan` le relit même en session normale.
+
+Le lecteur autonome ouvre BAR0 en lecture seule, abandonne les privilèges
+et utilise des pages en lecture seule. Il ne charge aucun module, laisse
+simpledrm attaché et n’écrit ni dans les registres ni en VRAM. Aucun
+clignotement ou redémarrage automatique. Ne pas modifier GRUB. La
+confirmation et le répertoire par démarrage sont propres à cette collecte.
+
+Deux passes espacées de 50 ms vérifient le profil matériel et le routage
+D → SOR1/B → tête 0. Chacune encadre 14 lectures complémentaires par
+les mêmes contrôles lus en ordre inverse à la fin. Les valeurs attendues
+sont 0x100 à 0x6100ac, 0x803 à 0x6194e8, 0x48070088 à 0x610490 et
+zéro à 0x611700. Un changement, une valeur invalide ou deux relevés
+différents interrompent la collecte.
+
+| Résultat | Ce qu’il faut vérifier |
+| --- | --- |
+| `BITS_EFFACES_SI_FERMETURE` | Tout bit non nul serait perdu si la fermeture s’exécutait sur ces valeurs. En tenir compte pour la sauvegarde et le rétablissement des interruptions. |
+| `DETAIL_NON_NUL` | Les cinq registres de détail du superviseur 0x6101d0 et 0x6101d4 + 0x800 × tête sont-ils déjà non nuls avant acquittement ? |
+| `TETE0_BIT4` | Si ce bit de 0x616308 reste à un, le traitement simulé de la tête 0 comporte une seconde lecture et une écriture. |
+| `REPLI_EXIT=0` | Deux relevés cohérents. La propriété du canal, l’arrêt physique, la restauration visible et le droit de réutiliser la VRAM restent à établir. |
+
+**[QEMU TCG]** Sous 7.3.9-1-MANJARO, le courtier et le lecteur ont
+été vérifiés dans un invité sans accès au GPU hôte. Le fichier simulant
+BAR0 reprend les mots connus de la collecte retour. Les nouvelles entrées
+sont synthétiques. Les deux jeux de masques (nuls et partiellement actifs)
+donnent les pertes prévues. Le contrôle 0x802 au lieu de 0x803 interrompt
+la première passe avant les nouvelles lectures.
+
+### Restitution du canal et délais dans 580.178.04
+
+**[D/E]** `emulate_kms_order.py` exécute deux fragments de
+`nv-modeset-kernel.o_binary` dans Unicorn. Le transport RM et la
+journalisation sont simulés. Deux cas d’entrée et 24 variantes de
+fermeture couvrent le comportement suivant.
+
+1. `_nv002625kms` demande la sauvegarde par `VT_SWITCH` (0x00801e01,
+   argument 1) avant d’allouer le handle. Une erreur emprunte la sortie
+   d’échec.
+2. Sur le chemin de `_nv002943kms` étudié, un handle nul à +0x26c
+   saute la libération et le contrôle VT. Sinon `_nv003177kms` demande
+   FREE. Même après une erreur de FREE, la libération du bit par
+   `_nv002953kms` et la mise à zéro du handle précèdent le contrôle VT.
+   Huit cas injectent ce type d’erreur. Le banc ne suppose aucune
+   propagation automatique du statut interne du canal jusqu’à FREE.
+3. `_nv003220kms` envoie l’argument 2 en fermeture normale. Le bit
+   0x02 à +0x9a9, posé par `nvKmsSuspend` et retiré par `nvKmsResume`,
+   sélectionne l’argument 3. Ce site ne teste pas le statut renvoyé.
+4. Côté RM, `_nv022255rm` et `_nv000839rm` traitent 1 et 2 sous
+   verrou avec PRE (0x20800a76), VBE conditionnel et POST (0x20800a77)
+   sur le chemin complet. Avec 3, seul le service de référence est
+   appelé. `emulate_vga.py` vérifie 192 appels de sauvegarde ou de
+   restitution et 32 cas de suspension. Le verrou, VBE et le transport
+   du contrôle sont simulés.
+
+**[D/E]** Dans `emulate_recovery.py`, les services du superviseur, les
+horloges, les références logicielles et les réponses du matériel sont
+simulés. Les neuf cas croisent trois états du superviseur avec zéro, une
+ou deux expirations Core. Les lectures, écritures, retours internes et
+références sont vérifiés séparément sur le même contexte émulé.
+
+- `_nv023025rm` lit et modifie huit masques. Dans l’ordre du rapport,
+  les bits effacés correspondent à 0x1, 0x1, quatre fois 0x41, 0x307 et
+  0x7000f. Sur les quatre têtes, la création du canal n’avait ajouté
+  que 0x40. Le modèle Rust et les instructions originales concordent
+  sur 280 comparaisons, y compris chaque bit isolé.
+- `_nv022816rm` peut renvoyer 0x65 même en voyant l’événement 2
+  à la dernière lecture. `_nv023176rm` poursuit alors la fermeture.
+  Une première expiration de l’attente Core provoque une correction et
+  une seconde attente. Après deux expirations, le statut vaut 0x65.
+  `_nv023172rm` efface la fiche logicielle dans les trois cas étudiés.
+  Une nouvelle fermeture du même handle ne constitue donc pas une
+  procédure de récupération.
+- L’attente `_nv024937rm` peut rendre zéro avec la demande encore
+  active. Testée isolément, `_nv024658rm` rend 0x10005 sans attente ou
+  0x65 à l’expiration. Aucun basculement automatique entre les deux
+  fonctions n’est établi. Une livraison tardive injectée après POST
+  modifie encore 0x619480 et 0x619e0c. Un second passage ne rejoue
+  pas le traitement. La durée de vie réelle de l’événement reste inconnue.
+
+Pour rejouer le rapport privé hors ligne, ajouter `--repli <result.log>`
+à la commande de `emulate_pad_links.py` avec `--rom`, `--sha256`,
+`--liens` et `--retour`. Les huit masques initiaux alimentent la
+comparaison Rust/Unicorn. Les détails et la tête avant acquittement
+restent distincts des réponses simulées après acquittement. Sans
+`--repli`, les masques initiaux de la fermeture sont supposés nuls.
+Aucune de ces comparaisons n’autorise le démarrage du PMU.
+
 ### Entrées du retour SOR1 · collecte terminée le 16 décembre 2026
 
 **Ne pas relancer DCB, EVO, liens ou retour.** Le résultat se consulte

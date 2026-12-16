@@ -10,7 +10,7 @@ import replay_dma
 import report
 
 
-def archived_evo(retour=None, links=None):
+def archived_evo(retour=None, links=None, repli=None):
     state = Path(__file__).resolve().parents[2] / "target/gp104-laboratory"
     scan = {}
     replay_dma.parse((state/"last/result.log").read_text(), (state/"receipt").read_text(),
@@ -38,15 +38,32 @@ def archived_evo(retour=None, links=None):
         with retour.open("rb") as source:
             frame.update(compare_report(source.read(4097).decode("ascii"), links, frame))
         args.extend([frame[0x612b00], frame[0x61c800], frame[0x619494]])
+    if repli is not None:
+        from repli_capture import parse_report, MASKS, DETAIL
+        with repli.open("rb") as source:
+            data = parse_report(source.read(4097).decode("ascii"))
+        args.extend(data[r] for r in MASKS)
+        print(f"MASQUES_AVANT_ACQUITTEMENT=8 TETE0_BIT4={data[DETAIL[-1]] >> 4 & 1} "
+              f"DETAIL_NON_NUL={int(any(data[r] for r in DETAIL[:-1]))} EVENEMENT=SIMULE")
+    closes = []
     rows = rust_check("emulate_sor1_return.rs", args).decode().splitlines()
     if retour is None:
         cases = [line.split() for line in rows if line.startswith("return 0,")]
         require(len(cases) == 24, "Matrice des références Core")
     else:
-        cases = [line.split() for line in rows]
+        closes = [line.split() for line in rows[:9]]
+        require([row[:2] for row in closes] ==
+                [[mode, f"1,0,0,0,0,0,0,{n}"] for mode in ("close", "poll", "timeout") for n in range(3)],
+                "Scénarios de fermeture")
+        if repli is not None:
+            from repli_capture import CLEAR
+            prefix = ",".join(f"r:{r:x}:{data[r]:x},w:{r:x}:{data[r] & ~m:x}"
+                              for r, m in zip(MASKS, CLEAR, strict=True))
+            require(all(row[3].startswith(prefix+",") for row in closes), "Masques initiaux non rejoués")
+        cases = [line.split() for line in rows[9:]]
         require([row[0] for row in cases] == ["event_pre"]*288 + ["pre_event"]*288,
                 "Matrice des ordres de retour")
-    return frame, cases
+    return frame, cases, closes
 
 
 def run(d, reads, action, expected=None):
@@ -158,12 +175,12 @@ def return_cases(d, disp, ctx, record, calls, frame, cases, reader):
           f"PORT_OCCUPE={busy} VGA_2E={frame[0x619480]:08x}->{frame[0x619480] | 0x4000:08x}")
 
 
-def replay(d, disp, layout, devices, ids, path, reader, retour=None):
+def replay(d, disp, layout, devices, ids, path, reader, retour=None, repli=None):
     with path.open("rb") as source:
         raw = source.read(4097)
         require(len(raw) <= 4096, "Rapport trop long")
         passes = parse_links(raw.decode("ascii"))
-    frame, cases = archived_evo(retour, passes)
+    frame, cases, closes = archived_evo(retour, passes, repli)
     for slot, function in ((0x5b0, "024560"), (0x5b8, "024499"), (0x5c0, "025025"),
                            (0x5e0, "025055"), (0x940, "025068")):
         require(f.q(disp+slot) == f.by_name["_nv"+function+"rm"], "HAL de routage")
@@ -214,4 +231,4 @@ def replay(d, disp, layout, devices, ids, path, reader, retour=None):
         print("ENTREES_SIMULEES=612b00,61c800 VRAM_REUSE=REFUSEE PMU_START=NON_ATTEINT")
     else:
         from emulate_return_sequence import verify
-        verify(d, disp, ctx, record, calls, frame, cases)
+        verify(d, disp, ctx, record, calls, frame, cases, closes)

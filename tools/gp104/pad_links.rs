@@ -1,6 +1,8 @@
 //! ASUS GX501VIK only. Unprivileged reader of an inherited read-only PCI BAR0.
 //! No address, length, file or value can be supplied on the command line.
 use std::io::{self, Write};
+mod core_masks;
+mod repli;
 
 const SELECTORS: [usize; 7] = [
     0x612308, 0x612388, 0x612408, 0x612488, 0x612508, 0x612588, 0x612608,
@@ -222,7 +224,7 @@ mod bar {
             file.write_all_at(&value.to_le_bytes(), reg as u64)?;
             Ok(value)
         })?;
-        let pages = Pages::map(file.as_raw_fd())?;
+        let pages = Pages::map(file.as_raw_fd(), &PAGES)?;
         assert_eq!(snapshot(|reg| pages.read(reg))?, expected);
         assert!(pages.read(0x612489).is_err());
         assert!(pages.read(0x661000).is_err());
@@ -251,11 +253,21 @@ mod bar {
     impl Pages {
         pub fn open() -> Result<Self> {
             check()?;
-            Self::map(3)
+            Self::map(3, &PAGES)
         }
-        fn map(fd: i32) -> Result<Self> {
+        pub fn open_repli() -> Result<Self> {
+            check()?;
+            Self::map(
+                3,
+                &[
+                    0, 0x610000, 0x611000, 0x612000, 0x616000, 0x619000, 0x61c000, 0x640000,
+                    0x660000,
+                ],
+            )
+        }
+        fn map(fd: i32, bases: &[usize]) -> Result<Self> {
             let mut pages = Self(Vec::new());
-            for base in PAGES {
+            for &base in bases {
                 // SAFETY: single aligned sysfs page, PROT_READ, MAP_SHARED.
                 let p = unsafe { mmap(ptr::null_mut(), 4096, 1, 1, fd, base as i64) };
                 if p as isize == -1 {
@@ -356,6 +368,17 @@ fn main() -> Result<()> {
             }
         }
         return Ok(());
+    }
+    if args == ["--repli-layout"] {
+        repli::layout();
+        return Ok(());
+    }
+    if args == ["--repli-vectors"] {
+        repli::vectors();
+        return Ok(());
+    }
+    if args == ["--repli-fd3"] {
+        return repli::capture();
     }
     ensure(args == ["--retour-fd3"], "Mode inconnu")?;
     let pages = bar::Pages::open()?;

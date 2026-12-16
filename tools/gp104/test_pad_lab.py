@@ -218,6 +218,63 @@ class Guards(unittest.TestCase):
         self.assertIn("RETOUR_PHYSIQUE=NON_TENTE\nRETOUR_EXIT=0", result.read_text())
         self.assertEqual(self.pci.call_count, 2)
 
+    def test_repli_requires_distinct_confirmation(self):
+        with patch.object(lab, "REPLI_REPORTS", self.reports):
+            lab.attempt(True)
+        self.run.assert_not_called()
+        self.pci.assert_not_called()
+        self.assertFalse(self.reports.exists())
+
+    def test_repli_timeout_persists_and_blocks_retry(self):
+        self.answer.return_value = "OUI REPLI"
+        self.run.side_effect = [None, subprocess.TimeoutExpired([], 8, b"PASSE_REPLI=1")]
+        with patch.object(lab, "REPLI_REPORTS", self.reports):
+            with self.assertRaises(SystemExit):
+                lab.attempt(True)
+            with self.assertRaisesRegex(ValueError, "déjà enregistré"):
+                lab.attempt(True)
+        result, = self.reports.glob("run-*/result.log")
+        self.assertIn("PASSE_REPLI=1\nREPLI_EXIT=1 STOP", result.read_text())
+        self.assertEqual(self.run.call_count, 2)
+
+    def test_repli_report_and_corruptions(self):
+        from repli_capture import parse_report, DENIAL, MASKS, DETAIL
+        masks = "[00000081, 00000000, 00000041, 00000041, 00000040, 00000001, 00000307, 000f00ff]"
+        detail = "[00000000, 00000000, 00000000, 00000010, 00000000, 00000110]"
+        lost = "[00000001, 00000000, 00000041, 00000041, 00000040, 00000001, 00000307, 0007000f]"
+        lines = [f"PASSE_REPLI={n}\nMASQUES_{n}={masks}\nDETAIL_{n}={detail}" for n in (1, 2)]
+        lines.extend(["BITS_EFFACES_SI_FERMETURE="+lost, "TETE0_BIT4=1 DETAIL_NON_NUL=1", DENIAL])
+        self.answer.return_value = "OUI REPLI"
+        self.run.side_effect = [None, subprocess.CompletedProcess([], 0, "\n".join(lines).encode())]
+        lab.offline.return_value = ("CONTROLE_EVO_ARCHIVE=36/36 PROFIL_EVO=2/2 LIENS_V2=2/2 "
+                                    "LECTEUR_RETOUR=OK RETOUR=2/2 LECTEUR_REPLI=OK")
+        with patch.object(lab, "REPLI_REPORTS", self.reports), patch.object(lab.os, "uname") as uname:
+            uname.return_value.release = "7.3.9-1-MANJARO"
+            lab.attempt(True)
+        result, = self.reports.glob("run-*/result.log")
+        self.assertEqual(self.run.call_args.args[0],
+                         [*lab.dcb_lab.SUDO, "/usr/bin/python3", "-ISB", "-c", lab.REPLI_BROKER,
+                          str(lab.REPLI_READER)])
+        self.assertEqual(self.pci.call_count, 2)
+        text = result.read_text()
+        data = parse_report(text)
+        self.assertEqual(list(data), list(MASKS+DETAIL))
+        self.assertEqual(data[0x6100d0], 0xf00ff)
+        self.assertEqual(data[0x616308], 0x110)
+        for before, after in (("REPLI_EXIT=0", "REPLI_EXIT=1"), ("7.3.9", "7.4.0"),
+                              ("PASSE_REPLI=2", "PASSE_REPLI=1"), ("00000081", "00000080"),
+                              ("0007000f", "000f00ff"), ("TETE0_BIT4=1", "TETE0_BIT4=0"),
+                              ("DETAIL_NON_NUL=1", "DETAIL_NON_NUL=0"), ("00000110", "00000000"),
+                              ("VRAM_REUSE=REFUSEE", "VRAM_REUSE=OK")):
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                parse_report(text.replace(before, after, 1))
+        for bad in ("ffffffff", "badf0041"):
+            with self.assertRaises(ValueError):
+                parse_report(text.replace("00000110", bad))
+        for n in range(len(text.splitlines())):
+            with self.assertRaises(ValueError):
+                parse_report("\n".join(text.splitlines()[:n]))
+
 
 if __name__ == "__main__":
     unittest.main()

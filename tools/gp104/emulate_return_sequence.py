@@ -165,7 +165,7 @@ def pending(d, disp, steps, frame, checks, gated):
             f"Contrôle négatif {checks}/{gated} {steps} {core.trace(d)} {f.state['events']}")
 
 
-def verify(d, disp, ctx, record, calls, frame, cases):
+def verify(d, disp, ctx, record, calls, frame, cases, closes):
     steps = []
     sub = setup(d, disp, steps)
     top = f.state["heap"]
@@ -177,6 +177,9 @@ def verify(d, disp, ctx, record, calls, frame, cases):
         f.cpu.mem_write(f.OBJ, objects)
         f.state["heap"] = top
         calls.clear()
+
+    from emulate_recovery import run
+    run(d, disp, ctx, record, calls, frame, cases, closes, steps, sub, reset)
 
     for checks, gated in (((0x65,), False), ((0, 0x65), False), ((0x65,), True)):
         reset()

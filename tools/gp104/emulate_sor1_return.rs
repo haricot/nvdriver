@@ -1,5 +1,6 @@
 //! CPU-only 0208 fixtures. Pre-ACK EVO words and 21 synthetic software records.
 //! No address from a report is used as a pointer, command or allocation.
+mod core_masks;
 mod sor1_denial;
 use nv_rs_core::mmu::gp10x_reservations::Evidence;
 
@@ -24,6 +25,16 @@ struct Evo {
     heads: u32,
     vga17: u32,
     vga2e: u32,
+    masks: [u32; 8],
+    supervisor: Supervisor,
+}
+
+#[derive(Clone, Copy)]
+enum Supervisor {
+    Legacy,
+    Idle,
+    Waiting,
+    Expired,
 }
 
 #[derive(Default)]
@@ -83,9 +94,32 @@ impl Trace {
         count.saturating_sub(1)
     }
 
-    fn supervisor(&mut self) {
+    // _nv022816rm checks the timer after the second poll, even if the
+    // requested event is already visible. The caller ignores this status.
+    fn supervisor(&mut self, mode: Supervisor) {
         self.service("irq");
-        self.read(0x6100ac, 0);
+        if matches!(mode, Supervisor::Legacy | Supervisor::Idle) {
+            self.read(
+                0x6100ac,
+                if matches!(mode, Supervisor::Legacy) {
+                    0
+                } else {
+                    0x100
+                },
+            );
+        } else {
+            self.read(0x6100ac, 0x101);
+            self.log.push("ts:0:0".into());
+            self.service("irq");
+            self.service("delay");
+            self.read(0x6100ac, 0x104);
+            if matches!(mode, Supervisor::Expired) {
+                self.log
+                    .extend(["tc:3ad:65", "e:e47519f:3af1000"].map(String::from));
+                return;
+            }
+            self.log.push("tc:3ad:0".into());
+        }
         self.service("irq");
     }
 
@@ -102,24 +136,17 @@ impl Trace {
         self.change(reg, second, (second & !0xff00) | byte);
     }
 
-    // _nv023176rm after a hypothetical VGA acknowledgement, no pending
-    // supervisor event. A synthetic newly created Core also needs a pre-wait.
+    // _nv023176rm after a hypothetical VGA acknowledgement.
+    // A synthetic newly created Core also needs a pre-wait.
     fn stop(&mut self, raw: u32, evo: Evo, failures: u32) -> u32 {
         let opened = raw & 2 != 0;
-        for (reg, mask) in MASKS {
-            let initial = if opened { mask } else { 0 };
-            self.change(
-                reg,
-                initial,
-                if reg == 0x6100d0 {
-                    initial & 0x800f0
-                } else {
-                    0
-                },
-            );
+        for (index, (reg, mask)) in MASKS.into_iter().enumerate() {
+            assert_eq!(reg as usize, core_masks::MASKS[index].0);
+            let initial = if opened { mask } else { evo.masks[index] };
+            self.change(reg, initial, core_masks::after(index, initial));
         }
         self.change(CORE, raw, raw & !0x10);
-        self.supervisor();
+        self.supervisor(evo.supervisor);
         self.read(CORE, raw & !0x10);
         if opened {
             self.log.extend(["ts:0:0", "tc:89b:0"].map(String::from));
@@ -142,7 +169,7 @@ impl Trace {
             if attempt == 0 {
                 self.log.push("e:e126bc6:cf41100".into());
                 self.write(CORE, (cleared & !0xe010) | 0x4b00);
-                self.supervisor();
+                self.supervisor(evo.supervisor);
             } else {
                 self.log.push("e:e126bc6:d0b1100".into());
             }
@@ -358,7 +385,7 @@ fn ownership(raw: u32) {
 
 // _nv023172rm, class 987d. +0x50 non-null selects a different path.
 // IDs are synthetic. Absence, wrong IDs, peer and timeout are distinct.
-fn close(raw: u32, evo: Evo) {
+fn close(raw: u32, evo: Evo, recovery_only: bool) {
     for (active, peer, linked) in [
         (0, 0, 0),
         (1, 1, 0),
@@ -376,6 +403,12 @@ fn close(raw: u32, evo: Evo) {
                         } else {
                             0
                         } {
+                            if recovery_only
+                                && (active, peer, linked, wrong, full, refs, busy)
+                                    != (1, 0, 0, 0, 0, 0, 0)
+                            {
+                                continue;
+                            }
                             let mut t = Trace::default();
                             let mut rc = 0;
                             let mut remaining = refs;
@@ -412,7 +445,11 @@ fn close(raw: u32, evo: Evo) {
                                 && dropped
                                 && rc == 0;
                             t.emit(
-                                "close",
+                                match evo.supervisor {
+                                    Supervisor::Legacy | Supervisor::Idle => "close",
+                                    Supervisor::Waiting => "poll",
+                                    Supervisor::Expired => "timeout",
+                                },
                                 &[active, peer, linked, wrong, full, refs, busy, errors],
                                 &[
                                     rc,
@@ -618,13 +655,19 @@ fn main() {
         .skip(1)
         .map(|w| u32::from_str_radix(&w, 16).unwrap())
         .collect();
-    assert!(matches!(args.len(), 25 | 28));
+    assert!(matches!(args.len(), 25 | 28 | 36));
     let raw = args[0];
     let evo = Evo {
+        supervisor: Supervisor::Legacy,
         vga2e: args[9],
         class: args[10],
         heads: args[11],
         vga17: args[12],
+        masks: if args.len() == 36 {
+            args[28..].try_into().unwrap()
+        } else {
+            [0; 8]
+        },
     };
     let heads = &args[13..25];
     assert_eq!(evo.class, 0x280);
@@ -633,7 +676,11 @@ fn main() {
     assert_eq!(raw, 0x4807_0088);
     assert_eq!(heads[1] & 0xffff, 1);
     assert!([4, 7, 10].iter().all(|i| heads[*i] & 0xffff == 0));
-    if let [clock, caps, vga3c] = args[25..] {
+    if args.len() >= 28 {
+        let (clock, caps, vga3c) = (args[25], args[26], args[27]);
+        for supervisor in [Supervisor::Idle, Supervisor::Waiting, Supervisor::Expired] {
+            close(raw, Evo { supervisor, ..evo }, true);
+        }
         // _nv024085rm copies the saved mask into the other slot
         // and clears both VGA selectors before returning to PRE.
         let mut prepared = heads.to_vec();
@@ -663,7 +710,7 @@ fn main() {
         return;
     }
     ownership(raw);
-    close(raw, evo);
+    close(raw, evo, false);
     restore(heads, evo.vga2e, &args[..9], None);
     select_class();
     cycles(raw, evo);
