@@ -13,6 +13,8 @@ mod gp104_gr;
 mod gp104_residency;
 #[path = "../kernel/gp10x_secure.rs"]
 mod gp10x_secure;
+#[path = "gp104/pmu_reservation.rs"]
+mod pmu_reservation;
 
 use std::{
     cell::Cell,

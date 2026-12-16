@@ -5,6 +5,7 @@ use nv_rs_core::{
         firmware_pack::Pack,
         firmware_unpack::Workspace,
         gp104_pmu,
+        gp10x_secure_transport::residency::{pmu::Storage, Residency},
         legacy_hal::chip::ChipId,
         lsf_entry::AllocationRequest,
         wpr_blob::{stage_gp104, Composed, Firmware, Inputs},
@@ -121,6 +122,37 @@ fn main() {
     assert_eq!(pmu.image_bytes as usize, resident.image.len());
     assert!(output[offset..offset + resident.image.len()] == *resident.image);
     assert!(output[request.bytes as usize..].iter().all(|&b| b == 0xa5));
+    // Compare the shared driver slot independently of the heap composer.
+    // The third control case intentionally has different DMEM capacities.
+    if inputs.pmu_hwcfg == 0x400e0100 && inputs.sec2_hwcfg == 0x20420100 {
+        let mut slot = Residency::new();
+        let mut claim = slot
+            .reserve_pmu_capture(full, 1.try_into().unwrap())
+            .unwrap();
+        assert_eq!(slot.occupied(), Some(layout.excluded));
+        let mut bound = vec![0xa5; bytes as usize];
+        let mut description = Composed::EMPTY;
+        let prepared = claim
+            .compose(
+                &pack,
+                &inputs,
+                &resident,
+                Storage {
+                    workspace: &mut workspace,
+                    scratch: &mut scratch,
+                    output: &mut bound,
+                    composed: &mut description,
+                },
+            )
+            .unwrap();
+        assert_eq!(prepared.layout(), &layout);
+        assert_eq!(prepared.request(), request);
+        assert_eq!(prepared.bytes(), &output[..request.bytes as usize]);
+        assert_eq!(image, description);
+        slot.cancel_pmu(&mut claim).unwrap();
+        assert_eq!(slot.occupied(), None);
+        eprintln!("GP104_RESIDENT_SLOT=PASS");
+    }
     let mut pipe = io::stdout().lock();
     for word in [
         request.id,

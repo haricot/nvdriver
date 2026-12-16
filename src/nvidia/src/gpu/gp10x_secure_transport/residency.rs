@@ -1,5 +1,6 @@
 //! Driver-local ownership of the secure tail of an already granted GP104 heap.
 pub mod display;
+pub mod pmu;
 
 use super::{stage, Image, Placement, StageError};
 use crate::{
@@ -95,15 +96,35 @@ impl Residency {
         heap: Projection,
         generation: core::num::NonZeroU64,
     ) -> Result<Claim, Error> {
+        self.check_generation(generation)?;
+        let claim = self.reserve(heap)?;
+        self.last_generation = generation.get();
+        Ok(claim)
+    }
+
+    fn check_generation(&self, generation: core::num::NonZeroU64) -> Result<(), Error> {
         if self.active.is_some() || self.display_return_pending() {
             return Err(Error::Busy);
         }
         if generation.get() <= self.last_generation {
             return Err(Error::StaleCapture);
         }
-        let claim = self.reserve(heap)?;
-        self.last_generation = generation.get();
-        Ok(claim)
+        Ok(())
+    }
+
+    fn reserve_span(&mut self, span: Range) -> Result<u64, Error> {
+        if self.active.is_some() || self.display_return_pending() {
+            return Err(Error::Busy);
+        }
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Exhausted)?;
+        self.active = Some(Active {
+            id,
+            span,
+            phase: Phase::Reserved,
+        });
+        Ok(id)
     }
 
     pub fn reserve(&mut self, heap: Projection) -> Result<Claim, Error> {
@@ -111,17 +132,10 @@ impl Residency {
             return Err(Error::Busy);
         }
         let (placement, graphics) = Placement::split(heap).ok_or(Error::Geometry)?;
-        let id = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Error::Exhausted)?;
-        self.active = Some(Active {
-            id,
-            span: Range {
-                start: placement.shadow,
-                end: heap.internal().end,
-            },
-            phase: Phase::Reserved,
-        });
+        let id = self.reserve_span(Range {
+            start: placement.shadow,
+            end: heap.internal().end,
+        })?;
         Ok(Claim {
             id,
             placement,

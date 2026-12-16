@@ -51,6 +51,114 @@ pub(crate) struct Reservation {
     firmware: Option<PreparedSecure>,
 }
 
+// Keep physical ownership, WPR/VPR coverage and all display interlocks
+// identical across both firmware profiles. No allocator choice by size.
+fn checked_heap(
+    lease: &GpuLease,
+    guard: &mut LockedGpuRegisters,
+    owner: OwnershipReport,
+    snapshot: ReservationSnapshot<'_>,
+    protections: ProtectionEvidence<'_>,
+    request: GeometryRequest,
+) -> Result<Projection, i32> {
+    if !guard.matches_gpu(lease) {
+        return Err(-19);
+    }
+    let (arch, implementation) = lease.identity()?;
+    let profile = profile_for_arch_impl(
+        u8::try_from(arch).map_err(|_| -95)?,
+        u8::try_from(implementation).map_err(|_| -95)?,
+    )
+    .ok_or(-95)?;
+    let identity = lease.pci_identity()?;
+    if identity.gpu_id() != owner.id.gpu_id {
+        return Err(-19);
+    }
+    if profile.id != ChipId::Gp104 || identity.is_virtfn {
+        return Err(-95);
+    }
+    let slot = guard.gp104_residency_io().0;
+    if slot.occupied().is_some() || slot.display_return_pending() || guard.gp10x_recovery_required()
+    {
+        return Err(-16);
+    }
+    // Read capacity under the same retained device lock. Refuse stale,
+    // incomplete or uncovered protection data before recording a grant.
+    let capacity = guard.gp104_posted_capacity()?;
+    let geometry = gp10x_reservations::plan_from_protection_evidence(
+        owner,
+        capacity,
+        snapshot,
+        protections,
+        request,
+    )
+    .map_err(|_| -22)?;
+    // A free span beside an existing WPR does not grant authority to
+    // replace it. This loader programs WPR1 and expects WPR2 unused.
+    if snapshot.wpr1 != gp10x_reservations::Wpr1Observation::DisabledVerified
+        || protections.additional_wpr != Some(&[][..])
+        || snapshot.inventory.wpr != Some(&[][..])
+    {
+        return Err(-16);
+    }
+    let heap = Projection::new(geometry).map_err(|_| -22)?;
+    Ok(heap)
+}
+
+#[must_use]
+pub(crate) struct PmuReservation {
+    gpu: GpuLease,
+    claim: nv_rs_core::gpu::gp10x_secure_transport::residency::pmu::PmuClaim,
+}
+
+impl PmuReservation {
+    /// # Safety
+    /// Same physical ownership and serialized power invariants as
+    /// Reservation::acquire. Only the five-client host path accepts this type.
+    pub(crate) unsafe fn acquire(
+        lease: &GpuLease,
+        guard: &mut LockedGpuRegisters,
+        owner: OwnershipReport,
+        snapshot: ReservationSnapshot<'_>,
+        protections: ProtectionEvidence<'_>,
+        request: GeometryRequest,
+    ) -> Result<Self, i32> {
+        let heap = checked_heap(lease, guard, owner, snapshot, protections, request)?;
+        let gpu = lease.try_clone()?;
+        let claim = guard
+            .gp104_residency_io()
+            .0
+            .reserve_pmu_capture(heap, owner.id.generation)
+            .map_err(reservation_errno)?;
+        Ok(Self { gpu, claim })
+    }
+
+    pub(crate) fn claim(
+        &self,
+    ) -> &nv_rs_core::gpu::gp10x_secure_transport::residency::pmu::PmuClaim {
+        &self.claim
+    }
+
+    pub(crate) fn cancel(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), Error> {
+        if !guard.matches_gpu(&self.gpu) {
+            return Err(Error::Foreign);
+        }
+        if guard.gp10x_recovery_required() {
+            return Err(Error::Busy);
+        }
+        guard.gp104_residency_io().0.cancel_pmu(&mut self.claim)
+    }
+}
+
+fn reservation_errno(e: Error) -> i32 {
+    match e {
+        Error::Busy => -16,
+        Error::Exhausted => -75,
+        Error::StaleCapture => -116,
+        _ => -22,
+    }
+}
+
 impl Reservation {
     /// # Safety
     /// The complete, current physical inventory has granted this GPU's internal
@@ -65,60 +173,13 @@ impl Reservation {
         protections: ProtectionEvidence<'_>,
         request: GeometryRequest,
     ) -> Result<Self, i32> {
-        if !guard.matches_gpu(lease) {
-            return Err(-19);
-        }
-        let (arch, implementation) = lease.identity()?;
-        let profile = profile_for_arch_impl(
-            u8::try_from(arch).map_err(|_| -95)?,
-            u8::try_from(implementation).map_err(|_| -95)?,
-        )
-        .ok_or(-95)?;
-        let identity = lease.pci_identity()?;
-        if identity.gpu_id() != owner.id.gpu_id {
-            return Err(-19);
-        }
-        if profile.id != ChipId::Gp104 || identity.is_virtfn {
-            return Err(-95);
-        }
-        let slot = guard.gp104_residency_io().0;
-        if slot.occupied().is_some()
-            || slot.display_return_pending()
-            || guard.gp10x_recovery_required()
-        {
-            return Err(-16);
-        }
-        // Read capacity under the same retained device lock. Refuse stale,
-        // incomplete or uncovered protection data before recording a grant.
-        let capacity = guard.gp104_posted_capacity()?;
-        let geometry = gp10x_reservations::plan_from_protection_evidence(
-            owner,
-            capacity,
-            snapshot,
-            protections,
-            request,
-        )
-        .map_err(|_| -22)?;
-        // A free span beside an existing WPR does not grant authority to
-        // replace it. This loader programs WPR1 and expects WPR2 unused.
-        if snapshot.wpr1 != gp10x_reservations::Wpr1Observation::DisabledVerified
-            || protections.additional_wpr != Some(&[][..])
-            || snapshot.inventory.wpr != Some(&[][..])
-        {
-            return Err(-16);
-        }
-        let heap = Projection::new(geometry).map_err(|_| -22)?;
+        let heap = checked_heap(lease, guard, owner, snapshot, protections, request)?;
         let gpu = lease.try_clone()?;
         let claim = guard
             .gp104_residency_io()
             .0
             .reserve_capture(heap, owner.id.generation)
-            .map_err(|e| match e {
-                Error::Busy => -16,
-                Error::Exhausted => -75,
-                Error::StaleCapture => -116,
-                _ => -22,
-            })?;
+            .map_err(reservation_errno)?;
         let placement = claim.placement();
         let reservation = Self {
             gpu,
