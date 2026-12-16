@@ -10,29 +10,90 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Classes du canal et méthodes des quatre têtes · prochain contrôle manuel
+### Cycle du superviseur · prochain contrôle manuel
 
-Les relevés jusqu’à **Core** sont terminés. Le sélecteur lu à 0x61000c
-contient 0x0280. Le pilote consulte séparément les classes annoncées.
-Le prochain relevé vérifie si 0x0280 figure dans cette liste et quelles
-valeurs le superviseur trouverait dans les deux banques avant transition.
+Les relevés jusqu’à **Classe** sont terminés. Le prochain essai mesure
+en une collecte les 21 mots encore simulés dans les deux variantes du
+superviseur ci-dessous. Le but est de chiffrer les écarts supplémentaires
+qu’elles laisseraient sur ce portable. Même avec 21 écarts nuls, la
+restitution de la tête 0 reste à résoudre séparément.
 
 Sur le portable, dans une console texte locale active du démarrage
-Laboratory, lancer `~/tmp/gp104-classe essai` avec le compte habituel.
-Lire les conditions et confirmer par `OUI CLASSE` ou annuler par Entrée.
+Laboratory, lancer `~/tmp/gp104-cycle essai` avec le compte habituel.
+Lire les conditions et confirmer par `OUI CYCLE` ou annuler par Entrée.
 Une lecture peut bloquer la machine et imposer un redémarrage manuel
 qui peut lui aussi se bloquer. **Ne pas relancer après refus ou blocage.**
-Conserver le dossier. Relire le résultat avec `~/tmp/gp104-classe bilan`.
-Le contrôle `~/tmp/gp104-classe check` fonctionne hors ligne. Les lanceurs
+Conserver le dossier. Relire le résultat avec `~/tmp/gp104-cycle bilan`.
+Le contrôle `~/tmp/gp104-cycle check` fonctionne hors ligne. Les lanceurs
 locaux et leurs archives privées ne sont pas distribués avec les sources.
 
 Le courtier ouvre uniquement BAR0 en lecture seule et abandonne ses
 privilèges avant le lecteur Rust. simpledrm reste attaché. Aucun module
 chargé, aucune écriture de registre ou de VRAM, aucun acquittement,
 clignotement ou redémarrage automatique. Deux passes espacées de 50 ms
-doivent concorder. Chacune vérifie le profil Core complet avant et après
-les 19 lectures supplémentaires. Les pages sont celles du lecteur Core.
-Les lectures successives ne forment pas un instantané atomique.
+doivent concorder. Chacune vérifie le profil Classe complet avant et après
+les 21 lectures. Quatre pages supplémentaires sont lues à partir de
+0x620000, 0x621000, 0x62c000 et 0x62d000. Les lectures successives ne
+forment pas un instantané atomique.
+
+| Mots | Traitement dans les scénarios hors ligne uniquement |
+| --- | --- |
+| 0x62c03c et 0x62c064, pas de 0x800 sur quatre têtes | `_nv035333rm` lit le premier. Dans la variante avec seuil, `_nv025077rm` remplace le second mot entier par 63 si ses six bits bas sont inférieurs à 63. |
+| 0x00e610, 0x00e61c et 0x00e1b8 | `_nv023770rm`, `_nv023768rm` et `_nv023465rm` font passer les deux premiers demi-octets bas par 0xa puis 0xf et effacent les bits 23 et 24 du dernier mot. |
+| 0x620018, 0x620028 et 0x620034, pas de 0x800 sur trois blocs | `_nv024844rm` et `_nv025096rm` effacent le bit 15 du premier et les quatre bits bas des deux suivants. |
+| 0x616300 | `_nv025091rm` efface les 15 bits bas si le champ est non nul. |
+
+`XOR_SIMULE_BASE` et `XOR_SIMULE_SEUIL63` comparent les lectures initiales
+aux valeurs finales du modèle. Un XOR nul peut cacher des écritures
+intermédiaires. Aucun des deux scénarios ne prouve quel service serait
+actif sur le portable. Pour le rejeu privé, ajouter `--cycle <rapport-cycle>`
+après `--classe <rapport-classe>` à `emulate_pad_links.py`.
+
+**[QEMU TCG]** Dans un invité sans périphérique transmis, le courtier et
+le lecteur ont traité deux fichiers synthétiques, dont un sans aucun écart
+projeté. Ils ont refusé un profil modifié à 0x640e30 et, séparément,
+0xffffffff au dernier mot 0x616300.
+
+### Classes du canal et méthodes des quatre têtes · collecte terminée le 16 décembre 2026
+
+**[Portable, utilisateur]** Deux passes identiques sous 7.3.9-1-MANJARO.
+Le premier mot vaut 0x987d0280, les 18 suivants valent zéro. La liste
+extraite contient uniquement 0x0280. Les deux vues des quatre têtes
+donnent toutes les deux des paires nulles avant transition.
+
+**[D/E]** Le binaire 580.178.04 émulé accepte la liste dans les deux
+banques d’identifiants DCB simulées. Lors de l’événement 0, la relecture
+des paires nulles conduit `_nv023979rm` à remplacer le masque de la tête 0
+par zéro dans le contexte +0x2110. En isolation, placer l’identifiant
+simulé du premier périphérique dans l’un ou l’autre mot redonne le masque
+1. Les identifiants 0x0400 et 0x4000 sont propres au banc. Les valeurs
+après une transition physique restent inconnues.
+
+Le banc réserve désormais 0x580 octets pour l’objet pair. Dans le chemin
+rejoué, `_nv022725rm` efface 232 octets à +0x458, au-delà de l’ancienne
+allocation de 0x400 octets. Deux zones témoins encadrent cet effacement.
+
+Les 96 cycles combinent deux banques DCB, deux jeux de 21 mots simulés,
+deux modes d’exécution, deux variantes de services, deux réponses de SOR
+et trois ordres de fin. Les événements 0, 1 et 2, le temps, les services
+du système et les réponses aux écritures sont simulés. Le banc compare
+les accès du binaire et les projections Rust. Dans les 96 cas, 0x619e08
+passe de 1 à 0 et reste à zéro après la séquence de console testée.
+
+* Si la pré-restitution VT suit l’événement 2, les écarts VGA sont
+  0x619494 et 0x619e08, avec ou sans expiration préalable.
+* Si elle intervient entre l’expiration et l’événement 2 tardif, les écarts
+  sont 0x619480, 0x619e08 et 0x619e0c.
+* Après l’événement 1, une expiration 0x65 laisse la demande +0x192e
+  active malgré le retour zéro de `_nv024937rm`. Seul l’événement 2
+  injecté plus tard termine ce chemin dans le banc.
+* Huit refus de mise en file simulés séparément laissent les indicateurs
+  +0x1914 et +0x2be0 actifs sans demande +0x192e. Le retour zéro seul
+  ne permet donc pas de conclure à une restitution.
+
+Ces résultats concernent le chemin où le masque devient nul. Les
+expériences antérieures avec un masque non nul sont distinctes. Aucun
+arrêt physique, transfert de propriété ou réemploi de VRAM n’est validé.
 
 | Mots | Interprétation et décision hors ligne |
 | --- | --- |

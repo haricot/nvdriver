@@ -10,7 +10,7 @@ import replay_dma
 import report
 
 
-def archived_evo(retour=None, links=None, repli=None, irq_report=None, pmc_report=None, core_report=None, classe_report=None):
+def archived_evo(retour=None, links=None, repli=None, irq_report=None, pmc_report=None, core_report=None, classe_report=None, cycle_report=None):
     state = Path(__file__).resolve().parents[2] / "target/gp104-laboratory"
     scan = {}
     replay_dma.parse((state/"last/result.log").read_text(), (state/"receipt").read_text(),
@@ -94,6 +94,14 @@ def archived_evo(retour=None, links=None, repli=None, irq_report=None, pmc_repor
             methods = classe_capture.parse_report(source.read(4097).decode("ascii"))
         require(frame.keys().isdisjoint(methods), "Adresse de classe déjà présente dans EVO")
         frame.update(methods)
+    if cycle_report is not None:
+        import cycle_capture
+        require(classe_report is not None and tuple(methods.values()) == cycle_capture.CLASSE,
+                "Profil de classe requis pour le cycle")
+        with cycle_report.open("rb") as source:
+            cycle_words = cycle_capture.parse_report(source.read(4097).decode("ascii"))
+        require(frame.keys().isdisjoint(cycle_words), "Adresse du cycle déjà présente dans EVO")
+        frame.update(cycle_words)
     closes = []
     rows = rust_check("emulate_sor1_return.rs", args).decode().splitlines()
     cycle = None
@@ -235,12 +243,12 @@ def return_cases(d, disp, ctx, record, calls, frame, cases, reader):
           f"PORT_OCCUPE={busy} VGA_2E={frame[0x619480]:08x}->{frame[0x619480] | 0x4000:08x}")
 
 
-def replay(d, disp, layout, devices, ids, path, reader, retour=None, repli=None, irq_report=None, pmc_report=None, core_report=None, classe_report=None):
+def replay(d, disp, layout, devices, ids, path, reader, retour=None, repli=None, irq_report=None, pmc_report=None, core_report=None, classe_report=None, cycle_report=None):
     with path.open("rb") as source:
         raw = source.read(4097)
         require(len(raw) <= 4096, "Rapport trop long")
         passes = parse_links(raw.decode("ascii"))
-    frame, cases, closes, cycle = archived_evo(retour, passes, repli, irq_report, pmc_report, core_report, classe_report)
+    frame, cases, closes, cycle = archived_evo(retour, passes, repli, irq_report, pmc_report, core_report, classe_report, cycle_report)
     if pmc_report:
         require(passes[0] == passes[1], "PAD variables")
         require(all(frame[r] == v for r, v in passes[0].items() if r in frame),

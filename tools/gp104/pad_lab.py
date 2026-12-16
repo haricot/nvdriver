@@ -26,6 +26,8 @@ CORE_READER = STATE / "evidence/core/reader"
 CORE_REPORTS = ARCHIVE.parent / "core"
 CLASSE_READER = STATE / "evidence/classe/reader"
 CLASSE_REPORTS = ARCHIVE.parent / "classe"
+CYCLE_READER = STATE / "evidence/cycle/reader"
+CYCLE_REPORTS = ARCHIVE.parent / "cycle"
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 # No shell, no user-supplied address or output path. The privileged part
 # opens one fixed resource read-only. Drop all groups and all three IDs
@@ -50,6 +52,7 @@ os.execve(sys.argv[1], [sys.argv[1], '--retour-fd3'], {'PATH':'/usr/bin', 'LC_AL
 
 
 REPLI_BROKER = BROKER.replace("--retour-fd3", "--repli-fd3")
+CYCLE_BROKER = BROKER.replace("--retour-fd3", "--cycle-fd3")
 CLASSE_BROKER = BROKER.replace("--retour-fd3", "--classe-fd3")
 CORE_BROKER = BROKER.replace("--retour-fd3", "--core-fd3")
 PMC_BROKER = BROKER.replace("--retour-fd3", "--pmc-fd3")
@@ -66,7 +69,7 @@ def verify_profile(surface, profile):
         require(profile == expected, "Profil du lecteur différent du relevé EVO archivé")
 
 
-def offline(repli=False, *, irq=False, pmc=False, core=False, classe=False):
+def offline(repli=False, *, irq=False, pmc=False, core=False, classe=False, cycle=False):
     # Historical 36/36 for the unchanged EVO module only. No live command.
     receipt = (STATE / "receipt").read_text()
     head, kernel, digest = receipt.split()
@@ -91,7 +94,7 @@ def offline(repli=False, *, irq=False, pmc=False, core=False, classe=False):
     require(len(rows) == 17 and rows[0] == "[" + ", ".join(f"{r:06x}" for r in RETURN_REGS) + "]",
             "Adresses du contrôle SOR1")
     receipt = "CONTROLE_EVO_ARCHIVE=36/36 PROFIL_EVO=2/2 LIENS_V2=2/2 LECTEUR_RETOUR=OK"
-    if repli or irq or pmc or core or classe:
+    if repli or irq or pmc or core or classe or cycle:
         from repli_capture import check_inputs
         last = max(REPORTS.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
         require(last is not None, "Rapport de retour absent")
@@ -100,7 +103,7 @@ def offline(repli=False, *, irq=False, pmc=False, core=False, classe=False):
         layout = subprocess.check_output([REPLI_READER, "--repli-layout"], timeout=5, text=True)
         check_inputs(layout, scan["surface"], links, last.read_text())
         receipt += " RETOUR=2/2 LECTEUR_REPLI=OK"
-    if irq or pmc or core or classe:
+    if irq or pmc or core or classe or cycle:
         from irq_capture import vectors, RECEIPT
         from repli_capture import parse_report, MASKS, DETAIL
         last = max(REPLI_REPORTS.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
@@ -115,7 +118,7 @@ def offline(repli=False, *, irq=False, pmc=False, core=False, classe=False):
         vectors(subprocess.check_output([IRQ_READER, "--irq-vectors"], timeout=5, text=True))
         receipt += " REPLI=2/2 LECTEUR_IRQ=OK"
         require(receipt == RECEIPT, "Reçu de la collecte IRQ")
-    if pmc or core or classe:
+    if pmc or core or classe or cycle:
         import pmc_capture
         last = max(IRQ_REPORTS.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
         require(last is not None, "Rapport IRQ absent")
@@ -126,7 +129,7 @@ def offline(repli=False, *, irq=False, pmc=False, core=False, classe=False):
         pmc_capture.vectors(subprocess.check_output([PMC_READER, "--pmc-vectors"], timeout=5, text=True))
         receipt += " IRQ=2/2 LECTEUR_PMC=OK"
         require(receipt == pmc_capture.RECEIPT, "Reçu de la collecte PMC")
-    if core or classe:
+    if core or classe or cycle:
         import core_capture
         from joint_pmc import joint
         last = max(PMC_REPORTS.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
@@ -137,7 +140,7 @@ def offline(repli=False, *, irq=False, pmc=False, core=False, classe=False):
         core_capture.vectors(subprocess.check_output([CORE_READER, "--core-vectors"], timeout=5, text=True))
         receipt += " PMC=2/2 LECTEUR_CORE=OK"
         require(receipt == core_capture.RECEIPT, "Reçu de la collecte Core")
-    if classe:
+    if classe or cycle:
         import classe_capture
         last = max(CORE_REPORTS.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
         require(last is not None and core_capture.parse_report(last.read_text()) == classe_capture.CORE,
@@ -147,6 +150,16 @@ def offline(repli=False, *, irq=False, pmc=False, core=False, classe=False):
         classe_capture.vectors(subprocess.check_output([CLASSE_READER, "--classe-vectors"], timeout=5, text=True))
         receipt += " CORE=2/2 LECTEUR_CLASSE=OK"
         require(receipt == classe_capture.RECEIPT, "Reçu de la collecte de classe")
+    if cycle:
+        import cycle_capture
+        last = max(CLASSE_REPORTS.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
+        require(last is not None and tuple(classe_capture.parse_report(last.read_text()).values()) == cycle_capture.CLASSE,
+                "Relevé de classe absent ou différent")
+        require(subprocess.check_output([CYCLE_READER, "--profile"], timeout=5, text=True) == profile,
+                "Profil du cycle différent")
+        cycle_capture.vectors(subprocess.check_output([CYCLE_READER, "--cycle-vectors"], timeout=5, text=True))
+        receipt += " CLASSE=2/2 LECTEUR_CYCLE=OK"
+        require(receipt == cycle_capture.RECEIPT, "Reçu de la collecte du cycle")
     return receipt
 
 
@@ -175,8 +188,10 @@ def guard():
         return check_bar((PCI / "resource").read_text(), cfg.read(64))
 
 
-def capture(log, repli=False, *, irq=False, pmc=False, core=False, classe=False):
-    if classe:
+def capture(log, repli=False, *, irq=False, pmc=False, core=False, classe=False, cycle=False):
+    if cycle:
+        broker, reader = CYCLE_BROKER, CYCLE_READER
+    elif classe:
         broker, reader = CLASSE_BROKER, CLASSE_READER
     elif core:
         broker, reader = CORE_BROKER, CORE_READER
@@ -197,7 +212,10 @@ def capture(log, repli=False, *, irq=False, pmc=False, core=False, classe=False)
     if text:
         log(text)
     require(result.returncode == 0, f"Lecture interrompue (code {result.returncode}). Ne pas relancer.")
-    if classe:
+    if cycle:
+        from cycle_capture import parse_cycle
+        parse_cycle(text)
+    elif classe:
         from classe_capture import parse_classe
         parse_classe(text)
     elif core:
@@ -216,10 +234,12 @@ def capture(log, repli=False, *, irq=False, pmc=False, core=False, classe=False)
         parse_return(text)
 
 
-def attempt(repli=False, *, irq=False, pmc=False, core=False, classe=False):
+def attempt(repli=False, *, irq=False, pmc=False, core=False, classe=False, cycle=False):
     mode, directory, title = (("repli", REPLI_REPORTS, "masques de fermeture du canal Core")
                               if repli else ("retour", REPORTS, "contrôle du retour SOR1"))
-    if classe:
+    if cycle:
+        mode, directory, title = "cycle", CYCLE_REPORTS, "21 mots du superviseur avant toute transition"
+    elif classe:
         mode, directory, title = "classe", CLASSE_REPORTS, "liste des classes et méthodes des quatre têtes"
     elif core:
         mode, directory, title = "core", CORE_REPORTS, "quatre mots lus avant modification du canal Core"
@@ -229,7 +249,7 @@ def attempt(repli=False, *, irq=False, pmc=False, core=False, classe=False):
         mode, directory, title = "irq", IRQ_REPORTS, "interruptions des quatre têtes avant acquittement"
     token = mode.upper()
     dcb_lab.guard(pad_return=True)
-    receipt = offline(repli, irq=irq, pmc=pmc, core=core, classe=classe)
+    receipt = offline(repli, irq=irq, pmc=pmc, core=core, classe=classe, cycle=cycle)
     with (STATE / "prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         boot = BOOT.read_text().strip()
@@ -258,7 +278,7 @@ def attempt(repli=False, *, irq=False, pmc=False, core=False, classe=False):
             log("ARRET_AFFICHAGE=NON_TENTE PROPRIETE_SORTIE=NON_ETABLIE VRAM_REUSE=REFUSEE PMU_START=NON_ATTEINT")
             log(f"CONFIRMATION_{token}=ACCEPTEE")
             try:
-                capture(log, repli, irq=irq, pmc=pmc, core=core, classe=classe)
+                capture(log, repli, irq=irq, pmc=pmc, core=core, classe=classe, cycle=cycle)
                 require(guard() == before, "Configuration PCI modifiée")
             except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
                 log(f"{token}_EXIT=1 STOP {exc or 'Interruption'}")
@@ -269,7 +289,8 @@ def attempt(repli=False, *, irq=False, pmc=False, core=False, classe=False):
 def main():
     os.umask(0o077)
     require(os.geteuid() != 0, "Lancez sans sudo")
-    reports = {"status": REPORTS, "bilan": REPORTS, "bilan-classe": CLASSE_REPORTS,
+    reports = {"status": REPORTS, "bilan": REPORTS, "bilan-cycle": CYCLE_REPORTS,
+               "bilan-classe": CLASSE_REPORTS,
                "bilan-core": CORE_REPORTS, "bilan-pmc": PMC_REPORTS, "bilan-irq": IRQ_REPORTS,
                "bilan-liens": ARCHIVE, "bilan-repli": REPLI_REPORTS}
     if len(sys.argv) == 2 and sys.argv[1] in reports:
@@ -282,6 +303,10 @@ def main():
             print(result.read_text(), end="")
     elif sys.argv[1:] == ["check"]:
         print(offline())
+    elif sys.argv[1:] == ["check-cycle"]:
+        print(offline(cycle=True))
+    elif sys.argv[1:] == ["essai-cycle"]:
+        attempt(cycle=True)
     elif sys.argv[1:] == ["check-classe"]:
         print(offline(classe=True))
     elif sys.argv[1:] == ["essai-classe"]:
@@ -305,7 +330,7 @@ def main():
     elif sys.argv[1:] == ["essai-retour"]:
         attempt()
     else:
-        sys.exit("Utilisez ~/tmp/gp104-classe avec check, essai ou bilan")
+        sys.exit("Utilisez ~/tmp/gp104-cycle avec check, essai ou bilan")
 
 
 if __name__ == "__main__":

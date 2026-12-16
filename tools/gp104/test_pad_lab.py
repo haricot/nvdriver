@@ -218,6 +218,64 @@ class Guards(unittest.TestCase):
         self.assertIn("RETOUR_PHYSIQUE=NON_TENTE\nRETOUR_EXIT=0", result.read_text())
         self.assertEqual(self.pci.call_count, 2)
 
+    def test_cycle_confirmation_timeout_and_no_retry(self):
+        self.answer.return_value = "OUI CLASSE"
+        with patch.object(lab, "CYCLE_REPORTS", self.reports):
+            lab.attempt(cycle=True)
+            self.run.assert_not_called()
+            self.pci.assert_not_called()
+            self.answer.return_value = "OUI CYCLE"
+            self.run.side_effect = [None, subprocess.TimeoutExpired([], 8, b"PASSE_CYCLE=1")]
+            with self.assertRaises(SystemExit):
+                lab.attempt(cycle=True)
+            with self.assertRaisesRegex(ValueError, "déjà enregistré"):
+                lab.attempt(cycle=True)
+        result, = self.reports.glob("run-*/result.log")
+        self.assertIn("PASSE_CYCLE=1\nCYCLE_EXIT=1 STOP", result.read_text())
+        self.assertEqual(self.run.call_count, 2)
+        self.assertEqual(self.run.call_args.args[0][-2:], [lab.CYCLE_BROKER, str(lab.CYCLE_READER)])
+        self.assertIn("--cycle-fd3", lab.CYCLE_BROKER)
+
+    def test_cycle_broker_and_report(self):
+        import cycle_capture as c
+        lab.offline.return_value = c.RECEIPT
+        self.answer.return_value = "OUI CYCLE"
+        words = [r ^ 0x3555aaaa for r in c.REGS]
+        lines = [c.HEADER]
+        for n in (1, 2):
+            lines += [f"PASSE_CYCLE={n}", f"CYCLE_BRUT_{n}={c.render(words)}"]
+        lines += ["XOR_SIMULE_BASE="+c.render(c.delta(words, False)),
+                  "XOR_SIMULE_SEUIL63="+c.render(c.delta(words, True)), c.DENIAL]
+        self.run.side_effect = [None, subprocess.CompletedProcess([], 0, stdout="\n".join(lines).encode())]
+        with patch.object(lab, "CYCLE_REPORTS", self.reports), patch.object(lab.os, "uname",
+                return_value=Mock(release="7.3.9-1-MANJARO")):
+            lab.attempt(cycle=True)
+        result, = self.reports.glob("run-*/result.log")
+        text = result.read_text()
+        self.assertEqual(list(c.parse_report(text).values()), words)
+        self.assertEqual(self.pci.call_count, 2)
+        for old, new in (("CYCLE_EXIT=0", "CYCLE_EXIT=1"), ("62c03c", "62c064"), ("XOR_SIMULE_BASE", "BASE"),
+                         ("XOR_SIMULE_SEUIL63", "SEUIL63"), ("CYCLE_BRUT_2", "CYCLE_BRUT_1"),
+                         ("ACCEPTEE", "EN_ATTENTE"), (f"{words[-1]:08x}", "00000000"),
+                         ("7.3.9", "7.4.0"), ("ECRITURES_MATERIELLES=NON", "ECRITURES_MATERIELLES=OUI")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                c.parse_report(text.replace(old, new, 1))
+        for bad in ("ffffffff", "badf0041"):
+            with self.assertRaisesRegex(ValueError, "invalide"):
+                c.parse_report(text.replace(f"{words[-1]:08x}", bad))
+        for n in range(len(text.splitlines())):
+            with self.assertRaises(ValueError):
+                c.parse_report("\n".join(text.splitlines()[:n]))
+
+    def test_cycle_vectors(self):
+        import cycle_capture as c
+        self.assertEqual(len(set(c.REGS)), 21)
+        self.assertEqual(c.delta([0]*21, False), (0,)*8+(15,15)+(0,)*11)
+        self.assertEqual(c.delta([0x8000003f]*21, True)[4:8], (0,)*4)
+        self.assertEqual(c.delta([0x80000000]*21, True)[4:8], (0x8000003f,)*4)
+        with self.assertRaises(ValueError):
+            c.vectors(c.HEADER)
+
     def test_classe_confirmation_timeout_and_no_retry(self):
         self.answer.return_value = "OUI CORE"
         with patch.object(lab, "CLASSE_REPORTS", self.reports):

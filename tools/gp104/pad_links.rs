@@ -5,6 +5,8 @@ mod class_sample;
 mod core_masks;
 mod core_sample;
 mod core_words;
+mod cycle_sample;
+mod cycle_words;
 mod irq;
 mod repli;
 
@@ -279,6 +281,16 @@ mod bar {
                 ],
             )
         }
+        pub fn open_cycle() -> Result<Self> {
+            check()?;
+            Self::map(
+                3,
+                &[
+                    0, 0xe000, 0x610000, 0x611000, 0x612000, 0x616000, 0x619000, 0x61c000,
+                    0x620000, 0x621000, 0x62c000, 0x62d000, 0x640000, 0x660000,
+                ],
+            )
+        }
         fn map(fd: i32, bases: &[usize]) -> Result<Self> {
             let mut pages = Self(Vec::new());
             for &base in bases {
@@ -389,6 +401,13 @@ fn main() -> Result<()> {
     }
     if args == ["--irq-fd3"] {
         return irq::capture(false);
+    }
+    if args == ["--cycle-vectors"] {
+        cycle_sample::vectors();
+        return Ok(());
+    }
+    if args == ["--cycle-fd3"] {
+        return cycle_sample::capture();
     }
     if args == ["--classe-vectors"] {
         class_sample::vectors();

@@ -119,7 +119,7 @@ def integrated(d, disp, ctx, record, calls, frame, rows, owner, steps, sub, rese
           "VT_SANS_EVENEMENT=322 ECARTS_VGA_SUIVIS=619e08,619494")
 
 
-def event_zero(d, disp, steps, frame, *, queued):
+def event_zero(d, disp, steps, frame, *, queued, dispatch=None):
     # Synthetic event 0 after the direct cycle. No OS scheduling or live IRQ.
     word = frame[0x619494]
     begin(d, steps, [0x101, 0x101, 0, 0, 0, 0, 0, word, word, 0x800])
@@ -147,6 +147,8 @@ def event_zero(d, disp, steps, frame, *, queued):
                 and f.q(task+8) == f.by_name["_nv013136rm"] and f.q(task+16) == disp+0x55550,
                 "Rappel du superviseur 0")
         require(not d.reads and not steps and not f.state["events"] and d.io == expected, "Mise en file")
+        if dispatch and not dispatch(task):
+            return
         # _nv013136rm with the item above, assuming successful OS services.
         for reg, value in ((f.UC_X86_REG_R12, f.GPU), (f.UC_X86_REG_R13, disp+0x55550),
                            (f.UC_X86_REG_RSP, f.STACK+0xf0000), (f.UC_X86_REG_RBP, f.STACK+0x80000)):
@@ -158,7 +160,8 @@ def event_zero(d, disp, steps, frame, *, queued):
     expected.extend(("bus", 0x610798+0x800*h, 0) for h in range(4))
     require(not d.reads and not steps and not f.state["events"] and d.io == expected, "Trace du superviseur 0")
     supervisor_snapshot(d, disp, steps, frame)
-    print(f"EVENEMENT_0_SIMULE=CAPTURE_FILE_OS_{int(queued)} DEMANDE=1 FIN=NON_TESTEE")
+    if dispatch is None:
+        print(f"EVENEMENT_0_SIMULE=CAPTURE_FILE_OS_{int(queued)} DEMANDE=1 FIN=NON_TESTEE")
 
 
 def supervisor_snapshot(d, disp, steps, frame):

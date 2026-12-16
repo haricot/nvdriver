@@ -3,13 +3,13 @@
 use super::{bar, core_sample, ensure, io, Result, Write};
 
 const CORE: [u32; 4] = [0, 0x0caa0540, 0x0caa0540, 0xa060a060];
-const REGS: [usize; 19] = [
+pub(super) const REGS: [usize; 19] = [
     0x610000, 0x610004, 0x610008, 0x66052c, 0x660530, 0x64052c, 0x640530, 0x66082c, 0x660830,
     0x64082c, 0x640830, 0x660b2c, 0x660b30, 0x640b2c, 0x640b30, 0x660e2c, 0x660e30, 0x640e2c,
     0x640e30,
 ];
 
-fn sample(mut read: impl FnMut(usize) -> Result<u32>) -> Result<[u32; 19]> {
+pub(super) fn sample(mut read: impl FnMut(usize) -> Result<u32>) -> Result<[u32; 19]> {
     ensure(
         core_sample::sample(&mut read)? == CORE,
         "Profil Core modifié avant lecture",

@@ -129,6 +129,9 @@ def verify_pmc(d, disp, ctx, record, calls, frame, rows, single, owner, steps, s
         if saved:
             from emulate_core_init import verify, prepare
             verify(d, disp, ctx, calls, frame, steps, reset)
+            if 0x610000 in frame:
+                from emulate_supervisor import replay
+                replay(d, disp, ctx, record, calls, frame, saved, owner, steps, sub, reset, setup)
             verify_cycle(d, disp, ctx, record, calls, frame, saved, single,
                          owner, steps, sub, reset, manage=setup, prepare=prepare)
         integrated(d, disp, ctx, record, calls, frame, rows, owner, steps, sub, reset, manage, kdisp)

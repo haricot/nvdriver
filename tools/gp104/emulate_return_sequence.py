@@ -50,6 +50,10 @@ def setup(d, disp, steps, sleep):
         return service
 
     def notify(gpu, size, flag, *_):
+        if size in (34, 35):
+            require((gpu, flag) == (f.GPU, 0), "Notification du superviseur")
+            steps.append(("notify", size))
+            return 0
         require((gpu, size, flag) == (f.GPU, 36, 0), "Notification de retour")
         steps.append("notify")
         return 0

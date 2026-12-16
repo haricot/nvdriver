@@ -48,7 +48,9 @@ def fixtures(d, disp, topo, *, stub_irq=True):
     f.wq(f.GPU+0x1f48, f.allocate(0x400))
     f.wd(f.GPU+0xcb0, 0)
     f.wq(disp+0x1eb0, f.allocate(0x400))
-    peer = f.allocate(0x400)
+    # DISP+1ed8 is also passed to _nv022725rm. Its 0x373570 clear
+    # covers [0x458, 0x540). Leave space for a trailing test canary.
+    peer = f.allocate(0x580)
     f.wq(disp+0x1ed8, peer)
     platform = f.allocate(0x200)
     f.wq(f.GPU+0x1e78, platform)

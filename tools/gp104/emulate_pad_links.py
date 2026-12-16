@@ -234,7 +234,10 @@ if __name__ == "__main__":
     parser.add_argument("--pmc", type=Path, help="result.log de l'interruption globale")
     parser.add_argument("--core", type=Path, help="result.log des quatre mots Core avant modification")
     parser.add_argument("--classe", type=Path, help="result.log de la liste de classes et des méthodes Core")
+    parser.add_argument("--cycle", type=Path, help="result.log des opérandes du superviseur")
     args = parser.parse_args()
+    if args.cycle and not args.classe:
+        parser.error("--cycle exige --classe")
     if args.classe and not args.core:
         parser.error("--classe exige --core")
     if args.core and not args.pmc:
@@ -262,7 +265,7 @@ if __name__ == "__main__":
             if args.liens:
                 from replay_pad_return import replay
                 replay(driver, display, topology, devices, ids, args.liens, READER,
-                       args.retour, args.repli, args.irq, args.pmc, args.core, args.classe)
+                       args.retour, args.repli, args.irq, args.pmc, args.core, args.classe, args.cycle)
         else:
             verify_profile(driver, display, context)
             selectors(driver, display, topology)
