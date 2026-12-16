@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 #[path = "gp104_residency/console.rs"]
 pub(crate) mod console;
+#[path = "gp104_residency/supervisor.rs"]
+pub(crate) mod supervisor;
 use crate::{
     gp10x_secure::{self, PreparedSecure, SignatureModes},
     gpu::{GpuLease, GpuRegisters, LockedGpuRegisters},

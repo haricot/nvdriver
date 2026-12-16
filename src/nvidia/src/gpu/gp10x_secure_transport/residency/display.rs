@@ -221,6 +221,17 @@ impl Residency {
         status: Supervisor,
         io: &mut impl Console,
     ) -> Result<Outcome, Failure> {
+        self.return_display_with(ticket, io, |_| Ok(status))
+    }
+
+    /// Check the ticket and exclude new reservations *before* dispatch.
+    /// A callback may already have consumed an interrupt when it fails.
+    pub fn return_display_with<I: Console>(
+        &mut self,
+        ticket: &Ticket,
+        io: &mut I,
+        dispatch: impl FnOnce(&mut I) -> Result<Supervisor, Failure>,
+    ) -> Result<Outcome, Failure> {
         let pending = self
             .display
             .as_mut()
@@ -238,6 +249,8 @@ impl Residency {
         if self.active.is_some() {
             return Err(Failure::Resident);
         }
+        pending.phase = Phase::Interrupted;
+        let status = dispatch(io)?;
         pending.phase = Phase::Waiting;
         if status.wait_status != 0 {
             return Err(Failure::Wait(status.wait_status));

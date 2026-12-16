@@ -100,7 +100,13 @@ def submit(d, disp, steps, task, fail):
     return not fail
 
 
-def phase_zero(d, disp, ctx, steps, bank, queued, extended, events):
+def trace_io(records):
+    # Actual checked instruction I/O. No fixture addresses are passed to Rust.
+    for op, address, value in records:
+        print("SV", op, address or 0, value or 0)
+
+
+def phase_zero(d, disp, ctx, steps, bank, queued, extended, events, trace):
     peer = f.q(disp+0x1ed8)
     f.cpu.mem_write(peer+0x400, b"\xa5"*0x180)
     f.wq(f.q(f.GPU+0x2058)+0x198, f.STOP+0xa00)
@@ -112,7 +118,7 @@ def phase_zero(d, disp, ctx, steps, bank, queued, extended, events):
         f.wq(dev+0x498, f.STOP+0xa18)
         f.wq(dev+0x8b8, f.STOP+0xa20)
         f.wq(dev+0x480, f.STOP+0xa20)
-    event_zero(d, disp, steps, bank, queued=queued,
+    event_zero(d, disp, steps, bank, queued=queued, trace=trace,
                dispatch=lambda task: submit(d, disp, steps, task, queued == 2))
     bank[0x619494] &= ~8
     if queued == 2:
@@ -148,6 +154,8 @@ def phase_zero(d, disp, ctx, steps, bank, queued, extended, events):
     expected_calls = ([11, ("cmp", False), "clock", "clock", "refused", "clock", "refused", 0]
                       if extended else [("cmp", False), "clock", "clock", "clock"])
     require(events == expected_calls, f"Services du superviseur 0 {events}")
+    if trace:
+        trace(d.io)
     events.clear()
 
 
@@ -206,14 +214,21 @@ def replay(d, disp, ctx, record, calls, frame, saved, owner, steps, sub, reset, 
                 if changed:
                     # Independent hypothesis: the SOR method reached the first view.
                     bank[0x660220] &= ~1
-                phase_zero(d, disp, ctx, steps, bank, queued, extended, events)
+                # delay=2 deliberately executes an unsafe early VT_PRE in the
+                # reference. It is not a valid input for the Rust dispatcher.
+                trace = trace_io if delay != 2 and os.environ.get("NV_RS_GP104_TRACE_SUPERVISOR") == "1" else None
+                if trace:
+                    print("SV START", queued, int(extended), int(changed), delay)
+                phase_zero(d, disp, ctx, steps, bank, queued, extended, events, trace)
                 if queued != 2:
-                    finish(d, disp, ctx, steps, bank, frame, sub, extended, events, calls, delay=delay)
+                    finish(d, disp, ctx, steps, bank, frame, sub, extended, events, calls, delay=delay, trace=trace)
                     completed += 1
                     diff = tuple(bank[r] ^ v for r, v in zip(REGS, words, strict=True))
                     require(diff == projections[extended], "Écarts de fin de cycle")
                 else:
                     refused += 1
+                if trace:
+                    print("SV END")
             require((completed, refused) == (24, 2), "Couverture des événements du superviseur")
             print("CYCLE_SUPERVISEUR_580_RUST=24/24 FILE_REFUSEE_SIMULEE=2/2 "
                   f"SOURCE={'ARCHIVE' if archived else 'SIMULATION'} "
@@ -318,13 +333,15 @@ def return_pre(d, steps, sub, disp, frame, bank):
             print("VT", op, register, value)
 
 
-def finish(d, disp, ctx, steps, bank, frame, sub, extended, events, calls, *, delay):
+def finish(d, disp, ctx, steps, bank, frame, sub, extended, events, calls, *, delay, trace):
     io1 = phase_one(bank)
     log = ["ts:0:0", "e:ea2b7ac:6870000"]
     first = [("notify", 35)]
     last = ["023679", "041460", ("exit", 0x56), "notify", "049819"]
     if delay:
         wait(d, disp, steps, io1, [0x65], first, log+["tc:13d4:65"])
+        if trace:
+            trace(d.io)
         require(f.b(disp+0x192e) and f.b(disp+0x1914) and not f.b(disp+0x1931), "Expiration entre 1 et 2")
         if delay == 2:
             return_pre(d, steps, sub, disp, frame, bank)
@@ -333,6 +350,8 @@ def finish(d, disp, ctx, steps, bank, frame, sub, extended, events, calls, *, de
     else:
         io2 = phase_two(bank, extended)
         wait(d, disp, steps, io1+io2, [0, 0], first+["049819"]+last, log+["tc:13d4:0", "ts:0:0", "tc:13d4:0"])
+    if trace:
+        trace(d.io)
     require(not any(f.b(disp+i) for i in (0x1914, 0x192e, 0x1930, 0x1931, 0x1932, 0x2be0))
             and not f.d(ctx+0x2110) and not f.d(f.q(disp+0x19e0)+0x6d4)
             and events == [0x270, 0x188]+([12] if extended else []), f"Sortie 2 {events} {calls}")

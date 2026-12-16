@@ -99,6 +99,7 @@ mod gpu {
         pub fail_pramin_readback: bool,
         pub starts: usize,
         pub timer_step: u32,
+        pub events: std::collections::VecDeque<u32>,
         pub wpr: Option<[u32; 8]>,
         pub wpr_selector: u32,
         pub wpr_queries: Vec<u32>,
@@ -210,7 +211,11 @@ mod gpu {
                     *self.memory.get(&address).unwrap_or(&0) ^ u32::from(self.fail_pramin_readback)
                 );
             }
-            let word = *self.registers.get(&offset).unwrap_or(&0);
+            let word = if offset == 0x6100ac && !self.events.is_empty() {
+                self.events.pop_front().unwrap()
+            } else {
+                *self.registers.get(&offset).unwrap_or(&0)
+            };
             super::console_services::log("r", offset, word);
             if offset == nv_rs_core::gpu::timer::TIME_LO {
                 self.registers
@@ -230,7 +235,12 @@ mod gpu {
                 return Ok(());
             }
             super::console_services::log("w", offset, word);
-            self.registers.insert(offset, word);
+            // The test device consumes supervisor acknowledgements.
+            if matches!(offset, 0x6100ac | 0x6101d0) {
+                self.registers.insert(offset, 0);
+            } else {
+                self.registers.insert(offset, word);
+            }
             if offset == SEC2 + 0x58 {
                 self.registers.insert(SEC2 + 0xdc, 0);
             }

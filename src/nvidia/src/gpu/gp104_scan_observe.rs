@@ -2,6 +2,65 @@
 //! This is an evidence producer. It cannot authorize a stop, mapping or write.
 use crate::mmu::gv100_channel::channel_status_flags;
 
+/// Ordered reads shared by Laboratory observation and the direct 0208
+/// supervisor. The visitor supplies its own access and ownership checks.
+pub fn visit_sor1<E>(mut capture: impl FnMut(u32) -> Result<(), E>) -> Result<(), E> {
+    // _nv024424rm(flag=1) on 0208, 4 present uncached heads.
+    // Preserve repeated reads and the two different views.
+    // These are pre-ACK samples, never a restore image.
+    for h in 0..4 {
+        let bank = 0x800 * h;
+        let mut present = || {
+            capture(0x612004)?;
+            capture(0x616104 + bank)?;
+            capture(0x616108 + bank)?;
+            capture(0x61610c + bank)
+        };
+        // _nv024399rm -> _nv024397rm, then _nv024795rm.
+        for _ in 0..3 {
+            present()?;
+        }
+        let armed = 0x660000 + 0x300 * h;
+        let assembly = 0x640000 + 0x300 * h;
+        macro_rules! fields {
+            ($window:expr, $($offset:expr),+) => {
+                $(capture($window + $offset)?;)+
+            };
+        }
+        fields!(
+            armed, 0x450, 0x454, 0x458, 0x408, 0x40c, 0x414, 0x418, 0x41c, 0x420, 0x424, 0x428,
+            0x498, 0x4d4, 0x4d0, 0x4b8, 0x4c4, 0x4c8, 0x494, 0x470, 0x494, 0x4d0, 0x4d4, 0x440,
+            0x448, 0x404, 0x54c
+        );
+        fields!(
+            assembly, 0x450, 0x454, 0x458, 0x408, 0x414, 0x418, 0x41c, 0x420, 0x424, 0x428, 0x4b8,
+            0x4c4, 0x404, 0x54c
+        );
+        fields!(armed, 0x528, 0x568);
+        fields!(assembly, 0x528, 0x568);
+        fields!(armed, 0x4a0, 0x520);
+        capture(0x612004)?;
+        fields!(bank, 0x616104, 0x616108, 0x61610c);
+    }
+    // _nv024408rm and _nv024405rm, decoded form, selector 2.
+    for i in 0..4 {
+        for view in [0x660200, 0x640200] {
+            capture(view + 32 * i)?;
+            capture(view + 32 * i + 16)?;
+        }
+    }
+    for i in 0..3 {
+        for view in [0x660300, 0x640300] {
+            capture(view + 32 * i)?;
+            capture(view + 32 * i + 4)?;
+            capture(view + 32 * i + 16)?;
+        }
+        capture(0x660300 + 32 * i)?;
+        capture(0x660300 + 32 * i)?;
+    }
+    Ok(())
+}
+
 /// Device-managed CPU storage. Nothing in this object is DMA visible.
 #[repr(C)]
 pub struct Scratch {
@@ -238,59 +297,7 @@ pub fn surfaces(
                 Ok(())
             };
             capture(0x61c804)?;
-            // _nv024424rm(flag=1) on 0208, 4 present uncached heads.
-            // Preserve repeated reads and the two different views.
-            // These are pre-ACK samples, never a restore image.
-            for h in 0..4 {
-                let bank = 0x800 * h;
-                let mut present = || {
-                    capture(0x612004)?;
-                    capture(0x616104 + bank)?;
-                    capture(0x616108 + bank)?;
-                    capture(0x61610c + bank)
-                };
-                // _nv024399rm -> _nv024397rm, then _nv024795rm.
-                for _ in 0..3 {
-                    present()?;
-                }
-                let armed = 0x660000 + 0x300 * h;
-                let assembly = 0x640000 + 0x300 * h;
-                macro_rules! fields {
-                    ($window:expr, $($offset:expr),+) => {
-                        $(capture($window + $offset)?;)+
-                    };
-                }
-                fields!(
-                    armed, 0x450, 0x454, 0x458, 0x408, 0x40c, 0x414, 0x418, 0x41c, 0x420, 0x424,
-                    0x428, 0x498, 0x4d4, 0x4d0, 0x4b8, 0x4c4, 0x4c8, 0x494, 0x470, 0x494, 0x4d0,
-                    0x4d4, 0x440, 0x448, 0x404, 0x54c
-                );
-                fields!(
-                    assembly, 0x450, 0x454, 0x458, 0x408, 0x414, 0x418, 0x41c, 0x420, 0x424, 0x428,
-                    0x4b8, 0x4c4, 0x404, 0x54c
-                );
-                fields!(armed, 0x528, 0x568);
-                fields!(assembly, 0x528, 0x568);
-                fields!(armed, 0x4a0, 0x520);
-                capture(0x612004)?;
-                fields!(bank, 0x616104, 0x616108, 0x61610c);
-            }
-            // _nv024408rm and _nv024405rm, decoded form, selector 2.
-            for i in 0..4 {
-                for view in [0x660200, 0x640200] {
-                    capture(view + 32 * i)?;
-                    capture(view + 32 * i + 16)?;
-                }
-            }
-            for i in 0..3 {
-                for view in [0x660300, 0x640300] {
-                    capture(view + 32 * i)?;
-                    capture(view + 32 * i + 4)?;
-                    capture(view + 32 * i + 16)?;
-                }
-                capture(0x660300 + 32 * i)?;
-                capture(0x660300 + 32 * i)?;
-            }
+            visit_sor1(&mut capture)?;
             capture(0x61c804)?;
             // _nv057599rm PRE save on this primary VESA profile.
             // _nv060364rm selectors 46, 23 and 24, then the two bases.

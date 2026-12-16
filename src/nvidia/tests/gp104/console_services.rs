@@ -2,6 +2,7 @@
 //! loader. One ordered trace includes MMIO, clock methods and dispatch.
 use super::{
     gp104_residency::console::{Bios, Services, Session},
+    gp104_residency::supervisor::{Call, Handler, Profile},
     posted_gp104, CaptureId, Loader,
 };
 use nv_rs_abi::NvStatus;
@@ -23,7 +24,7 @@ pub(super) fn log(op: &'static str, x: u32, y: u32) {
 
 struct Owner<'a> {
     id: &'a Cell<CaptureId>,
-    status: &'a Cell<Supervisor>,
+    control: &'a Control,
     cases: [u32; 7],
     fault: &'static str,
 }
@@ -31,9 +32,6 @@ struct Owner<'a> {
 impl Services for Owner<'_> {
     fn capture(&self) -> CaptureId {
         self.id.get()
-    }
-    fn supervisor(&self) -> Supervisor {
-        self.status.get()
     }
     fn switch(&mut self, code: u32, arg: u32) -> Result<(), NvStatus> {
         log("event", code, arg);
@@ -137,7 +135,7 @@ fn same_owner_required_across_delivery_and_all_service_failures_are_terminal() {
         let status = Cell::new(Supervisor::default());
         let services = Owner {
             id: &id,
-            status: &status,
+            control: &Control::default(),
             cases: [1, 1, 0, 1, 0, 0, 7],
             fault,
         };
@@ -153,7 +151,10 @@ fn same_owner_required_across_delivery_and_all_service_failures_are_terminal() {
         let lease = guard.gpu;
         let mut txn =
             unsafe { Session::capture(&lease, &mut guard, id.get(), bios, services) }.unwrap();
-        assert_eq!(unsafe { txn.resume(&mut guard) }, Err(Failure::Sequence));
+        assert_eq!(
+            unsafe { txn.resume_leaf(&mut guard, status.get()) },
+            Err(Failure::Sequence)
+        );
         let other = CaptureId {
             generation: 2.try_into().unwrap(),
             ..id.get()
@@ -172,7 +173,10 @@ fn same_owner_required_across_delivery_and_all_service_failures_are_terminal() {
             assert_eq!(finish, Err(Failure::Io(NvStatus::STATE_IN_USE)));
         } else {
             finish.unwrap();
-            assert_eq!(unsafe { txn.resume(&mut guard) }, Ok(Outcome::Waiting));
+            assert_eq!(
+                unsafe { txn.resume_leaf(&mut guard, status.get()) },
+                Ok(Outcome::Waiting)
+            );
             assert!(guard.slot.display_return_pending());
             let mut other_loader = super::Loader {
                 calls: 0,
@@ -183,25 +187,37 @@ fn same_owner_required_across_delivery_and_all_service_failures_are_terminal() {
             let mut peer = posted_gp104(&mut other_loader).guard;
             status.set(done());
             let before = peer.io.clone();
-            assert_eq!(unsafe { txn.resume(&mut peer) }, Err(Failure::Foreign));
+            assert_eq!(
+                unsafe { txn.resume_leaf(&mut peer, status.get()) },
+                Err(Failure::Foreign)
+            );
             assert_eq!(peer.io, before);
             id.set(other);
             let before = guard.io.clone();
-            assert_eq!(unsafe { txn.resume(&mut guard) }, Err(Failure::Foreign));
+            assert_eq!(
+                unsafe { txn.resume_leaf(&mut guard, status.get()) },
+                Err(Failure::Foreign)
+            );
             assert_eq!(guard.io, before);
             id.set(f.owner.id);
-            let result = unsafe { txn.resume(&mut guard) };
+            let result = unsafe { txn.resume_leaf(&mut guard, status.get()) };
             if fault.is_empty() {
                 assert_eq!(result, Ok(Outcome::Returned));
                 assert!(!guard.slot.display_return_pending());
-                assert_eq!(unsafe { txn.resume(&mut guard) }, Err(Failure::Foreign));
+                assert_eq!(
+                    unsafe { txn.resume_leaf(&mut guard, status.get()) },
+                    Err(Failure::Foreign)
+                );
                 continue;
             }
             assert_eq!(result, failed, "{fault}");
         }
         let before = guard.io.clone();
         assert!(guard.slot.display_return_pending());
-        assert_eq!(unsafe { txn.resume(&mut guard) }, Err(Failure::Interrupted));
+        assert_eq!(
+            unsafe { txn.resume_leaf(&mut guard, status.get()) },
+            Err(Failure::Interrupted)
+        );
         assert_eq!(guard.io, before);
     }
 }
@@ -211,7 +227,6 @@ fn blocked_owner_refuses_capture_without_reads() {
     let mut loader = loader();
     let f = posted_gp104(&mut loader);
     let id = Cell::new(f.owner.id);
-    let status = Cell::new(done());
     let mut guard = f.guard;
     let lease = guard.gpu;
     TRACE.set(Some(Vec::new()));
@@ -225,7 +240,7 @@ fn blocked_owner_refuses_capture_without_reads() {
         };
         let s = Owner {
             id: &id,
-            status: &status,
+            control: &Control::default(),
             cases: [0; 7],
             fault: "",
         };
@@ -260,7 +275,7 @@ fn compare_all_four_vga_phases_with_580() {
         let status = Cell::new(done());
         let services = Owner {
             id: &id,
-            status: &status,
+            control: &Control::default(),
             cases: fields[1..8].try_into().unwrap(),
             fault: "",
         };
@@ -301,7 +316,7 @@ fn compare_all_four_vga_phases_with_580() {
         TRACE.with_borrow(|t| assert_eq!(t.as_ref().unwrap().len(), 12));
         unsafe { txn.finish_save(&mut guard) }.unwrap();
         TRACE.with_borrow(|t| assert_eq!(t.as_ref().unwrap().len(), 25));
-        let result = unsafe { txn.resume(&mut guard) };
+        let result = unsafe { txn.resume_leaf(&mut guard, status.get()) };
         let mut actual = TRACE.take().unwrap();
         let code = phases[3].1;
         assert_eq!(phases[3], (0, code, expected.len()));
@@ -332,7 +347,7 @@ fn head_clock_delay_is_conditional_bounded_and_checked_before_the_next_head() {
         let status = Cell::new(done());
         let services = Owner {
             id: &id,
-            status: &status,
+            control: &Control::default(),
             cases: [0; 7],
             fault,
         };
@@ -360,7 +375,7 @@ fn head_clock_delay_is_conditional_bounded_and_checked_before_the_next_head() {
             unsafe { Session::capture(&lease, &mut guard, id.get(), bios, services) }.unwrap();
         unsafe { txn.finish_save(&mut guard) }.unwrap();
         TRACE.set(Some(Vec::new()));
-        let result = unsafe { txn.resume(&mut guard) };
+        let result = unsafe { txn.resume_leaf(&mut guard, status.get()) };
         let trace = TRACE.take().unwrap();
         let i = trace.iter().position(|e| e.1 == 0x614140).unwrap();
         assert_eq!(trace[i], ("r", 0x614140, word));
@@ -390,7 +405,10 @@ fn head_clock_delay_is_conditional_bounded_and_checked_before_the_next_head() {
             .iter()
             .all(|e| e.1 == 0x614140 || e.1 == timer::TIME_LO));
         assert!(guard.slot.display_return_pending());
-        assert_eq!(unsafe { txn.resume(&mut guard) }, Err(Failure::Interrupted));
+        assert_eq!(
+            unsafe { txn.resume_leaf(&mut guard, status.get()) },
+            Err(Failure::Interrupted)
+        );
     }
 }
 
@@ -403,10 +421,11 @@ fn shared_lease_orders_console_firmware_retirement_and_late_completion() {
     let mut loader = loader();
     let f = posted_gp104(&mut loader);
     let id = Cell::new(f.owner.id);
-    let status = Cell::new(done());
+    let control = Control::default();
+    control.expire.set(true);
     let services = Owner {
         id: &id,
-        status: &status,
+        control: &control,
         cases: [1, 1, 0, 1, 0, 1, 7],
         fault: "",
     };
@@ -466,13 +485,11 @@ fn shared_lease_orders_console_firmware_retirement_and_late_completion() {
     assert_eq!(guard.io, before);
     unsafe { reservation.retire(&mut guard) }.unwrap();
     assert!(reservation.firmware().is_none());
-    status.set(Supervisor {
-        request_pending: true,
-        ..done()
-    });
+    channel(&mut guard.io);
     assert_eq!(unsafe { txn.resume(&mut guard) }, Ok(Outcome::Waiting));
+    assert_eq!(guard.io.events.len(), 2);
+    assert_eq!(guard.io.registers[&0x619e08], 0xaabb0102);
     assert!(matches!(acquire(&mut guard, 3), Err(-16)));
-    status.set(done());
     guard.io.registers.insert(0x614140, 2);
     guard.io.timer_step = 1280;
     assert_eq!(unsafe { txn.resume(&mut guard) }, Ok(Outcome::Returned));
@@ -482,3 +499,97 @@ fn shared_lease_orders_console_firmware_retirement_and_late_completion() {
     assert_eq!(guard.io.starts, 0);
     assert!(matches!(acquire(&mut guard, 2), Err(-116)));
 }
+
+#[derive(Default)]
+struct Control {
+    deferred: bool,
+    extended: bool,
+    saved_e2f4: u32,
+    keep_e600: bool,
+    expire: Cell<bool>,
+    remaining: Cell<bool>,
+    busy: Cell<bool>,
+    notifications: RefCell<Vec<u32>>,
+}
+
+fn channel(io: &mut super::gpu::GpuRegisters) {
+    io.events.extend([0x101, 0x101, 0x102, 0x102, 0x104, 0x104]);
+    io.registers.extend([
+        (0x612004, 0x30700f0f),
+        (0x6194e8, 0x800),
+        (0x660220, 0x901),
+        (0x640220, 0x901),
+    ]);
+}
+
+impl Handler for Owner<'_> {
+    fn profile(&self, id: CaptureId) -> Result<Profile, NvStatus> {
+        assert_eq!(id, self.id.get());
+        self.check("profile")?;
+        Ok(Profile {
+            extended: self.control.extended,
+            deferred: self.control.deferred,
+            saved_e2f4: self.control.saved_e2f4,
+            keep_e600: self.control.keep_e600,
+        })
+    }
+    fn call(&mut self, call: Call) -> Result<(), NvStatus> {
+        let (op, x) = match call {
+            Call::Lookup => ("lookup", 0),
+            Call::Bus(addr) => ("bus", addr),
+            Call::PeerBefore => ("sub_b0", 0),
+            Call::Apply => ("apply", 0),
+            Call::PeerAfter => ("sub_b8", 0),
+            Call::PeerEnd => ("sub_278", 0),
+            Call::Notify(n) => {
+                self.control.notifications.borrow_mut().push(n);
+                if n == 36 {
+                    self.check("notify36")?;
+                }
+                return Ok(());
+            }
+        };
+        log(op, x, 0);
+        self.check(op)
+    }
+    fn submit(&mut self, id: CaptureId) -> Result<(), NvStatus> {
+        assert_eq!(id, self.id.get());
+        self.check("submit")
+    }
+    fn sample(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        self.check("sample")
+    }
+    fn convert(&mut self) -> Result<(), NvStatus> {
+        self.check("convert")
+    }
+    fn wait_enabled(&self) -> bool {
+        self.fault != "disabled"
+    }
+    fn start_timer(&mut self) -> Result<(), NvStatus> {
+        self.check("init")
+    }
+    fn may_sleep(&self) -> bool {
+        self.fault != "atomic"
+    }
+    fn timer_status(&mut self, site: u32) -> Result<u32, NvStatus> {
+        assert_eq!(site, 0x13d4);
+        self.check("timer")?;
+        Ok(if self.control.expire.replace(false) {
+            0x65
+        } else {
+            0
+        })
+    }
+    fn relax(&mut self) -> Result<(), NvStatus> {
+        self.check("relax")
+    }
+    fn dispatch(&self) -> [bool; 3] {
+        [false, self.control.busy.get(), false]
+    }
+    fn outstanding(&self) -> bool {
+        self.control.remaining.get()
+    }
+}
+
+#[path = "supervisor.rs"]
+mod supervisor;

@@ -1,6 +1,7 @@
 //! GP104 0208, four heads, no VBE, default VGA policy. No automatic entry.
-//! The service owner must provide the actual display supervisor, clock
+//! The service owner must provide interrupt ownership, OS work, clock
 //! methods and independent panel verification. A register bank is insufficient.
+use super::supervisor::{Dispatcher, Handler};
 use crate::gpu::{GpuLease, GpuRegisters, LockedGpuRegisters};
 use core::num::NonZeroU32;
 use nv_rs_abi::NvStatus;
@@ -28,11 +29,10 @@ pub(crate) struct Bios {
 }
 
 /// All methods run under the same owner lock. Do not reacquire that lock.
-/// The identification and supervisor methods only sample software state.
+/// The capture identifier is sampled from the retained software owner.
 /// Absent objects in a known configuration differ from unavailable evidence.
 pub(crate) trait Services {
     fn capture(&self) -> CaptureId;
-    fn supervisor(&self) -> Supervisor;
     fn switch(&mut self, event: u32, argument: u32) -> Result<(), NvStatus>;
     /// None means no +2068 object. The table length is a byte at +170.
     fn entries(&self) -> Result<Option<u8>, NvStatus>;
@@ -212,6 +212,7 @@ impl<S: Services> Console for Backend<'_, S> {
 pub(crate) struct Session<S> {
     gpu: GpuLease,
     ticket: Ticket,
+    events: Dispatcher,
     id: CaptureId,
     bios: Bios,
     services: S,
@@ -259,6 +260,7 @@ impl<S: Services> Session<S> {
         Ok(Self {
             gpu,
             ticket,
+            events: Dispatcher::new(),
             id,
             bios,
             services,
@@ -292,23 +294,65 @@ impl<S: Services> Session<S> {
         )
     }
 
-    /// # Safety
-    /// Requires capture's invariants. The same owner must serialize the
-    /// event snapshot through POST and all final readbacks.
-    pub(crate) unsafe fn resume(
+    fn deliver(
         &mut self,
         guard: &mut LockedGpuRegisters,
+        dispatch: impl FnOnce(&mut Dispatcher, &mut Backend<'_, S>) -> Result<Supervisor, Failure>,
     ) -> Result<Outcome, Failure> {
         self.validate(guard)?;
         let (slot, io) = guard.gp104_residency_io();
-        slot.return_display(
+        slot.return_display_with(
             &self.ticket,
-            self.services.supervisor(),
             &mut Backend {
                 io,
                 bios: &mut self.bios,
                 services: &mut self.services,
             },
+            |backend| dispatch(&mut self.events, backend),
         )
+    }
+
+    // Isolate the VT leaf for differential tests. No production service
+    // can manufacture a successful event-2 snapshot.
+    #[cfg(test)]
+    pub(crate) unsafe fn resume_leaf(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        fixture: Supervisor,
+    ) -> Result<Outcome, Failure> {
+        self.deliver(guard, |_, _| Ok(fixture))
+    }
+}
+
+impl<S: Services + Handler> Session<S> {
+    /// # Safety
+    /// Require the same powered, serialized channel owner as capture, with
+    /// explicit authority over the pending direct 0208 event and its ACK.
+    /// First delivery is the owned IRQ. Later deliveries enter the wait path.
+    pub(crate) unsafe fn resume(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+    ) -> Result<Outcome, Failure> {
+        let id = self.id;
+        self.deliver(guard, |events, b| {
+            events.poll(id, b.io, b.services, b.services.poll_limit())
+        })
+    }
+
+    /// # Safety
+    /// Only the OS work item for this capture may enter. Retain the same
+    /// serialization and power as resume, including for a late delivery.
+    pub(crate) unsafe fn worker(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        work: CaptureId,
+    ) -> Result<Outcome, Failure> {
+        if work != self.id {
+            return Err(Failure::Foreign);
+        }
+        if !self.events.queued() {
+            return Err(Failure::Sequence);
+        }
+        self.deliver(guard, |events, b| events.worker(work, b.io, b.services))
     }
 }
