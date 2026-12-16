@@ -730,12 +730,17 @@ pub unsafe extern "C" fn vm_rust_backing(pci: *mut c_void, storage: *mut u8, byt
         if status != 0 {
             return status;
         }
+        // The first manager still owns a 32-bit context. Check the same
+        // Linux coherent allocation as GP104, without publishing it to EDU.
+        if let Err(error) = gp104_residency::channel::check_unpublished_page(pci) {
+            return error;
+        }
         let status = initialize_root(w);
         if status != 0 {
             return status;
         }
         let root = &mut *(*w).root.as_mut_ptr();
-        let mut checks = 4; // Clock properties and Rust process-context snapshot.
+        let mut checks = 5; // Clock, process context and GP104 unpublished DMA page.
         let pte = Pte {
             address: 0x800000,
             aperture: Aperture::Video,

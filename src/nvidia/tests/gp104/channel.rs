@@ -39,7 +39,7 @@ unsafe extern "C" fn nv_rs_dma_context_create(
     out: *mut *mut c_void,
 ) -> i32 {
     assert!(!pci.is_null());
-    assert_eq!(bits, 40);
+    assert!(matches!(bits, 32 | 40));
     unsafe { *out = pci };
     step("context")
 }
@@ -229,7 +229,14 @@ fn run(push: u64, put: u32, failures: u32, mask: u32) -> Vec<Event> {
     let control = Control::default();
     fixture(&mut g, &control, failures, mask);
     configure(push, "");
-    let mut page = unsafe { Page::allocate(&g.gpu, id.get()) }.unwrap();
+    let mut page = unsafe {
+        if push > u64::from(u32::MAX) {
+            Page::wide_fixture(&g.gpu, id.get())
+        } else {
+            Page::allocate(&g.gpu, id.get())
+        }
+    }
+    .unwrap();
     page.fixture_put = put;
     let mut session = capture(&mut g, &id, &control, "");
     TRACE.set(Some(Vec::new()));
@@ -321,4 +328,17 @@ fn compare_core_to_580() {
     }
     assert_eq!(counts, [128, 128, 128, 4]);
     println!("CORE_580={counts:?} OPERATIONS={operations}");
+}
+
+#[test]
+fn live_probe_width_cannot_be_widened_by_an_evo_descriptor() {
+    let (g, id) = setup();
+    configure(1 << 32, "");
+    assert_eq!(unsafe { Page::allocate(&g.gpu, id.get()) }.err(), Some(-34));
+    configure(0xfffff000, "");
+    unsafe { crate::gp104_residency::channel::check_unpublished_page(g.gpu.pci_token()) }.unwrap();
+    assert_eq!(
+        DMA.take().calls.join(" "),
+        "context allocate map sync unmap release close"
+    );
 }

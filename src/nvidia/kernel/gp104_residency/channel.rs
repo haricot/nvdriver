@@ -84,11 +84,83 @@ fn prepare(memory: &mut Manager<LinuxDma, 1>) -> Result<u32, Error> {
     Ok((((addr >> 12) as u32) << 4) | 1)
 }
 
+// The device owner holds a 32-bit context throughout the probe.
+// nv_rs_pci_dma_acquire refuses a different width while it is live.
+// EVO's 40-bit address encoding does not negotiate a wider PCI mask.
+const PROBE_DMA_BITS: u8 = 32;
+
+/// # Safety
+/// Caller owns and serializes the live PCI lease. Only a host fixture
+/// may emulate a distinct, already negotiated, wider mask.
+unsafe fn allocate_memory(
+    pci: *mut core::ffi::c_void,
+    width: u8,
+) -> Result<(Manager<LinuxDma, 1>, u32), i32> {
+    if width != PROBE_DMA_BITS && !(cfg!(test) && width == 40) {
+        return Err(-22);
+    }
+    let backend = unsafe { LinuxDma::from_owned_pci(pci, width.into()) }.map_err(|e| e.0)?;
+    let mut memory = match Manager::new_retaining(
+        backend,
+        Constraints {
+            dma_bits: width,
+            max_segment_bytes: BYTES,
+            segment_boundary_mask: BYTES - 1,
+        },
+    ) {
+        Ok(m) => m,
+        Err((error, mut backend)) => {
+            backend.close_in_place().map_err(|e| e.0)?;
+            return Err(errno(error));
+        }
+    };
+    let word = match prepare(&mut memory) {
+        Ok(word) => word,
+        Err(error) => {
+            cleanup(&mut memory)?;
+            return Err(errno(error));
+        }
+    };
+    Ok((memory, word))
+}
+
+/// Check the actual Linux mapping while another owner holds the mask.
+/// This never publishes the DMA address or accesses a display register.
+///
+/// # Safety
+/// Requires a live, exclusively held guest PCI device and a DMA owner.
+pub(crate) unsafe fn check_unpublished_page(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+    let (mut memory, word) = unsafe { allocate_memory(pci, PROBE_DMA_BITS) }?;
+    cleanup(&mut memory)?;
+    if word & 15 != 1 || word >> 24 != 0 || word == 1 {
+        return Err(-34);
+    }
+    Ok(())
+}
+
+fn cleanup(memory: &mut Manager<LinuxDma, 1>) -> Result<(), i32> {
+    memory.release_all().map_err(errno)?;
+    memory
+        .backend_mut_if_empty()
+        .map_err(errno)?
+        .close_in_place()
+        .map_err(|e| e.0)
+}
+
 impl Page {
     /// # Safety
     /// Call in sleepable context before VGA capture, with runtime power,
     /// negotiated DMA mask and removal excluded for the same PCI owner.
     pub(crate) unsafe fn allocate(lease: &GpuLease, id: CaptureId) -> Result<Self, i32> {
+        unsafe { Self::at_width(lease, id, PROBE_DMA_BITS) }
+    }
+
+    #[cfg(test)]
+    pub(crate) unsafe fn wide_fixture(lease: &GpuLease, id: CaptureId) -> Result<Self, i32> {
+        unsafe { Self::at_width(lease, id, 40) }
+    }
+
+    unsafe fn at_width(lease: &GpuLease, id: CaptureId, width: u8) -> Result<Self, i32> {
         let pci = lease.pci_identity()?;
         if pci.is_virtfn
             || pci.gpu_id() != id.gpu_id
@@ -98,33 +170,7 @@ impl Page {
             return Err(-19);
         }
         let gpu = lease.try_clone()?;
-        let backend = unsafe { LinuxDma::from_owned_pci(gpu.pci_token(), 40) }.map_err(|e| e.0)?;
-        let mut memory = match Manager::new_retaining(
-            backend,
-            Constraints {
-                dma_bits: 40,
-                max_segment_bytes: BYTES,
-                segment_boundary_mask: BYTES - 1,
-            },
-        ) {
-            Ok(m) => m,
-            Err((error, mut backend)) => {
-                backend.close_in_place().map_err(|e| e.0)?;
-                return Err(errno(error));
-            }
-        };
-        let word = match prepare(&mut memory) {
-            Ok(word) => word,
-            Err(error) => {
-                memory.release_all().map_err(errno)?;
-                memory
-                    .backend_mut_if_empty()
-                    .map_err(errno)?
-                    .close_in_place()
-                    .map_err(|e| e.0)?;
-                return Err(errno(error));
-            }
-        };
+        let (memory, word) = unsafe { allocate_memory(gpu.pci_token(), width) }?;
         Ok(Self {
             gpu,
             id,
@@ -155,12 +201,7 @@ impl Page {
             _ => {}
         }
         self.state = State::Drained;
-        self.memory.release_all().map_err(errno)?;
-        self.memory
-            .backend_mut_if_empty()
-            .map_err(errno)?
-            .close_in_place()
-            .map_err(|e| e.0)?;
+        cleanup(&mut self.memory)?;
         self.state = State::Released;
         Ok(())
     }
