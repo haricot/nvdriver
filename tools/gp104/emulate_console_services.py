@@ -3,8 +3,10 @@
 Run from the repository root with NV_RS_580_BINARY and Unicorn. Keep registers
 in one bank for all four calls. Performance methods, time samples, panel
 and interrupts are synthetic. Clock and delay dispatches run in Unicorn.
+--evo-run reuses only the VGA fields and Core control of an archived run.
 Neither a driver nor a real device is opened.
 """
+import argparse
 from pathlib import Path
 import sys
 
@@ -12,12 +14,81 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_gpu_memory_placement_binary as o
 
 
-def replay():
+def archived_frame(run):
+    """Reuse the original paired EVO reads, never mix different boots."""
+    import emulate_sor1_return as core
+    import replay_dma
+    import report
+
+    scan = {}
+    replay_dma.parse((run/"result.log").read_text(), (run.parent/"receipt").read_text(),
+                     (run/"boot").read_text().strip(), scan=scan, surface=True)
+    words = dict(scan["surface"])
+    frames = []
+    for base in (0x900, 0xb00):
+        pairs = [(r, words[base+i]) for i, r in enumerate(report.sor1_registers())]
+        frame = dict(pairs)
+        assert all(frame[r] == v for r, v in pairs)
+        frames.append(frame)
+    channels = core.controls(words)
+    assert channels and frames[0] == frames[1]
+    evo = core.evo_inputs(words, channels)
+    crtc = [tuple(words[b+i] for i in range(10)) for b in (0x709, 0x714, 0x809, 0x814)]
+    assert evo and len(set(crtc)) == 1
+    assert crtc[0][:4] == (0x100, 0x803, frame[0x619f00], frame[0x619f04])
+    frame.update({0x610490: channels[0], 0x619494: crtc[0][4], 0x619498: evo[2]})
+    regs = [0x610490, 0x619480, 0x619494, 0x619498,
+            *(0x619e00+16*h+i for h in range(4) for i in (4, 8, 12))]
+    return {r: frame[r] for r in regs}
+
+
+def check_initial(bios, disp, events, bank, image):
+    # _nv059933rm tests the result of _nv060180rm. On a first lookup,
+    # +1728 is clear. A cached answer must instead read software +929.
+    assert o.q(disp+0x518) == o.by_name["_nv024177rm"]
+    assert o.q(disp+0x4b8) == o.by_name["_nv023280rm"]
+    output = o.allocate(4)
+
+    def evaluate():
+        events.clear()
+        o.wb(output, 0xfe)
+        assert not o.call("_nv060180rm", bios, o.GPU, output) & 0xffffffff
+        assert all(op == "r" for op, _, _ in events)
+        return o.cpu.mem_read(output, 1)[0]
+
+    for cached in (0, 1):
+        o.wb(bios+0x1728, 1)
+        o.wb(o.GPU+0x929, cached)
+        assert evaluate() == cached and not events
+    o.wb(bios+0x1728, 0)
+    o.wb(o.GPU+0x929, 0)
+    for scratch in (0, 1):
+        for selected in (0, 1):
+            for state in range(32):
+                bank.clear()
+                bank.update({0x1580: scratch, 0x619480: selected << 8, 0x610490: state << 16})
+                assert evaluate() == (scratch and (not selected or state == 5))
+                reads = [0x1580, 0x619480]
+                if scratch and selected:
+                    reads.append(0x610490)
+                assert [r for _, r, _ in events] == reads
+        if image is not None:
+            bank.clear()
+            bank.update(image)
+            bank[0x1580] = scratch
+            answer = evaluate()
+            print(f"EVO_FIRST_LOOKUP SCRATCH_BIT_SIMULATED={scratch} RESULT={answer}",
+                  file=sys.stderr)
+            assert answer == 0, "Archived image does not admit the selected VT path"
+
+
+def replay(run=None):
     if not __debug__:
         raise RuntimeError("Assertions required for the binary oracle")
+    image = archived_frame(run) if run is not None else None
     o.TEMPLATE = o.build_template(0x1f, 0x134000a1, 0x134a1000)
     o.reset(dict(registers={}, registry={}, sizes={}))
-    disp, bios, vga, rm, policy = map(o.allocate, (0x60000, 0x1000, 0x400, 0x200, 0x30))
+    disp, bios, vga, rm, policy = map(o.allocate, (0x60000, 0x2000, 0x400, 0x200, 0x30))
     control, res, args = map(o.allocate, (0x200, 0x100, 4))
     owner, peer, table, element = map(o.allocate, (0x3000, 0x400, 0x200, 0x80))
     device, interface, methods = map(o.allocate, (0x100, 0x100, 0x100))
@@ -26,7 +97,7 @@ def replay():
     o.call("_nv006053rm", rm+0x12, 0x208 << 16)
     o.call("_nv006018rm", bios, o.CHIP)
     o.call("_nv006019rm", vga, o.CHIP, rm)
-    for binder in ("005960", "005816"):
+    for binder in ("005962", "005963", "005966", "005960", "005816"):
         o.call("_nv"+binder+"rm", disp, rm, o.CHIP)
     for binder in ("005865", "005866", "005867"):
         o.call("_nv"+binder+"rm", owner, o.CHIP)
@@ -140,6 +211,7 @@ def replay():
 
     o.cpu.hook_add(o.UC_HOOK_CODE, bios_status, begin=after_bios, end=after_bios)
     o.cpu.ctl_flush_tb()
+    check_initial(bios, disp, events, bank, image)
     for case in range(320):
         mask = case & 15
         mode = case >> 4
@@ -170,6 +242,8 @@ def replay():
             bank[b+4] = 0x420 | ((mask >> h) & 1)
             bank[b+8] = 0xabcd0123+case+17*h
             bank[b+12] = 0x173eaa55
+        if image is not None:
+            bank.update(image)
         print("START", case, int(present), int(found), int(veto), int(enabled),
               status, minimum, field, option, selector, store, capture)
         for save, post, phase in [(1, 0, 2), (1, 1, 3), (0, 0, 1), (0, 1, 0)]:
@@ -186,4 +260,6 @@ def replay():
 
 
 if __name__ == "__main__":
-    replay()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--evo-run", type=Path, help="archived EVO run beside its original receipt")
+    replay(parser.parse_args().evo_run)

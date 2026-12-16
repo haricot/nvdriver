@@ -32,13 +32,53 @@ une réservation active. Une fois la restitution engagée, les nouvelles
 réservations sont bloquées jusqu’à vérification. Une interruption après
 le début de la séquence interdit une deuxième tentative avec la même clé.
 
-Les 60 accès de la pré-restitution correspondent aux instructions de
-580.178.04 dans chacune des 48 traces. La décision d’attendre et les
-12 relectures supplémentaires après restitution sont des contrôles du
-pilote Rust. Ils ne font pas partie de cette comparaison. La politique
-VGA testée est celle par défaut, avec quatre têtes et sans services VBE.
-Seul le banc fournit les événements et les rappels `Console`. Il reste à
-les raccorder à l’affichage réel et à prouver le retour de la dalle.
+La [transaction de console Linux](../src/nvidia/kernel/gp104_residency/console.rs)
+conserve la référence à la carte, l’identifiant de capture et les services
+du propriétaire entre les appels. Elle vérifie la même carte et la même
+génération à chaque reprise. La sauvegarde initiale lit douze mots. La
+seconde phase change la sélection VGA. Une sauvegarde incomplète bloque
+les réservations. Même après cette seconde phase, le demandeur doit
+présenter un inventaire physique indépendant et plus récent.
+
+**[D/E]** La comparaison des 60 accès sur 48 traces reste un test partiel.
+Le [nouveau rejeu](../tools/gp104/emulate_console_services.py) exécute les
+quatre appels PRE et POST de NVIDIA 580.178.04 sur une même banque de
+registres simulés. Il couvre les seize combinaisons de têtes actives,
+en mode VGA par défaut et sans VBE. Les services de performance, les
+échantillons du compteur, les événements reçus et la dalle sont simulés.
+
+| Comparaison avec les instructions NVIDIA | Résultat dans le modèle |
+|---|---|
+| Ordre des accès et des appels sur 320 scénarios | 20 576 lectures et 9 504 écritures identiques. Les 12 contrôles Rust après chaque succès sont comptés séparément. |
+| Sélection de l’élément 7 et de la valeur demandée | 224 envois comparés sur les 66 mots du descripteur. |
+| Rappel d’horloge de chaque tête active | 640 lectures. Dans 288 cas, une écriture réactive l’horloge puis le pilote attend 5 µs sur le compteur du GPU. |
+| Retour de la console | 256 fins normales et 64 refus au dernier appel. Les refus maintiennent l’exclusion de la VRAM. |
+
+Dans 64 des 256 fins normales, le service VBIOS en lecture seule rend
+`0x3f`. Le pilote enregistre ce résultat intermédiaire et continue.
+Dans les 64 refus, la lecture modifie l’état logiciel et POST rend
+`0x56`. Les défaillances d’accès aux registres, l’arrêt du compteur
+et une vérification finale négative interrompent aussi la séquence Rust.
+Ces protections supplémentaires s’appliquent même si un appelant NVIDIA
+ignore le statut d’un service interne.
+
+**[Archive EVO et émulation]** Un second passage reprend les seize mots
+VGA et Core du même rapport EVO. Il compare 28 992 accès sur les mêmes
+320 scénarios, avec une seule tête active. Les registres absents du
+rapport, dont le compteur, les horloges et la case temporaire du VBIOS,
+restent simulés. Pour la première consultation de `_nv060180rm`, le bit 8
+de `0x619480` est à 1 et le canal Core est en état 7. Le résultat vaut
+zéro pour les deux valeurs possibles du bit 0 de `0x1580`. La comparaison
+sur les 32 états du canal distingue l’état 5. Si le résultat est déjà
+en cache, c’est le champ logiciel qui décide. Cette conclusion ne vaut
+que pour la consultation initiale et ne prédit pas le statut final de POST.
+
+**Limite sur le portable.** La transaction reste sans point d’entrée
+matériel. Seul le banc fournit aujourd’hui les services du superviseur,
+la politique du firmware, les méthodes de performance et la vérification
+indépendante de la dalle. Il reste à relier ces services à l’affichage
+réel et à prouver l’arrêt du balayage. Le propriétaire de la console
+ne confère aucun droit sur la mémoire des autres moteurs.
 
 ### Chargement et retrait du firmware
 
@@ -67,28 +107,56 @@ démarrage à froid ni la gestion de la dalle de la Max-Q `10de:1be0`.
 
 ### Reproduire les tests hors ligne
 
-Les trois premières suites utilisent les fichiers Linux GP104 pour les
-cas marqués `ignored`. Elles remplacent les accès matériels par un modèle.
-La comparaison binaire de la quatrième suite nécessite les archives privées.
+Les cas de chargement nécessitent les fichiers Linux du GP104. Pour les
+exécuter sans le binaire NVIDIA de référence, depuis la racine du dépôt,
+utiliser les commandes suivantes.
 
 ```sh
 cargo test --offline -p nv-rs-core --test gp104_first_open_inputs \
-  --test gp104_secure_staging --test gp104_wpr_readback -- --include-ignored
+  --test gp104_secure_staging --test gp104_wpr_readback -- --include-ignored \
+  --skip console_services::compare_all_four_vga_phases_with_580
 cargo test --offline -p nv-rs-core --test gp104_display_return
 ```
 
-Pour la comparaison, activer `NV_RS_GP104_TRACE_VT=1` pendant les deux
-rejeux de `emulate_pad_links.py` avec les archives jusqu’à `--cycle`,
+Pour comparer les 320 scénarios, utiliser un interpréteur doté d’Unicorn
+et de pyelftools. Définir `NV_RS_580_BINARY` avec le chemin absolu de
+`nv-kernel.o_binary` de la version 580.178.04. Aucune archive du portable
+n’est nécessaire pour cette comparaison.
+
+```sh
+(
+  set -eu
+  umask 077
+  NV_RS_GP104_CONSOLE_ORACLE=$(mktemp)
+  export NV_RS_GP104_CONSOLE_ORACLE
+  trap 'rm -f -- "$NV_RS_GP104_CONSOLE_ORACLE"' EXIT
+  python3 -B tools/gp104/emulate_console_services.py > "$NV_RS_GP104_CONSOLE_ORACLE"
+  cargo test --offline -p nv-rs-core --test gp104_first_open_inputs \
+    -- --ignored --exact console_services::compare_all_four_vga_phases_with_580
+)
+```
+
+Pour le second passage, ajouter `--evo-run <répertoire-de-la-collecte-EVO>`
+à la commande Python avant la redirection. Le répertoire doit contenir
+`result.log` et `boot`, avec le reçu original `receipt` dans son parent.
+Ce mode vérifie les deux lectures et le reçu avant de produire la trace.
+
+Pour les 48 traces antérieures, activer `NV_RS_GP104_TRACE_VT=1` pendant les
+deux rejeux de `emulate_pad_links.py` avec les archives jusqu’à `--cycle`,
 d’abord sans puis avec `--occupied`. Conserver leur sortie commune dans
 un fichier privé. Extraire les seules lignes commençant par `VT ` en
 retirant ce préfixe et indiquer le chemin absolu du fichier obtenu
-dans `NV_RS_GP104_VT_ORACLE`. Lancer la quatrième suite avec
+dans `NV_RS_GP104_VT_ORACLE`. Lancer la suite `gp104_display_return` avec
 `-- --include-ignored`. Les fichiers du firmware, les relevés bruts et
 la ROM du portable restent locaux.
 
-**[QEMU/KVM]** Les 23 tests ciblés, comparaison incluse, passent aussi
-dans un invité 7.3.9-1-MANJARO sans périphérique transmis. Les tests
-exécutent le code Rust en espace utilisateur et simulent les registres.
+**[Hôte et QEMU/KVM]** Les 29 tests ciblés, comparaisons incluses, passent
+sur l’hôte et dans un invité 7.3.9-1-MANJARO sans périphérique transmis.
+Les tests exécutent le code Rust en espace utilisateur et simulent les
+registres. Un essai utilise la même instance de carte pour la sauvegarde,
+la préparation du firmware, le retrait de la réservation et la restitution
+après un événement tardif. Le banc fournit les preuves d’arrêt et la
+réservation de mémoire. Aucun firmware ne démarre pendant cet essai.
 
 ## Archives des essais sur le portable
 
