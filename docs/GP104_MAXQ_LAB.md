@@ -16,6 +16,53 @@ pour FECS, GPCCS et SEC2. Le chemin d’initialisation GP104 s’arrête
 encore avec `-95` avant toute réservation physique. L’affichage, le PMU et CUDA ne
 sont pas opérationnels avec ce pilote sur le portable.
 
+### Comprendre le passage de la console au pilote
+
+Sur ce portable, l’écran affiche déjà une image quand le pilote démarre.
+Tant que le circuit d’affichage continue à lire cette image, réutiliser sa
+mémoire pour le firmware risque de corrompre l’affichage. Obtenir les
+plages PCI et retirer la console de Linux ne suffit donc pas. Le pilote
+doit pouvoir rendre la console après une tentative interrompue.
+
+Le [code de la session](../src/nvidia/kernel/gp104_residency/console.rs)
+et le [traitement des événements](../src/nvidia/kernel/gp104_residency/supervisor.rs)
+s’exécutent actuellement sur une carte simulée. Pour suivre un exemple
+complet, lire le test `shared_lease_orders_console_firmware_retirement_and_late_completion`
+dans [console_services.rs](../src/nvidia/tests/gp104/console_services.rs).
+
+| Étape | Ce que vérifie le code Rust |
+|---|---|
+| Sauvegarder | La même carte et la même génération de capture doivent rester valides. Une autre session ne peut pas reprendre le travail. |
+| Demander la sortie du mode VGA | Le pilote contrôle la réponse **et** le délai. Si le délai expire sur la dernière lecture, il refuse de continuer. Il ne répète pas la commande. |
+| Préparer le canal | Il vérifie la liste de classes, appelle le service de configuration, traite les quatre têtes et sauvegarde le champ commun des horloges. Le service reste simulé. |
+| Préparer le firmware | Le test fournit séparément les preuves de propriété et d’arrêt. La sauvegarde de la console ne les fournit jamais. Le retour reste interdit tant que le firmware occupe la réservation. |
+| Traiter les événements 0, 1 et 2 | Le premier lance la capture, immédiatement ou par un rappel différé. Le deuxième rétablit notamment le réglage commun. Le dernier transfère les champs VGA. Un rappel refusé bloque la suite. |
+| Rendre la console | Le pilote attend la fin du dernier traitement et des rappels, restaure les champs, puis demande une vérification indépendante de la dalle. Seul le banc de tests sait aujourd’hui répondre à cette dernière demande. |
+
+**Deux délais ont des conséquences différentes.** L’expiration de la
+demande initiale laisse l’état du canal incertain. La session refuse une
+nouvelle tentative. Si le délai expire entre les événements 1 et 2,
+la session garde sa sauvegarde et attend l’événement 2 sans rejouer le
+premier transfert. Dans les deux cas, toute nouvelle réservation reste
+bloquée. La fin de la séquence ne prouve pas l’arrêt des autres moteurs.
+
+**[D/E, Rust]** Les instructions 580.178.04 exécutées dans Unicorn et le
+Rust concordent sur 36 scénarios des deux banques. Les comparaisons
+couvrent 16 984 lectures, 1 756 écritures et 1 184 appels aux services
+instrumentés. Elles comprennent 32 traitements complets des événements
+(dont 16 avec expiration intermédiaire) et 4 refus de mise en file. Le
+test vérifie aussi la lecture de la destination `0x619e0c` après effacement
+de la source `0x619e08`. Une confusion entre les deux ajoutait trois
+lectures dans la première version Rust.
+
+Ces nombres concernent les blocs comparés de l’initialisation et du
+superviseur. Les services de configuration entre les blocs, la création
+et la fermeture du canal, les réponses matérielles et la livraison des
+interruptions restent des entrées du banc. Le rejeu exclut volontairement
+les 16 scénarios de restitution prématurée décrits ci-dessous. Le Rust
+refuse aussi un événement disparu avant acquittement et un état VGA
+incohérent, même si le pilote de référence peut journaliser puis continuer.
+
 ### Restitution de la console
 
 **[D/E]** Une expiration du délai peut laisser une demande en cours même
@@ -74,9 +121,9 @@ en cache, c’est le champ logiciel qui décide. Cette conclusion ne vaut
 que pour la consultation initiale et ne prédit pas le statut final de POST.
 
 **Limite sur le portable.** La transaction reste sans point d’entrée
-matériel. Seul le banc fournit aujourd’hui les services du superviseur,
-la politique du firmware, les méthodes de performance et la vérification
-indépendante de la dalle. Il reste à relier ces services à l’affichage
+matériel. Seul le banc fournit aujourd’hui la propriété du canal, les rappels
+du système, la politique du firmware, les méthodes de performance et la
+vérification indépendante de la dalle. Il reste à relier ces services à l’affichage
 réel et à prouver l’arrêt du balayage. Le propriétaire de la console
 ne confère aucun droit sur la mémoire des autres moteurs.
 
@@ -106,6 +153,24 @@ portent sur la carte `10de:1b80`. Ces résultats ne qualifient ni un
 démarrage à froid ni la gestion de la dalle de la Max-Q `10de:1be0`.
 
 ### Reproduire les tests hors ligne
+
+Les cas du superviseur sur une carte simulée fonctionnent sans accès à
+la carte, sans ROM et sans binaire NVIDIA. Depuis la racine du dépôt,
+exécuter la commande suivante.
+
+```sh
+cargo test --offline -p nv-rs-core --test gp104_first_open_inputs \
+  -- console_services::supervisor::
+```
+
+Pour la comparaison supplémentaire avec les instructions NVIDIA, activer
+`NV_RS_GP104_TRACE_SUPERVISOR=1` dans les deux rejeux privés de
+`emulate_pad_links.py` jusqu’à `--cycle`, sans puis avec `--occupied`.
+Conserver toutes les lignes commençant par `SV `, préfixe compris,
+dans un même fichier privé. Définir `NV_RS_GP104_SUPERVISOR_ORACLE`
+avec son chemin absolu, puis ajouter `--nocapture` à la commande ci-dessus.
+La ligne `GP104_SUPERVISOR_580=36/36` confirme la comparaison des traces.
+Sans ce fichier, seuls les cas synthétiques s’exécutent.
 
 Les cas de chargement nécessitent les fichiers Linux du GP104. Pour les
 exécuter sans le binaire NVIDIA de référence, depuis la racine du dépôt,
@@ -150,7 +215,7 @@ dans `NV_RS_GP104_VT_ORACLE`. Lancer la suite `gp104_display_return` avec
 `-- --include-ignored`. Les fichiers du firmware, les relevés bruts et
 la ROM du portable restent locaux.
 
-**[Hôte et QEMU/KVM]** Les 29 tests ciblés, comparaisons incluses, passent
+**[Hôte et QEMU/KVM]** Les 35 tests ciblés, comparaisons incluses, passent
 sur l’hôte et dans un invité 7.3.9-1-MANJARO sans périphérique transmis.
 Les tests exécutent le code Rust en espace utilisateur et simulent les
 registres. Un essai utilise la même instance de carte pour la sauvegarde,
