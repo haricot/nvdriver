@@ -1,6 +1,7 @@
 //! GP104 0208, four heads, no VBE, default VGA policy. No automatic entry.
 //! The service owner must provide interrupt ownership, OS work, clock
 //! methods and independent panel verification. A register bank is insufficient.
+use super::channel::{Authority, Page};
 use super::supervisor::{Dispatcher, Handler};
 use crate::gpu::{GpuLease, GpuRegisters, LockedGpuRegisters};
 use core::num::NonZeroU32;
@@ -331,9 +332,18 @@ impl<S: Services + Handler> Session<S> {
     /// switch and the direct 0208 initialization blocks. The caller must
     /// own the channel, its timeouts and all intermediate HAL operations.
     /// No part of this call certifies a scanout stop or releases VRAM.
+    #[cfg(test)]
     pub(crate) unsafe fn finish_save(
         &mut self,
         guard: &mut LockedGpuRegisters,
+    ) -> Result<(), Failure> {
+        self.handoff(guard, |_, _| Ok(()))
+    }
+
+    fn handoff(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        cycle: impl FnOnce(&mut Backend<'_, S>, u32) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         self.validate(guard)?;
         let (slot, io) = guard.gp104_residency_io();
@@ -347,7 +357,8 @@ impl<S: Services + Handler> Session<S> {
             },
             |b| {
                 self.events
-                    .begin(id, b.io, b.services, b.services.poll_limit())
+                    .begin(id, b.io, b.services, b.services.poll_limit())?;
+                cycle(b, self.events.saved_clock()?)
             },
         )
     }
@@ -381,5 +392,25 @@ impl<S: Services + Handler> Session<S> {
             return Err(Failure::Sequence);
         }
         self.deliver(guard, |events, b| events.worker(work, b.io, b.services))
+    }
+}
+
+impl<S: Services + Authority> Session<S> {
+    /// # Safety
+    /// Same power, exclusion and software ownership as capture. Requires
+    /// authority for a fresh single-Core cycle, with no pending events,
+    /// DISP+1966 clear and no command submission. Keep the page even on
+    /// error until independent physical quiescence has been established.
+    pub(crate) unsafe fn finish_save_with_core(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        page: &mut Page,
+    ) -> Result<(), Failure> {
+        self.validate(guard)?;
+        page.check(&self.gpu, self.id)?;
+        let client = self.services.core_client(self.id)?;
+        self.handoff(guard, |b, saved| {
+            page.cycle(b.io, b.services, client, saved, b.services.poll_limit())
+        })
     }
 }

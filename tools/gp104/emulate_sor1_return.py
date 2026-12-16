@@ -271,7 +271,8 @@ def occupancy(f, ctx):
     return mask
 
 
-def lifecycle(f, disp, ctx, record, owner, mode, args, expected, calls, counts, *, opening=(), ids=None):
+def lifecycle(f, disp, ctx, record, owner, mode, args, expected, calls, counts, *, opening=(), ids=None,
+              push=0x45678000, put=0x18):
     reuse = mode == "reuse"
     if not reuse or args == (0,):
         initialize(f, disp, ctx, mode, args, expected, calls, counts, ids)
@@ -281,12 +282,12 @@ def lifecycle(f, disp, ctx, record, owner, mode, args, expected, calls, counts, 
     f.wb(record+0x40, int(errors != 4))
     f.wq(record+0x28, 0xffc)
     f.wd(record+0x30, 2)
-    f.wq(record+0x38, 0x45678000)
+    f.wq(record+0x38, push)
     f.wd(record+0x68, 1)
     # +508 tests the active byte. The inactive path runs _nv022645rm
     # and +4f8. On this single GPU, failure bypasses multi-GPU cleanup.
     kd = f.q(f.GPU+0x1f58)
-    rc = f.call("_nv040067rm", kd, owner, 0, 0, 0x18, 0, stack=(0,)) & 0xffffffff
+    rc = f.call("_nv040067rm", kd, owner, 0, 0, put, 0, stack=(0,)) & 0xffffffff
     if errors >= 3:
         require(rc == expected[0] and calls == (["023011", *opening] if errors == 3 else [])
                 and not f.b(record) and not f.q(record+4) and not f.b(record+0x40)

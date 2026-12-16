@@ -482,3 +482,6 @@ fn vga_timeout_even_on_the_final_sample_never_reissues_the_request() {
         assert_eq!(before, g.io);
     }
 }
+
+#[path = "channel.rs"]
+mod core_channel;

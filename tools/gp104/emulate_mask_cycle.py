@@ -3,6 +3,7 @@
 Eight initial masks and optionally 0x6100b8 come from the laptop.
 All active-channel responses and hardware readback are simulated.
 """
+import os
 from collections import Counter
 
 import emulate_sor1_return as core
@@ -92,14 +93,25 @@ def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, 
             f.state["events"].clear()
             f.state["checks"] = 0
             f.state["case"]["check"] = [int(x.split(":")[2], 16) for x in log.split(",") if x.startswith("tc:")]
+            # Exercise the actual constructor with several coherent DMA
+            # addresses and an empty page, including both 40-bit boundaries.
+            # Only the private trace changes. Keep the two default banks intact.
+            emit = prepare and os.environ.get("NV_RS_GP104_TRACE_CORE") == "1"
+            push, put = 0x45678000, 0x18
+            if emit and event == single[-1]:
+                push, put = (0x1000, 0x100001000, 0xfffffff000)[(i // 3) % 3], 0
+                trace = trace.replace("w:611494:456781,", f"w:611494:{(push >> 8) | 1:x},", 1)
+                trace = trace.replace("w:640000:18,", "w:640000:0,", 1)
             writes.clear()
             core.lifecycle(f, disp, ctx, record, owner, "cycle", (0, errors), (int(out, 16),),
-                           calls, counts, ids=ids)
+                           calls, counts, ids=ids, push=push, put=put)
             require(writes == [(refs, 4, 9), (refs, 4, 1)] and f.d(refs) == 1,
                     f"Référence temporaire du canal {i} {writes}")
             require(not d.reads and core.trace(d) == trace and not f.state["case"]["check"]
                     and f.state["events"] == log.split(","),
                     f"Cycle Core {i} {f.state['events']} / {log} {d.reads}")
+            if emit:
+                print(f"CH {push:x} {put:x} {errors} {out} {core.trace(d)} {log}")
             if errors == 3:
                 require(not any(reg in (*MASKS, 0x6100b8) for _, reg, _ in d.io), "Masques après échec")
             else:

@@ -509,6 +509,8 @@ struct Control {
     remaining: Cell<bool>,
     busy: Cell<bool>,
     notifications: RefCell<Vec<u32>>,
+    core_checks: RefCell<std::collections::VecDeque<(u32, u32)>>,
+    slots: Cell<u32>,
 }
 
 fn channel(io: &mut super::gpu::GpuRegisters) {
@@ -587,6 +589,12 @@ impl Handler for Owner<'_> {
     fn timer_status(&mut self, site: u32) -> Result<u32, NvStatus> {
         if site == 0xef {
             return Ok(if self.fault == "deadline" { 0x65 } else { 0 });
+        }
+        if matches!(site, 0x89b | 0x9f6) {
+            let (expected, status) = self.control.core_checks.borrow_mut().pop_front().unwrap();
+            assert_eq!(site, expected);
+            log("tc", site, status);
+            return Ok(status);
         }
         assert_eq!(site, 0x13d4);
         self.check("timer")?;

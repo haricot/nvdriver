@@ -1,5 +1,7 @@
 //! One secure firmware reservation per retained GP104 probe.
 #![allow(dead_code)]
+#[path = "gp104_residency/channel.rs"]
+pub(crate) mod channel;
 #[path = "gp104_residency/console.rs"]
 pub(crate) mod console;
 #[path = "gp104_residency/supervisor.rs"]

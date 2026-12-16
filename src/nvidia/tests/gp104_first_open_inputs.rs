@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 #[path = "gp104/console_services.rs"]
 mod console_services;
+#[path = "../kernel/dma.rs"]
+mod dma;
 #[path = "../kernel/firmware_pack.rs"]
 mod firmware_pack;
 #[path = "../kernel/gp104_gr.rs"]
@@ -101,6 +103,8 @@ mod gpu {
         pub timer_step: u32,
         pub vga: std::collections::VecDeque<u32>,
         pub events: std::collections::VecDeque<u32>,
+        pub core_ctrl: std::collections::VecDeque<u32>,
+        pub d0_mask: Option<u32>,
         pub wpr: Option<[u32; 8]>,
         pub wpr_selector: u32,
         pub wpr_queries: Vec<u32>,
@@ -212,7 +216,9 @@ mod gpu {
                     *self.memory.get(&address).unwrap_or(&0) ^ u32::from(self.fail_pramin_readback)
                 );
             }
-            let word = if offset == 0x6194e8 && !self.vga.is_empty() {
+            let word = if offset == 0x610490 && !self.core_ctrl.is_empty() {
+                self.core_ctrl.pop_front().unwrap()
+            } else if offset == 0x6194e8 && !self.vga.is_empty() {
                 let v = self.vga.pop_front().unwrap();
                 self.registers.insert(offset, v);
                 v
@@ -241,7 +247,10 @@ mod gpu {
             }
             super::console_services::log("w", offset, word);
             // The test device consumes supervisor acknowledgements.
-            if matches!(offset, 0x6100ac | 0x6101d0) {
+            if offset == 0x6100d0 {
+                self.registers
+                    .insert(offset, word & self.d0_mask.unwrap_or(u32::MAX));
+            } else if matches!(offset, 0x6100ac | 0x6101d0) {
                 self.registers.insert(offset, 0);
             } else {
                 self.registers.insert(offset, word);

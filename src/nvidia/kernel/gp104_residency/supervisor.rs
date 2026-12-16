@@ -83,6 +83,10 @@ pub(super) struct Dispatcher {
 }
 
 impl Dispatcher {
+    pub(super) fn saved_clock(&self) -> Result<u32, Failure> {
+        self.saved_field.ok_or(Failure::Sequence)
+    }
+
     pub(super) fn new() -> Self {
         Self {
             phase: Phase::Zero,
@@ -263,7 +267,7 @@ impl Dispatcher {
     }
 }
 
-fn read(io: &mut impl RegisterIo, reg: u32) -> Result<u32, Failure> {
+pub(super) fn read(io: &mut impl RegisterIo, reg: u32) -> Result<u32, Failure> {
     let v = io.read32(reg)?;
     if v == u32::MAX || v >> 20 == 0xbad {
         return Err(Failure::Readback);
@@ -271,7 +275,7 @@ fn read(io: &mut impl RegisterIo, reg: u32) -> Result<u32, Failure> {
     Ok(v)
 }
 
-fn change(
+pub(super) fn change(
     io: &mut impl RegisterIo,
     reg: u32,
     clear: u32,
@@ -286,7 +290,7 @@ fn change(
     Ok(())
 }
 
-fn expect(io: &mut impl RegisterIo, reg: u32, value: u32) -> Result<(), Failure> {
+pub(super) fn expect(io: &mut impl RegisterIo, reg: u32, value: u32) -> Result<(), Failure> {
     if read(io, reg)? != value {
         return Err(Failure::Readback);
     }
@@ -405,16 +409,7 @@ fn one(
     }
     owner.call(Call::Lookup)?;
     change(io, 0xe1b8, 0x01800000, 0, false)?;
-    for reg in [0xe2f0, 0xe2f4] {
-        change(io, reg, 0x07000000, saved_field | 0x08000040, false)?;
-    }
-    change(
-        io,
-        0xe600,
-        if p.keep_e600 { 0 } else { 0x00e000e0 },
-        0,
-        false,
-    )?;
+    restore_clocks(io, saved_field, p.keep_e600)?;
     let a = read(io, 0xe610)?;
     let b = read(io, 0xe61c)?;
     io.write32(0xe610, a | 15)?;
@@ -483,4 +478,16 @@ fn two(io: &mut impl RegisterIo, owner: &mut impl Handler, extended: bool) -> Re
     ack(io)?;
     expect(io, 0x6194e8, 0x800)?;
     change(io, VGA, 0, 8, true)
+}
+
+pub(super) fn restore_clocks(
+    io: &mut impl RegisterIo,
+    saved_field: u32,
+    keep: bool,
+) -> Result<(), Failure> {
+    for reg in [0xe2f0, 0xe2f4] {
+        change(io, reg, 0x07000000, saved_field | 0x08000040, false)?;
+    }
+    change(io, 0xe600, if keep { 0 } else { 0x00e000e0 }, 0, false)?;
+    Ok(())
 }
