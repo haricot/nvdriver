@@ -41,13 +41,18 @@ impl NonContextInit {
                 }
             }
             let golden = with_golden.then(|| GoldenInit::request(pci)).transpose()?;
-            Ok(Self { registers: data, golden })
+            Ok(Self {
+                registers: data,
+                golden,
+            })
         }
     }
 
     /// Caller must own GR and establish secure FECS/GPCCS and context buffers.
     pub(crate) fn initialize_context(
-        &self, guard: &mut LockedGpuRegisters, buffer_base: u64,
+        &self,
+        guard: &mut LockedGpuRegisters,
+        buffer_base: u64,
     ) -> Result<(), i32> {
         self.golden.as_ref().ok_or(-22)?.program(guard, buffer_base)
     }
@@ -55,7 +60,10 @@ impl NonContextInit {
     /// Run under the GPU register lock immediately after resetting GR. The
     /// caller owns cleanup and ensures no FIFO channels can address GR.
     #[inline(never)]
-    pub(crate) fn initialize(&self, guard: &mut LockedGpuRegisters) -> Result<GrFloorsweeping, i32> {
+    pub(crate) fn initialize(
+        &self,
+        guard: &mut LockedGpuRegisters,
+    ) -> Result<GrFloorsweeping, i32> {
         let fifo_access = guard.read(FIFO_ACCESS)?;
         guard.write(FIFO_ACCESS, fifo_access & !FIFO_ACCESS_ENABLE)?;
         let result = self.program(guard);
@@ -121,7 +129,16 @@ struct ChipGr {
     token_limit: u32, // grctx->bundle_token_limit
 }
 
-const GP104_GR: ChipGr = ChipGr { gpc_nr: 6, tpc_nr: 5, ppc_nr: 3, alpha: 0x800, alpha_max: 0xc00, beta: 0x320, gfxp: 0xba8, token_limit: 0x900 };
+const GP104_GR: ChipGr = ChipGr {
+    gpc_nr: 6,
+    tpc_nr: 5,
+    ppc_nr: 3,
+    alpha: 0x800,
+    alpha_max: 0xc00,
+    beta: 0x320,
+    gfxp: 0xba8,
+    token_limit: 0x900,
+};
 
 fn chip_gr() -> ChipGr {
     GP104_GR
@@ -158,26 +175,40 @@ impl GoldenInit {
             }
             for record in registers {
                 let address = word(&record[..4]);
-                if !(0x400000..0x420000).contains(&address) || address & 3 != 0 || word(&record[4..8]) != 0 {
+                if !(0x400000..0x420000).contains(&address)
+                    || address & 3 != 0
+                    || word(&record[4..8]) != 0
+                {
                     return Err(-22);
                 }
             }
             let (bundles_rows, remainder) = bundles.bytes().as_chunks::<8>();
-            if bundles_rows.is_empty() || bundles_rows.len() > 4096 || !remainder.is_empty()
-                || bundles_rows.iter().any(|record| word(&record[..4]) >= 0x20000)
+            if bundles_rows.is_empty()
+                || bundles_rows.len() > 4096
+                || !remainder.is_empty()
+                || bundles_rows
+                    .iter()
+                    .any(|record| word(&record[..4]) >= 0x20000)
             {
                 return Err(-22);
             }
             let (method_rows, remainder) = methods.bytes().as_chunks::<8>();
-            if method_rows.is_empty() || method_rows.len() > 4096 || !remainder.is_empty()
+            if method_rows.is_empty()
+                || method_rows.len() > 4096
+                || !remainder.is_empty()
                 || method_rows.iter().any(|record| {
                     let address = word(&record[..4]);
-                    address & 0xf000_0000 != 0 || !matches!(address as u16, 0x902d | 0xc197 | 0xc1c0)
+                    address & 0xf000_0000 != 0
+                        || !matches!(address as u16, 0x902d | 0xc197 | 0xc1c0)
                 })
             {
                 return Err(-22);
             }
-            Ok(Self { context, bundles, methods })
+            Ok(Self {
+                context,
+                bundles,
+                methods,
+            })
         }
     }
 
@@ -191,7 +222,8 @@ impl GoldenInit {
         wait_graphics(guard, GR_STATUS, 1)?;
         let saved_timeout = guard.read(IDLE_TIMEOUT)?;
         guard.write(IDLE_TIMEOUT, 0)?;
-        let setup = topology.program_context_buffers(guard, buffer_base)
+        let setup = topology
+            .program_context_buffers(guard, buffer_base)
             .and_then(|()| topology.program_context_topology(guard))
             .and_then(|()| wait_graphics(guard, GR_STATUS, 1))
             .and_then(|()| self.program_bundles(guard));
@@ -303,12 +335,20 @@ impl Topology {
             nv_rs_bringup_note(pci, 0x4c47_00b0, gpc_config);
             nv_rs_bringup_note(pci, 0x4c47_00b1, rop_config);
         }
-        if !(1..=(chip.gpc_nr as usize).min(MAX_GPCS)).contains(&gpcs) || !(1..=15).contains(&rops) {
+        if !(1..=(chip.gpc_nr as usize).min(MAX_GPCS)).contains(&gpcs) || !(1..=15).contains(&rops)
+        {
             return Err(-19);
         }
         let mut t = Self {
-            gpcs: gpcs as u8, tpcs: [0; MAX_GPCS], ppc_masks: [[0; MAX_PPCS]; MAX_GPCS], rops: rops as u8,
-            tpc_total: 0, tpc_max: 0, ppc_tpc_min: 0, ppc_tpc_max: 0, row_offset: 1,
+            gpcs: gpcs as u8,
+            tpcs: [0; MAX_GPCS],
+            ppc_masks: [[0; MAX_PPCS]; MAX_GPCS],
+            rops: rops as u8,
+            tpc_total: 0,
+            tpc_max: 0,
+            ppc_tpc_min: 0,
+            ppc_tpc_max: 0,
+            row_offset: 1,
         };
         for gpc in 0..gpcs {
             let tpc_config = guard.read(gpc_register(gpc, 0x2608))?;
@@ -332,7 +372,9 @@ impl Topology {
                 }
                 t.ppc_tpc_max = t.ppc_tpc_max.max(n);
             }
-            if t.tpc_mask(gpc).count_ones() != tpcs || t.tpc_mask(gpc) & !((1u32 << chip.tpc_nr) - 1) != 0 {
+            if t.tpc_mask(gpc).count_ones() != tpcs
+                || t.tpc_mask(gpc) & !((1u32 << chip.tpc_nr) - 1) != 0
+            {
                 return Err(-19);
             }
         }
@@ -340,15 +382,28 @@ impl Topology {
             return Err(-19);
         }
         t.row_offset = match t.tpc_total {
-            15 => 6, 14 => 5, 13 => 2, 11 => 7, 10 => 6, 7 | 5 => 1, 3 => 2, 2 | 1 => 1,
-            n => [3u8, 5, 7, 11, 13, 17, 19, 23, 29].iter().copied().find(|p| n % p != 0).unwrap_or(3),
+            15 => 6,
+            14 => 5,
+            13 => 2,
+            11 => 7,
+            10 => 6,
+            7 | 5 => 1,
+            3 => 2,
+            2 | 1 => 1,
+            n => [3u8, 5, 7, 11, 13, 17, 19, 23, 29]
+                .iter()
+                .copied()
+                .find(|p| n % p != 0)
+                .unwrap_or(3),
         };
         t.tiles()?; // validate once
         Ok(t)
     }
 
     fn tpc_mask(&self, gpc: usize) -> u32 {
-        self.ppc_masks[gpc].iter().fold(0u32, |a, &m| a | u32::from(m))
+        self.ppc_masks[gpc]
+            .iter()
+            .fold(0u32, |a, &m| a | u32::from(m))
     }
 
     fn ppc_tpcs(&self, gpc: usize, ppc: usize) -> u32 {
@@ -418,7 +473,10 @@ impl Topology {
         for (gpc, dst) in tpc_masks.iter_mut().enumerate().take(self.gpcs as usize) {
             *dst = core::hint::black_box(self.tpc_mask(gpc));
         }
-        GrFloorsweeping { gpc_mask: (1 << self.gpcs) - 1, tpc_masks }
+        GrFloorsweeping {
+            gpc_mask: (1 << self.gpcs) - 1,
+            tpc_masks,
+        }
     }
 
     /// gf100_gr_init: vsc stream master, zcull (gf100_gr_init_zcull), active LTCs, ROP FBPs, SWDX PES mask.
@@ -429,7 +487,8 @@ impl Topology {
         let tile = self.tiles()?;
         let zcull_limit = 0x0080_0000u32.div_ceil(total);
         let mut bank = [0u32; MAX_GPCS];
-        for reg in 0..8u32 { // gf117_gr_init_zcull: ALIGN(tpc_total, 64) / 8 registers
+        for reg in 0..8u32 {
+            // gf117_gr_init_zcull: ALIGN(tpc_total, 64) / 8 registers
             let mut data = 0;
             for j in 0..8u32 {
                 let i = (reg * 8 + j) as usize;
@@ -444,7 +503,10 @@ impl Topology {
         }
         let mut pes = 0;
         for gpc in 0..self.gpcs as usize {
-            guard.write(gpc_register(gpc, 0x914), (u32::from(self.row_offset) << 8) | u32::from(self.tpcs[gpc]))?;
+            guard.write(
+                gpc_register(gpc, 0x914),
+                (u32::from(self.row_offset) << 8) | u32::from(self.tpcs[gpc]),
+            )?;
             guard.write(gpc_register(gpc, 0x910), 0x0004_0000 | total)?;
             guard.write(gpc_register(gpc, 0x918), zcull_limit)?;
             pes |= (guard.read(gpc_register(gpc, 0xc50))? & 0xf) << (4 * gpc);
@@ -459,7 +521,13 @@ impl Topology {
             guard.write(register, (value & !0xf) | u32::from(self.rops & 0xf))?;
         }
         guard.write(0x4181d0, pes)?;
-        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_006d, u32::from(self.gpcs) | total << 8) };
+        unsafe {
+            nv_rs_bringup_note(
+                guard.pci_token(),
+                0x4c47_006d,
+                u32::from(self.gpcs) | total << 8,
+            )
+        };
         Ok(())
     }
 
@@ -473,7 +541,11 @@ impl Topology {
 
     /// pagepool + bundle (gm107) + attrib_cb (gp100) + attrib (gp102) + unkn (gk104).
     #[inline(never)]
-    fn program_context_buffers(&self, guard: &mut LockedGpuRegisters, base: u64) -> Result<(), i32> {
+    fn program_context_buffers(
+        &self,
+        guard: &mut LockedGpuRegisters,
+        base: u64,
+    ) -> Result<(), i32> {
         let c = chip_gr();
         let attr_bytes = self.attr_bytes();
         let attr_offset = BUNDLE_BYTES + PAGEPOOL_BYTES;
@@ -485,14 +557,22 @@ impl Topology {
         let attr = ((base + u64::from(attr_offset)) >> 12) as u32;
         let state_limit = 0x180u32.min(BUNDLE_BYTES / 0x20);
         for (register, value) in [
-            (0x40800c, pagepool), (0x408010, 0x8007_d800),
-            (0x419004, pagepool), (0x419008, 0),
-            (0x408004, bundle), (0x408008, 0x8000_0000 | BUNDLE_BYTES >> 8),
-            (0x418e24, bundle), (0x418e28, 0x8000_0000 | BUNDLE_BYTES >> 8),
-            (0x4064c8, state_limit << 16 | c.token_limit), (0x418810, 0x8000_0000 | attr),
-            (0x419848, 0x1000_0000 | attr), (0x419c2c, 0x1000_0000 | attr),
-            (0x419b00, attr), (0x419b04, 0x8000_0000 | attr_bytes >> 7),
-            (0x405830, c.beta), (0x40585c, c.alpha),
+            (0x40800c, pagepool),
+            (0x408010, 0x8007_d800),
+            (0x419004, pagepool),
+            (0x419008, 0),
+            (0x408004, bundle),
+            (0x408008, 0x8000_0000 | BUNDLE_BYTES >> 8),
+            (0x418e24, bundle),
+            (0x418e28, 0x8000_0000 | BUNDLE_BYTES >> 8),
+            (0x4064c8, state_limit << 16 | c.token_limit),
+            (0x418810, 0x8000_0000 | attr),
+            (0x419848, 0x1000_0000 | attr),
+            (0x419c2c, 0x1000_0000 | attr),
+            (0x419b00, attr),
+            (0x419b04, 0x8000_0000 | attr_bytes >> 7),
+            (0x405830, c.beta),
+            (0x40585c, c.alpha),
             (0x4064c4, (c.alpha / 4) << 16 | 0xffff),
         ] {
             guard.write(register, value)?;
@@ -525,8 +605,12 @@ impl Topology {
         guard.write(0x4181e4, 0x100)?;
         guard.write(0x41befc, 0x100)?;
         for (register, bits) in [
-            (0x418c6c, 1), (0x41980c, 0x10), (0x41be08, 4), (0x4064c0, 0x8000_0000),
-            (0x405800, 0x0800_0000), (0x419c00, 8),
+            (0x418c6c, 1),
+            (0x41980c, 0x10),
+            (0x41be08, 4),
+            (0x4064c0, 0x8000_0000),
+            (0x405800, 0x0800_0000),
+            (0x419c00, 8),
         ] {
             set_bits(guard, register, bits)?;
         }
@@ -542,8 +626,8 @@ impl Topology {
         let mut gpc_ids = [0u32; 16];
         let mut sm = 0u32;
         for tpc in 0..u32::from(self.tpc_max) {
-            for gpc in 0..self.gpcs as usize {
-                if tpc >= u32::from(self.tpcs[gpc]) {
+            for (gpc, &count) in self.tpcs[..self.gpcs as usize].iter().enumerate() {
+                if tpc >= u32::from(count) {
                     continue;
                 }
                 let tpc_base = gpc_register(gpc, 0x4000 + tpc * 0x800);
@@ -567,7 +651,7 @@ impl Topology {
         self.program_tile_mapping(guard)?;
         // gm200_grctx_generate_dist_skip_table
         let mut skip = [0u8; 32];
-        for gpc in 0..self.gpcs as usize {
+        for (gpc, &count) in self.tpcs[..self.gpcs as usize].iter().enumerate() {
             for ppc in 0..c.ppc_nr {
                 let mask = u32::from(self.ppc_masks[gpc][ppc]);
                 let mut kept = mask;
@@ -580,14 +664,22 @@ impl Topology {
             }
         }
         for index in 0..8usize {
-            let word = u32::from_le_bytes([skip[index * 4], skip[index * 4 + 1], skip[index * 4 + 2], skip[index * 4 + 3]]);
+            let word = u32::from_le_bytes([
+                skip[index * 4],
+                skip[index * 4 + 1],
+                skip[index * 4 + 2],
+                skip[index * 4 + 3],
+            ]);
             guard.write(0x4064d0 + index as u32 * 4, word)?;
         }
         guard.write(0x406500, 0)?;
-        guard.write(0x405b00, u32::from(self.tpc_total) << 8 | u32::from(self.gpcs))?;
+        guard.write(
+            0x405b00,
+            u32::from(self.tpc_total) << 8 | u32::from(self.gpcs),
+        )?;
         let mut tpc_mask = 0u32;
-        for gpc in 0..self.gpcs as usize {
-            tpc_mask |= ((1u32 << self.tpcs[gpc]) - 1) << (gpc as u32 * c.tpc_nr);
+        for (gpc, &count) in self.tpcs[..self.gpcs as usize].iter().enumerate() {
+            tpc_mask |= ((1u32 << count) - 1) << (gpc as u32 * c.tpc_nr);
         }
         guard.write(0x4041c4, tpc_mask)?;
         for index in 0..u32::from(self.tpc_total).div_ceil(4) {
@@ -617,7 +709,10 @@ impl Topology {
         }
         let tile_config = tpcs << 8 | u32::from(self.row_offset);
         guard.write(0x418bb8, tile_config)?;
-        guard.write(0x41bfd0, tile_config | normalized << 16 | shift << 21 | mod_first)?;
+        guard.write(
+            0x41bfd0,
+            tile_config | normalized << 16 | shift << 21 | mod_first,
+        )?;
         guard.write(0x41bfe4, mod_other)?;
         guard.write(0x4078bc, tile_config)?;
         for (index, value) in packed.into_iter().enumerate() {
@@ -631,8 +726,11 @@ impl Topology {
     #[inline(never)]
     fn initialize_exceptions(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         for (register, value) in [
-            (0x400100, u32::MAX), (0x40013c, u32::MAX), (0x400124, 2),
-            (0x409c24, 0x000e_0002), (0x405848, 0xc000_0000),
+            (0x400100, u32::MAX),
+            (0x40013c, u32::MAX),
+            (0x400124, 2),
+            (0x409c24, 0x000e_0002),
+            (0x405848, 0xc000_0000),
         ] {
             guard.write(register, value)?;
         }
@@ -645,29 +743,33 @@ impl Topology {
         guard.write(0x405840, 0xc000_0000)?;
         guard.write(0x405844, 0x00ff_ffff)?;
         set_bits(guard, 0x419cc0, 8)?;
-        for gpc in 0..self.gpcs as usize {
-            for tpc in 0..u32::from(self.tpcs[gpc]) {
+        for (gpc, &count) in self.tpcs[..self.gpcs as usize].iter().enumerate() {
+            for tpc in 0..u32::from(count) {
                 guard.write(gpc_register(gpc, 0x448c + tpc * 0x800), 0xc000_0000)?;
             }
         }
         // gk104 init_ppc_exceptions: every present PPC
-        for gpc in 0..self.gpcs as usize {
-            for ppc in 0..chip_gr().ppc_nr {
-                if self.ppc_masks[gpc][ppc] != 0 {
+        for (gpc, masks) in self.ppc_masks[..self.gpcs as usize].iter().enumerate() {
+            for (ppc, &mask) in masks[..chip_gr().ppc_nr].iter().enumerate() {
+                if mask != 0 {
                     guard.write(gpc_register(gpc, 0x3038 + ppc as u32 * 0x200), 0xc000_0000)?;
                 }
             }
         }
-        for gpc in 0..self.gpcs as usize {
+        for (gpc, &count) in self.tpcs[..self.gpcs as usize].iter().enumerate() {
             for offset in [0x420, 0x900, 0x1028, 0x824] {
                 guard.write(gpc_register(gpc, offset), 0xc000_0000)?;
             }
-            for tpc in 0..u32::from(self.tpcs[gpc]) {
+            for tpc in 0..u32::from(count) {
                 let base = gpc_register(gpc, 0x4000 + tpc * 0x800);
                 for (offset, value) in [
-                    (0x508, u32::MAX), (0x50c, u32::MAX), (0x224, 0xc000_0000),
-                    (0x084, 0xc000_0000), (0x430, 0xc000_0000),
-                    (0x644, 0x00df_fffe), (0x64c, 0x105),
+                    (0x508, u32::MAX),
+                    (0x50c, u32::MAX),
+                    (0x224, 0xc000_0000),
+                    (0x084, 0xc000_0000),
+                    (0x430, 0xc000_0000),
+                    (0x644, 0x00df_fffe),
+                    (0x64c, 0x105),
                 ] {
                     guard.write(base + offset, value)?;
                 }
@@ -689,7 +791,6 @@ impl Topology {
     }
 }
 
-
 /// Start the authenticated graphics falcons after the owner has established
 /// WPR and reset GR. The owner must retain all resident resources on error.
 /// No activation or FIFO admission is implied by the returned context size.
@@ -700,8 +801,17 @@ pub(crate) unsafe fn bootstrap_context_controllers(
     guard: &mut LockedGpuRegisters,
     graphics: &NonContextInit,
     secure: &crate::gp104_residency::Reservation,
-) -> Result<(GrFloorsweeping, nv_rs_core::rmapi::gp10x_layout::InitialAllocations), i32> {
-    use nv_rs_core::gpu::{gp107_sec2, gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH}};
+) -> Result<
+    (
+        GrFloorsweeping,
+        nv_rs_core::rmapi::gp10x_layout::InitialAllocations,
+    ),
+    i32,
+> {
+    use nv_rs_core::gpu::{
+        gp107_sec2,
+        gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH},
+    };
     const FECS: u32 = 0x409000;
     const GPCCS: u32 = 0x41a000;
     const SEC2: u32 = gp107_sec2::GP107_SEC2;
@@ -709,13 +819,16 @@ pub(crate) unsafe fn bootstrap_context_controllers(
     let floors = graphics.initialize(guard)?;
     guard.write(SEC2 + 0x014, u32::MAX)?;
     start_secure_falcon(guard, SEC2)?;
-    gp107_sec2::bootstrap_graphics(guard, 250, || unsafe { nv_rs_os_schedule_tick() })
-        .map_err(|error| match error {
+    gp107_sec2::bootstrap_graphics(guard, 250, || unsafe { nv_rs_os_schedule_tick() }).map_err(
+        |error| match error {
             gp107_sec2::Error::Timeout => -110,
             _ => -5,
-        })?;
+        },
+    )?;
     guard.write(FECS_MAILBOX0, 0)?;
-    if guard.read(FECS_MAILBOX0)? != 0 { return Err(-5); }
+    if guard.read(FECS_MAILBOX0)? != 0 {
+        return Err(-5);
+    }
     guard.write(GPCCS + 0x10c, 0)?;
     guard.write(FECS + 0x10c, 0)?;
     start_secure_falcon(guard, GPCCS)?;
@@ -723,11 +836,17 @@ pub(crate) unsafe fn bootstrap_context_controllers(
     let mut clock = LinuxClock;
     let start = clock.monotonic_ns();
     let ready = poll_context_word(guard, &mut clock, start)?;
-    if ready != 1 { return Err(-5); }
+    if ready != 1 {
+        return Err(-5);
+    }
     unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0317, ready) };
     guard.write(FECS_MAILBOX0, 0)?;
-    if guard.read(FECS_MAILBOX0)? != 0 { return Err(-5); }
-    if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 { return Err(-110); }
+    if guard.read(FECS_MAILBOX0)? != 0 {
+        return Err(-5);
+    }
+    if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+        return Err(-110);
+    }
     guard.write(FECS_METHOD_DATA, 0)?;
     guard.write(FECS_METHOD_PUSH, 0x10)?;
     let size = poll_context_word(guard, &mut clock, start)?;
@@ -738,18 +857,32 @@ pub(crate) unsafe fn bootstrap_context_controllers(
 
 fn start_secure_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
     let control = guard.read(base + 0x100)?;
-    if control == u32::MAX || control >> 20 == 0xbad { return Err(-5); }
+    if control == u32::MAX || control >> 20 == 0xbad {
+        return Err(-5);
+    }
     let doorbell = if control & 0x40 != 0 { 0x130 } else { 0x100 };
     guard.write(base + doorbell, 2)
 }
 
-fn poll_context_word(guard: &mut LockedGpuRegisters, clock: &mut LinuxClock, start: u64) -> Result<u32, i32> {
+fn poll_context_word(
+    guard: &mut LockedGpuRegisters,
+    clock: &mut LinuxClock,
+    start: u64,
+) -> Result<u32, i32> {
     for _ in 0..500_000 {
-        if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 { return Err(-110); }
+        if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+            return Err(-110);
+        }
         let word = guard.read(nv_rs_core::gpu::gr_golden::FECS_MAILBOX0)?;
-        if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 { return Err(-110); }
-        if word == u32::MAX || word >> 20 == 0xbad { return Err(-5); }
-        if word != 0 { return Ok(word); }
+        if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+            return Err(-110);
+        }
+        if word == u32::MAX || word >> 20 == 0xbad {
+            return Err(-5);
+        }
+        if word != 0 {
+            return Ok(word);
+        }
         unsafe { nv_rs_os_schedule_tick() };
     }
     Err(-110)
