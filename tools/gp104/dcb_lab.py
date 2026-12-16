@@ -59,7 +59,7 @@ def video_size(iomem):
     return size
 
 
-def guard():
+def guard(*, pad_return=False):
     require(os.geteuid() != 0 and not any(os.environ.get(key) for key in
             ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT", "DISPLAY", "WAYLAND_DISPLAY"))
             and all(os.isatty(fd) for fd in range(3)),
@@ -69,7 +69,10 @@ def guard():
             and os.tcgetpgrp(0) == os.getpgrp()
             and Path("/sys/class/tty/tty0/active").read_text().strip() == Path(vt).name,
             "Console locale active obligatoire")
-    require(os.uname().release == "7.3.8-1-MANJARO", "Noyau hors profil")
+    # Only the standalone SOR1 reader has also been exercised on 7.3.9.
+    kernel = os.uname().release
+    require(kernel == "7.3.8-1-MANJARO" or (pad_return and kernel == "7.3.9-1-MANJARO"),
+            "Noyau hors profil")
     check = subprocess.run(["/usr/bin/bash", "--noprofile", "--norc", "-c", LAB],
                            cwd=ROOT, timeout=8, env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"})
     require(check.returncode == 0, "Session Laboratory ou état du pilote non conforme")

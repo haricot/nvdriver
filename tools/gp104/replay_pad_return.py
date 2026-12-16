@@ -1,0 +1,196 @@
+"""Join the private DCB, links and EVO archives in Unicorn. No live backend."""
+from pathlib import Path
+import subprocess
+
+import emulate_sor1_return as core
+from emulate_sor1 import f, verify_sor1
+from pad_capture import PADS, VGA, RETURN_REGS, parse_links, check_pads
+from replay_engine_cache import require, rust_check
+import replay_dma
+import report
+
+
+def archived_evo():
+    state = Path(__file__).resolve().parents[2] / "target/gp104-laboratory"
+    scan = {}
+    replay_dma.parse((state/"last/result.log").read_text(), (state/"receipt").read_text(),
+                     (state/"last/boot").read_text().strip(), scan=scan, surface=True)
+    words = dict(scan["surface"])
+    frames = []
+    for base in (0x900, 0xb00):
+        pairs = [(r, words[base+i]) for i, r in enumerate(report.sor1_registers())]
+        frame = dict(pairs)
+        require(all(frame[r] == v for r, v in pairs), "Relecture SOR variable")
+        frames.append(frame)
+    channels = core.controls(words)
+    evo = core.evo_inputs(words, channels) if channels else None
+    require(frames[0] == frames[1] and evo and frame[0x612004] == 0x30700f0f, "Profil EVO")
+    heads = [frame[0x619e00+16*h+off] for h in range(4) for off in (4, 8, 12)]
+    rows = rust_check("emulate_sor1_return.rs", [*channels, frame[0x619480], *evo, *heads])
+    cases = [line.split() for line in rows.decode().splitlines() if line.startswith("return 0,")]
+    require(len(cases) == 24, "Matrice des références Core")
+    return frame, cases
+
+
+def run(d, reads, action, expected=None):
+    d.io.clear()
+    d.reads = [v for op, _, v in reads if op == "r"]
+    f.state["events"].clear()
+    action()
+    require(d.io == (reads if expected is None else expected) and not d.reads and not f.state["events"],
+            f"Trace HAL inattendue {d.io[:10]} {f.state['events']}")
+
+
+def save_restore(d, disp, frame, assignment):
+    # Only the save block of _nv024906rm. Replay its actual two predicates.
+    from unicorn.x86_const import UC_X86_REG_R15
+    text = f.BASES[".text"]
+    require(f.by_name["_nv024906rm"] == text+0x36ffb0 and not f.b(disp+0x197c), "État initial PAD")
+
+    def save():
+        for reg, value in ((UC_X86_REG_R15, disp), (f.UC_X86_REG_R12, f.GPU),
+                           (f.UC_X86_REG_RBP, f.STACK+0x80000), (f.UC_X86_REG_RSP, f.STACK+0xe0000)):
+            f.cpu.reg_write(reg, value)
+        f.cpu.emu_start(text+0x37038e, text+0x3703a8, count=2000)
+        require(f.cpu.reg_read(f.UC_X86_REG_RIP) == text+0x3703a8, "Fin de sauvegarde PAD")
+
+    def restore():
+        f.call("_nv024078rm", f.GPU, disp)
+
+    reads = [("r", r, frame[r]) for r in PADS]
+    writes = [("w", r, frame[r]) for r in PADS]
+    original = f.d(f.GPU+0x69e4)
+    f.wd(f.GPU+0x69e4, 4)
+    run(d, [], restore)
+    f.wb(disp+0x1916, 0)
+    run(d, [], save)
+    require(f.b(disp+0x197c) == 0, "Sauvegarde PAD sans routage")
+    f.wb(disp+0x1916, 1)
+    run(d, reads, save)
+    run(d, [], save)
+    require(f.b(disp+0x197c) == 1 and
+            [f.d(disp+0x2050+4*i) for i in range(7)] == [frame[r] for r in PADS], "Sauvegarde PAD")
+    # Model the software gates independently of the laptop.
+    for blocked, enabled, mode in ((1, 1, 4), (0, 0, 4), (0, 1, 0), (0, 1, 1), (0, 1, 2), (0, 1, 3)):
+        f.wb(disp+0x190a, blocked)
+        f.wb(disp+0x1916, enabled)
+        f.wd(f.GPU+0x69e4, mode)
+        run(d, [], restore)
+    f.wd(f.GPU+0x69e4, 4)
+    run(d, assignment, restore, writes+assignment)
+    restored = d.io[:7]
+    # The original only consults C, C, D, E in the reassignment. Verify
+    # every word separately against a simulated bank populated by its writes.
+    bank = {r: v for _, r, v in restored}
+    run(d, [("r", r, bank[r]) for r in PADS], lambda: f.call(f.q(disp+0x5b0), f.GPU, disp))
+    check_pads(frame, restored, d.io)
+    f.wd(f.GPU+0x69e4, original)
+
+
+def return_cases(d, disp, ctx, record, calls, frame, cases, reader):
+    # The Rust trace for index 0 models a synthetic output. Replace precisely
+    # its two service points for the four real DCB rows, with all possible
+    # comparisons for the missing SOR1 inputs. No post-ACK sample is known.
+    vectors = subprocess.check_output([reader, "--return-vectors"], text=True, timeout=5).splitlines()
+    require(len(vectors) == 17 and vectors[0] == "[" + ", ".join(f"{r:06x}" for r in RETURN_REGS) + "]",
+            "Registres des scénarios SOR1")
+    top = f.state["heap"]
+    heap = bytes(f.cpu.mem_read(f.HEAP, top-f.HEAP))
+    objects = bytes(f.cpu.mem_read(f.OBJ, f.OBJ_SIZE))
+    count = alerts = busy = 0
+    for _, inputs, outputs, io, log in cases:
+        args = tuple(int(v, 16) for v in inputs.split(","))
+        expected = tuple(int(v, 16) for v in outputs.split(","))
+        require(args[0] == 0 and expected[2] == 1 and io.count("lookup,lookup,lookup") == 1
+                and io.count(",type,") == 1 and log == "ts:0:0", "Trace Core du masque 1")
+        for clock in range(4):
+            for caps in range(4):
+                f.cpu.mem_write(f.HEAP, heap)
+                f.cpu.mem_write(f.OBJ, objects)
+                f.state["heap"] = top
+                # _nv056948rm -> _nv056946rm and _nv056935rm -> _nv056934rm.
+                # The comparison uses the SECOND clock word, not the first.
+                extra = (f"r:612b00:{(clock ^ 3) << 16:x},r:612b00:{clock << 16:x},"
+                         f"r:612004:{frame[0x612004]:x},r:61c800:{caps << 24:x}")
+                trace = io.replace("lookup,lookup,lookup", f"lookup,lookup,{extra},lookup")
+                trace = trace.replace(",type,", f",r:61c804:{frame[0x61c804]:x},")
+                events = [log]
+                predicted = "SANS_ASSERTION"
+                if clock != int(bool(caps)):
+                    code = "60" if caps else "72"
+                    events.extend([f"e:e53adfd:{code}0000", f"A:{code}"])
+                    predicted = "ASSERTION_"+code
+                    alerts += 1
+                require(vectors[1+4*clock+caps] == f"{clock} {caps} {predicted}", "Comparaison Rust SOR1")
+                calls.clear()
+                d.io.clear()
+                f.state["events"].clear()
+                f.state["checks"] = 0
+                f.state["case"]["check"] = []
+                d.reads = [int(x.split(":")[2], 16) for x in trace.split(",") if x.startswith("r:")]
+                core.restore(f, disp, record, ctx, args, expected, calls, output_type=2)
+                require(not d.reads and core.trace(d) == trace and f.state["events"] == events,
+                        f"Retour DCB {args} {clock}/{caps} {f.state['events']}")
+                written = {r: v for op, r, v in d.io if op == "w"}
+                require(written[0x619e08] == frame[0x619e08] and
+                        written[0x619480] == frame[0x619480] | 0x4000, "Sélecteurs VGA")
+                busy += written.get(0x611700) == 0x80000530
+                count += 1
+    require((count, alerts, busy) == (384, 288, 64), "Couverture des retours VGA")
+    print(f"RETOUR_DCB_580_RUST=PASS CAS={count} ASSERTIONS_SIMULEES={alerts} "
+          f"PORT_OCCUPE={busy} VGA_2E={frame[0x619480]:08x}->{frame[0x619480] | 0x4000:08x}")
+
+
+def replay(d, disp, layout, devices, ids, path, reader):
+    with path.open("rb") as source:
+        raw = source.read(4097)
+        require(len(raw) <= 4096, "Rapport trop long")
+        passes = parse_links(raw.decode("ascii"))
+    frame, cases = archived_evo()
+    for slot, function in ((0x5b0, "024560"), (0x5b8, "024499"), (0x5c0, "025025"),
+                           (0x5e0, "025055"), (0x940, "025068")):
+        require(f.q(disp+slot) == f.by_name["_nv"+function+"rm"], "HAL de routage")
+    sor = f.q(disp+0x1aa0)
+    for slot, function in ((0x108, "056948"), (0x90, "056935"), (0xd8, "057037")):
+        require(f.q(sor+slot) == f.by_name["_nv"+function+"rm"], "HAL SOR1")
+    ctx, record = f.allocate(0x8000), f.allocate(21*0x70)
+    layout.ctx = ctx
+    f.wq(f.q(disp+0x19d8)+8, ctx)
+    f.wq(ctx+0x40, record)
+    f.wq(ctx+0x4760, f.allocate(21*0xc0))
+    f.wd(ctx+0x48, 21)
+    calls = core.fixtures(d, disp, layout)
+    layout.name, layout.mask, layout.status, layout.selected = "D", 1, 0, ids[0]
+    for n, sample in enumerate(passes, 1):
+        require(all(frame[r] == v for r, v in sample.items() if r in frame), "Écart EVO/liens")
+        assignment = [("r", PADS[i], sample[PADS[i]]) for i in (2, 2, 2, 2, 3, 3, 4, 4)]
+        run(d, assignment, lambda: f.call(f.q(disp+0x5c0), f.GPU, disp))
+        require([(f.d(v+16+0xa0), f.d(v+8+0x5b0)) for v in devices] ==
+                [(1, 2)] + [(0xffffffff, 0)]*3, "Affectation SOR1/B")
+        a, b = f.allocate(16), f.allocate(32)
+        run(d, [("r", r, sample[r]) for r in PADS],
+            lambda: f.call(f.q(disp+0x5e0), f.GPU, disp, a, 0, b))
+        require([f.d(a+4*i) for i in range(4)] == [0, ids[0], 0, 0] and
+                [f.d(b+4*i) for i in range(8)] == [0, 0, ids[0], 1, 0, 0, 0, 0], "Masques SOR")
+        for h in range(4):
+            for addr, _ in layout.expected(h):
+                f.wd(addr, 0xdead5eed)
+        layout.verified = 0
+        regs = [r for r in VGA for _ in range(2)]
+        regs.insert(2, 0x61c984)
+        run(d, [("lookup", None, None)]+[("r", r, sample[r]) for r in regs],
+            lambda: f.call("_nv025057rm", f.GPU, disp))
+        layout.verify()
+        require(layout.verified == 44 and not layout.unresolved, "Contexte de la tête 0")
+        print(f"LIENS_DCB_580=PASS PASSE={n} LIGNE=0 SOR=1/B TETE=0 CHAMPS=44 LECTURES_61C980=0")
+    # Both samples agree. Exercise the save and restore blocks once.
+    save_restore(d, disp, sample, assignment)
+    print("RESTITUTION_PAD_SIMULEE=PASS MOTS=7 REFUS=7 RESTAURATION_PHYSIQUE=NON_TESTEE")
+    capture = list(report.sor1_registers())[1:289]
+    run(d, [("apply", None, None)]+[("r", r, frame[r]) for r in capture],
+        lambda: f.call(f.q(disp+0x9a0), f.GPU, disp, ctx+0xb70, 1))
+    verify_sor1(ctx, frame)
+    for offset in (0x1914, 0x192e, 0x1932, 0x2be0):
+        f.wb(disp+offset, 1)
+    return_cases(d, disp, ctx, record, calls, frame, cases, reader)
+    print("ENTREES_SIMULEES=612b00,61c800 VRAM_REUSE=REFUSEE PMU_START=NON_ATTEINT")

@@ -10,22 +10,52 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Prochain essai · routage des liens de la dalle
+### Prochain essai · entrées du retour SOR1 en lecture seule
 
-Sur le GX501VIK préparé, depuis le compte habituel de la console texte
-locale **NVDRIVER Laboratory**, lancer `~/tmp/gp104-liens essai-v2` sans sudo.
-Confirmer par `OUI LIENS` à l’invite visible si le risque est accepté.
-Entrée seule annule. Le mot de passe sudo peut ensuite être demandé.
+**Ne pas refaire les essais DCB, EVO ou liens.** Sur le GX501VIK préparé,
+depuis le compte habituel de la console texte locale **Manjaro - NVDRIVER
+GP104 Laboratory**, lancer `~/tmp/gp104-retour essai` sans sudo. Si le risque
+est accepté, taper `OUI RETOUR` à l’invite visible. Entrée seule annule.
+Le mot de passe sudo peut ensuite être demandé.
 
 La console simpledrm reste attachée. Aucun clignotement attendu.
 Une lecture MMIO peut bloquer la machine et imposer un redémarrage
 manuel qui peut lui-même se bloquer. Le délai logiciel ne peut pas
 interrompre un accès matériel bloqué. Aucun redémarrage automatique.
 En cas de refus, de blocage ou de résultat incomplet, ne pas relancer.
-Conserver le rapport et les protections du noyau. `~/tmp/gp104-liens bilan`
+Conserver le rapport et les protections du noyau. `~/tmp/gp104-retour bilan`
 relit le dernier résultat même depuis la session normale.
 Chaque essai confirmé dispose de son propre dossier sous
-`~/.local/share/nvdriver-gp104/liens/`.
+`~/.local/share/nvdriver-gp104/retour/`.
+
+Le lecteur autonome est prévu pour les noyaux Manjaro 7.3.8-1 et
+7.3.9-1. Le 36/36 appartient au module EVO archivé sous 7.3.8-1.
+Le lecteur ne charge aucun module. `~/tmp/gp104-retour check` vérifie
+hors ligne le reçu, les deux anciens profils EVO, les deux passes de
+liens v2 et la liste fixe des lectures. Les commandes de collecte
+précédentes du lecteur de liens sont retirées.
+
+Le programme vérifie le profil, le routage complet et la branche
+0x61c984 avant les 14 lectures complémentaires. Seules deux adresses
+sont nouvelles. Il conserve les deux lectures de 0x612b00, vérifie
+0x612004, relève 0x61c800 et regroupe les sélecteurs et les données des
+quatre têtes VGA. Les deux passes doivent être complètes et identiques.
+Toute divergence arrête le diagnostic. La procédure ne commande ni
+arrêt, ni restauration, ni écriture VRAM.
+
+- `HYPOTHESE_025068` prédit une seule comparaison du pilote si les
+  entrées restent inchangées après acquittement. `SANS_ASSERTION`,
+  `ASSERTION_60` et `ASSERTION_72` ne sont pas des états matériels.
+- `RETOUR_EXIT=0` indique une collecte complète. La propriété du canal,
+  le retour visible de la console et l’arrêt du balayage restent à prouver.
+
+### Routage des liens v2 · collecte terminée
+
+**Mesures sur le portable.** Les deux passes concordent. Les liens
+A, B, C, E, F et G valent 0x800. D vaut 0x732, soit SOR 1/B. Les deux
+vues SOR1 donnent 0x901, le premier masque VGA vaut 1, les trois autres
+valent zéro. 0x61c804 vaut 1 et 0x61c984 vaut zéro. 0x61c980 n’a pas
+été lu. `~/tmp/gp104-liens bilan` conserve ce résultat.
 
 La première version du lecteur cherchait la version EVO dans le
 sélecteur de classe à 0x61000c. L’essai initial s’est arrêté avant le
@@ -36,11 +66,7 @@ seuils d’origine. Il vérifie la version à 0x610018 (HW_SYS_CAP). En cas
 de divergence, le bilan précise la passe, l’adresse, la valeur attendue
 et la valeur lue. Le premier écart arrête la collecte.
 
-`~/tmp/gp104-liens check` vérifie hors ligne le reçu EVO et le 36/36
-archivé pour le module inchangé. Le lanceur compare aussi les adresses
-et valeurs du lecteur compilé aux deux passes du rapport EVO précédent
-avant de demander la confirmation. Le résultat attendu contient
-`REVISION=2 PROFIL_EVO=2/2`.
+Le lecteur v2 a vérifié les deux profils EVO avant la collecte.
 Il ne charge aucun module. Après vérification du mode texte, de la carte
 sans pilote lié, de D0, de la console et du décodage mémoire PCI, sudo
 ouvre uniquement `resource0` en lecture seule. Le processus abandonne ses
@@ -75,13 +101,53 @@ du SOR actif dépend du routage programmé.
 instructions de 580.178.04 sur la copie privée fournie comme données
 non exécutables. `_nv000055rm` lit la version 0x41 et active le champ
 +0x1916 de l’objet d’affichage. `_nv000057rm` prépare quatre entrées.
-Dans les préfixes des deux lignes DP de `_nv021797rm`, `_nv049182rm`,
-`_nv022533rm` et `_nv025046rm` donnent les masques 8 et 4. Les deux
-identifiants DP sont distincts, y compris si la banque 0xf00 est
-préoccupée dans le modèle. Les services de plateforme, les capacités I²C,
-l’allocateur et deux initialisations de classe sont simulés. Le banc
-s’arrête avant `_nv022442rm` pour chaque ligne et saute la fin de la
-première. Il ne prouve pas l’initialisation complète des objets sur carte.
+Le banc exécute `_nv021797rm` jusqu’à son retour pour les quatre
+entrées. Les masques de broches sont 8, 4, 4 et 16. Les deux lignes
+du connecteur externe partagent C. Les services de plateforme, les
+capacités I²C, le propriétaire GPU, les allocations et trois services
+d’initialisation sont simulés. Le banc s’arrête au retour de l’interpréteur
+dans `_nv000057rm`. Les identifiants sont propres au modèle.
+
+Avec le rapport v2, `_nv025025rm` affecte SOR 1/B à la ligne 0 seule.
+`_nv025055rm` confirme l’identifiant. Pour les masques VGA mesurés,
+`_nv025057rm` et `_nv024456rm` conservent cet identifiant lorsque les
+quatre bits bas à 0x61c984 valent zéro. Il n’y a alors ni lecture de
+0x61c980, ni appel à `_nv022969rm`. Le banc vérifie 44 champs par
+passe, avec une banque d’identifiants vide puis préoccupée.
+
+**[D/E] Restitution simulée.** Le bloc de sauvegarde de `_nv024906rm`
+appelle `_nv024560rm` une seule fois si +0x1916 est actif et +0x197c
+nul. Pour l’objet fourni, `_nv024078rm` passe par `_nv024499rm` si
++0x190a est nul, +0x1916 et +0x197c actifs et GPU+0x69e4 égal à 4.
+Ces états logiciels sont injectés. Les sept mots de 32 bits sont réémis
+dans l’ordre. La réaffectation ne relit que C, D et E. Le banc contrôle
+en plus les sept mots d’une mémoire simulée. Aucun de ces chemins
+n’est exposé au lecteur matériel.
+
+**[D/E] Retour VGA avec les quatre lignes.** Les archives EVO, ROM et
+liens proviennent de démarrages différents. Le banc compare les champs
+communs et suppose les réponses EVO inchangées. Il appelle directement
+`_nv023679rm` sur des références de canal simulées. La ligne 0 atteint
+`_nv025068rm` et la méthode SOR1 de `_nv022409rm`. Cette dernière lit
+0x61c804 et donne 2 dans ce modèle. Le banc historique d’une seule
+sortie utilise un service synthétique de valeur 3.
+
+Pour le protocole 9, `_nv056948rm` et `_nv056946rm` lisent 0x612b00.
+Le champ 17:16 de la seconde lecture est comparé à 1 si les bits
+25:24 de 0x61c800, obtenus via `_nv056935rm` et `_nv056934rm`, sont
+non nuls. Sinon il est comparé à 0. Les 16 combinaisons et 24 variantes
+de références donnent 384 cas par banque. 288 produisent une assertion
+dont le retour est simulé. Le masque VGA de la tête 0 revient à 1.
+Le sélecteur VGA 0x2e passe de 0x1fdc0100 à 0x1fdc4100. Dans 64 cas,
+le dernier mot demandé au port Core conserve son bit occupé. Ces
+effectifs décrivent la matrice du test. Ils ne mesurent aucune probabilité
+de réussite sur le portable.
+
+**[QEMU TCG]** Sur un fichier sans périphérique hôte, la v2 reproduit
+les deux passes sous 7.3.8. Le nouveau lecteur et le courtier ont été
+testés sous 7.3.8 et 7.3.9. Les trois résultats de comparaison et le
+refus d’un lien D à 0x12 ont été vérifiés sous 7.3.9. Cette valeur aurait
+le même routage que 0x732 mais perd des bits de sauvegarde.
 
 Le banc vérifie d’abord les adresses lues par les méthodes GP104
 `_nv024198rm` (HW_SYS_CAP), `_nv023865rm` (classe) et `_nv024220rm`
@@ -95,19 +161,19 @@ pilote d’origine donnerait zéro.
 
 Pour reproduire le contrôle hors ligne, depuis la racine du dépôt et
 dans l’environnement des oracles 580, utiliser les commandes suivantes.
-Les trois dernières lignes nécessitent la copie vidéo privée locale
-et son empreinte connue.
+Le rejeu DCB exige la copie vidéo privée, son empreinte connue,
+le rapport liens v2 dans `$LIENS` et l’archive EVO du banc.
 
 ```sh
-out=target/gp104-laboratory/evidence/liens
+out=target/gp104-laboratory/evidence/retour
 mkdir -p "$out"
 rustc --edition 2024 -Dwarnings --test tools/gp104/pad_links.rs -o "$out/tests"
 "$out/tests"
 rustc --edition 2024 -Dwarnings -C target-feature=+crt-static -C opt-level=2 tools/gp104/pad_links.rs -o "$out/pad-links"
 "$REA_PYTHON" -EsB tools/gp104/emulate_pad_links.py
-test -n "$ROM" && test -n "$SHA256"
-"$REA_PYTHON" -EsB tools/gp104/emulate_pad_links.py --rom "$ROM" --sha256 "$SHA256"
-"$REA_PYTHON" -EsB tools/gp104/emulate_pad_links.py --rom "$ROM" --sha256 "$SHA256" --occupied
+test -n "$ROM" && test -n "$SHA256" && test -n "$LIENS"
+"$REA_PYTHON" -EsB tools/gp104/emulate_pad_links.py --rom "$ROM" --sha256 "$SHA256" --liens "$LIENS"
+"$REA_PYTHON" -EsB tools/gp104/emulate_pad_links.py --rom "$ROM" --sha256 "$SHA256" --liens "$LIENS" --occupied
 ```
 
 ### Rappel de la collecte DCB passée, à ne pas répéter

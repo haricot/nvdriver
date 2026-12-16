@@ -167,7 +167,7 @@ def close(f, disp, record, ctx, link, args, expected, calls):
     return rc
 
 
-def restore(f, disp, record, ctx, args, expected, calls):
+def restore(f, disp, record, ctx, args, expected, calls, *, output_type=3):
     index, head, refs, mark, _ = args
     tail, remaining, mapped = expected
     require([f.d(ctx+0x2110+4*h) for h in range(4)] == [mapped, 0, 0, 0], "Masque DCB avant retour")
@@ -188,7 +188,7 @@ def restore(f, disp, record, ctx, args, expected, calls):
     require(f.d(disp+0x45998) == 0, "Mode de restauration inconnu")
     eax = f.call(f.q(disp+0x13c0), f.GPU, disp, 0, 0) & 0xffffffff
     require(eax == tail and calls == route and not any(f.b(disp+i) for i in (0x1914, 0x192e, 0x2be0))
-            and [f.d(disp+0x2a10+4*h) for h in range(4)] == [3 if index < 16 else 1, 1, 1, 1],
+            and [f.d(disp+0x2a10+4*h) for h in range(4)] == [output_type if index < 16 else 1, 1, 1, 1],
             f"Retour des têtes {args} {calls}")
     for i in range(21):
         slot = record+0x70*i

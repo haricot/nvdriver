@@ -13,7 +13,7 @@ from emulate_sor1 import Legacy, bindings, construct, f, require
 from emulate_sor1_dcb import Topology
 
 HERE = Path(__file__).resolve().parent
-READER = HERE.parents[1] / "target/gp104-laboratory/evidence/liens/pad-links"
+READER = HERE.parents[1] / "target/gp104-laboratory/evidence/retour/pad-links"
 
 
 def verify_profile(d, disp, ctx):
@@ -111,10 +111,13 @@ def selectors(d, disp, layout):
 
 
 def board(d, disp, layout, image, occupied):
-    """Stop each DP row before _nv022442rm. Skip the first row's tail.
-
-    This compares the two *prefixes*, not completed RM initialization.
-    """
+    """Run the entire four-row interpreter with modeled platform and objects."""
+    # _nv006692rm SOR metadata. The FIFO harness supplies the GPU owner.
+    ro = f.BASES[".rodata"]
+    for i in range(4):
+        sor = f.q(disp+0x1a98+8*i)
+        for j in range(3):
+            f.wq(sor+8*j, ro+0x4da0180+24*j)
     text = f.BASES[".text"]
     require(f.by_name["_nv000057rm"] == text+0x24db20
             and f.by_name["_nv021797rm"] == text+0x24fc60, "Version du pilote")
@@ -148,31 +151,36 @@ def board(d, disp, layout, image, occupied):
         f.wd(bus+0xfb0+4*i, 0x10)
     for name in ("059935", "060136"):
         d.hook(f.by_name["_nv"+name+"rm"], lambda *_: 0)
-    # Same base and class metadata as emulate_sor1_objects.prepared_dp.
-    meta = f.BASES[".rodata"]+0x4d9fd00
     devices = []
     calls = []
 
-    def create(out, owner, flags, *_):
-        require((owner, flags) == (disp, 0) and len(devices) < 2 and f.STACK < out < base,
-                "Allocation DP")
-        dev = f.allocate(0x16e0)
+    def create(out, owner, flags, *_, dp):
+        require((owner, flags) == (disp, 0) and len(devices) < 4 and f.STACK < out < base
+                and dp == (len(devices) < 2), "Allocation DCB")
+        # _nv006477rm (DP) and _nv006695rm (TMDS) use the same subobject offsets.
+        meta = ro + (0x4d9fd00 if dp else 0x4da0260)
+        size = 0x16e0 if dp else 0xe88
+        require(f.d(f.q(meta)) == size, "Taille de la classe DCB")
+        dev = f.allocate(size)
         devices.append(dev)
-        for i in range(3):
-            f.wq(dev+8*i, meta+24*i)
+        for i, sub in enumerate((0, 8, 16, 24, 72)):
+            require(f.d(meta+24*i+16) == sub, "Décalage de classe DCB")
+            f.wq(dev+sub, meta+24*i)
+        f.wq(dev+0xe00, dev+16)
         f.wq(dev+0xe08, dev+8)
         f.wq(dev+8+0x580, dev+16)
         f.wq(out, dev)
         return 0
 
     def initialize(gpu, owner, target, ident, *_):
-        require((gpu, owner) == (f.GPU, disp), "Propriétaire DP")
+        require((gpu, owner) == (f.GPU, disp), "Propriétaire DCB")
         calls.append((target-devices[-1], ident))
         f.wd(devices[-1]+16+0x94, ident)
         return 0
 
-    d.hook(f.by_name["_nv006477rm"], create)
-    for name in ("021624", "021625"):
+    d.hook(f.by_name["_nv006477rm"], lambda *args: create(*args, dp=True))
+    d.hook(f.by_name["_nv006695rm"], lambda *args: create(*args, dp=False))
+    for name in ("021624", "021625", "021648"):
         d.hook(f.by_name["_nv"+name+"rm"], initialize)
     f.wd(disp+0x1f78, f.call(f.q(disp+0x1378), f.GPU, disp))
     base = f.STACK+0x80000
@@ -185,23 +193,33 @@ def board(d, disp, layout, image, occupied):
     f.cpu.ctl_flush_tb()
     f.state["events"].clear()
     d.io.clear()
-    for start, end in [(0x24db20, 0x24e465), (0x24e465, 0x25010b), (0x24fd34, 0x25010b)]:
-        f.cpu.emu_start(text+start, text+end, count=200000)
-        require(f.cpu.reg_read(f.UC_X86_REG_RIP) == text+end and not d.io and not f.state["events"],
-                f"Préfixe DCB {end:x}")
+    # Stop on return from _nv021797rm, before the next stage of _nv000057rm.
+    # Row 0 has bit 16 of its second word set. This logs 0x8071000 and
+    # sets the byte at +0x595 (0x2505b0), without an assertion.
+    f.cpu.emu_start(text+0x24db20, text+0x24e46a, count=200000)
+    require(f.cpu.reg_read(f.UC_X86_REG_RIP) == text+0x24e46a
+            and not (f.cpu.reg_read(f.UC_X86_REG_RAX) & 0xffffffff) and not d.io
+            and f.state["events"] == ["e:e8f3d08:8071000"], "Interpréteur DCB")
+    f.state["events"].clear()
     ports = f.q(stack+0x58)
     ids = [f.d(stack+0x158+12*i) for i in range(4)]
     expected = [v << (4 if occupied else 0) for v in (0x400, 0x100, 0x200, 0x800)]
     require(f.d(stack+0x48) == 4 and [f.d(ports+12*i) for i in range(3)] == [0x47, 0x46, 0x61]
-            and ids == expected and len(devices) == 2 and f.d(disp+0x1d88) == 2
-            and calls == [(off, ident) for ident in ids[:2] for off in (8, 0)], "Table préparée")
+            and ids == expected and len(devices) == 4 and f.d(disp+0x1d88) == 4
+            and calls == [(off, ident) for ident in ids for off in (8, 0)], "Table préparée")
+    require([f.d(dcb+0x188+4*i) for i in range(4)] == ids and
+            [f.d(disp+0x1f5c+4*i) for i in range(7)] ==
+            [0, 0, ids[1] | ids[2], ids[0], ids[3], 0, 0], "Publication des identifiants")
+    require([f.b(v+8+0x595) for v in devices[:2]] == [1, 0], "Attribut DP")
     for i, dev in enumerate(devices):
+        pad, link = [(3, 2), (2, 1), (2, 1), (4, 1)][i]
         require(f.d(dev+16+0xc4) == 15 and f.d(dev+16+0xc8) == i
-                and f.d(dev+8+0x5c8) == 1 and f.d(dev+8+0x5cc) == 1 << (3-i)
-                and f.d(dev+8+0x5d0) == 2-i and f.d(disp+0x1f5c+4*(3-i)) == ids[i],
-                f"Routage DP {i}")
-    print(f"DCB_PREFIXES_580=PASS VERSION=41 OCCUPES={occupied:x} ID_SIMULES="
+                and f.d(dev+8+0x5c8) == (2 if i == 3 else 1) and f.d(dev+8+0x5cc) == 1 << pad
+                and f.d(dev+8+0x5d0) == link,
+                f"Routage DCB {i}")
+    print(f"DCB_ENTREES_580=PASS VERSION=41 OCCUPES={occupied:x} ID_SIMULES="
           + ",".join(f"{v:x}" for v in ids) + " DP_0=D DP_1=C SERVICES_SIMULES=OUI")
+    return devices, ids
 
 
 if __name__ == "__main__":
@@ -209,7 +227,10 @@ if __name__ == "__main__":
     parser.add_argument("--rom", type=Path)
     parser.add_argument("--sha256")
     parser.add_argument("--occupied", action="store_true")
+    parser.add_argument("--liens", type=Path, help="result.log de la collecte de liens v2")
     args = parser.parse_args()
+    if (args.liens or args.occupied or args.sha256) and not args.rom:
+        parser.error("--rom et --sha256 requis")
     construct(0, 0, 0)
     with Legacy(f) as driver:
         display, _, context = bindings(driver, topology=True)
@@ -219,7 +240,10 @@ if __name__ == "__main__":
                 data = source.read(59393)
             require(len(data) == 59392 and hashlib.sha256(data).hexdigest() == args.sha256,
                     "Copie vidéo différente")
-            board(driver, display, topology, data, 0xf00 if args.occupied else 0)
+            devices, ids = board(driver, display, topology, data, 0xf00 if args.occupied else 0)
+            if args.liens:
+                from replay_pad_return import replay
+                replay(driver, display, topology, devices, ids, args.liens, READER)
         else:
             verify_profile(driver, display, context)
             selectors(driver, display, topology)

@@ -9,6 +9,88 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import pad_lab as lab
+from pad_capture import PADS, PROFILE, check_pads, parse_links, parse_return
+
+
+def sample(capture=True):
+    # Synthetic words. No host paths or command outside the reader contract.
+    out = []
+    for n in (1, 2):
+        out.extend([f"PASSE_LIENS={n}",
+                    f"LIENS_BRUTS_{n}=["+", ".join(f"{v:08x}" for v in PROFILE)+"]",
+                    f"SOR_660_{n}=[00000000, 00000901, 00000000, 00000000] "
+                    f"SOR_640_{n}=[00000000, 00000901, 00000000, 00000000]",
+                    f"VGA_{n}=[00000001, 00000000, 00000000, 00000000] SOR1_POWER_{n}=00000001",
+                    f"SOR1_B_61C984_{n}=00000000"])
+        if capture:
+            out.append(f"RETOUR_BRUT_{n}=[00010000, 00010000, 30700f0f, 01000000" + ", 00000000"*10 + "]")
+    out.extend(f"LIEN_{c}="+("SOR1_B" if c == "D" else "NON_ROUTE") for c in "ABCDEFG")
+    out.append("ROUTAGE=D_VERS_SOR1_B_TETE0")
+    if capture:
+        out.extend(["SOR1_612B00=00010000 SOR1_61C800=01000000",
+                    "HYPOTHESE_025068=SANS_ASSERTION VGA_2E=00000000 VGA_17=00000000",
+                    "RETOUR_PHYSIQUE=NON_TENTE"])
+    else:
+        out = ["MODE=liens KERNEL=7.3.8-1-MANJARO",
+               "CONTROLE_EVO_ARCHIVE=36/36 LECTEUR_LIENS=OK REVISION=2 PROFIL_EVO=2/2",
+               "ARRET_AFFICHAGE=NON_TENTE PROPRIETE_SORTIE=NON_ETABLIE VRAM_REUSE=REFUSEE PMU_START=NON_ATTEINT",
+               "CONFIRMATION_LIENS=ACCEPTEE", *out, "LIENS_EXIT=0"]
+    return "\n".join(out)
+
+
+class Offline(unittest.TestCase):
+    def test_kernel_scope(self):
+        for version, pad_return, reaches_session in (("7.3.8", False, True), ("7.3.9", False, False),
+                                                     ("7.3.9", True, True), ("7.3.10", True, False)):
+            with ExitStack() as context:
+                def mock(name, value):
+                    context.enter_context(patch.object(lab.os, name, return_value=value))
+                context.enter_context(patch.dict(lab.os.environ, {}, clear=True))
+                mock("geteuid", 1000)
+                mock("isatty", True)
+                mock("ttyname", "/dev/tty1")
+                mock("tcgetpgrp", 1)
+                mock("getpgrp", 1)
+                mock("uname", Mock(release=version+"-1-MANJARO"))
+                context.enter_context(patch.object(Path, "read_text", return_value="tty1"))
+                run = context.enter_context(patch.object(subprocess, "run", return_value=Mock(returncode=1)))
+                with self.assertRaisesRegex(ValueError, "Session" if reaches_session else "Noyau"):
+                    lab.dcb_lab.guard(pad_return=pad_return)
+                self.assertEqual(run.called, reaches_session)
+
+    def test_strict_archive_and_new_reader(self):
+        for parse, text in ((parse_links, sample(False)), (parse_return, sample())):
+            parse(text)
+            lines = text.splitlines()
+            for i, line in enumerate(lines):
+                for replacement in ([], [line, line]):
+                    with self.assertRaises(ValueError):
+                        parse("\n".join(lines[:i] + replacement + lines[i+1:]))
+            for existing, bad in (("00000732", "00000012"), ("61C984_1=00000000", "61C984_1=00000001"),
+                                  ("00000901", "00000801"), ("LIEN_D=SOR1_B", "LIEN_D=NON_ROUTE")):
+                with self.assertRaises(ValueError):
+                    parse(text.replace(existing, bad, 1))
+        for key, bad in (("SANS_ASSERTION", "ASSERTION_60"), ("01000000", "00000000"),
+                         ("00010000", "00030000"), ("30700f0f", "ffffffff")):
+            with self.assertRaises(ValueError):
+                parse_return(sample().replace(key, bad, 1))
+
+    def test_every_pad_bit_and_partial_transfers(self):
+        saved = dict(zip(PADS, PROFILE, strict=True))
+        good = [[(op, r, saved[r]) for r in PADS] for op in ("w", "r")]
+        check_pads(saved, *good)
+        for side in range(2):
+            for i, reg in enumerate(PADS):
+                pair = good.copy()
+                pair[side] = good[side][:i]
+                with self.assertRaises(ValueError):
+                    check_pads(saved, *pair)
+                pair[side] = good[side].copy()
+                for bit in range(32):
+                    pair[side][i] = (good[side][i][0], reg, saved[reg] ^ (1 << bit))
+                    with self.assertRaises(ValueError):
+                        check_pads(saved, *pair)
+
 
 
 class Guards(unittest.TestCase):
@@ -26,8 +108,9 @@ class Guards(unittest.TestCase):
                 lab.verify_profile(surface[:i]+[(tag, value ^ 1)]+surface[i+1:], profile)
 
     def test_retired_command_never_launches(self):
-        with patch.object(sys, "argv", ["pad_lab.py", "essai"]), self.assertRaises(SystemExit):
-            lab.main()
+        for name in ("essai", "essai-v2"):
+            with patch.object(sys, "argv", ["pad_lab.py", name]), self.assertRaises(SystemExit):
+                lab.main()
         self.run.assert_not_called()
         self.guard.assert_not_called()
 
@@ -62,7 +145,7 @@ class Guards(unittest.TestCase):
             call.setgroups([]), call.setresgid(502, 502, 502), call.setresuid(501, 501, 501),
             call.getresuid(), call.getresgid(), call.getgroups(), call.dup2(4, 3), call.close(4),
             call.set_inheritable(3, True),
-            call.execve("/fake", ["/fake", "--lab-fd3"], {"PATH": "/usr/bin", "LC_ALL": "C"})])
+            call.execve("/fake", ["/fake", "--retour-fd3"], {"PATH": "/usr/bin", "LC_ALL": "C"})])
         fake.reset_mock()
         fake.getresuid.return_value = (501, 501, 0)
         with patch.dict(sys.modules, {"os": fake}), self.assertRaises(SystemExit):
@@ -79,7 +162,7 @@ class Guards(unittest.TestCase):
         ctx.enter_context(patch.object(lab, "offline", return_value="archive"))
         self.guard = ctx.enter_context(patch.object(lab.dcb_lab, "guard"))
         self.pci = ctx.enter_context(patch.object(lab, "guard", return_value=(0xc2000000, 7)))
-        self.answer = ctx.enter_context(patch("builtins.input", return_value="OUI LIENS"))
+        self.answer = ctx.enter_context(patch("builtins.input", return_value="OUI RETOUR"))
         ctx.enter_context(redirect_stdout(StringIO()))
 
     def test_no_session_no_sudo(self):
@@ -88,6 +171,13 @@ class Guards(unittest.TestCase):
             lab.attempt()
         self.run.assert_not_called()
         self.pci.assert_not_called()
+
+    def test_old_confirmation_never_opens_bar(self):
+        self.answer.return_value = "OUI LIENS"
+        lab.attempt()
+        self.run.assert_not_called()
+        self.pci.assert_not_called()
+        self.assertFalse(self.reports.exists())
 
     def test_cancel_before_config(self):
         self.answer.return_value = ""
@@ -101,7 +191,7 @@ class Guards(unittest.TestCase):
         with self.assertRaises(SystemExit):
             lab.attempt()
         result, = self.reports.glob("run-*/result.log")
-        self.assertIn("LIENS_EXIT=1", result.read_text())
+        self.assertIn("RETOUR_EXIT=1", result.read_text())
         with self.assertRaisesRegex(ValueError, "déjà enregistré"):
             lab.attempt()
         self.assertEqual(self.run.call_count, 2)
@@ -113,11 +203,11 @@ class Guards(unittest.TestCase):
         with self.assertRaises(SystemExit):
             lab.attempt()
         result, = self.reports.glob("run-*/result.log")
-        self.assertIn("LIENS_BRUTS_1=[]\nLIENS_EXIT=1", result.read_text())
+        self.assertIn("LIENS_BRUTS_1=[]\nRETOUR_EXIT=1", result.read_text())
         self.assertEqual(self.run.call_count, 2)
 
     def test_missing_or_duplicate_frame(self):
-        fields = b"LIENS_BRUTS_1=x\nVGA_1=x\nSOR_660_1=x\nLIENS_BRUTS_2=x\nVGA_2=x\nSOR_660_2=x\nROUTAGE=VARIABLE"
+        fields = sample().encode()
         for text in (fields.split(b"\n", 1)[1], fields+b"\nROUTAGE=x"):
             self.run.return_value = subprocess.CompletedProcess([], 0, text)
             with self.assertRaises(ValueError):
@@ -125,7 +215,7 @@ class Guards(unittest.TestCase):
         self.run.return_value = subprocess.CompletedProcess([], 0, fields)
         lab.attempt()
         result, = self.reports.glob("run-*/result.log")
-        self.assertIn("ROUTAGE=VARIABLE\nLIENS_EXIT=0", result.read_text())
+        self.assertIn("RETOUR_PHYSIQUE=NON_TENTE\nRETOUR_EXIT=0", result.read_text())
         self.assertEqual(self.pci.call_count, 2)
 
 

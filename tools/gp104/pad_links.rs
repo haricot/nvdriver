@@ -286,6 +286,44 @@ mod bar {
     }
 }
 
+// _nv025068rm on SOR1 with both views at 0x901. Only two new
+// addresses. Keep both reads by _nv056948rm -> _nv056946rm.
+// The remaining VGA words are the _nv025028rm and field setter inputs
+// previously sampled by EVO, now collected in the same pass.
+const RETURN_REGS: [usize; 14] = [
+    0x612b00, 0x612b00, 0x612004, 0x61c800, 0x619480, 0x619498, 0x619e04, 0x619e0c, 0x619e14,
+    0x619e1c, 0x619e24, 0x619e2c, 0x619e34, 0x619e3c,
+];
+
+fn return_inputs(frame: &Frame, mut read: impl FnMut(usize) -> Result<u32>) -> Result<[u32; 14]> {
+    ensure(
+        frame.verdict() == "D_VERS_SOR1_B_TETE0"
+            && frame.branch == Some((0, None))
+            && frame.pads == [0x800, 0x800, 0x800, 0x732, 0x800, 0x800, 0x800]
+            && frame.vga == [1, 0, 0, 0],
+        "Écart au relevé des liens v2",
+    )?;
+    let mut raw = [0; 14];
+    for (word, reg) in raw.iter_mut().zip(RETURN_REGS) {
+        *word = read(reg)?;
+        if reg == 0x612004 {
+            ensure(*word == PROFILE[2].1, "SYS_CAP modifié pendant la passe")?;
+        }
+    }
+    Ok(raw)
+}
+
+// This predicts just the assertion on a frozen-input hypothesis, not a
+// successful restoration. A returning assertion in the emulator can still
+// leave an apparently correct VGA mask.
+fn compare(clock: u32, caps: u32) -> &'static str {
+    match ((clock >> 16) & 3, (caps >> 24) & 3) {
+        (0, 0) | (1, 1..=3) => "SANS_ASSERTION",
+        (_, 0) => "ASSERTION_72",
+        _ => "ASSERTION_60",
+    }
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--profile"] {
@@ -310,7 +348,16 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    ensure(args == ["--lab-fd3"], "Mode inconnu")?;
+    if args == ["--return-vectors"] {
+        println!("{RETURN_REGS:06x?}");
+        for clock in 0..4 {
+            for caps in 0..4 {
+                println!("{clock} {caps} {}", compare(clock << 16, caps << 24));
+            }
+        }
+        return Ok(());
+    }
+    ensure(args == ["--retour-fd3"], "Mode inconnu")?;
     let pages = bar::Pages::open()?;
     let capture = |n| {
         bar::check()?;
@@ -320,13 +367,28 @@ fn main() -> Result<()> {
         frame.print(n);
         io::stdout().flush()?;
         bar::check()?;
-        Ok::<_, io::Error>(frame)
+        let raw = return_inputs(&frame, |reg| pages.read(reg))?;
+        println!("RETOUR_BRUT_{n}={raw:08x?}");
+        io::stdout().flush()?;
+        bar::check()?;
+        ensure(raw[0] == raw[1], "SOR1 variable pendant la passe")?;
+        Ok::<_, io::Error>((frame, raw))
     };
     let a = capture(1)?;
     std::thread::sleep(std::time::Duration::from_millis(50));
     let b = capture(2)?;
     drop(pages);
-    report(&a, &b);
+    report(&a.0, &b.0);
+    ensure(a == b, "Relevés de retour différents")?;
+    let raw = a.1;
+    println!("SOR1_612B00={:08x} SOR1_61C800={:08x}", raw[1], raw[3]);
+    println!(
+        "HYPOTHESE_025068={} VGA_2E={:08x} VGA_17={:08x}",
+        compare(raw[1], raw[3]),
+        raw[4],
+        raw[5]
+    );
+    println!("RETOUR_PHYSIQUE=NON_TENTE");
     Ok(())
 }
 
@@ -345,6 +407,77 @@ mod tests {
             0x61c984 => 3,
             0x61c980 => 0x1abc,
             _ => 0,
+        }
+    }
+
+    #[test]
+    fn return_requires_complete_profile_and_stops_on_first_error() {
+        let v2 = |reg| {
+            Ok(match reg {
+                0x612488 => 0x732,
+                0x612308 | 0x612388 | 0x612408 | 0x612508 | 0x612588 | 0x612608 => 0x800,
+                0x61c984 => 0,
+                _ => sample(reg),
+            })
+        };
+        let mut frame = snapshot(v2).unwrap();
+        let mut seen = Vec::new();
+        return_inputs(&frame, |r| {
+            seen.push(r);
+            v2(r)
+        })
+        .unwrap();
+        assert_eq!(seen, RETURN_REGS);
+        for at in 0..RETURN_REGS.len() {
+            seen.clear();
+            assert!(return_inputs(&frame, |r| {
+                seen.push(r);
+                if seen.len() == at + 1 {
+                    Err(io::Error::other("stop"))
+                } else {
+                    v2(r)
+                }
+            })
+            .is_err());
+            assert_eq!(seen, RETURN_REGS[..=at]);
+        }
+        seen.clear();
+        assert!(return_inputs(&frame, |r| {
+            seen.push(r);
+            Ok(0)
+        })
+        .is_err());
+        assert_eq!(seen, RETURN_REGS[..3]);
+        for i in 0..7 {
+            for bit in 0..32 {
+                frame.pads[i] ^= 1 << bit;
+                assert!(return_inputs(&frame, |_| panic!()).is_err());
+                frame.pads[i] ^= 1 << bit;
+            }
+        }
+        frame.branch = Some((1, Some(0)));
+        assert!(return_inputs(&frame, |_| panic!()).is_err());
+        frame.branch = Some((0, None));
+        frame.sor[1][1] = 0;
+        assert!(return_inputs(&frame, |_| panic!()).is_err());
+    }
+
+    #[test]
+    fn compare_uses_two_fields_only() {
+        for c in 0..4 {
+            for v in 0..4 {
+                let expected = if c == u32::from(v != 0) {
+                    "SANS_ASSERTION"
+                } else if v == 0 {
+                    "ASSERTION_72"
+                } else {
+                    "ASSERTION_60"
+                };
+                assert_eq!(
+                    compare((c << 16) | 0xfffcffff, (v << 24) | 0xfcffffff),
+                    expected
+                );
+            }
         }
     }
 

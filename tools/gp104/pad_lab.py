@@ -10,10 +10,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dcb_lab
 import gates
 import replay_dma
+from pad_capture import parse_links, parse_return, PROFILE, PADS, RETURN_REGS
 from dcb_lab import PCI, STATE, require
 
-READER = STATE / "evidence/liens/pad-links"
-REPORTS = Path.home() / ".local/share/nvdriver-gp104/liens"
+READER = STATE / "evidence/retour/pad-links"
+ARCHIVE = Path.home() / ".local/share/nvdriver-gp104/liens"
+REPORTS = ARCHIVE.parent / "retour"
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 # No shell, no user-supplied address or output path. The privileged part
 # opens one fixed resource read-only. Drop all groups and all three IDs
@@ -33,7 +35,7 @@ if fd != 3:
     os.dup2(fd, 3)
     os.close(fd)
 os.set_inheritable(3, True)
-os.execve(sys.argv[1], [sys.argv[1], '--lab-fd3'], {'PATH':'/usr/bin', 'LC_ALL':'C'})
+os.execve(sys.argv[1], [sys.argv[1], '--retour-fd3'], {'PATH':'/usr/bin', 'LC_ALL':'C'})
 """
 
 
@@ -64,7 +66,14 @@ def offline():
         require(launch.count(line) == 1, "Reçu EVO manquant")
     vectors = subprocess.check_output([READER, "--vectors"], timeout=5).splitlines()
     require(len(vectors) == 448, "Lecteur incomplet")
-    return "CONTROLE_EVO_ARCHIVE=36/36 LECTEUR_LIENS=OK REVISION=2 PROFIL_EVO=2/2"
+    archived = max(ARCHIVE.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
+    require(archived is not None, "Rapport liens v2 absent")
+    links = parse_links(archived.read_text())
+    require([links[0][r] for r in PADS] == PROFILE, "Mots des liens hors profil")
+    rows = subprocess.check_output([READER, "--return-vectors"], timeout=5, text=True).splitlines()
+    require(len(rows) == 17 and rows[0] == "[" + ", ".join(f"{r:06x}" for r in RETURN_REGS) + "]",
+            "Adresses du contrôle SOR1")
+    return "CONTROLE_EVO_ARCHIVE=36/36 PROFIL_EVO=2/2 LIENS_V2=2/2 LECTEUR_RETOUR=OK"
 
 
 def check_bar(resource, config):
@@ -81,7 +90,7 @@ def check_bar(resource, config):
 
 
 def guard():
-    dcb_lab.guard()
+    dcb_lab.guard(pad_return=True)
     require((PCI / "power_state").read_text().strip() == "D0", "Carte hors D0")
     fb = Path("/sys/class/graphics/fb0")
     require((fb / "name").read_text().strip() == "simpledrmdrmfb"
@@ -104,22 +113,22 @@ def capture(log):
     if text:
         log(text)
     require(result.returncode == 0, f"Lecture interrompue (code {result.returncode}). Ne pas relancer.")
-    for key in ("LIENS_BRUTS_1", "LIENS_BRUTS_2", "VGA_1", "VGA_2", "SOR_660_1", "SOR_660_2", "ROUTAGE"):
-        require(sum(line.startswith(key+"=") for line in text.splitlines()) == 1, "Collecte incomplète")
+    parse_return(text)
 
 
 def attempt():
-    dcb_lab.guard()
+    dcb_lab.guard(pad_return=True)
     receipt = offline()
     with (STATE / "prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         boot = BOOT.read_text().strip()
         require(boot and not any(p.read_text().strip() == boot for p in REPORTS.glob("run-*/boot")),
-                "Essai déjà enregistré pour ce démarrage. Utilisez ~/tmp/gp104-liens bilan")
-        print("GP104, lecteur corrigé v2. Deux relevés en lecture seule de BAR0. Aucun retrait de console ni chargement de module.")
+                "Essai déjà enregistré pour ce démarrage. Utilisez ~/tmp/gp104-retour bilan")
+        print("GP104, contrôle du retour SOR1. Deux relevés de BAR0 en lecture seule.")
+        print("Aucun arrêt, aucune restauration, aucun retrait de console ni chargement de module.")
         print("Une lecture matérielle peut bloquer la machine et imposer un redémarrage manuel qui peut aussi se bloquer.")
         print("Aucun redémarrage automatique. Aucun clignotement attendu. Ne pas relancer si blocage ou refus.")
-        if input("Tapez OUI LIENS pour accepter ou Entrée pour annuler. ") != "OUI LIENS":
+        if input("Tapez OUI RETOUR pour accepter ou Entrée pour annuler. ") != "OUI RETOUR":
             print("Annulé avant ouverture de BAR0.")
             return
         subprocess.run(["/usr/bin/sudo", "-v"], check=True)
@@ -133,35 +142,36 @@ def attempt():
                 print(msg, file=stream, flush=True)
                 os.fsync(stream.fileno())
                 print(msg, flush=True)
-            log("MODE=liens KERNEL="+os.uname().release)
+            log("MODE=retour KERNEL="+os.uname().release)
             log(receipt)
             log("ARRET_AFFICHAGE=NON_TENTE PROPRIETE_SORTIE=NON_ETABLIE VRAM_REUSE=REFUSEE PMU_START=NON_ATTEINT")
-            log("CONFIRMATION_LIENS=ACCEPTEE")
+            log("CONFIRMATION_RETOUR=ACCEPTEE")
             try:
                 capture(log)
                 require(guard() == before, "Configuration PCI modifiée")
             except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
-                log(f"LIENS_EXIT=1 STOP {exc or 'Interruption'}")
+                log(f"RETOUR_EXIT=1 STOP {exc or 'Interruption'}")
                 raise SystemExit(1) from None
-            log("LIENS_EXIT=0")
+            log("RETOUR_EXIT=0")
 
 
 def main():
     os.umask(0o077)
     require(os.geteuid() != 0, "Lancez sans sudo")
-    if sys.argv[1:] in (["status"], ["bilan"]):
-        result = max(REPORTS.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
+    if sys.argv[1:] in (["status"], ["bilan"], ["bilan-liens"]):
+        directory = ARCHIVE if sys.argv[1] == "bilan-liens" else REPORTS
+        result = max(directory.glob("run-*/result.log"), key=lambda p: p.stat().st_mtime_ns, default=None)
         if result is None:
-            print("Aucun essai de routage enregistré.")
+            print("Aucun rapport enregistré.")
         else:
             print(f"RAPPORT={result.parent}")
             print(result.read_text(), end="")
     elif sys.argv[1:] == ["check"]:
         print(offline())
-    elif sys.argv[1:] == ["essai-v2"]:
+    elif sys.argv[1:] == ["essai-retour"]:
         attempt()
     else:
-        sys.exit("Utilisez ~/tmp/gp104-liens avec check, essai-v2 ou bilan")
+        sys.exit("Utilisez ~/tmp/gp104-retour avec check, essai-retour ou bilan")
 
 
 if __name__ == "__main__":
