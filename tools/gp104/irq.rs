@@ -104,6 +104,16 @@ fn sample(pmc: bool, mut read: impl FnMut(usize) -> Result<u32>) -> Result<Input
     })
 }
 
+pub(super) fn check_pmc(read: impl FnMut(usize) -> Result<u32>) -> Result<()> {
+    let data = sample(true, read)?;
+    ensure(
+        data.global == Some([0; 2])
+            && data.extra == 0xb0000307
+            && data.pairs == [0x02000001, 0x02000001, 1, 1, 1, 1, 1, 1],
+        "Profil PMC ou IRQ différent",
+    )
+}
+
 impl Inputs {
     fn flags(&self) -> [u32; 4] {
         std::array::from_fn(|h| decode(self.pairs[2 * h], self.pairs[2 * h + 1]))

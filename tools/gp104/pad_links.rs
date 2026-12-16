@@ -2,6 +2,8 @@
 //! No address, length, file or value can be supplied on the command line.
 use std::io::{self, Write};
 mod core_masks;
+mod core_sample;
+mod core_words;
 mod irq;
 mod repli;
 
@@ -266,6 +268,16 @@ mod bar {
                 ],
             )
         }
+        pub fn open_core() -> Result<Self> {
+            check()?;
+            Self::map(
+                3,
+                &[
+                    0, 0xe000, 0x610000, 0x611000, 0x612000, 0x616000, 0x619000, 0x61c000,
+                    0x640000, 0x660000,
+                ],
+            )
+        }
         fn map(fd: i32, bases: &[usize]) -> Result<Self> {
             let mut pages = Self(Vec::new());
             for &base in bases {
@@ -376,6 +388,13 @@ fn main() -> Result<()> {
     }
     if args == ["--irq-fd3"] {
         return irq::capture(false);
+    }
+    if args == ["--core-vectors"] {
+        core_sample::vectors();
+        return Ok(());
+    }
+    if args == ["--core-fd3"] {
+        return core_sample::capture();
     }
     if args == ["--pmc-vectors"] {
         irq::pmc_vectors();

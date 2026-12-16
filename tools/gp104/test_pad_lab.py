@@ -218,6 +218,52 @@ class Guards(unittest.TestCase):
         self.assertIn("RETOUR_PHYSIQUE=NON_TENTE\nRETOUR_EXIT=0", result.read_text())
         self.assertEqual(self.pci.call_count, 2)
 
+    def test_core_confirmation_timeout_and_no_retry(self):
+        self.answer.return_value = "OUI PMC"
+        with patch.object(lab, "CORE_REPORTS", self.reports):
+            lab.attempt(core=True)
+            self.run.assert_not_called()
+            self.pci.assert_not_called()
+            self.answer.return_value = "OUI CORE"
+            self.run.side_effect = [None, subprocess.TimeoutExpired([], 8, b"PASSE_CORE=1")]
+            with self.assertRaises(SystemExit):
+                lab.attempt(core=True)
+            with self.assertRaisesRegex(ValueError, "déjà enregistré"):
+                lab.attempt(core=True)
+        result, = self.reports.glob("run-*/result.log")
+        self.assertIn("PASSE_CORE=1\nCORE_EXIT=1 STOP", result.read_text())
+        self.assertEqual(self.run.call_count, 2)
+        self.assertEqual(self.run.call_args.args[0][-2:], [lab.CORE_BROKER, str(lab.CORE_READER)])
+        self.assertIn("--core-fd3", lab.CORE_BROKER)
+
+    def test_core_broker_and_report(self):
+        import core_capture as c
+        lab.offline.return_value = c.RECEIPT
+        self.answer.return_value = "OUI CORE"
+        lines = [c.HEADER]
+        for n in (1, 2):
+            lines += [f"PASSE_CORE={n}", f"CORE_BRUT_{n}=[89abcdef, 07ff0020, 08000040, aabbccdd]"]
+        lines += ["ECART_XOR_MODELE_SIMULE=[00000df4, 0f000040, 00000000, 00a000c0]", c.DENIAL]
+        self.run.side_effect = [None, subprocess.CompletedProcess([], 0, stdout="\n".join(lines).encode())]
+        with patch.object(lab, "CORE_REPORTS", self.reports), patch.object(lab.os, "uname",
+                return_value=Mock(release="7.3.9-1-MANJARO")):
+            lab.attempt(core=True)
+        result, = self.reports.glob("run-*/result.log")
+        text = result.read_text()
+        self.assertEqual(c.parse_report(text), (0x89abcdef, 0x07ff0020, 0x08000040, 0xaabbccdd))
+        self.assertEqual(self.pci.call_count, 2)
+        for old, new in (("CORE_EXIT=0", "CORE_EXIT=1"), ("00e2f0", "00e2f4"), ("aabbccdd", "aabbccde"),
+                         ("00000df4", "00000df5"), ("CORE_BRUT_2", "CORE_BRUT_1"), ("ACCEPTEE", "EN_ATTENTE"),
+                         ("7.3.9", "7.4.0"), ("ECRITURES_MATERIELLES=NON", "ECRITURES_MATERIELLES=OUI")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                c.parse_report(text.replace(old, new, 1))
+        for bad in ("ffffffff", "badf0041"):
+            with self.assertRaisesRegex(ValueError, "invalide"):
+                c.parse_report(text.replace("89abcdef", bad))
+        for n in range(len(text.splitlines())):
+            with self.assertRaises(ValueError):
+                c.parse_report("\n".join(text.splitlines()[:n]))
+
     def test_pmc_refuses_old_confirmation_and_repeat(self):
         self.answer.return_value = "OUI IRQ"
         with patch.object(lab, "PMC_REPORTS", self.reports):
@@ -257,6 +303,18 @@ class Guards(unittest.TestCase):
         result, = self.reports.glob("run-*/result.log")
         text = result.read_text()
         self.assertEqual([row[0] for row in parse_report(text)], [(1 << 26, 1), (0x4000004, 1 << 26)])
+        from joint_pmc import joint
+        heads = [row for _, row in parse_report(text)]
+        with self.assertRaisesRegex(ValueError, "globale différente"):
+            joint(text, heads)
+        stable = text.replace("04000000, 00000001", "00000000, 00000000").replace(
+            "04000004, 04000000", "00000000, 00000000").replace("[1, 0]", "[0, 0]").replace("[1, 1]", "[0, 0]")
+        self.assertEqual(joint(stable, heads), [(0, 0)]*2)
+        for other in (stable.replace("b0000307", "a0000307"), stable.replace("02000001", "02000081")):
+            with self.assertRaisesRegex(ValueError, "diffèrent"):
+                joint(other, heads)
+            with self.assertRaisesRegex(ValueError, "hors scénario"):
+                joint(other, [row for _, row in parse_report(other)])
         self.assertEqual(self.pci.call_count, 2)
         for old, new in (("PMC_EXIT=0", "PMC_EXIT=1"), ("0f100000", "00100000"), ("b0000307", "00000307"),
                          ("00000009", "00000001"), ("[1, 0]", "[1, 1]"), ("GLOBAL_2", "GLOBAL_1"),

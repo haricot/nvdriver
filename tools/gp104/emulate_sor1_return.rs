@@ -1,6 +1,7 @@
 //! CPU-only 0208 fixtures. Pre-ACK EVO words and 21 synthetic software records.
 //! No address from a report is used as a pointer, command or allocation.
 mod core_masks;
+mod core_words;
 mod sor1_denial;
 use nv_rs_core::mmu::gp10x_reservations::Evidence;
 
@@ -27,6 +28,7 @@ struct Evo {
     vga2e: u32,
     masks: [u32; 8],
     b8: Option<u32>,
+    words: [u32; 4],
     // Model which additional bits set by _nv023114rm are read back.
     // The effect of writes on the laptop is unknown.
     readback_d0: u32,
@@ -35,6 +37,7 @@ struct Evo {
 
 #[derive(Clone, Copy)]
 enum Supervisor {
+    NoGlobal([u32; 2]),
     Legacy,
     Idle,
     Waiting,
@@ -101,6 +104,20 @@ impl Trace {
     // _nv022816rm checks the timer after the second poll, even if the
     // requested event is already visible. The caller ignores this status.
     fn supervisor(&mut self, mode: Supervisor) {
+        if let Supervisor::NoGlobal(words) = mode {
+            // Frozen pre-ACK state at both service points, no software request.
+            // _nv024292rm returns 3 for 0x100 (no low event). The second
+            // _nv024662rm still runs, without starting a timeout.
+            for (i, pending) in words.into_iter().enumerate() {
+                assert_eq!(pending, 0);
+                self.log.push("r:0:134000a1".into());
+                self.log.push(format!("r:100:{pending:x}"));
+                if i == 0 {
+                    self.read(0x6100ac, 0x100);
+                }
+            }
+            return;
+        }
         self.service("irq");
         if matches!(mode, Supervisor::Legacy | Supervisor::Idle) {
             self.read(
@@ -188,10 +205,10 @@ impl Trace {
         // Both setters run even on final timeout and when the bit was clear.
         self.vga_field(0x17, evo.vga17, evo.vga17, false);
         self.vga_field(0x2e, evo.vga2e, evo.vga2e, false);
-        for r in [0xe2f0, 0xe2f4] {
-            self.change(r, 0, 0x0800_0040);
+        let words = core_words::model(evo.words);
+        for (i, &reg) in core_words::REGS.iter().enumerate().skip(1) {
+            self.change(reg as u32, evo.words[i], words[i]);
         }
-        self.change(0xe600, 0, 0);
         if failures == 2 {
             TIMEOUT
         } else {
@@ -292,6 +309,7 @@ fn cycles(raw: u32, evo: Evo, from_report: bool) {
         .chain(samples.filter(|_| from_report))
     {
         let evo = Evo { readback_d0, ..evo };
+        let managed = matches!(evo.supervisor, Supervisor::NoGlobal(_));
         let mut t = Trace::default();
         if iteration.unwrap_or(0) == 0 {
             t.read(0x61000c, evo.class);
@@ -308,7 +326,11 @@ fn cycles(raw: u32, evo: Evo, from_report: bool) {
         t.write(0x611498, 0x10000);
         t.write(0x61149c, 77);
         t.change(CORE, raw, raw | 0x10);
-        t.change(0x640000, 0, 0x18);
+        t.change(
+            core_words::REGS[0] as u32,
+            evo.words[0],
+            core_words::model(evo.words)[0],
+        );
         t.write(CORE, 0x01000013);
         t.log.push("ts:0:0".into());
         t.read(0x6194e8, 0x800);
@@ -323,12 +345,24 @@ fn cycles(raw: u32, evo: Evo, from_report: bool) {
                 ]
                 .map(String::from),
             );
-            t.emit("cycle", &[peer, failures], &[TIMEOUT], Evidence::Refused);
+            t.emit(
+                if managed { "pmc_cycle" } else { "cycle" },
+                &[peer, failures],
+                &[TIMEOUT],
+                Evidence::Refused,
+            );
             continue;
         }
         t.read(CORE, active);
         t.log.push("tc:89b:0".into());
-        t.service("setup");
+        // _nv022648rm+0x560 calls +1b8 with flag 0 BEFORE +2a0.
+        if let Supervisor::NoGlobal(words) = evo.supervisor {
+            assert_eq!(words[0], 0);
+            t.log.push("r:0:134000a1".into());
+            t.log.push(format!("r:100:{:x}", words[0]));
+        } else {
+            t.service("setup");
+        }
         t.change(0x6100b8, b8, b8 | 7);
         for ((reg, mask), initial) in MASKS.into_iter().zip(evo.masks) {
             t.change(reg, initial, initial | mask);
@@ -367,7 +401,7 @@ fn cycles(raw: u32, evo: Evo, from_report: bool) {
         };
         if from_report {
             t.emit(
-                "readback",
+                if managed { "pmc_readback" } else { "readback" },
                 &[peer, failures, b8, readback_d0],
                 &[rc],
                 Evidence::Refused,
@@ -484,6 +518,7 @@ fn close(raw: u32, evo: Evo, recovery_only: bool) {
                                     Supervisor::Legacy | Supervisor::Idle => "close",
                                     Supervisor::Waiting => "poll",
                                     Supervisor::Expired => "timeout",
+                                    Supervisor::NoGlobal(_) => unreachable!(),
                                 },
                                 &[active, peer, linked, wrong, full, refs, busy, errors],
                                 &[
@@ -849,10 +884,11 @@ fn main() {
         .skip(1)
         .map(|w| u32::from_str_radix(&w, 16).unwrap())
         .collect();
-    assert!(matches!(args.len(), 25 | 28 | 36 | 53));
+    assert!(matches!(args.len(), 25 | 28 | 36 | 53 | 57 | 61));
     let raw = args[0];
     let evo = Evo {
         b8: args.get(36).copied(),
+        words: [0; 4],
         readback_d0: u32::MAX,
         supervisor: Supervisor::Legacy,
         vga2e: args[9],
@@ -876,7 +912,7 @@ fn main() {
         // Save POST calls _nv021766rm. With the synthetic zero policy
         // _nv021778rm clears field 13 and _nv060348rm clears 0d and
         // 0f, then sets 17. Feed the resulting word into close.
-        let irq = (args.len() == 53).then(|| {
+        let irq = (args.len() >= 53).then(|| {
             assert_eq!(evo.masks, [0, 0, 0, 0, 0, 0, 0x80000000, 0]);
             [
                 args[37..45].try_into().unwrap(),
@@ -889,6 +925,32 @@ fn main() {
         };
         if args.len() >= 36 {
             cycles(raw, after_save, true);
+            if args.len() >= 57 {
+                for (i, pair) in args[53..57].chunks_exact(2).enumerate() {
+                    // Without a Core archive, exercise nonzero operands and
+                    // their complements. They are never report defaults.
+                    let words = if args.len() == 61 {
+                        args[57..].try_into().unwrap()
+                    } else {
+                        let pattern = [0xa5a5_5a5au32, 0x5721_2244, 0x8c17_4092, 0x5aaa_aa55];
+                        if i == 0 {
+                            pattern
+                        } else {
+                            pattern.map(|v| !v)
+                        }
+                    };
+                    let supervisor = Supervisor::NoGlobal(pair.try_into().unwrap());
+                    cycles(
+                        raw,
+                        Evo {
+                            supervisor,
+                            words,
+                            ..after_save
+                        },
+                        true,
+                    );
+                }
+            }
         }
         let (clock, caps, vga3c) = (args[25], args[26], args[27]);
         for supervisor in [Supervisor::Idle, Supervisor::Waiting, Supervisor::Expired] {

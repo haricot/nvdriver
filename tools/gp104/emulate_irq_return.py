@@ -52,7 +52,7 @@ def run_rows(d, disp, calls, frame, rows, steps, sub, reset, fixture=None, manag
             manage(log)
         else:
             f.wq(f.GPU+0x2110, 0)
-        if mode == "irq_timing":
+        if mode in ("irq_timing", "irq_intr"):
             request_vga(d, disp, steps, frame)
         begin(d, steps, (int(x.split(":")[2], 16) for x in io.split(",") if x.startswith("r:")),
               (int(x.split(":")[2], 16) for x in log.split(",") if x.startswith("tc:")))

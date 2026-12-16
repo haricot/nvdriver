@@ -265,7 +265,7 @@ def occupancy(f, ctx):
     return mask
 
 
-def lifecycle(f, disp, ctx, record, owner, mode, args, expected, calls, counts):
+def lifecycle(f, disp, ctx, record, owner, mode, args, expected, calls, counts, *, opening=()):
     reuse = mode == "reuse"
     if not reuse or args == (0,):
         initialize(f, disp, ctx, mode, args, expected, calls, counts)
@@ -282,11 +282,11 @@ def lifecycle(f, disp, ctx, record, owner, mode, args, expected, calls, counts):
     kd = f.q(f.GPU+0x1f58)
     rc = f.call("_nv040067rm", kd, owner, 0, 0, 0x18, 0, stack=(0,)) & 0xffffffff
     if errors >= 3:
-        require(rc == expected[0] and calls == (["023011"] if errors == 3 else [])
+        require(rc == expected[0] and calls == (["023011", *opening] if errors == 3 else [])
                 and not f.b(record) and not f.q(record+4) and not f.b(record+0x40)
                 and occupancy(f, ctx) == 0, "Échec de construction Core")
         return
-    require(rc == 0 and calls == ["023011", "024726", "023975", "025106"]
+    require(rc == 0 and calls == ["023011", *opening, "024726", "023975", "025106"]
             and f.b(record) == 1 and not f.d(record+0x68) and not f.q(record+0x50)
             and [f.d(record+4*i) for i in range(1, 6)] == [77, 78, 0x987d, 3, 0]
             and occupancy(f, ctx) == (expected[1] if reuse else 0xffff), "Création et table Core")

@@ -80,11 +80,12 @@ def observe(d, disp):
 
     def prepare(log):
         require(not frames, "Contexte précédent non libéré")
-        bind(d, disp)
+        intr = bind(d, disp)
         values = [int(x[6:], 16) for x in log.split(",") if x.startswith("r:100:")]
         require(values and all(v in (0, 1 << 26) for v in values), "Scénario global")
         f.state["case"]["reads"] = {0: [0x134000a1], 0x100: values}
         f.wd(serial, 0)
+        return intr
 
     try:
         for name, handler in (("054076", acquire), ("054075", release), ("049674", time)):

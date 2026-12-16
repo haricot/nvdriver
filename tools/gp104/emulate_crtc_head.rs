@@ -72,7 +72,13 @@ impl Channel<'_> {
     // _nv023140rm for _nv040093rm(3, 0) = channel 0, flag = 0.
     fn method(&mut self, offset: u32, data: u32, poll: Poll) {
         let t = &mut self.trace;
-        t.service("platform");
+        if t.direct {
+            // _nv052478rm calls _nv040073rm before _nv037739rm.
+            t.log
+                .extend(["r:100:0", "r:0:134000a1", "r:100:0"].map(String::from));
+        } else {
+            t.service("platform");
+        }
         t.log.push("ts:0:0".into());
         t.output(0x610704, data);
         t.read(CTRL, self.control);
@@ -186,6 +192,8 @@ pub(super) fn cases() {
 // acknowledgement. +378 is unknown, both hypotheses have separate traces.
 pub(super) fn sor1_cases() {
     let skip = std::env::args().nth(3).as_deref() == Some("skip");
+    let direct = std::env::args().nth(4).as_deref() == Some("direct");
+    assert!(!direct || skip);
     let snapshot = std::env::args().nth(2).map(|arg| {
         let data: [u32; 5] = arg
             .split(',')
@@ -218,15 +226,21 @@ pub(super) fn sor1_cases() {
         let mut t = Trace {
             sor1: true,
             topology: skip,
+            direct,
             snapshot,
             prepare: Some((before, after)),
             ..Trace::default()
         };
-        t.read(0x6100ac, 0x100);
-        t.event(0x121b_0000);
-        t.read(0x6100ac, 0x100);
-        t.output(0x6100ac, 0x100);
-        t.read(0x619494, 0x00f3_0008);
+        if direct {
+            // _nv024059rm calls +1368 itself. No 0x6100ac ACK here.
+            t.log.push("e:e126bc6:8940000".into());
+        } else {
+            t.read(0x6100ac, 0x100);
+            t.event(0x121b_0000);
+            t.read(0x6100ac, 0x100);
+            t.output(0x6100ac, 0x100);
+            t.read(0x619494, 0x00f3_0008);
+        }
         let timed_out = vga == Poll::Timeout;
         let control = if timed_out { 0x802 } else { 0x800 };
         t.release(
@@ -239,11 +253,13 @@ pub(super) fn sor1_cases() {
             Channel {
                 trace,
                 control: 0,
-                interrupts: [control, 0x0f10_0000, 0],
+                interrupts: [control, 0x0f10_0000, if direct { 0x100 } else { 0 }],
             }
             .head_zero([0, 0x901, 0, 0, 0, 0, 0], false, [output, first, last]);
         });
-        t.event(0x123a_0000);
+        if !direct {
+            t.event(0x123a_0000);
+        }
         t.emit("sor1");
     }
 }

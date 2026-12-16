@@ -47,7 +47,7 @@ def event_only(d, disp, ctx, record, calls, bank, steps, row):
     apply_vga(bank, d.io)
 
 
-def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, sub, reset):
+def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, sub, reset, *, manage=None):
     from emulate_return_sequence import console, apply_vga, VGA
     from emulate_recovery import request_vga
     for offset, name in ((0x2a0, "023114"), (0x2c0, "023103"), (0x298, "023025")):
@@ -81,6 +81,8 @@ def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, 
             for post in (False, True):
                 console(d, steps, sub, disp, data, bank, True, post)
             request_vga(d, disp, steps, data)
+            if manage:
+                manage(log, errors)
             d.io.clear()
             d.reads = [int(x.split(":")[2], 16) for x in trace.split(",") if x.startswith("r:")]
             f.state["events"].clear()
@@ -99,6 +101,16 @@ def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, 
                 final = mask_writes(d.io, data, b8, accepted)
                 require(final == results.setdefault(accepted, final), "Variation des masques après expiration")
             apply_vga(bank, d.io)
+            if manage:
+                # Close may succeed even though no VGA return was serviced.
+                require(f.b(disp+0x192e) == 1 and not f.b(disp+0x1932)
+                        and not f.d(f.q(f.GPU+0x1f58)+0x304)
+                        and not f.d(f.q(f.GPU+0x1f58)+0x32c), "Service prématuré après fermeture")
+                if errors != 3:
+                    from emulate_return_sequence import pending
+                    calls.clear()
+                    pending(d, disp, steps, data, [0, 0x65], False)
+                    require(not calls and f.b(disp+0x192e), "Demande perdue après expiration")
             for phase in event[0].split("_")[1:]:
                 if phase == "event":
                     if errors != 3:
@@ -117,7 +129,8 @@ def verify_cycle(d, disp, ctx, record, calls, data, rows, single, owner, steps, 
             "Couverture des masques après ouverture")
     equal = sum(all(bank[r] == data[r] for r in MASKS) for bank in results.values())
     source = f"{data[0x6100b8]:08x}" if 0x6100b8 in data else "SIMULE"
-    print(f"CYCLE_CORE_580_RUST=194/194 SANS_COUCHES_AJOUTEES=192 LECTURES_SIMULEES=32 RETOURS_IDENTIQUES={equal} "
+    label = "CYCLE_CORE_PMC_580_RUST" if manage else "CYCLE_CORE_580_RUST"
+    print(f"{label}=194/194 SANS_COUCHES_AJOUTEES=192 LECTURES_SIMULEES=32 RETOURS_IDENTIQUES={equal} "
           f"B0={data[0x6100b0]:08x}->{results[0xf00ff][0x6100b0]:08x} "
           f"D0={data[0x6100d0]:08x}->{data[0x6100d0] | 0xf00ff:08x} "
           f"D0_SI_RELU_INTEGRALEMENT={results[0xf00ff][0x6100d0]:08x} "

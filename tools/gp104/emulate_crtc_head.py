@@ -2,7 +2,7 @@
 from replay_vga import require
 
 
-def bind_head(d, disp, profile=0x30700f0f, *, interrupt_mask=False):
+def bind_head(d, disp, profile=0x30700f0f, *, interrupt_mask=False, native_intr=False):
     """Replace the +e8 recorder with the real 0208 head, output and method HALs."""
     f = d.f
 
@@ -73,6 +73,10 @@ def bind_head(d, disp, profile=0x30700f0f, *, interrupt_mask=False):
         d.io.append(("platform", None, None))
         return 0
 
+    if native_intr:
+        require(interrupt_mask, "Contexte d'interruption absent")
+        # No replacement of _nv052478rm or its service _nv037739rm.
+        return count, ctx
     if interrupt_mask:
         # _nv052478rm builds a 179-bit set, then reaches the interrupt
         # service. Keep that service and its effects external to this test.

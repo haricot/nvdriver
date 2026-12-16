@@ -9,6 +9,7 @@ struct Trace {
     saved: bool,
     active: bool,
     sor1: bool,
+    direct: bool,
     topology: bool,
     snapshot: Option<[u32; 5]>,
     prepare: Option<(emulate_crtc_head::Poll, emulate_crtc_head::Poll)>,
@@ -56,7 +57,7 @@ impl Trace {
     }
 
     // _nv024537rm with four heads, no optional GPU +1ec0 or +20c8
-    // object and Core bit 0 clear. Record the external service boundaries.
+    // object. Model only a clear Core bit 0 or the active state 10.
     fn core(&mut self, general: u32, words: [u32; 4], mut dispatch: impl FnMut(&mut Self, usize)) {
         let global = general >> 8 & 3;
         let heads = words.map(|w| w >> 8 & 0x7f);
@@ -80,7 +81,8 @@ impl Trace {
                 emulate_crtc_head::prepare(self, poll);
             }
         }
-        self.read(0x610490, 0x4807_0088);
+        // An early active sample (state 10) also falls through on this branch.
+        self.read(0x610490, if self.direct { 0xa0003 } else { 0x4807_0088 });
         if self.active {
             self.service("reconfigure");
             if heads.iter().any(|v| v & 3 != 0) {

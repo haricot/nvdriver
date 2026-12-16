@@ -10,53 +10,114 @@ carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## Depuis le clavier du portable
 
-### Interruption globale d’affichage · prochain contrôle manuel
+### Quatre mots du canal Core · prochain contrôle manuel
 
-Seul le contrôle **PMC** reste à faire. Ne pas relancer IRQ ni les
-collectes antérieures. Le registre global 0x000100 détermine si le
-gestionnaire peut sélectionner le moteur d’affichage en l’absence de
-demande logicielle. La mesure FIFO_PMC des archives vient de 0x000200.
-La valeur 0x100 à 0x6100ac est un état local du superviseur.
+Les relevés PMC et antérieurs sont terminés. Le seul test à faire est
+**Core**. Il permet de calculer quels bits le modèle changerait sur le
+portable. Les anciennes simulations commençaient avec quatre zéros.
+La mesure ne suffit pas à autoriser une écriture ni à identifier le
+propriétaire de la mémoire vidéo.
 
 Sur la console texte locale du démarrage Laboratory, avec le compte
-habituel, lancer `~/tmp/gp104-pmc essai` sans sudo devant la commande.
-Lire les conditions et confirmer par `OUI PMC` ou annuler par Entrée.
-Une lecture peut bloquer la machine et imposer un redémarrage manuel
-qui peut aussi se bloquer. Ne pas relancer après un refus, une
-interruption ou un blocage. Le rapport se relit avec `~/tmp/gp104-pmc bilan`.
-Le contrôle `~/tmp/gp104-pmc check` fonctionne hors ligne. Le reçu EVO
-36/36 est historique et concerne le module de la collecte EVO.
+habituel, lancer `~/tmp/gp104-core essai` sans sudo devant la commande.
+Lire les conditions puis confirmer par `OUI CORE` ou annuler par Entrée.
+Même une lecture peut bloquer la machine et imposer un redémarrage
+manuel qui peut aussi se bloquer. Ne pas relancer après un refus, une
+interruption ou un blocage. Conserver le répertoire du rapport.
+Relire avec `~/tmp/gp104-core bilan`. Le contrôle `~/tmp/gp104-core check`
+fonctionne hors ligne. Le reçu EVO 36/36 est historique.
 
 Le courtier ouvre uniquement BAR0 en lecture seule et abandonne ses
 privilèges avant le lecteur Rust. simpledrm reste attaché. Aucun module
 chargé, aucune écriture de registre ou de VRAM, aucun acquittement,
-clignotement ou redémarrage automatique. Les gardes du routage, de la
-console et des masques restent actives. Deux passes espacées de 50 ms
-encadrent chacune les lectures du résumé et des quatre têtes par deux
-lectures de 0x000100. Ces mesures successives ne sont pas atomiques.
+clignotement ou redémarrage automatique. Deux passes espacées de 50 ms
+doivent concorder. Chaque passe vérifie avant et après les quatre mots
+le profil PMC, les têtes, le routage, la classe Core et les champs VGA.
+Les lectures successives ne forment pas un instantané atomique.
 
-| Résultat de DISP_SI_KDISP_NUL | Interprétation pour les deux lectures de la passe |
+| Adresse | Utilisation par 580.178.04 dans le scénario simulé |
 | --- | --- |
-| [1, 1] | Le bit 26 global sélectionne le moteur 2 aux deux instants observés. |
-| [0, 0] | La voie globale seule ne demande pas le service aux instants observés. |
-| [0, 1] ou [1, 0] | Le bit varie pendant la passe. Conserver les deux valeurs. |
+| 0x640000 | À l’ouverture, `_nv040099rm` fournit la base du canal 0. `_nv022648rm` remplace les bits 2 à 11 avec le paramètre simulé 0x18. |
+| 0x00e2f0 et 0x00e2f4 | À la fermeture, `_nv022776rm` appelle `_nv024801rm`. Avec DISP +0x1984 et contexte +0x49f4 nuls, `_nv013160rm` remplace les bits 24 à 26 et positionne les bits 27 et 6. |
+| 0x00e600 | Dans le même cas avec DISP +0x1966 nul, `_nv024804rm` appelle deux fois `_nv023468rm`. Le modèle efface les bits 5 à 7 et 21 à 23. |
 
-Comparer aussi les deux passes. Un `PMC_EXIT=0` indique une collecte
-complète. Le rapport ne mesure ni les champs logiciels de KDISP ni
-la livraison d’un événement après acquittement.
+`ECART_XOR_MODELE_SIMULE` indique les bits qui différeraient de la
+lecture de départ, dans cet ordre. Ces hypothèses dépendent des objets
+logiciels simulés. Même quatre écarts nuls ne prouvent ni la restitution
+de la console ni la possibilité de reprendre le canal. `CORE_EXIT=0`
+confirme uniquement la collecte. Pour le rejeu hors ligne, ajouter
+`--pmc <rapport-PMC> --core <rapport-Core>` aux options de
+`emulate_pad_links.py` utilisées pour IRQ. Sans rapport Core, le mode
+PMC emploie deux motifs complémentaires et les indique comme simulés.
 
-**[D/E]** `emulate_managed_irq.py` vérifie les 1 152 vecteurs du lecteur
-contre le binaire 580.178.04. L’option `--report <result.log>` rejoue
-également les quatre mesures globales et les huit paires de tête.
-Le banc utilise les 13 entrées fixes GP104 de `_nv037646rm`, un GPU
-et un fournisseur d’affichage installé. `_nv037675rm` combine la lecture
-de 0x000100 par `_nv037628rm` et les sources logicielles. Dans ce modèle,
-KDISP +0x304 non nul sélectionne aussi le moteur 2 quand +0x21b vaut
-zéro. Sinon, cette demande logicielle est dirigée vers 0xb1.
+**[QEMU TCG]** Le lecteur et le courtier ont été exécutés sous
+7.3.9-1-MANJARO sur fichier, sans carte transmise à l’invité. Deux
+relevés identiques de quatre mots non nuls ont alimenté le rejeu.
+Une lecture 0xffffffff à 0x00e600 et un changement de l’interruption
+globale ont été refusés séparément.
 
-**[QEMU TCG]** Dans l’invité 7.3.9-1-MANJARO sur fichier simulant
-BAR0, 0x00000020 et 0x04000020 donnent les deux sélections attendues.
-0xffffffff entraîne un refus à la première lecture globale.
+### Interruption globale d’affichage · collecte terminée le 16 décembre 2026
+
+**[Portable, utilisateur]** Les quatre lectures de 0x000100 valent zéro.
+Les deux passes retrouvent 0x0f100000 à 0x610088 et 0xb0000307 à
+0x6100b8. Les paires des quatre têtes concordent avec la collecte IRQ.
+Les drapeaux calculés sous hypothèse KDISP nul restent 9, 1, 1, 1.
+Le bit global 26 est donc absent aux quatre instants observés. Cela
+n’exclut pas une impulsion entre lectures. La mesure FIFO_PMC venait
+de 0x000200. La valeur 0x100 à 0x6100ac concerne le superviseur local.
+
+**[D/E]** Le rejeu des 1 152 vecteurs de `emulate_managed_irq.py`
+et des deux passes concorde avec le binaire 580.178.04. Le banc
+emploie la table fixe de 13 entrées GP104, un GPU et un fournisseur
+d’affichage. `_nv037675rm` peut aussi sélectionner le moteur 2 si
+KDISP +0x304 est déjà non nul et +0x21b vaut zéro.
+
+Avec les options GP104 du banc, `_nv052478rm` appelle `_nv040073rm`
+avant `_nv037739rm`. Sans bit global et sans demande préalable, le
+premier appel n’ajoute aucune demande. Avec une impulsion injectée,
+le cas ordinaire incrémente les compteurs sans laisser de masque.
+La variante simulée avec +0x21e à 1 laisse 0xf à +0x304 et permet
+la sélection ultérieure du moteur. Aucune option du portable n’a changé.
+
+**[D/E]** `emulate_core_vga.py` exécute la construction et la fermeture
+avec les objets issus des quatre sorties DCB. Les deux répartitions
+d’identifiants simulées sont vérifiées séparément. La séquence qui suit
+est conditionnelle au maintien de 0x803 à 0x6194e8 pendant l’ouverture.
+Les réponses après écriture, les délais, les références logicielles,
+les services OS et l’état actif du canal sont simulés.
+
+1. Pendant l’attente de `_nv022648rm`, `_nv024059rm` lit le sélecteur
+   VGA par `_nv023333rm`. Avec 0x803, il appelle directement
+   `_nv024537rm` puis `_nv023613rm` avant la première consultation
+   globale. Cette voie ne requiert pas l’acquittement local de 0x100.
+2. Le pilote relit les liens C, D et E. Chaque méthode 0x220, 0x52c et
+   0x530 traverse le service d’interruption. Si la construction aboutit,
+   `_nv024662rm` avec argument 0 précède les masques de `_nv023114rm`.
+   Une expiration de construction saute cette ouverture des masques.
+3. En fermeture, `_nv023025rm` précède `_nv022816rm`. Le superviseur
+   appelle deux fois `_nv024662rm` avec argument 1 quand 0x6100ac
+   reste à 0x100. Une première expiration Core répète cette séquence.
+   Deux expirations donnent 0x65. Même alors les trois derniers mots
+   du tableau ci-dessus sont traités dans le scénario étudié.
+4. Dans chaque banque, 81 combinaisons de délais VGA et méthodes
+   croisées avec quatre issues Core concordent avec le modèle Rust.
+   Sans demande initiale à +0x192e, les 324 appels à `_nv024937rm`
+   renvoient zéro sans lire le superviseur. Sur 322 cas poursuivis
+   jusqu’au retour VT sans événement, 0x619e08 et 0x619494 diffèrent
+   encore parmi les sélecteurs suivis.
+5. Les deux autres cas injectent l’événement 0 (0x101) et le sélecteur
+   0x800. Avec DISP +0x1982 à 1 et GPU +0x69e4 à 4, le préfixe
+   `_nv023682rm` → `_nv024019rm` → `_nv023677rm` positionne +0x192e.
+   Avec GPU +0x69e4 à zéro, le banc s’arrête juste avant la mise en
+   file OS du rappel `_nv013136rm`. La suite reste à vérifier.
+
+Indépendamment, 194 cycles par passe et par banque partent d’une
+demande déjà active. Lors des 192 fermetures, le délai de retour peut
+expirer en laissant cette demande intacte malgré un statut nul.
+Un événement 2 tardif injecté la consomme. Les deux ordres de retour
+testés conservent des écarts VGA. Ces résultats ne prouvent aucun
+arrêt physique. La réutilisation de VRAM reste refusée. Aucune tentative
+de démarrage du PMU n’a eu lieu.
 
 ### Interruptions des quatre têtes · collecte terminée le 16 décembre 2026
 

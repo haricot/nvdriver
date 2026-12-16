@@ -231,7 +231,13 @@ if __name__ == "__main__":
     parser.add_argument("--retour", type=Path, help="result.log de la collecte de retour SOR1")
     parser.add_argument("--repli", type=Path, help="result.log des masques avant fermeture")
     parser.add_argument("--irq", type=Path, help="result.log des quatre têtes avant acquittement")
+    parser.add_argument("--pmc", type=Path, help="result.log de l'interruption globale")
+    parser.add_argument("--core", type=Path, help="result.log des quatre mots Core avant modification")
     args = parser.parse_args()
+    if args.core and not args.pmc:
+        parser.error("--core exige --pmc")
+    if args.pmc and not args.irq:
+        parser.error("--pmc exige --irq")
     if args.irq and not args.repli:
         parser.error("--irq exige --repli")
     if args.repli and not args.retour:
@@ -242,7 +248,7 @@ if __name__ == "__main__":
         parser.error("--rom et --sha256 requis")
     construct(0, 0, 0)
     with Legacy(f) as driver:
-        display, _, context = bindings(driver, topology=True)
+        display, _, context = bindings(driver, topology=True, native_intr=args.pmc is not None)
         topology = Topology(driver, display, context)
         if args.rom:
             with args.rom.open("rb") as source:
@@ -253,7 +259,7 @@ if __name__ == "__main__":
             if args.liens:
                 from replay_pad_return import replay
                 replay(driver, display, topology, devices, ids, args.liens, READER,
-                       args.retour, args.repli, args.irq)
+                       args.retour, args.repli, args.irq, args.pmc, args.core)
         else:
             verify_profile(driver, display, context)
             selectors(driver, display, topology)

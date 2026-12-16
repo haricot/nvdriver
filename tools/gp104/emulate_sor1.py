@@ -5,9 +5,9 @@ from replay_engine_cache import rust_check
 import report
 
 
-def bindings(d, *, topology=False):
+def bindings(d, *, topology=False, native_intr=False):
     disp = bind(d, True, capture=True, topology=topology)
-    count, ctx = bind_head(d, disp, interrupt_mask=topology)
+    count, ctx = bind_head(d, disp, interrupt_mask=topology, native_intr=native_intr)
     for slot, function in ((0x9a0, "024424"), (0x9b0, "024399"), (0xa00, "024795")):
         require(f.q(disp+slot) == f.by_name["_nv"+function+"rm"], f"Capture HAL {slot:x}")
     return disp, count, ctx
