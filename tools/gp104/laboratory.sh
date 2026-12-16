@@ -33,13 +33,20 @@ if [[ $mode == prepare ]]; then
         export KERNEL_OUTPUT
         KERNEL_OUTPUT="/usr/lib/modules/$(uname -r)/build"
         python3 -B -m unittest discover -s tools/gp104
+        # Firmware-only hosts do not need a private 580 object. Never use a
+        # stale oracle from the caller or skip a failed reference generation.
+        unset NV_RS_GP104_CONSOLE_ORACLE
+        filter=(--skip console_services::compare_all_four_vga_phases_with_580)
         if [[ -n ${NV_RS_580_BINARY:-} ]]; then
             "${REA_PYTHON:-python3}" tools/check_gpu_acr_wpr_region_binary.py --chip-hal 0x1f
             NV_RS_ACR_WPR_REGION_ORACLE=target/gp104-memory/original-acr-wpr-region.txt \
                 cargo test -p nv-rs-core --lib gpu::acr_wpr_region:: -- --include-ignored
+            export NV_RS_GP104_CONSOLE_ORACLE="$PWD/target/gp104-memory/console.oracle"
+            "${REA_PYTHON:-python3}" -B tools/gp104/emulate_console_services.py > "$NV_RS_GP104_CONSOLE_ORACLE"
+            filter=()
         fi
         bash tools/validate_all.sh --offline | tee target-validation.log
-        cargo test -p nv-rs-core --test gp104_first_open_inputs --test gp104_secure_staging -- --include-ignored
+        cargo test -p nv-rs-core --test gp104_first_open_inputs --test gp104_secure_staging -- --include-ignored "${filter[@]}"
         ko=kernel-open/nvidia_rs.ko
         [[ $(modinfo -F name "$ko") == nvidia_rs ]]
         modinfo -F parm "$ko" | grep '^gp104_display_handoff:'

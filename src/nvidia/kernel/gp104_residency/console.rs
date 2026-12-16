@@ -45,6 +45,8 @@ pub(crate) trait Services {
     fn apply(&mut self, value: u32) -> Result<(), NvStatus>;
     fn send(&mut self, key: u32, descriptor: &[u32; 66]) -> Result<(), NvStatus>;
     fn finish(&mut self, argument: u32) -> Result<(), NvStatus>;
+    /// Record the VBIOS result and updated GPU +929 on this owner.
+    fn record_scratch(&mut self, status: NvStatus, blocked: bool);
     /// Timer owner and policy for the same GPU. Independent bound on polls.
     fn timer_state(&self) -> Result<delay::GpuState, NvStatus>;
     fn poll_limit(&self) -> NonZeroU32;
@@ -154,16 +156,23 @@ impl<S: Services> Console for Backend<'_, S> {
             }
             self.write32(0x61949c, (old & !0x400) | (u32::from(selector & 1) << 10))?;
         }
-        // _nv060200rm. An unsupported mode is rejected before save as well.
+        // _nv060200rm. When both software flags are known clear, the
+        // read-only leaf returns 0x3f. _nv057599rm still invokes +1338.
+        // Preserve the leaf result separately from POST. MMIO errors
+        // above and below remain fatal, including an actual Err(0x3f).
         let word = acr_inputs::vbios_slot_238(self, 0)?;
         if self.bios.restore_bit {
             let value = (word & !1) | u32::from(self.bios.blocked);
             acr_inputs::vbios_slot_240(self, 0, value)?;
         } else if self.bios.record_bit {
             self.bios.blocked = word & 1 != 0;
-        } else {
-            return Err(NvStatus(0x3f));
         }
+        let status = if self.bios.restore_bit || self.bios.record_bit {
+            NvStatus::OK
+        } else {
+            NvStatus(0x3f)
+        };
+        self.services.record_scratch(status, self.bios.blocked);
         Ok(())
     }
     fn route_head(&mut self, index: u32) -> Result<(), Failure> {
@@ -241,7 +250,7 @@ impl<S: Services> Session<S> {
         if services.capture() != id {
             return Err(Error::StaleCapture);
         }
-        if bios.blocked || !(bios.restore_bit || bios.record_bit) {
+        if bios.blocked {
             return Err(Error::Display(Failure::Io(NvStatus::NOT_SUPPORTED)));
         }
         let gpu = lease.try_clone().map_err(|_| Error::Foreign)?;

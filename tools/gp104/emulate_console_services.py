@@ -131,8 +131,16 @@ def replay():
                           ("049086", resolve_timer), ("005245", cast),
                           ("050428", lookup), ("050510", send), ("050526", finish)]:
         o.install(o.by_name["_nv"+name+"rm"], handler, replace=True)
+    # Observe the leaf return before the caller overwrites RAX with +1338.
+    after_bios = o.by_name["_nv057599rm"]+0x2bc
+
+    def bios_status(cpu, *_):
+        record("scratch", cpu.reg_read(o.UC_X86_REG_RAX) & 0xffffffff,
+               cpu.mem_read(o.GPU+0x929, 1)[0])
+
+    o.cpu.hook_add(o.UC_HOOK_CODE, bios_status, begin=after_bios, end=after_bios)
     o.cpu.ctl_flush_tb()
-    for case in range(256):
+    for case in range(320):
         mask = case & 15
         mode = case >> 4
         present, found, veto, enabled = mode != 0, mode != 1, mode == 2, mode != 3
@@ -142,6 +150,8 @@ def replay():
         option = (mask ^ mode) & 1
         selector = [0xff, 0, 1, 0x32, 0x31][(case+mode) % 5]
         store, capture = (mode >> 1) & 1, int(mode % 4 != 2)
+        if case >= 256:
+            store, capture = 0, 0
         o.wq(o.GPU+0x2068, peer if present else 0)
         o.wb(element+0x34, 7 if found else 1)
         o.wd(owner+0x1eac, minimum)
@@ -165,11 +175,12 @@ def replay():
         for save, post, phase in [(1, 0, 2), (1, 1, 3), (0, 0, 1), (0, 1, 0)]:
             o.wd(args, save)
             result = o.call("_nv057598rm" if post else "_nv057599rm", control, args) & 0xffffffff
-            refused = not save and post and not store and (mask & 1)
+            refused = not save and post and capture and not store and (mask & 1)
             assert result == (0x56 if refused else 0), (case, phase, result)
             assert o.d(disp+0x43e0c) == (1 if refused else phase)
             assert o.cpu.mem_read(o.GPU+0x96f, 1)[0] == int(not save and post and not refused)
             record("stage", phase, result)
+        assert [x for op, x, _ in events if op == "scratch"] == [0 if store or capture else 0x3f]
         for entry in events:
             print(*entry)
 

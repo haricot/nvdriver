@@ -79,6 +79,9 @@ impl Services for Owner<'_> {
         log("finish", arg, 0);
         self.check("finish")
     }
+    fn record_scratch(&mut self, status: NvStatus, blocked: bool) {
+        log("scratch", status.0, u32::from(blocked));
+    }
     fn timer_state(&self) -> Result<delay::GpuState, NvStatus> {
         Ok(delay::GpuState {
             attached_915: self.fault != "detach",
@@ -204,7 +207,7 @@ fn same_owner_required_across_delivery_and_all_service_failures_are_terminal() {
 }
 
 #[test]
-fn unavailable_scratch_policy_or_blocked_owner_refuses_capture_without_reads() {
+fn blocked_owner_refuses_capture_without_reads() {
     let mut loader = loader();
     let f = posted_gp104(&mut loader);
     let id = Cell::new(f.owner.id);
@@ -212,11 +215,11 @@ fn unavailable_scratch_policy_or_blocked_owner_refuses_capture_without_reads() {
     let mut guard = f.guard;
     let lease = guard.gpu;
     TRACE.set(Some(Vec::new()));
-    for blocked in [false, true] {
+    for restore in [false, true] {
         let bios = Bios {
-            restore_bit: blocked,
-            record_bit: blocked,
-            blocked,
+            restore_bit: restore,
+            record_bit: !restore,
+            blocked: true,
             option: true,
             selector: 2,
         };
@@ -238,6 +241,7 @@ fn compare_all_four_vga_phases_with_580() {
         std::fs::read_to_string(std::env::var_os("NV_RS_GP104_CONSOLE_ORACLE").unwrap()).unwrap();
     let mut cases = 0;
     let mut refused = 0;
+    let mut read_only = 0;
     for case in data.split("START ").skip(1) {
         let mut lines = case.lines();
         let fields: Vec<u32> = lines
@@ -279,6 +283,9 @@ fn compare_all_four_vga_phases_with_580() {
                 phases.push((x, y, expected.len()));
                 continue;
             }
+            if op == "scratch" && x == 0x3f {
+                read_only += 1;
+            }
             if op == "r" {
                 guard.io.registers.entry(x).or_insert(y);
             }
@@ -313,7 +320,7 @@ fn compare_all_four_vga_phases_with_580() {
         assert_eq!(actual, expected, "case {cases}");
         cases += 1;
     }
-    assert_eq!((cases, refused), (256, 64));
+    assert_eq!((cases, refused, read_only), (320, 64, 64));
 }
 
 #[test]
@@ -385,4 +392,93 @@ fn head_clock_delay_is_conditional_bounded_and_checked_before_the_next_head() {
         assert!(guard.slot.display_return_pending());
         assert_eq!(unsafe { txn.resume(&mut guard) }, Err(Failure::Interrupted));
     }
+}
+
+#[test]
+#[ignore = "requires installed GP104 firmware"]
+fn shared_lease_orders_console_firmware_retirement_and_late_completion() {
+    use super::{
+        gp10x_secure, OwnershipReport, ProtectionEvidence, Reservation, ReservationSnapshot,
+    };
+    let mut loader = loader();
+    let f = posted_gp104(&mut loader);
+    let id = Cell::new(f.owner.id);
+    let status = Cell::new(done());
+    let services = Owner {
+        id: &id,
+        status: &status,
+        cases: [1, 1, 0, 1, 0, 1, 7],
+        fault: "",
+    };
+    let bios = Bios {
+        restore_bit: false,
+        record_bit: false,
+        blocked: false,
+        option: false,
+        selector: 0xff,
+    };
+    let mut guard = f.guard;
+    let lease = guard.gpu;
+    guard
+        .io
+        .registers
+        .extend([(0x619e04, 1), (0x619e08, 0xaabb0102)]);
+    let inputs = unsafe { gp10x_secure::first_open_inputs(&lease) }.unwrap();
+    let mut txn =
+        unsafe { Session::capture(&lease, &mut guard, id.get(), bios, services) }.unwrap();
+    // Only the mock supplies a new, independent inventory and quiescence.
+    let acquire = |guard: &mut super::gpu::LockedGpuRegisters, generation: u64| {
+        let id = CaptureId {
+            generation: generation.try_into().unwrap(),
+            ..f.owner.id
+        };
+        unsafe {
+            Reservation::acquire(
+                &lease,
+                guard,
+                OwnershipReport { id, ..f.owner },
+                ReservationSnapshot { id, ..f.snapshot },
+                ProtectionEvidence {
+                    id,
+                    ..f.protections
+                },
+                f.request,
+            )
+        }
+    };
+    assert!(matches!(acquire(&mut guard, 2), Err(-16)));
+    unsafe { txn.finish_save(&mut guard) }.unwrap();
+    assert!(matches!(acquire(&mut guard, 1), Err(-116)));
+    let mut reservation = acquire(&mut guard, 2).ok().unwrap();
+    unsafe {
+        reservation.prepare(
+            inputs,
+            gp10x_secure::SignatureModes {
+                pmu_debug: false,
+                sec2_debug: false,
+            },
+        )
+    }
+    .unwrap();
+    assert!(reservation.firmware().is_some());
+    let before = guard.io.clone();
+    assert_eq!(unsafe { txn.resume(&mut guard) }, Err(Failure::Resident));
+    assert_eq!(guard.io, before);
+    unsafe { reservation.retire(&mut guard) }.unwrap();
+    assert!(reservation.firmware().is_none());
+    status.set(Supervisor {
+        request_pending: true,
+        ..done()
+    });
+    assert_eq!(unsafe { txn.resume(&mut guard) }, Ok(Outcome::Waiting));
+    assert!(matches!(acquire(&mut guard, 3), Err(-16)));
+    status.set(done());
+    guard.io.registers.insert(0x614140, 2);
+    guard.io.timer_step = 1280;
+    assert_eq!(unsafe { txn.resume(&mut guard) }, Ok(Outcome::Returned));
+    assert_eq!(guard.io.registers[&0x619e08], 0xaabb0000);
+    assert_eq!(guard.io.registers[&0x619e0c], 0x102);
+    assert_eq!(guard.io.registers[&0x614140], 0);
+    assert_eq!(guard.io.starts, 0);
+    assert!(matches!(acquire(&mut guard, 2), Err(-116)));
 }
