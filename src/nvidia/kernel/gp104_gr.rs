@@ -651,7 +651,7 @@ impl Topology {
         self.program_tile_mapping(guard)?;
         // gm200_grctx_generate_dist_skip_table
         let mut skip = [0u8; 32];
-        for (gpc, &count) in self.tpcs[..self.gpcs as usize].iter().enumerate() {
+        for gpc in 0..self.gpcs as usize {
             for ppc in 0..c.ppc_nr {
                 let mask = u32::from(self.ppc_masks[gpc][ppc]);
                 let mut kept = mask;
@@ -799,7 +799,6 @@ impl Topology {
 #[inline(never)]
 pub(crate) unsafe fn bootstrap_context_controllers(
     guard: &mut LockedGpuRegisters,
-    graphics: &NonContextInit,
     secure: &crate::gp104_residency::Reservation,
 ) -> Result<
     (
@@ -816,6 +815,9 @@ pub(crate) unsafe fn bootstrap_context_controllers(
     const GPCCS: u32 = 0x41a000;
     const SEC2: u32 = gp107_sec2::GP107_SEC2;
     let projection = secure.verified_graphics(guard).map_err(|_| -22)?;
+    // GR must use the four files validated for this reservation. Never
+    // accept a second firmware set from a different probe or filesystem.
+    let graphics = secure.firmware().ok_or(-22)?.graphics();
     let floors = graphics.initialize(guard)?;
     guard.write(SEC2 + 0x014, u32::MAX)?;
     start_secure_falcon(guard, SEC2)?;

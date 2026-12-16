@@ -1,0 +1,220 @@
+//! GP104 four-head VGA return, no VBE and default VGA policy only.
+//! _nv057599rm / _nv021767rm / _nv060431rm (580.178.04).
+//! This transaction does not detach a display or establish engine ownership.
+//! No physical Console implementation is provided.
+use super::{Error, Residency, NEXT};
+use crate::gpu::registers::RegisterIo;
+use core::{num::NonZeroU64, sync::atomic::Ordering};
+use nv_rs_abi::NvStatus;
+
+const HEADS: [u32; 4] = [0x619e00, 0x619e10, 0x619e20, 0x619e30];
+
+/// OS/HAL boundaries for this specific path. The provider serializes all
+/// events and register users, including through the final readback.
+pub trait Console: RegisterIo {
+    /// _nv050971rm after the VGA switch.
+    fn before_heads(&mut self) -> Result<(), NvStatus>;
+    /// _nv059906rm and the display +1338 callback.
+    fn after_heads(&mut self) -> Result<(), NvStatus>;
+    /// Complete _nv057598rm and confirm independent console restoration.
+    fn post_and_verify(&mut self) -> Result<(), NvStatus>;
+}
+
+/// Software state sampled under the supervisor lock. These are not MMIO
+/// addresses. Event 2 must belong to this transaction, after dispatch returns.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Supervisor {
+    pub wait_status: u32,
+    pub event_two_completed: bool,
+    pub request_pending: bool,   // +192e
+    pub transition_active: bool, // +1914
+    pub dispatch: [bool; 3],     // +1930..+1932
+    pub deferred_work: bool,     // +1f11, +2be0 and outstanding callbacks
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Waiting,
+    Returned,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    Foreign,
+    Resident,
+    Interrupted,
+    Wait(u32),
+    Io(NvStatus),
+    Readback,
+}
+impl From<NvStatus> for Failure {
+    fn from(error: NvStatus) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Moving or dropping this key never clears the owner's exclusion.
+#[derive(Debug)]
+#[must_use]
+pub struct Ticket(u64);
+
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Saved,
+    Waiting,
+    Interrupted,
+}
+
+pub(super) struct Pending {
+    id: u64,
+    saved: [(u32, u32); 4],
+    phase: Phase,
+}
+
+fn read(io: &mut impl RegisterIo, offset: u32) -> Result<u32, Failure> {
+    let value = io.read32(offset)?;
+    if value == u32::MAX || value >> 20 == 0xbad {
+        return Err(Failure::Readback);
+    }
+    Ok(value)
+}
+
+fn field(
+    io: &mut impl Console,
+    addr: u32,
+    mask: u32,
+    value: u32,
+    twice: bool,
+) -> Result<(), Failure> {
+    let old = read(io, addr)?;
+    // The full-field HAL path reads twice. Refuse an unstable source instead
+    // of overwriting a concurrent change on the second read.
+    if twice && read(io, addr)? != old {
+        return Err(Failure::Readback);
+    }
+    io.write32(addr, (old & !mask) | (value & mask))?;
+    Ok(())
+}
+
+impl Pending {
+    fn restore(&self, io: &mut impl Console) -> Result<(), Failure> {
+        for mask in [0x800, 0x8000] {
+            field(io, 0x619498, mask, 0, true)?;
+        }
+        io.before_heads()?;
+        for (base, (enable, saved)) in HEADS.into_iter().zip(self.saved) {
+            field(io, base + 4, 1, enable, true)?;
+            for mask in [0xff, 0xff00] {
+                field(io, base + 8, mask, 0, false)?;
+            }
+            for mask in [0xff, 0xff00] {
+                field(io, base + 12, mask, saved, false)?;
+            }
+        }
+        field(io, 0x619480, 0x4000, 0, true)?;
+        field(io, 0x619494, 8, 0, true)?;
+        io.after_heads()?;
+        for (base, (enable, _)) in HEADS.into_iter().zip(self.saved) {
+            if read(io, base + 4)? & 1 != enable {
+                return Err(Failure::Readback);
+            }
+        }
+        io.post_and_verify()?;
+        // Additional driver validation, outside the original VT_PRE trace.
+        // A late event 2 can copy the now cleared +8 back over +12.
+        for (base, (enable, saved)) in HEADS.into_iter().zip(self.saved) {
+            if read(io, base + 4)? & 1 != enable
+                || read(io, base + 8)? & 0xffff != 0
+                || read(io, base + 12)? & 0xffff != saved
+            {
+                return Err(Failure::Readback);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Residency {
+    pub fn display_return_pending(&self) -> bool {
+        self.display
+            .as_ref()
+            .is_some_and(|p| p.phase != Phase::Saved)
+    }
+
+    /// Save before the handoff. A failed save performs no writes. Invalidate
+    /// prior inventories, including after a successful return to the console.
+    pub fn save_display(
+        &mut self,
+        generation: NonZeroU64,
+        io: &mut impl RegisterIo,
+    ) -> Result<Ticket, Error> {
+        if self.active.is_some() || self.display.is_some() {
+            return Err(Error::Busy);
+        }
+        if generation.get() <= self.last_generation {
+            return Err(Error::StaleCapture);
+        }
+        let mut saved = [(0, 0); 4];
+        for (base, head) in HEADS.into_iter().zip(&mut saved) {
+            let enable = read(io, base + 4).map_err(Error::Display)?;
+            let low = read(io, base + 8).map_err(Error::Display)?;
+            let high = read(io, base + 8).map_err(Error::Display)?;
+            if (low ^ high) & 0xffff != 0 {
+                return Err(Error::Display(Failure::Readback));
+            }
+            *head = (enable & 1, low & 0xffff);
+        }
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Exhausted)?;
+        self.last_generation = generation.get();
+        self.display = Some(Pending {
+            id,
+            saved,
+            phase: Phase::Saved,
+        });
+        Ok(Ticket(id))
+    }
+
+    /// One bounded decision per supervisor delivery, no poll or retry loop.
+    /// The caller retains power and the same serialized owner across waits.
+    pub fn return_display(
+        &mut self,
+        ticket: &Ticket,
+        status: Supervisor,
+        io: &mut impl Console,
+    ) -> Result<Outcome, Failure> {
+        let pending = self
+            .display
+            .as_mut()
+            .filter(|p| p.id == ticket.0)
+            .ok_or(Failure::Foreign)?;
+        if pending.phase == Phase::Interrupted {
+            return Err(Failure::Interrupted);
+        }
+        // A saved image may coexist with a separately granted reservation.
+        // Return starts only after retirement and then excludes new grants
+        // across waits, including when a caller drops its temporary guard.
+        if self.active.is_some() {
+            return Err(Failure::Resident);
+        }
+        pending.phase = Phase::Waiting;
+        if status.wait_status != 0 {
+            return Err(Failure::Wait(status.wait_status));
+        }
+        // _nv024937rm returns zero on timer status 0x65 even when +192e
+        // is still set. Do not start VT_PRE on the strength of that zero.
+        if !status.event_two_completed
+            || status.request_pending
+            || status.transition_active
+            || status.dispatch.contains(&true)
+            || status.deferred_work
+        {
+            return Ok(Outcome::Waiting);
+        }
+        pending.phase = Phase::Interrupted;
+        pending.restore(io)?;
+        self.display = None;
+        Ok(Outcome::Returned)
+    }
+}

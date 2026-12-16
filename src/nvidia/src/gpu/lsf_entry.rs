@@ -448,6 +448,10 @@ impl AllocationRequest {
     }
 }
 
+// Packed 64-bit addresses in the loader record written by _nv028607rm.
+pub(super) const CODE_ADDRESS: usize = 0x24;
+pub(super) const DATA_ADDRESS: usize = 0x40;
+
 /// The original logs an assertion and continues when the image address, the
 /// application offset, the data offset or the code offset is not a multiple
 /// of 256; here such a descriptor is rejected.
@@ -474,11 +478,11 @@ fn loader_boot_descriptor(
         *b = core::hint::black_box(0);
     }
     word(output, 0x20, dma_context);
-    output[0x24..0x2c].copy_from_slice(&code.to_le_bytes());
+    output[CODE_ADDRESS..CODE_ADDRESS + 8].copy_from_slice(&code.to_le_bytes());
     word(output, 0x2c, loader.code_offset);
     word(output, 0x30, loader.code_size);
     word(output, 0x3c, loader.app_entry);
-    output[0x40..0x48].copy_from_slice(&data.to_le_bytes());
+    output[DATA_ADDRESS..DATA_ADDRESS + 8].copy_from_slice(&data.to_le_bytes());
     word(output, 0x48, loader.data_size);
     if let Some(offset) = arguments {
         word(output, 0x4c, 1);

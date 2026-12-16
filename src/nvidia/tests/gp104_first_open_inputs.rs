@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 #[path = "../kernel/firmware_pack.rs"]
 mod firmware_pack;
+#[path = "../kernel/gp104_gr.rs"]
+mod gp104_gr;
 #[path = "../kernel/gp104_residency.rs"]
 mod gp104_residency;
 #[path = "../kernel/gp10x_secure.rs"]
@@ -60,6 +62,9 @@ mod gpu {
         pub fn identity(&self) -> Result<(u32, u32), i32> {
             Ok((0x13, 4))
         }
+        pub fn same_owner(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
         pub fn try_clone(&self) -> Result<Self, i32> {
             Ok(*self)
         }
@@ -92,6 +97,17 @@ mod gpu {
         pub wpr_queries: Vec<u32>,
         pub wpr_restore_fails: bool,
     }
+    impl nv_rs_core::gpu::gp10x_secure_transport::residency::display::Console for GpuRegisters {
+        fn before_heads(&mut self) -> Result<(), NvStatus> {
+            Err(NvStatus::INVALID_ARGUMENT)
+        }
+        fn after_heads(&mut self) -> Result<(), NvStatus> {
+            panic!("failed service")
+        }
+        fn post_and_verify(&mut self) -> Result<(), NvStatus> {
+            panic!("failed service")
+        }
+    }
     impl GpuRegisters {
         pub fn clear_pramin_fixture(&mut self) {
             self.memory.clear();
@@ -108,6 +124,12 @@ mod gpu {
         pub io: GpuRegisters,
     }
     impl LockedGpuRegisters {
+        pub fn read(&mut self, _: u32) -> Result<u32, i32> {
+            panic!("premature GR read")
+        }
+        pub fn write(&mut self, _: u32, _: u32) -> Result<(), i32> {
+            panic!("premature GR write")
+        }
         pub fn pci_token(&self) -> *mut c_void {
             self.gpu.pci_token()
         }
@@ -214,12 +236,15 @@ struct Loader {
     calls: usize,
     fail_at: Option<usize>,
     corrupt_method: bool,
+    malformed: Option<usize>,
 }
 
 impl Loader {
     fn run(&mut self) -> Result<[u32; 3], i32> {
         self.calls = 0;
-        let result = unsafe { gp10x_secure::first_open_inputs(std::ptr::from_mut(self).cast()) };
+        let lease = gpu::GpuLease(std::ptr::from_mut(self).cast());
+        let result =
+            unsafe { gp10x_secure::first_open_inputs(&lease) }.map(|inputs| inputs.sizes());
         HANDLES.with(|live| assert_eq!(live.get(), 0, "leaked firmware on call {}", self.calls));
         result
     }
@@ -245,7 +270,7 @@ unsafe extern "C" fn nv_rs_firmware_request(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/lib/firmware"));
     let path = root.join(name);
-    let bytes = if loader.corrupt_method && name.ends_with("/sw_method_init.bin") {
+    let mut bytes = if loader.corrupt_method && name.ends_with("/sw_method_init.bin") {
         vec![0; 7]
     } else if let Ok(bytes) = fs::read(&path) {
         bytes
@@ -265,6 +290,21 @@ unsafe extern "C" fn nv_rs_firmware_request(
         }
         output.stdout
     };
+    if loader.malformed == Some(loader.calls) {
+        let read =
+            |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let header = read(12) as usize;
+        if name.contains("ucode_") {
+            // Fits the file before alignment. Its effective DMA overruns it.
+            let load = read(header + 24) as usize;
+            let start = read(20) - 0x101;
+            bytes[load + 20..load + 24].copy_from_slice(&start.to_le_bytes());
+            bytes[load + 24..load + 28].copy_from_slice(&0x101u32.to_le_bytes());
+        } else {
+            // Valid container slice, invalid IMEM page count.
+            bytes[header + 12..header + 16].copy_from_slice(&255u32.to_le_bytes());
+        }
+    }
     unsafe {
         *data = bytes.as_ptr();
         *size = bytes.len();
@@ -327,6 +367,7 @@ fn first_missing_firmware_preserves_linux_errno() {
         calls: 0,
         fail_at: Some(1),
         corrupt_method: false,
+        malformed: None,
     };
     assert_eq!(loader.run(), Err(-2));
     assert_eq!(loader.calls, 1);
@@ -339,6 +380,7 @@ fn first_open_validates_real_images_and_releases_every_handle_on_failure() {
         calls: 0,
         fail_at: None,
         corrupt_method: false,
+        malformed: None,
     };
     let [region, load, unload] = loader.run().unwrap();
     assert_eq!(region, 0x40000);
@@ -350,6 +392,12 @@ fn first_open_validates_real_images_and_releases_every_handle_on_failure() {
         assert_eq!(loader.calls, failure);
     }
     loader.fail_at = None;
+    for (bad_file, last_request) in [(12, 13), (13, 13), (14, 15), (15, 15)] {
+        loader.malformed = Some(bad_file);
+        assert_eq!(loader.run(), Err(-22), "malformed request {bad_file}");
+        assert_eq!(loader.calls, last_request);
+    }
+    loader.malformed = None;
     loader.corrupt_method = true;
     assert_eq!(loader.run(), Err(-22));
     assert_eq!(loader.calls, 19);
@@ -473,6 +521,7 @@ fn incomplete_engine_and_vram_evidence_never_grants_a_reservation() {
         calls: 0,
         fail_at: Some(1),
         corrupt_method: false,
+        malformed: None,
     };
     let ReservationFixture {
         mut guard,
@@ -611,6 +660,7 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         calls: 0,
         fail_at: Some(1),
         corrupt_method: false,
+        malformed: None,
     };
     let ReservationFixture {
         mut guard,
@@ -669,10 +719,27 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         unsafe { reservation.start_acr(&mut guard, |_, _| panic!("unprepared firmware")) },
         Err(-22)
     );
-    assert_eq!(unsafe { reservation.prepare(modes()) }, Err(-2));
+    let request_inputs = || unsafe { gp10x_secure::first_open_inputs(&lease) };
+    assert!(matches!(request_inputs(), Err(-2)));
     assert!(matches!(acquire(&mut guard, protections), Err(-16)));
-    unsafe { reservation.prepare(modes()) }.unwrap();
-    assert_eq!(unsafe { reservation.prepare(modes()) }, Err(-16));
+    let mut peer_loader = Loader {
+        calls: 0,
+        fail_at: None,
+        corrupt_method: false,
+        malformed: None,
+    };
+    let peer_lease = gpu::GpuLease(std::ptr::from_mut(&mut peer_loader).cast());
+    let foreign = unsafe { gp10x_secure::first_open_inputs(&peer_lease) }.unwrap();
+    let original = guard.io.clone();
+    assert_eq!(unsafe { reservation.prepare(foreign, modes()) }, Err(-19));
+    assert!(reservation.firmware().is_none());
+    assert_eq!(guard.io, original);
+    HANDLES.with(|live| assert_eq!(live.get(), 0));
+    unsafe { reservation.prepare(request_inputs().unwrap(), modes()) }.unwrap();
+    assert_eq!(
+        unsafe { reservation.prepare(request_inputs().unwrap(), modes()) },
+        Err(-16)
+    );
     assert!(reservation.verified_graphics(&mut guard).is_err());
     let mut peer = gpu::LockedGpuRegisters {
         gpu: gpu::GpuLease(std::ptr::null_mut()),
@@ -687,7 +754,10 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
     assert!(unsafe { reservation.retire(&mut peer) }.is_err());
     assert!(guard.slot.occupied().is_some());
     unsafe { reservation.retire(&mut guard) }.unwrap();
-    assert_eq!(unsafe { reservation.prepare(modes()) }, Err(-19));
+    assert_eq!(
+        unsafe { reservation.prepare(request_inputs().unwrap(), modes()) },
+        Err(-19)
+    );
     assert!(guard.slot.occupied().is_none());
     assert!(matches!(acquire(&mut guard, protections), Err(-116)));
     use nv_rs_core::gpu::{
@@ -708,6 +778,10 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
             generation: (fault as u64 + 2).try_into().unwrap(),
             ..id
         };
+        let before = loader.calls;
+        let inputs = request_inputs().unwrap();
+        assert_eq!(loader.calls, before + 19);
+        loader.fail_at = Some(before + 20);
         let mut r = unsafe {
             Reservation::acquire(
                 &lease,
@@ -729,7 +803,15 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         }
         .ok()
         .unwrap();
-        unsafe { r.prepare(modes()) }.unwrap();
+        unsafe { r.prepare(inputs, modes()) }.unwrap();
+        HANDLES.with(|live| assert_eq!(live.get(), 8));
+        // No GR access or second request before ACR readback is verified.
+        assert!(matches!(
+            unsafe { gp104_gr::bootstrap_context_controllers(&mut guard, &r) },
+            Err(-22)
+        ));
+        assert_eq!(loader.calls, before + 19);
+        loader.fail_at = None;
         let placement = r.firmware().unwrap().placement();
         assert!(r.verified_graphics(&mut guard).is_err());
         guard.io.clear_pramin_fixture();
@@ -886,4 +968,66 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
             .extend([(post, 2), (capacity_register, 0x208)]);
     }
     HANDLES.with(|live| assert_eq!(live.get(), 0));
+}
+
+#[test]
+fn pending_or_failed_display_return_excludes_kernel_grants() {
+    use nv_rs_core::gpu::gp10x_secure_transport::residency::display::{
+        Failure, Outcome, Supervisor,
+    };
+    let mut loader = Loader {
+        calls: 0,
+        fail_at: None,
+        corrupt_method: false,
+        malformed: None,
+    };
+    let ReservationFixture {
+        mut guard,
+        owner,
+        snapshot,
+        protections,
+        request,
+    } = posted_gp104(&mut loader);
+    let lease = guard.gpu;
+    let key = guard
+        .slot
+        .save_display(owner.id.generation, &mut guard.io)
+        .unwrap();
+    let mut status = Supervisor {
+        request_pending: true,
+        ..Supervisor::default()
+    };
+    assert_eq!(
+        guard.slot.return_display(&key, status, &mut guard.io),
+        Ok(Outcome::Waiting)
+    );
+    for interrupted in [false, true] {
+        if interrupted {
+            status.request_pending = false;
+            status.event_two_completed = true;
+            assert_eq!(
+                guard.slot.return_display(&key, status, &mut guard.io),
+                Err(Failure::Io(nv_rs_abi::NvStatus::INVALID_ARGUMENT))
+            );
+        }
+        let id = CaptureId {
+            generation: 2.try_into().unwrap(),
+            ..owner.id
+        };
+        let before = guard.io.clone();
+        let refusal = unsafe {
+            Reservation::acquire(
+                &lease,
+                &mut guard,
+                OwnershipReport { id, ..owner },
+                ReservationSnapshot { id, ..snapshot },
+                ProtectionEvidence { id, ..protections },
+                request,
+            )
+        };
+        assert!(matches!(refusal, Err(-16)));
+        assert_eq!(guard.io, before);
+        assert!(guard.slot.occupied().is_none());
+        assert_eq!(loader.calls, 0);
+    }
 }

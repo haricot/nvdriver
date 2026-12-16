@@ -1,4 +1,6 @@
 //! Driver-local ownership of the secure tail of an already granted GP104 heap.
+pub mod display;
+
 use super::{stage, Image, Placement, StageError};
 use crate::{
     mmu::{pramin, vram::Range},
@@ -16,6 +18,7 @@ pub enum Error {
     Foreign,
     StaleCapture,
     Sequence,
+    Display(display::Failure),
     Transfer(StageError),
     Restore(pramin::Error),
 }
@@ -63,6 +66,7 @@ struct Active {
 #[derive(Default)]
 pub struct Residency {
     active: Option<Active>,
+    display: Option<display::Pending>,
     // Retain the high-water mark across retirement. A previous inventory
     // must never grant the same memory again after a later hardware user.
     last_generation: u64,
@@ -73,6 +77,7 @@ impl Residency {
     pub const fn new() -> Self {
         Self {
             active: None,
+            display: None,
             last_generation: 0,
             window: pramin::Window::new(),
         }
@@ -90,7 +95,7 @@ impl Residency {
         heap: Projection,
         generation: core::num::NonZeroU64,
     ) -> Result<Claim, Error> {
-        if self.active.is_some() {
+        if self.active.is_some() || self.display_return_pending() {
             return Err(Error::Busy);
         }
         if generation.get() <= self.last_generation {
@@ -102,7 +107,7 @@ impl Residency {
     }
 
     pub fn reserve(&mut self, heap: Projection) -> Result<Claim, Error> {
-        if self.active.is_some() {
+        if self.active.is_some() || self.display_return_pending() {
             return Err(Error::Busy);
         }
         let (placement, graphics) = Placement::split(heap).ok_or(Error::Geometry)?;

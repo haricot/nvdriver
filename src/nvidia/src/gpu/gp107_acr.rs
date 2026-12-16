@@ -279,6 +279,17 @@ impl<'a> AcrFirmware<'a> {
             .start
             .checked_next_multiple_of(0x100)
             .ok_or(Error::Firmware)?;
+        // The signed loader fetches from the rounded offset, retaining the
+        // original length. Parsing the unrounded segment alone is insufficient.
+        let secure_bytes = self
+            .secure_code
+            .end
+            .checked_sub(self.secure_code.start)
+            .ok_or(Error::Firmware)?;
+        segment(secure_offset, secure_bytes, self.image.len())?;
+        image_address
+            .checked_add(self.image.len() as u64)
+            .ok_or(Error::Placement)?;
         for word in output.as_chunks_mut::<4>().0 {
             word.copy_from_slice(&core::hint::black_box(0u32).to_le_bytes());
         }
@@ -289,7 +300,7 @@ impl<'a> AcrFirmware<'a> {
             (44, self.non_secure_code.start),
             (48, self.non_secure_code.end - self.non_secure_code.start),
             (52, secure_offset),
-            (56, self.secure_code.end - self.secure_code.start),
+            (56, secure_bytes),
             (64, data_address as u32),
             (68, (data_address >> 32) as u32),
             (72, self.dmem.end - self.dmem.start),

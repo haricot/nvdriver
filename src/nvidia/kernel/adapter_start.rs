@@ -2515,16 +2515,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let pci = lease.pci_token();
         // Keep firmware requests outside the register lock. These notes
         // describe host buffers only. No Falcon has consumed them yet.
-        match unsafe { crate::gp10x_secure::first_open_inputs(pci) } {
-            Ok([region, load, unload]) => unsafe {
-                nv_rs_bringup_note(pci, 0x4c47_0300, region);
-                nv_rs_bringup_note(pci, 0x4c47_0301, load);
-                nv_rs_bringup_note(pci, 0x4c47_0302, unload);
-            },
+        // Borrow the result in place. Moving the whole snapshot here
+        // generates a large stack-to-stack copy in the kernel object.
+        let pending = unsafe { crate::gp10x_secure::first_open_inputs(lease) };
+        let [region, load, unload] = match &pending {
+            Ok(inputs) => inputs.sizes(),
             Err(errno) => {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_0303, errno as u32) };
-                return Err(errno);
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_0303, *errno as u32) };
+                return Err(*errno);
             }
+        };
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_0300, region);
+            nv_rs_bringup_note(pci, 0x4c47_0301, load);
+            nv_rs_bringup_note(pci, 0x4c47_0302, unload);
         }
         // On the Max-Q, report only the read-only memory prerequisite.
         // nv_rs_gpu_first_open already holds power; no indexed queries, DMA
@@ -2543,6 +2547,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
         // ReservationProvider reports candidates; it cannot exclusively
         // reserve Placement yet. Never stage into that unowned interval.
+        // A successful owner will consume these same inputs in Reservation::prepare.
         // Distinguish the intentionally closed gate from a Falcon error.
         unsafe { nv_rs_bringup_note(pci, 0x4c47_0304, 1) };
         return Err(-95);

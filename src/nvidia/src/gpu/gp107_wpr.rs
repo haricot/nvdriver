@@ -253,7 +253,7 @@ fn write_entry(
     wpr_address: u64,
     output: &mut [u8],
     boot: Bootstrap,
-) -> Result<u32, Error> {
+) -> Result<Placement, Error> {
     let mut entry = Entry::from_loader(
         client.signature,
         client.loader,
@@ -288,7 +288,7 @@ fn write_entry(
             &mut output[placement.bootloader_data_offset as usize..],
         )
         .map_err(|_| Error::Placement)?;
-    Ok(placement.next_offset)
+    Ok(placement)
 }
 
 // Keep the descriptor parser and each serialization in a separate frame:
@@ -309,7 +309,7 @@ fn write_graphics(
     index: usize,
     wpr_address: u64,
     output: &mut [u8],
-) -> Result<u32, Error> {
+) -> Result<Placement, Error> {
     write_entry(
         &graphics(input, id)?,
         cursor,
@@ -327,7 +327,7 @@ fn write_sec2(
     wpr_address: u64,
     output: &mut [u8],
     boot: Bootstrap,
-) -> Result<u32, Error> {
+) -> Result<Placement, Error> {
     write_entry(&sec2(input)?, cursor, index, wpr_address, output, boot)
 }
 
@@ -353,10 +353,76 @@ pub fn compose(
     wpr_address: u64,
     output: &mut [u8],
 ) -> Result<u32, Error> {
+    let region = region_bytes(fecs, gpccs, controller)?;
+    serialize(fecs, gpccs, controller, wpr_address, region, output)?;
+    Ok(region)
+}
+
+/// Three Linux clients with addresses relative to the protected region.
+/// Keep the bytes private until the six addresses have been bound exactly
+/// once. The caller must obtain the final base from the VRAM owner.
+pub struct RelativeShadow<B> {
+    storage: B,
+    descriptors: [u32; 3],
+    region: u32,
+}
+
+impl<B: AsMut<[u8]>> RelativeShadow<B> {
+    pub fn assemble(
+        fecs: GraphicsFirmware<'_>,
+        gpccs: GraphicsFirmware<'_>,
+        controller: Sec2Firmware<'_>,
+        mut storage: B,
+    ) -> Result<Self, Error> {
+        let region = region_bytes(fecs, gpccs, controller)?;
+        let output = storage.as_mut();
+        if output.len() != region as usize {
+            return Err(Error::Output);
+        }
+        let descriptors = serialize(fecs, gpccs, controller, 0, region, output)?;
+        Ok(Self {
+            storage,
+            descriptors,
+            region,
+        })
+    }
+
+    pub fn bind(mut self, protected: u64) -> Result<B, Error> {
+        use super::lsf_entry::{CODE_ADDRESS, DATA_ADDRESS};
+        let output = self.storage.as_mut();
+        if output.len() != self.region as usize
+            || protected & u64::from(WPR_ALIGNMENT - 1) != 0
+            || protected.checked_add(u64::from(self.region)).is_none()
+        {
+            return Err(Error::Placement);
+        }
+        for descriptor in self.descriptors {
+            for field in [CODE_ADDRESS, DATA_ADDRESS] {
+                let start = descriptor as usize + field;
+                let slot = output.get_mut(start..start + 8).ok_or(Error::Output)?;
+                let relative = u64::from_le_bytes((&*slot).try_into().map_err(|_| Error::Output)?);
+                if relative >= u64::from(self.region) || relative & 255 != 0 {
+                    return Err(Error::Placement);
+                }
+                slot.copy_from_slice(&(protected + relative).to_le_bytes());
+            }
+        }
+        Ok(self.storage)
+    }
+}
+
+#[inline(never)]
+fn serialize(
+    fecs: GraphicsFirmware<'_>,
+    gpccs: GraphicsFirmware<'_>,
+    controller: Sec2Firmware<'_>,
+    wpr_address: u64,
+    region: u32,
+    output: &mut [u8],
+) -> Result<[u32; 3], Error> {
     if wpr_address & u64::from(WPR_ALIGNMENT - 1) != 0 {
         return Err(Error::Placement);
     }
-    let region = region_bytes(fecs, gpccs, controller)?;
     wpr_address
         .checked_add(u64::from(region))
         .ok_or(Error::Placement)?;
@@ -364,11 +430,18 @@ pub fn compose(
     for byte in output.iter_mut() {
         *byte = core::hint::black_box(0);
     }
-    let next = write_graphics(fecs, FALCON_FECS, FIRST_LSB, 0, wpr_address, output)?;
-    let next = write_graphics(gpccs, FALCON_GPCCS, next, 1, wpr_address, output)?;
-    write_sec2(
+    let first = write_graphics(fecs, FALCON_FECS, FIRST_LSB, 0, wpr_address, output)?;
+    let second = write_graphics(
+        gpccs,
+        FALCON_GPCCS,
+        first.next_offset,
+        1,
+        wpr_address,
+        output,
+    )?;
+    let third = write_sec2(
         controller,
-        next,
+        second.next_offset,
         2,
         wpr_address,
         output,
@@ -379,7 +452,11 @@ pub fn compose(
         },
     )?;
     output[3 * 24..3 * 24 + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-    Ok(region)
+    Ok([
+        first.bootloader_data_offset,
+        second.bootloader_data_offset,
+        third.bootloader_data_offset,
+    ])
 }
 
 /// Build the GP107 protected layout with graphics and NVIDIA's PMU/SEC2
@@ -457,7 +534,8 @@ pub fn compose_pmu_clients(
         graphics_index,
         wpr_address,
         output,
-    )?;
+    )?
+    .next_offset;
     let next = write_graphics(
         fecs,
         FALCON_FECS,
@@ -465,7 +543,8 @@ pub fn compose_pmu_clients(
         graphics_index + 1,
         wpr_address,
         output,
-    )?;
+    )?
+    .next_offset;
     let next = if let Some(auxiliary) = auxiliary {
         write_dpu(auxiliary, next, pmu_index - 1, wpr_address, output)?
     } else {
@@ -559,6 +638,7 @@ fn write_dpu(
             arguments: Some(arguments),
         },
     )
+    .map(|p| p.next_offset)
 }
 
 /// Serialize a GP107 Falcon 0 record at the caller's WPR table index and

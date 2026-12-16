@@ -335,19 +335,45 @@ fn installed_gp104_images_round_trip_through_the_transport() {
     }
     let p = placement();
     let mut shadow = vec![0; REGION as usize];
-    let region = gp107_wpr::compose(
-        graphics(&fecs),
-        graphics(&gpccs),
-        Sec2Firmware {
-            descriptor: &firmware(Sec2Descriptor),
-            image: &firmware(Sec2Image),
-            signature: &firmware(Sec2Signature),
-        },
-        p.protected,
-        &mut shadow,
-    )
-    .unwrap();
-    assert_eq!(u64::from(region), REGION);
+    let sec2 = Sec2Firmware {
+        descriptor: &firmware(Sec2Descriptor),
+        image: &firmware(Sec2Image),
+        signature: &firmware(Sec2Signature),
+    };
+    let assemble = |size| {
+        gp107_wpr::RelativeShadow::assemble(
+            graphics(&fecs),
+            graphics(&gpccs),
+            sec2,
+            vec![0xa5; size],
+        )
+    };
+    let len = REGION as usize;
+    for size in [len - 1, len + 1] {
+        assert!(matches!(assemble(size), Err(gp107_wpr::Error::Output)));
+    }
+    for bad in [p.protected + 1, 0u64.wrapping_sub(REGION)] {
+        assert!(matches!(
+            assemble(len).unwrap().bind(bad),
+            Err(gp107_wpr::Error::Placement)
+        ));
+    }
+    // Same 256 KiB, including all six 64-bit addresses and every padding
+    // byte, as the one-pass serializer with the final address already known.
+    for address in [0x40000, 0xfffc_0000, 0x1_0000_0000, p.protected] {
+        let region = gp107_wpr::compose(
+            graphics(&fecs),
+            graphics(&gpccs),
+            sec2,
+            address,
+            &mut shadow,
+        )
+        .unwrap();
+        assert_eq!(u64::from(region), REGION);
+        let rebound = assemble(len).unwrap().bind(address).unwrap();
+        assert!(rebound == shadow, "relative image at {address:#x}");
+    }
+    let region = REGION as u32;
     let [loader, boot, unloader, unload_boot] =
         [AcrLoad, AcrBoot, AcrUnload, AcrUnloadBoot].map(firmware);
     let load = AcrFirmware::parse(&loader, &boot).unwrap();

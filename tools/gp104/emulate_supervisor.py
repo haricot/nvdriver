@@ -1,6 +1,7 @@
 """CPU-only GP104 supervisor. Events, elapsed time, OS/HAL services,
 and the response to each write are simulated. No live backend.
 """
+import os
 from collections import Counter
 from itertools import product
 from unittest.mock import patch
@@ -307,6 +308,16 @@ def wait(d, disp, steps, io, checks, expected_steps, log):
             f"{actual[mismatch:mismatch+3]} / {io[mismatch:mismatch+3]}")
 
 
+def return_pre(d, steps, sub, disp, frame, bank):
+    console(d, steps, sub, disp, frame, bank, False, False)
+    # Optional CPU-only oracle for gp104_display_return.rs. Emit the actual
+    # instruction trace after console() has checked all service boundaries.
+    if os.environ.get("NV_RS_GP104_TRACE_VT") == "1":
+        print("VT START", *(frame[0x619e04+16*h+i] for h in range(4) for i in (0, 4)))
+        for op, register, value in d.io:
+            print("VT", op, register, value)
+
+
 def finish(d, disp, ctx, steps, bank, frame, sub, extended, events, calls, *, delay):
     io1 = phase_one(bank)
     log = ["ts:0:0", "e:ea2b7ac:6870000"]
@@ -316,7 +327,7 @@ def finish(d, disp, ctx, steps, bank, frame, sub, extended, events, calls, *, de
         wait(d, disp, steps, io1, [0x65], first, log+["tc:13d4:65"])
         require(f.b(disp+0x192e) and f.b(disp+0x1914) and not f.b(disp+0x1931), "Expiration entre 1 et 2")
         if delay == 2:
-            console(d, steps, sub, disp, frame, bank, False, False)
+            return_pre(d, steps, sub, disp, frame, bank)
         io2 = phase_two(bank, extended)
         wait(d, disp, steps, io2, [0], last, ["ts:0:0"]*2+["tc:13d4:0"])
     else:
@@ -326,8 +337,9 @@ def finish(d, disp, ctx, steps, bank, frame, sub, extended, events, calls, *, de
             and not f.d(ctx+0x2110) and not f.d(f.q(disp+0x19e0)+0x6d4)
             and events == [0x270, 0x188]+([12] if extended else []), f"Sortie 2 {events} {calls}")
     apply_vga(bank, io2)
-    for post in ((True,) if delay == 2 else (False, True)):
-        console(d, steps, sub, disp, frame, bank, False, post)
+    if delay != 2:
+        return_pre(d, steps, sub, disp, frame, bank)
+    console(d, steps, sub, disp, frame, bank, False, True)
     diff = {r for r in VGA if bank[r] != frame[r]}
     expected = {0x619480, 0x619e08, 0x619e0c} if delay == 2 else {0x619494, 0x619e08}
     require(calls == ["024002", "025028", "025040", "024002"] and diff == expected

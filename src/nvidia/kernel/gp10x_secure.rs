@@ -1,6 +1,6 @@
 //! GP104 CPU firmware assembly and verified upload into caller-owned VRAM.
 #![allow(dead_code)]
-use crate::firmware_pack::PascalFirmwareBytes;
+use crate::{firmware_pack::PascalFirmwareBytes, gp104_gr::NonContextInit, gpu::GpuLease};
 use core::{ffi::c_void, ptr::NonNull};
 use nv_rs_core::gpu::gp10x_secure_transport::{self as transport, Image, Placement};
 use nv_rs_core::gpu::{
@@ -41,6 +41,11 @@ impl Buffer {
     }
     fn bytes(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.size) }
+    }
+}
+impl AsMut<[u8]> for Buffer {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.bytes_mut()
     }
 }
 impl Drop for Buffer {
@@ -120,49 +125,92 @@ unsafe fn with_clients<T>(
     )
 }
 
-unsafe fn acr_files(
-    pci: *mut c_void,
-    image: Role,
-    boot: Role,
-) -> Result<(PascalFirmwareBytes, PascalFirmwareBytes), i32> {
-    unsafe {
-        Ok((
-            PascalFirmwareBytes::request(pci, PascalChip::Gp104, image)?,
-            PascalFirmwareBytes::request(pci, PascalChip::Gp104, boot)?,
-        ))
+struct AcrFiles {
+    source: PascalFirmwareBytes,
+    boot: PascalFirmwareBytes,
+    size: u32,
+}
+
+impl AcrFiles {
+    fn parse(&self) -> Result<AcrFirmware<'_>, i32> {
+        AcrFirmware::parse(self.source.bytes(), self.boot.bytes()).map_err(|_| -22)
+    }
+
+    #[inline(never)]
+    unsafe fn request(pci: *mut c_void, unload: bool) -> Result<Self, i32> {
+        let (image, boot) = if unload {
+            (Role::AcrUnload, Role::AcrUnloadBoot)
+        } else {
+            (Role::AcrLoad, Role::AcrBoot)
+        };
+        let source = unsafe { PascalFirmwareBytes::request(pci, PascalChip::Gp104, image)? };
+        let boot = unsafe { PascalFirmwareBytes::request(pci, PascalChip::Gp104, boot)? };
+        let acr = AcrFirmware::parse(source.bytes(), boot.bytes()).map_err(|_| -22)?;
+        let bytes = acr.image_size();
+        if bytes == 0
+            || !bytes.is_multiple_of(4)
+            || bytes as u64 > transport::CODE_BYTES
+            || (!unload && acr.dmem.end - acr.dmem.start < 0x23c)
+        {
+            return Err(-22);
+        }
+        // Validate the effective DMA range and the common Falcon IMEM format
+        // for BOTH paths before any VRAM upload. HWCFG is checked again live.
+        acr.boot_descriptor(transport::CODE_VA, &mut [0; 0x4c])
+            .map_err(|_| -22)?;
+        nv_rs_core::gpu::gp106_sec2_boot::Loader::new(
+            acr.bootloader,
+            acr.boot_address >> 8,
+            511 * 64,
+        )
+        .map_err(|_| -22)?;
+        Ok(Self {
+            source,
+            boot,
+            size: bytes as u32,
+        })
     }
 }
 
+/// A single first-open snapshot. No device addresses and no authority to stage.
+/// The retained lease distinguishes a new probe at the same PCI address.
+pub(crate) struct Inputs {
+    gpu: GpuLease,
+    shadow: gp107_wpr::RelativeShadow<Buffer>,
+    load: AcrFiles,
+    unload: AcrFiles,
+    gr: NonContextInit,
+}
+
+impl Inputs {
+    pub(crate) fn sizes(&self) -> [u32; 3] {
+        [REGION, self.load.size, self.unload.size]
+    }
+}
+
+/// # Safety
+/// Caller holds runtime power on the GP104 in sleepable first-open context
+/// outside the register lock. Request each Linux file once per attempt.
 #[inline(never)]
-unsafe fn acr_size(pci: *mut c_void, image: Role, boot: Role) -> Result<u32, i32> {
-    let (source, boot) = unsafe { acr_files(pci, image, boot)? };
-    let bytes = AcrFirmware::parse(source.bytes(), boot.bytes())
-        .map_err(|_| -22)?
-        .image_size();
-    if bytes == 0 || !bytes.is_multiple_of(4) || bytes as u64 > transport::CODE_BYTES {
-        return Err(-22);
-    }
-    Ok(bytes as u32)
-}
-
-/// Address-independent inputs from this GP104 PCI device. This phase may
-/// run before the physical VRAM owner is available.
-pub(crate) unsafe fn first_open_inputs(pci: *mut c_void) -> Result<[u32; 3], i32> {
-    let region = unsafe {
+pub(crate) unsafe fn first_open_inputs(lease: &GpuLease) -> Result<Inputs, i32> {
+    let gpu = lease.try_clone()?;
+    let pci = gpu.pci_token();
+    let shadow = unsafe {
         with_clients(pci, |fecs, gpccs, sec2| {
-            gp107_wpr::region_bytes(fecs, gpccs, sec2).map_err(|_| -22)
+            gp107_wpr::RelativeShadow::assemble(fecs, gpccs, sec2, Buffer::new(REGION as usize)?)
+                .map_err(|_| -22)
         })?
     };
-    if region != REGION {
-        return Err(-22);
-    }
-    let load = unsafe { acr_size(pci, Role::AcrLoad, Role::AcrBoot)? };
-    let unload = unsafe { acr_size(pci, Role::AcrUnload, Role::AcrUnloadBoot)? };
-    // request() validates each GR table before returning its Linux handle.
-    for role in [Role::NonContext, Role::Context, Role::Bundle, Role::Method] {
-        drop(unsafe { PascalFirmwareBytes::request(pci, PascalChip::Gp104, role)? });
-    }
-    Ok([region, load, unload])
+    let load = unsafe { AcrFiles::request(pci, false)? };
+    let unload = unsafe { AcrFiles::request(pci, true)? };
+    let gr = unsafe { NonContextInit::request(pci, true)? };
+    Ok(Inputs {
+        gpu,
+        shadow,
+        load,
+        unload,
+        gr,
+    })
 }
 
 /// CPU buffers only; must never be treated as DMA mappings or reservations.
@@ -170,10 +218,9 @@ pub(crate) struct PreparedSecure {
     shadow: Buffer,
     load: Buffer,
     unload: Buffer,
-    load_source: PascalFirmwareBytes,
-    unload_source: PascalFirmwareBytes,
-    load_boot: PascalFirmwareBytes,
-    unload_boot: PascalFirmwareBytes,
+    load_files: AcrFiles,
+    unload_files: AcrFiles,
+    gr: NonContextInit,
     placement: Placement,
     tables: Buffer,
 }
@@ -182,15 +229,17 @@ impl PreparedSecure {
         (self.shadow.bytes(), self.load.bytes(), self.unload.bytes())
     }
     pub(crate) fn bootloaders(&self) -> (&[u8], &[u8]) {
-        (self.load_boot.bytes(), self.unload_boot.bytes())
+        (self.load_files.boot.bytes(), self.unload_files.boot.bytes())
     }
     pub(crate) fn acr(&self, unload: bool) -> Result<AcrFirmware<'_>, i32> {
-        let (source, boot) = if unload {
-            (&self.unload_source, &self.unload_boot)
+        if unload {
+            self.unload_files.parse()
         } else {
-            (&self.load_source, &self.load_boot)
-        };
-        AcrFirmware::parse(source.bytes(), boot.bytes()).map_err(|_| -22)
+            self.load_files.parse()
+        }
+    }
+    pub(crate) fn graphics(&self) -> &NonContextInit {
+        &self.gr
     }
     pub(crate) fn placement(&self) -> Placement {
         self.placement
@@ -210,29 +259,22 @@ impl PreparedSecure {
         (image, self.tables.bytes_mut())
     }
 }
-/// Safety: live GP104 PCI token, sleepable context, no register lock.
-/// The placement must belong to this device. Both signature selectors
-/// must come from the corresponding Falcon for the same boot.
+/// Consume the snapshot only for a grant belonging to its retained probe.
+/// Signature modes must match this powered generation (Reservation::prepare).
 #[inline(never)]
-pub(crate) unsafe fn prepare_gp104(
-    pci: *mut c_void,
+pub(super) fn prepare_gp104(
+    lease: &GpuLease,
+    inputs: Inputs,
     placement: Placement,
     modes: SignatureModes,
 ) -> Result<PreparedSecure, i32> {
+    if !lease.same_owner(&inputs.gpu) {
+        return Err(-19);
+    }
     let shadow_address = placement.shadow;
     let protected_address = placement.protected;
-    let mut shadow = Buffer::new(REGION as usize)?;
-    let used = unsafe {
-        with_clients(pci, |fecs, gpccs, sec2| {
-            gp107_wpr::compose(fecs, gpccs, sec2, protected_address, shadow.bytes_mut())
-                .map_err(|_| -22)
-        })?
-    };
-    if used != REGION {
-        return Err(-22);
-    }
-    let (load_source, load_boot) = unsafe { acr_files(pci, Role::AcrLoad, Role::AcrBoot)? };
-    let acr = AcrFirmware::parse(load_source.bytes(), load_boot.bytes()).map_err(|_| -22)?;
+    let shadow = inputs.shadow.bind(protected_address).map_err(|_| -22)?;
+    let acr = inputs.load.parse()?;
     let mut load = Buffer::new(acr.image_size())?;
     acr.prepare_load(
         shadow_address,
@@ -242,9 +284,7 @@ pub(crate) unsafe fn prepare_gp104(
         load.bytes_mut(),
     )
     .map_err(|_| -22)?;
-    let (unload_source, unload_boot) =
-        unsafe { acr_files(pci, Role::AcrUnload, Role::AcrUnloadBoot)? };
-    let acr = AcrFirmware::parse(unload_source.bytes(), unload_boot.bytes()).map_err(|_| -22)?;
+    let acr = inputs.unload.parse()?;
     let mut unload = Buffer::new(acr.image_size())?;
     acr.prepare_unload(modes.pmu_debug, unload.bytes_mut())
         .map_err(|_| -22)?;
@@ -264,10 +304,9 @@ pub(crate) unsafe fn prepare_gp104(
         shadow,
         load,
         unload,
-        load_source,
-        unload_source,
-        load_boot,
-        unload_boot,
+        load_files: inputs.load,
+        unload_files: inputs.unload,
+        gr: inputs.gr,
         placement,
         tables,
     })

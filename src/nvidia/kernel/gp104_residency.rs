@@ -75,7 +75,11 @@ impl Reservation {
         if profile.id != ChipId::Gp104 || identity.is_virtfn {
             return Err(-95);
         }
-        if guard.gp104_residency_io().0.occupied().is_some() || guard.gp10x_recovery_required() {
+        let slot = guard.gp104_residency_io().0;
+        if slot.occupied().is_some()
+            || slot.display_return_pending()
+            || guard.gp10x_recovery_required()
+        {
             return Err(-16);
         }
         // Read capacity under the same retained device lock. Refuse stale,
@@ -137,15 +141,22 @@ impl Reservation {
     /// # Safety
     /// Sleepable context outside the register lock. Signature modes belong
     /// to the corresponding Falcons in this GPU's current powered generation.
-    pub(crate) unsafe fn prepare(&mut self, modes: SignatureModes) -> Result<(), i32> {
+    pub(crate) unsafe fn prepare(
+        &mut self,
+        inputs: gp10x_secure::Inputs,
+        modes: SignatureModes,
+    ) -> Result<(), i32> {
         let claim = self.claim.as_ref().ok_or(-19)?;
         if self.firmware.is_some() {
             return Err(-16);
         }
         self.gpu.identity()?;
-        self.firmware = Some(unsafe {
-            gp10x_secure::prepare_gp104(self.gpu.pci_token(), claim.placement(), modes)?
-        });
+        self.firmware = Some(gp10x_secure::prepare_gp104(
+            &self.gpu,
+            inputs,
+            claim.placement(),
+            modes,
+        )?);
         Ok(())
     }
 
