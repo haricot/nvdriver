@@ -1,8 +1,9 @@
 """Generate offline GP104 VGA save/return records for gp104_first_open_inputs.
 
 Run from the repository root with NV_RS_580_BINARY and Unicorn. Keep registers
-in one synthetic bank for all four calls. The table, clock services, panel
-and interrupts are synthetic. Neither a driver nor a real device is opened.
+in one bank for all four calls. Performance methods, time samples, panel
+and interrupts are synthetic. Clock and delay dispatches run in Unicorn.
+Neither a driver nor a real device is opened.
 """
 from pathlib import Path
 import sys
@@ -18,15 +19,24 @@ def replay():
     o.reset(dict(registers={}, registry={}, sizes={}))
     disp, bios, vga, rm, policy = map(o.allocate, (0x60000, 0x1000, 0x400, 0x200, 0x30))
     control, res, args = map(o.allocate, (0x200, 0x100, 4))
-    owner, peer, table, element = map(o.allocate, (0x2000, 0x400, 0x200, 0x80))
+    owner, peer, table, element = map(o.allocate, (0x3000, 0x400, 0x200, 0x80))
     device, interface, methods = map(o.allocate, (0x100, 0x100, 0x100))
+    timer = o.allocate(0x3000)
     o.cpu.mem_write(rm, bytes(o.cpu.mem_read(o.RM, 0x12)))
     o.call("_nv006053rm", rm+0x12, 0x208 << 16)
     o.call("_nv006018rm", bios, o.CHIP)
     o.call("_nv006019rm", vga, o.CHIP, rm)
     for binder in ("005960", "005816"):
         o.call("_nv"+binder+"rm", disp, rm, o.CHIP)
-    for obj, slot, name in [(bios, 0x238, "060173"), (bios, 0x240, "060210"),
+    for binder in ("005865", "005866", "005867"):
+        o.call("_nv"+binder+"rm", owner, o.CHIP)
+    o.call("_nv006016rm", timer, o.CHIP, o.RM)
+    o.wq(o.GPU+0x1f60, timer)
+    o.wb(o.GPU+0x915, 1)
+    for obj, slot, name in [(owner, 0x6e0, "020714"), (owner, 0x390, "020435"),
+                            (owner, 0x608, "020442"), (owner, 0x5f8, "020681"),
+                            (timer, 0x180, "059553"), (timer, 0x1c0, "059608"),
+                            (bios, 0x238, "060173"), (bios, 0x240, "060210"),
                             (vga, 0x48, "060343"), (vga, 0x50, "060357"),
                             (vga, 0x58, "060423"), (disp, 0x1338, "024085")]:
         assert o.q(obj+slot) == o.by_name["_nv"+name+"rm"]
@@ -52,7 +62,11 @@ def replay():
 
     def read(address):
         record("r", address, bank[address])
-        return bank[address]
+        word = bank[address]
+        if address == 0x9400:
+            assert len(events) < 280
+            bank[address] = (word+1280) & 0xffffffff
+        return word
 
     def write(address, value):
         assert address in bank
@@ -89,9 +103,13 @@ def replay():
         assert a[:2] == [o.GPU, peer]
         return record("finish", a[2])
 
-    def route(a):
-        assert a[:2] == [o.GPU, owner] and a[4] == 0
-        return record("route", *a[2:4])
+    def resolve_timer(a):
+        assert a[:2] == [timer, 0x7ef3cb]
+        return o.GPU
+
+    def cast(a):
+        assert a[0] == o.GPU
+        return o.GPU
 
     def crtc(a, store):
         assert a[0] == interface
@@ -102,7 +120,7 @@ def replay():
                  (table+0x38, indexed),
                  (element+0x60, lambda a: check(a, "veto", veto)),
                  (element+0x70, lambda a: check(a, "enabled", enabled)),
-                 (peer+0x2f8, commit), (owner+0x6e0, route)]
+                 (peer+0x2f8, commit)]
     for index, (slot, handler) in enumerate(callbacks):
         hook = o.STOP+0x800+16*index
         o.install(hook, handler, replace=True)
@@ -110,6 +128,7 @@ def replay():
     for name, handler in [("053907", lambda a: read(a[3] & 0xffffffff)),
                           ("053912", lambda a: write(a[3] & 0xffffffff, a[4])),
                           ("047867", lambda a: record("event", *a[:2])),
+                          ("049086", resolve_timer), ("005245", cast),
                           ("050428", lookup), ("050510", send), ("050526", finish)]:
         o.install(o.by_name["_nv"+name+"rm"], handler, replace=True)
     o.cpu.ctl_flush_tb()
@@ -133,8 +152,10 @@ def replay():
         o.wd(disp+0x43e0c, 0)
         events.clear()
         bank = {0x619498: 0x45008814, 0x619494: 0x12345678, 0x619480: 0x4001,
-                0x61949c: 0x42000409, 0x1580: 0x12345600+mask}
+                0x61949c: 0x42000409, 0x1580: 0x12345600+mask,
+                0x9400: 0xfffff800 if case & 1 else 0x100000}
         for h in range(4):
+            bank[0x614140+0x800*h] = 0x32105401 | (((mode >> h) & 1) << 1)
             b = 0x619e00+16*h
             bank[b+4] = 0x420 | ((mask >> h) & 1)
             bank[b+8] = 0xabcd0123+case+17*h

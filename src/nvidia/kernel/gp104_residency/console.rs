@@ -2,6 +2,7 @@
 //! The service owner must provide the actual display supervisor, clock
 //! methods and independent panel verification. A register bank is insufficient.
 use crate::gpu::{GpuLease, GpuRegisters, LockedGpuRegisters};
+use core::num::NonZeroU32;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     gpu::{
@@ -11,6 +12,7 @@ use nv_rs_core::{
             Error,
         },
         registers::RegisterIo,
+        timer::{self, delay},
     },
     mmu::gp10x_reservations::CaptureId,
 };
@@ -43,7 +45,10 @@ pub(crate) trait Services {
     fn apply(&mut self, value: u32) -> Result<(), NvStatus>;
     fn send(&mut self, key: u32, descriptor: &[u32; 66]) -> Result<(), NvStatus>;
     fn finish(&mut self, argument: u32) -> Result<(), NvStatus>;
-    fn route(&mut self, index: u32, enable: u32, extra: u32) -> Result<(), NvStatus>;
+    /// Timer owner and policy for the same GPU. Independent bound on polls.
+    fn timer_state(&self) -> Result<delay::GpuState, NvStatus>;
+    fn poll_limit(&self) -> NonZeroU32;
+    fn diagnostic(&mut self, event: delay::Diagnostic);
     /// Complete the software POST and independently check the output.
     fn post_and_verify(&mut self) -> Result<(), NvStatus>;
 }
@@ -99,6 +104,38 @@ impl<S> RegisterIo for Backend<'_, S> {
     }
 }
 
+// Only _nv059553rm's short delay, GP104 +1c0 = _nv059608rm.
+// Invalid samples stop this transaction. It has no authority to run timer
+// recovery or assume that a zero returned after recovery is elapsed time.
+impl<S: Services> delay::Io for Backend<'_, S> {
+    fn gpu_state(&mut self) -> Result<Option<delay::GpuState>, NvStatus> {
+        self.services.timer_state().map(Some)
+    }
+    fn attached_now(&mut self) -> Result<bool, NvStatus> {
+        let state = self.services.timer_state()?;
+        Ok(state.attached_915 && state.reset_918 as u8 == 0)
+    }
+    fn trace_enabled_now(&mut self) -> Result<bool, NvStatus> {
+        Ok(self.services.timer_state()?.trace_4de0)
+    }
+    fn time_lo_ns(&mut self) -> Result<timer::LowSample, timer::Error> {
+        let low = self
+            .io
+            .read32(timer::TIME_LO)
+            .map_err(timer::Error::Unavailable)?;
+        if low & 31 != 0 {
+            return Err(timer::Error::Unavailable(NvStatus::INVALID_ARGUMENT));
+        }
+        Ok(timer::LowSample::Direct(low))
+    }
+    fn time_ns(&mut self) -> Result<timer::Sample, timer::Error> {
+        Err(timer::Error::Unavailable(NvStatus::NOT_SUPPORTED))
+    }
+    fn diagnostic(&mut self, event: delay::Diagnostic) {
+        self.services.diagnostic(event);
+    }
+}
+
 impl<S: Services> Console for Backend<'_, S> {
     fn switch_vga(&mut self, saving: bool) -> Result<(), NvStatus> {
         self.services
@@ -129,8 +166,27 @@ impl<S: Services> Console for Backend<'_, S> {
         }
         Ok(())
     }
-    fn route_head(&mut self, index: u32) -> Result<(), NvStatus> {
-        self.services.route(index, 1, 0)
+    fn route_head(&mut self, index: u32) -> Result<(), Failure> {
+        // Clock +6e0 _nv020714rm(index, 1, 0). _nv020445rm maps 4..7
+        // to 16..19 hex, +390 to 10..13 hex and +608 to these four words.
+        if !(4..8).contains(&index) {
+            return Err(Failure::Sequence);
+        }
+        let addr = 0x614140 + (index - 4) * 0x800;
+        let old = self.read32(addr)?;
+        if old & 2 == 0 {
+            return Ok(());
+        }
+        // _nv021381rm direct write, +5f8 _nv020681rm -> timer +180.
+        self.write32(addr, old & !2)?;
+        let limit = self.services.poll_limit();
+        let status = delay::delay_ns(self, 5000, limit).map_err(Failure::Clock)?;
+        if status != NvStatus::OK {
+            // The outer stock callback ignores this status. Never certify
+            // the panel or release the exclusion after a failed delay.
+            return Err(Failure::Io(status));
+        }
+        Ok(())
     }
     fn post_and_verify(&mut self) -> Result<(), NvStatus> {
         // _nv057598rm tests +929 again, *after* the route dispatch.

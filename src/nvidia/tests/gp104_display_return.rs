@@ -49,7 +49,7 @@ impl Console for Bank {
     fn switch_vga(&mut self, _: bool) -> Result<(), NvStatus> {
         Ok(())
     }
-    fn route_head(&mut self, index: u32) -> Result<(), NvStatus> {
+    fn route_head(&mut self, index: u32) -> Result<(), Failure> {
         self.routes.push((self.trace.len(), index));
         Ok(())
     }

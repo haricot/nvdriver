@@ -20,7 +20,7 @@ pub trait Console: RegisterIo {
     fn after_heads(&mut self) -> Result<(), NvStatus>;
     /// _nv024085rm with NULL arguments, owner +6e0, immediately after
     /// reading each enabled head. The argument is the service index.
-    fn route_head(&mut self, index: u32) -> Result<(), NvStatus>;
+    fn route_head(&mut self, index: u32) -> Result<(), Failure>;
     /// Complete _nv057598rm and confirm independent console restoration.
     fn post_and_verify(&mut self) -> Result<(), NvStatus>;
 }
@@ -50,6 +50,7 @@ pub enum Failure {
     Sequence,
     Interrupted,
     Wait(u32),
+    Clock(crate::gpu::timer::delay::Error),
     Io(NvStatus),
     Readback,
 }

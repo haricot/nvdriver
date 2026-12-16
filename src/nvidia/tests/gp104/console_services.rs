@@ -6,6 +6,7 @@ use super::{
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::gp10x_secure_transport::residency::display::{Failure, Outcome, Supervisor};
+use nv_rs_core::gpu::timer::{self, delay};
 use std::cell::{Cell, RefCell};
 
 type Event = (&'static str, u32, u32);
@@ -78,10 +79,21 @@ impl Services for Owner<'_> {
         log("finish", arg, 0);
         self.check("finish")
     }
-    fn route(&mut self, index: u32, enable: u32, extra: u32) -> Result<(), NvStatus> {
-        assert_eq!(extra, 0);
-        log("route", index, enable);
-        self.check("route")
+    fn timer_state(&self) -> Result<delay::GpuState, NvStatus> {
+        Ok(delay::GpuState {
+            attached_915: self.fault != "detach",
+            reset_917: self.fault == "reset",
+            reset_918: 0,
+            reset_926: false,
+            trace_4de0: false,
+            simulation_4de2: false,
+        })
+    }
+    fn poll_limit(&self) -> std::num::NonZeroU32 {
+        4.try_into().unwrap()
+    }
+    fn diagnostic(&mut self, _: delay::Diagnostic) {
+        panic!("unexpected timer trace")
     }
     fn post_and_verify(&mut self) -> Result<(), NvStatus> {
         self.check("panel")
@@ -114,8 +126,7 @@ fn done() -> Supervisor {
 #[test]
 fn same_owner_required_across_delivery_and_all_service_failures_are_terminal() {
     for fault in [
-        "switch", "index", "veto", "enabled", "query", "apply", "send", "finish", "route", "panel",
-        "",
+        "switch", "index", "veto", "enabled", "query", "apply", "send", "finish", "panel", "",
     ] {
         let mut loader = loader();
         let f = posted_gp104(&mut loader);
@@ -273,6 +284,7 @@ fn compare_all_four_vga_phases_with_580() {
             }
             expected.push((op, x, y));
         }
+        guard.io.timer_step = 1280;
         assert_eq!(phases.len(), 4);
         assert_eq!(phases[..2], [(2, 0, 12), (3, 0, 25)]);
         assert_eq!(phases[2], (1, 0, expected.len()));
@@ -302,4 +314,75 @@ fn compare_all_four_vga_phases_with_580() {
         cases += 1;
     }
     assert_eq!((cases, refused), (256, 64));
+}
+
+#[test]
+fn head_clock_delay_is_conditional_bounded_and_checked_before_the_next_head() {
+    for fault in ["detach", "reset", "stuck", "invalid", "poison", ""] {
+        let mut loader = loader();
+        let f = posted_gp104(&mut loader);
+        let id = Cell::new(f.owner.id);
+        let status = Cell::new(done());
+        let services = Owner {
+            id: &id,
+            status: &status,
+            cases: [0; 7],
+            fault,
+        };
+        let bios = Bios {
+            restore_bit: true,
+            record_bit: false,
+            blocked: false,
+            option: false,
+            selector: 0xff,
+        };
+        let mut guard = f.guard;
+        let lease = guard.gpu;
+        let word = if fault == "poison" {
+            u32::MAX
+        } else {
+            0x42000003
+        };
+        let start = if fault == "invalid" { 1 } else { 0xffff_f800 };
+        guard
+            .io
+            .registers
+            .extend([(0x619e04, 1), (0x614140, word), (timer::TIME_LO, start)]);
+        guard.io.timer_step = if fault == "stuck" { 0 } else { 1280 };
+        let mut txn =
+            unsafe { Session::capture(&lease, &mut guard, id.get(), bios, services) }.unwrap();
+        unsafe { txn.finish_save(&mut guard) }.unwrap();
+        TRACE.set(Some(Vec::new()));
+        let result = unsafe { txn.resume(&mut guard) };
+        let trace = TRACE.take().unwrap();
+        let i = trace.iter().position(|e| e.1 == 0x614140).unwrap();
+        assert_eq!(trace[i], ("r", 0x614140, word));
+        let reads = trace.iter().filter(|e| e.1 == timer::TIME_LO).count();
+        let (failure, samples) = match fault {
+            "detach" => (Failure::Io(NvStatus(0xf)), 0),
+            "reset" => (Failure::Io(NvStatus(0x10)), 0),
+            "poison" => (Failure::Io(NvStatus::INVALID_ARGUMENT), 0),
+            "stuck" => (Failure::Clock(delay::Error::SafetyLimit), 5),
+            "invalid" => (
+                Failure::Clock(delay::Error::Timer(timer::Error::Unavailable(
+                    NvStatus::INVALID_ARGUMENT,
+                ))),
+                1,
+            ),
+            _ => {
+                assert_eq!(result, Ok(Outcome::Returned));
+                assert_eq!(reads, 5);
+                assert_eq!(trace[i + 1], ("w", 0x614140, word & !2));
+                assert_eq!(trace[i + 7].1, 0x619e14);
+                continue;
+            }
+        };
+        assert_eq!(result, Err(failure), "{fault}");
+        assert_eq!(reads, samples);
+        assert!(trace[i..]
+            .iter()
+            .all(|e| e.1 == 0x614140 || e.1 == timer::TIME_LO));
+        assert!(guard.slot.display_return_pending());
+        assert_eq!(unsafe { txn.resume(&mut guard) }, Err(Failure::Interrupted));
+    }
 }

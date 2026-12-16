@@ -50,6 +50,7 @@ extern "C" fn nv_rs_bringup_note(_: *mut c_void, stage: u32, word: u32) {
 
 mod gpu {
     use nv_rs_abi::NvStatus;
+    use nv_rs_core::gpu::gp10x_secure_transport::residency::display::Failure;
     use nv_rs_core::{
         gpu::{gp10x_secure_transport::residency::Residency, legacy_hal::chip::ChipId},
         mmu::{
@@ -97,6 +98,7 @@ mod gpu {
         pub bad_mailbox: bool,
         pub fail_pramin_readback: bool,
         pub starts: usize,
+        pub timer_step: u32,
         pub wpr: Option<[u32; 8]>,
         pub wpr_selector: u32,
         pub wpr_queries: Vec<u32>,
@@ -106,7 +108,7 @@ mod gpu {
         fn switch_vga(&mut self, _: bool) -> Result<(), NvStatus> {
             Ok(())
         }
-        fn route_head(&mut self, _: u32) -> Result<(), NvStatus> {
+        fn route_head(&mut self, _: u32) -> Result<(), Failure> {
             panic!("failed service")
         }
         fn before_heads(&mut self) -> Result<(), NvStatus> {
@@ -210,6 +212,10 @@ mod gpu {
             }
             let word = *self.registers.get(&offset).unwrap_or(&0);
             super::console_services::log("r", offset, word);
+            if offset == nv_rs_core::gpu::timer::TIME_LO {
+                self.registers
+                    .insert(offset, word.wrapping_add(self.timer_step));
+            }
             Ok(word)
         }
         fn write32(&mut self, offset: u32, word: u32) -> Result<(), NvStatus> {
