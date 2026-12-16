@@ -26,6 +26,9 @@ struct Evo {
     vga17: u32,
     vga2e: u32,
     masks: [u32; 8],
+    // Model which additional bits set by _nv023114rm are read back.
+    // The effect of writes on the laptop is unknown.
+    readback_d0: u32,
     supervisor: Supervisor,
 }
 
@@ -142,7 +145,14 @@ impl Trace {
         let opened = raw & 2 != 0;
         for (index, (reg, mask)) in MASKS.into_iter().enumerate() {
             assert_eq!(reg as usize, core_masks::MASKS[index].0);
-            let initial = if opened { mask } else { evo.masks[index] };
+            let mut initial = evo.masks[index];
+            if opened {
+                initial |= if reg == 0x6100d0 {
+                    mask & evo.readback_d0
+                } else {
+                    mask
+                };
+            }
             self.change(reg, initial, core_masks::after(index, initial));
         }
         self.change(CORE, raw, raw & !0x10);
@@ -255,7 +265,7 @@ fn select_class() {
 // Keep the constructor's real software records for the matching destructor.
 // The prepared memory descriptor, callbacks, pending state and timer responses
 // are artificial. No laptop address is supplied to the constructor.
-fn cycles(raw: u32, evo: Evo) {
+fn cycles(raw: u32, evo: Evo, from_report: bool) {
     let active = 0xa0003;
     // Independent constructions, then one persistent context. The first
     // matching type-6 entry wins even when there is a lower free slot.
@@ -263,7 +273,24 @@ fn cycles(raw: u32, evo: Evo) {
         .map(|p| (p, 0, None))
         .chain((0..=4).map(|n| (0, n, None)));
     let mut slots = [false; 32];
-    for (peer, failures, iteration) in independent.chain((0..33).map(|i| (0, 0, Some(i)))) {
+    let legacy = independent
+        .chain((0..33).map(|i| (0, 0, Some(i))))
+        .map(|(peer, failures, i)| (peer, failures, i, 0, u32::MAX));
+    // 0x6100b8 is a separate, unsampled input. The first 8 cases vary
+    // all its low-bit combinations. The final case fails before setup.
+    let samples = (0..32)
+        .flat_map(|i| {
+            (0..=2).map(move |n| {
+                let extra = (i & 15) << 4 | (i & 16) << 15;
+                (0, n, None, i & 7, 0x7000f | extra)
+            })
+        })
+        .chain([(0, 3, None, 0, 0)]);
+    for (peer, failures, iteration, b8, readback_d0) in legacy
+        .filter(|_| !from_report)
+        .chain(samples.filter(|_| from_report))
+    {
+        let evo = Evo { readback_d0, ..evo };
         let mut t = Trace::default();
         if iteration.unwrap_or(0) == 0 {
             t.read(0x61000c, evo.class);
@@ -276,7 +303,7 @@ fn cycles(raw: u32, evo: Evo) {
         }
         t.read(CORE, raw);
         t.write(0x611494, 0x456781);
-        t.release(0, 1, 0x531);
+        t.release(0, 1, if from_report { 0 } else { 0x531 });
         t.write(0x611498, 0x10000);
         t.write(0x61149c, 77);
         t.change(CORE, raw, raw | 0x10);
@@ -301,9 +328,9 @@ fn cycles(raw: u32, evo: Evo) {
         t.read(CORE, active);
         t.log.push("tc:89b:0".into());
         t.service("setup");
-        t.change(0x6100b8, 0, 7);
-        for (reg, mask) in MASKS {
-            t.change(reg, 0, mask);
+        t.change(0x6100b8, b8, b8 | 7);
+        for ((reg, mask), initial) in MASKS.into_iter().zip(evo.masks) {
+            t.change(reg, initial, initial | mask);
         }
         t.write(0x627010, 0x50);
         t.service("heads");
@@ -337,7 +364,14 @@ fn cycles(raw: u32, evo: Evo) {
             assert!(t.remove_slot(false, start, evo.heads));
             rc
         };
-        if let Some(i) = iteration {
+        if from_report {
+            t.emit(
+                "readback",
+                &[peer, failures, b8, readback_d0],
+                &[rc],
+                Evidence::Refused,
+            );
+        } else if let Some(i) = iteration {
             let mask = slots
                 .iter()
                 .enumerate()
@@ -538,21 +572,31 @@ impl Event {
     }
 }
 
-fn restore(words: &[u32], vga: u32, channels: &[u32], event: Option<Event>) {
+fn restore(words: &[u32], vga: u32, channels: &[u32], event: Option<Event>, core_only: bool) {
     let last = if event.is_some() { 0 } else { 16 };
     for index in 0..=last {
-        for head in 0..4 {
-            for (refs, mark, busy) in [
+        for head in 0..if core_only { 1 } else { 4 } {
+            let deferred = [
                 (0, 1, 0),
                 (1, 1, 0),
                 (1, 1, 1),
                 (2, 1, 1),
                 (1, 0, 0),
                 (1, 2, 0),
-            ] {
+            ];
+            let variants = if core_only {
+                &[(0, 0, 0)][..]
+            } else {
+                &deferred[..]
+            };
+            for &(refs, mark, busy) in variants {
                 let mut t = Trace::default();
-                let layers = [head + 1, head + 5];
-                for channel in layers {
+                let layers = if core_only {
+                    &[][..]
+                } else {
+                    &[head + 1, head + 5][..]
+                };
+                for &channel in layers {
                     defer(&mut t, channel, channels[channel as usize]);
                 }
                 t.log.push("ts:0:0".into());
@@ -574,7 +618,7 @@ fn restore(words: &[u32], vga: u32, channels: &[u32], event: Option<Event>) {
                 } else {
                     refs
                 };
-                for channel in layers {
+                for &channel in layers {
                     let raw = channels[channel as usize];
                     t.change(CORE + 16 * channel, raw | 0x200000, raw);
                     t.release(channel, 1, 1);
@@ -629,7 +673,14 @@ fn restore(words: &[u32], vga: u32, channels: &[u32], event: Option<Event>) {
                 let label = if let Some(e) = event {
                     inputs.extend([e.first, e.second]);
                     e.finish(&mut t);
-                    if e.prepared {
+                    if core_only {
+                        if e.prepared {
+                            "solo_pre_event"
+                        } else {
+                            irq_timing(&t, e.vga3c);
+                            "solo_event_pre"
+                        }
+                    } else if e.prepared {
                         "pre_event"
                     } else {
                         "event_pre"
@@ -650,6 +701,105 @@ fn restore(words: &[u32], vga: u32, channels: &[u32], event: Option<Event>) {
     }
 }
 
+// Direct +280 service when there is no interrupt manager. The four head
+// status words are synthetic zeros. The summary before ACK is from EVO.
+// No claim that this is the interrupt route used on the laptop.
+const SUMMARY: u32 = 0x0f100000;
+
+impl Trace {
+    fn irq_sources(&mut self, summary: u32) {
+        self.read(0x610088, summary);
+        for head in 0..4 {
+            let reg = 0x6100bc + 0x800 * head;
+            if summary & (1 << (24 + head)) != 0 {
+                self.read(reg, 0);
+            }
+            self.read(reg, 0);
+        }
+        self.read(0x610088, summary);
+        self.read(0x610088, summary);
+    }
+
+    fn direct_irq(&mut self, event: Option<&Trace>) {
+        self.irq_sources(if event.is_some() { SUMMARY } else { 0 });
+        if let Some(body) = event {
+            // In these cases only event 2 remains after the initial ACK.
+            // _nv024675rm uses a saved sample and +318 rereads it.
+            assert_eq!(body.io[..2], ["r:6100ac:104", "r:6100ac:104"]);
+            self.read(0x6100ac, 4);
+            self.read(0x6100ac, 4);
+            self.io.extend_from_slice(&body.io[2..]);
+            self.log.push("e:ea2b7ac:eec1000".into());
+            self.log.extend_from_slice(&body.log);
+        }
+        self.read(0x610088, 0);
+    }
+}
+
+fn irq_timing(body: &Trace, vga3c: u32) {
+    // Execute the first service up to the return of +1360. The remaining
+    // display reconfiguration is outside this prefix.
+    for flag in 0..=1 {
+        let mut t = Trace::default();
+        t.irq_sources(SUMMARY);
+        t.read(0x6100ac, 0x100);
+        t.change(0x6100ac, 0x100, 0x100);
+        t.log.push("e:ea2b7ac:121b0000".into());
+        if flag == 1 {
+            t.log.push("e:ea2b7ac:121f0000".into());
+        }
+        t.read(0x619494, vga3c);
+        t.log
+            .extend(["ts:0:0", "ts:0:0", "tc:ef:0", "tc:ef:0"].map(String::from));
+        t.change(0x6194e8, 0x803, 0);
+        t.read(0x6194e8, 0x802);
+        t.read(0x6194e8, 0x800);
+        t.emit("irq_prefix", &[flag], &[1], Evidence::Refused);
+    }
+
+    // _nv022816rm, event at entry, first poll, last poll, last poll with
+    // timeout, or present at the poll without a matching interrupt summary.
+    for case in 0..5 {
+        let mut t = Trace::default();
+        t.direct_irq((case == 0).then_some(body));
+        let waits = matches!(case, 2 | 3);
+        t.read(
+            0x6100ac,
+            if waits {
+                1
+            } else if case == 0 {
+                0
+            } else {
+                4
+            },
+        );
+        if case != 0 {
+            t.log.push("ts:0:0".into());
+        }
+        if waits {
+            t.direct_irq(None);
+            t.service("delay");
+            t.read(0x6100ac, 4);
+            if case == 3 {
+                t.log
+                    .extend(["tc:3ad:65", "e:e47519f:3af1000"].map(String::from));
+            } else {
+                t.log.push("tc:3ad:0".into());
+            }
+        }
+        if case != 3 {
+            t.direct_irq(matches!(case, 1 | 2).then_some(body));
+        }
+        let status = if case == 3 { TIMEOUT } else { 0 };
+        t.emit(
+            "irq_timing",
+            &[case],
+            &[status, u32::from(case >= 3)],
+            Evidence::Refused,
+        );
+    }
+}
+
 fn main() {
     let args: Vec<u32> = std::env::args()
         .skip(1)
@@ -658,6 +808,7 @@ fn main() {
     assert!(matches!(args.len(), 25 | 28 | 36));
     let raw = args[0];
     let evo = Evo {
+        readback_d0: u32::MAX,
         supervisor: Supervisor::Legacy,
         vga2e: args[9],
         class: args[10],
@@ -677,12 +828,29 @@ fn main() {
     assert_eq!(heads[1] & 0xffff, 1);
     assert!([4, 7, 10].iter().all(|i| heads[*i] & 0xffff == 0));
     if args.len() >= 28 {
+        // Save POST calls _nv021766rm. With the synthetic zero policy
+        // _nv021778rm clears field 13 and _nv060348rm clears 0d and
+        // 0f, then sets 17. Feed the resulting word into close.
+        let after_save = Evo {
+            vga17: (evo.vga17 & !0x814) | 0x8000,
+            ..evo
+        };
+        if args.len() == 36 {
+            cycles(raw, after_save, true);
+        }
         let (clock, caps, vga3c) = (args[25], args[26], args[27]);
         for supervisor in [Supervisor::Idle, Supervisor::Waiting, Supervisor::Expired] {
-            close(raw, Evo { supervisor, ..evo }, true);
+            close(
+                raw,
+                Evo {
+                    supervisor,
+                    ..after_save
+                },
+                true,
+            );
         }
-        // _nv024085rm copies the saved mask into the other slot
-        // and clears both VGA selectors before returning to PRE.
+        // _nv057599rm copies the saved mask to the other slot and clears
+        // both VGA selectors before calling _nv024085rm during PRE.
         let mut prepared = heads.to_vec();
         for head in prepared.chunks_exact_mut(3) {
             head[2] = (head[2] & !0xffff) | (head[1] & 0xffff);
@@ -703,7 +871,10 @@ fn main() {
                         first,
                         second,
                     };
-                    restore(words, vga, &args[..9], Some(event));
+                    if args.len() == 36 && first == 0 && second == 0 {
+                        restore(words, vga, &args[..9], Some(event), true);
+                    }
+                    restore(words, vga, &args[..9], Some(event), false);
                 }
             }
         }
@@ -711,9 +882,9 @@ fn main() {
     }
     ownership(raw);
     close(raw, evo, false);
-    restore(heads, evo.vga2e, &args[..9], None);
+    restore(heads, evo.vga2e, &args[..9], None, false);
     select_class();
-    cycles(raw, evo);
+    cycles(raw, evo, false);
     // Deliberately vary both the selected byte and the neighbouring bytes.
     // These are isolated setter cases, not extra samples from the laptop.
     for (field, word, bit) in [(0x17, evo.vga17, 0x8000), (0x2e, evo.vga2e, 0x4000)] {

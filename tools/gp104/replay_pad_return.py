@@ -42,11 +42,23 @@ def archived_evo(retour=None, links=None, repli=None):
         from repli_capture import parse_report, MASKS, DETAIL
         with repli.open("rb") as source:
             data = parse_report(source.read(4097).decode("ascii"))
+        require(frame.keys().isdisjoint(data), "Adresse dupliquée dans les archives")
+        summaries = [words[base+i] for base in (0x700, 0x800) for i in (0xbf, 0xcf)]
+        require(len(set(summaries)) == 1 and summaries[0] == 0x0f100000, "Résumé IRQ EVO")
+        frame[0x610088] = summaries[0]
+        frame.update(data)
         args.extend(data[r] for r in MASKS)
         print(f"MASQUES_AVANT_ACQUITTEMENT=8 TETE0_BIT4={data[DETAIL[-1]] >> 4 & 1} "
               f"DETAIL_NON_NUL={int(any(data[r] for r in DETAIL[:-1]))} EVENEMENT=SIMULE")
     closes = []
     rows = rust_check("emulate_sor1_return.rs", args).decode().splitlines()
+    cycle = None
+    if repli is not None:
+        single = [line.split() for line in rows if line.startswith("solo_")]
+        labels = ("readback ", "cycle ")
+        irq = [line.split() for line in rows if line.startswith("irq_")]
+        cycle = ([line.split() for line in rows if line.startswith(labels)], single, irq)
+        rows = [line for line in rows if not line.startswith((*labels, "solo_", "irq_"))]
     if retour is None:
         cases = [line.split() for line in rows if line.startswith("return 0,")]
         require(len(cases) == 24, "Matrice des références Core")
@@ -63,7 +75,7 @@ def archived_evo(retour=None, links=None, repli=None):
         cases = [line.split() for line in rows[9:]]
         require([row[0] for row in cases] == ["event_pre"]*288 + ["pre_event"]*288,
                 "Matrice des ordres de retour")
-    return frame, cases, closes
+    return frame, cases, closes, cycle
 
 
 def run(d, reads, action, expected=None):
@@ -180,7 +192,7 @@ def replay(d, disp, layout, devices, ids, path, reader, retour=None, repli=None)
         raw = source.read(4097)
         require(len(raw) <= 4096, "Rapport trop long")
         passes = parse_links(raw.decode("ascii"))
-    frame, cases, closes = archived_evo(retour, passes, repli)
+    frame, cases, closes, cycle = archived_evo(retour, passes, repli)
     for slot, function in ((0x5b0, "024560"), (0x5b8, "024499"), (0x5c0, "025025"),
                            (0x5e0, "025055"), (0x940, "025068")):
         require(f.q(disp+slot) == f.by_name["_nv"+function+"rm"], "HAL de routage")
@@ -193,7 +205,7 @@ def replay(d, disp, layout, devices, ids, path, reader, retour=None, repli=None)
     f.wq(ctx+0x40, record)
     f.wq(ctx+0x4760, f.allocate(21*0xc0))
     f.wd(ctx+0x48, 21)
-    calls = core.fixtures(d, disp, layout)
+    calls = core.fixtures(d, disp, layout, stub_irq=cycle is None)
     layout.name, layout.mask, layout.status, layout.selected = "D", 1, 0, ids[0]
     for n, sample in enumerate(passes, 1):
         require(all(frame[r] == v for r, v in sample.items() if r in frame), "Écart EVO/liens")
@@ -231,4 +243,4 @@ def replay(d, disp, layout, devices, ids, path, reader, retour=None, repli=None)
         print("ENTREES_SIMULEES=612b00,61c800 VRAM_REUSE=REFUSEE PMU_START=NON_ATTEINT")
     else:
         from emulate_return_sequence import verify
-        verify(d, disp, ctx, record, calls, frame, cases, closes)
+        verify(d, disp, ctx, record, calls, frame, cases, closes, cycle)

@@ -2,6 +2,7 @@
 //! No address, length, file or value can be supplied on the command line.
 use std::io::{self, Write};
 mod core_masks;
+mod irq;
 mod repli;
 
 const SELECTORS: [usize; 7] = [
@@ -368,6 +369,13 @@ fn main() -> Result<()> {
             }
         }
         return Ok(());
+    }
+    if args == ["--irq-vectors"] {
+        irq::vectors();
+        return Ok(());
+    }
+    if args == ["--irq-fd3"] {
+        return irq::capture();
     }
     if args == ["--repli-layout"] {
         repli::layout();

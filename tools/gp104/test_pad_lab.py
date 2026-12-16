@@ -218,6 +218,55 @@ class Guards(unittest.TestCase):
         self.assertIn("RETOUR_PHYSIQUE=NON_TENTE\nRETOUR_EXIT=0", result.read_text())
         self.assertEqual(self.pci.call_count, 2)
 
+    def test_irq_distinct_confirmation(self):
+        self.answer.return_value = "OUI REPLI"
+        with patch.object(lab, "IRQ_REPORTS", self.reports):
+            lab.attempt(irq=True)
+        self.run.assert_not_called()
+        self.pci.assert_not_called()
+        self.assertFalse(self.reports.exists())
+
+    def test_irq_aborted_pass_blocks_retry(self):
+        self.answer.return_value = "OUI IRQ"
+        self.run.side_effect = [None, subprocess.TimeoutExpired([], 8, b"PASSE_IRQ=1")]
+        with patch.object(lab, "IRQ_REPORTS", self.reports):
+            with self.assertRaises(SystemExit):
+                lab.attempt(irq=True)
+            with self.assertRaisesRegex(ValueError, "déjà enregistré"):
+                lab.attempt(irq=True)
+        result, = self.reports.glob("run-*/result.log")
+        self.assertIn("PASSE_IRQ=1\nIRQ_EXIT=1 STOP", result.read_text())
+        self.assertEqual(self.run.call_count, 2)
+        self.assertEqual(self.run.call_args.args[0][-2:], [lab.IRQ_BROKER, str(lab.IRQ_READER)])
+        self.assertIn("--irq-fd3", lab.IRQ_BROKER)
+
+    def test_irq_broker_and_report(self):
+        from irq_capture import DENIAL, RECEIPT, parse_report
+        self.answer.return_value = "OUI IRQ"
+        lab.offline.return_value = RECEIPT
+        lines = []
+        for n in (1, 2):
+            first = "80000001" if n == 1 else "00000000"
+            computed = "00000241" if n == 1 else "00000040"
+            lines += [f"PASSE_IRQ={n}", f"RESUME_{n}=0f100000 MASQUE_B8_{n}=00000005",
+                      f"PAIRES_{n}=[{first}, 04000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000]",
+                      f"DRAPEAUX_SI_KDISP_NUL_{n}=[{computed}, 00000000, 00000000, 00000000]"]
+        lines += ["BITS_AJOUTES_SI_OUVERTURE_B8=00000002", "DRAPEAUX_ENTRE_PASSES=VARIABLES", DENIAL]
+        self.run.side_effect = [None, subprocess.CompletedProcess([], 0, stdout="\n".join(lines).encode())]
+        with patch.object(lab, "IRQ_REPORTS", self.reports), patch.object(lab.os, "uname",
+                return_value=Mock(release="7.3.9-1-MANJARO")):
+            lab.attempt(irq=True)
+        result, = self.reports.glob("run-*/result.log")
+        text = result.read_text()
+        self.assertEqual(parse_report(text)[1][2], [64, 0, 0, 0])
+        self.assertEqual(self.pci.call_count, 2)
+        for old, new in (("IRQ_EXIT=0", "IRQ_EXIT=1"), ("0f100000", "00100000"), ("VARIABLES", "IDENTIQUES"),
+                         ("00000241", "00000040"), ("80000001", "badf0000"), ("00000005", "00000000"),
+                         ("00000002", "00000007"), ("PASSE_IRQ=1", "PASSE_IRQ=2"),
+                         ("ACCEPTEE", "EN_ATTENTE"), ("04000000", "ffffffff")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                parse_report(text.replace(old, new, 1))
+
     def test_repli_requires_distinct_confirmation(self):
         with patch.object(lab, "REPLI_REPORTS", self.reports):
             lab.attempt(True)

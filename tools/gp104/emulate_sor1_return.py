@@ -14,7 +14,19 @@ def trace(d):
     return ",".join(op if r is None else f"{op}:{r:x}:{v:x}" for op, r, v in d.io) or "-"
 
 
-def fixtures(d, disp, topo):
+def mock_irq(d, disp):
+    f = d.f
+
+    def irq(gpu, owner, flag, *_):
+        require((gpu, owner) == (f.GPU, disp) and flag in (0, 1), "Service IRQ Core")
+        d.io.append(("irq" if flag else "setup", None, None))
+        return 0
+
+    d.hook(f.q(disp+0x1b8), irq)
+    f.cpu.ctl_flush_tb()
+
+
+def fixtures(d, disp, topo, *, stub_irq=True):
     f = d.f
     for slot, name in ((0x1b8, "024662"), (0x1e0, "024775"), (0x1f8, "023865"),
                        (0x298, "023025"), (0x2e8, "022816"), (0x4f8, "022648"),
@@ -47,11 +59,6 @@ def fixtures(d, disp, topo):
     f.wq(topo.device, meta)
     f.wq(topo.device+0x98, topo.device)
 
-    def irq(gpu, owner, flag, *_):
-        require((gpu, owner) == (f.GPU, disp) and flag in (0, 1), "Service IRQ Core")
-        d.io.append(("irq" if flag else "setup", None, None))
-        return 0
-
     def heads(gpu, obj, out, *_):
         require((gpu, obj) == (f.GPU, platform) and f.STACK < out < f.STACK+0x100000,
                 "Service de comptage des têtes")
@@ -69,7 +76,8 @@ def fixtures(d, disp, topo):
         d.io.append(("bus", reg, value))
         return 0
 
-    d.hook(f.q(disp+0x1b8), irq)
+    if stub_irq:
+        mock_irq(d, disp)
     d.hook(f.STOP+0x690, heads)
     d.hook(f.STOP+0x680, output_type)
     d.hook(f.by_name["_nv053913rm"], bus)

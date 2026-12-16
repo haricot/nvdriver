@@ -34,7 +34,7 @@ pub fn vectors() {
     }
 }
 
-fn sample(mut read: impl FnMut(usize) -> Result<u32>) -> Result<([u32; 8], [u32; 6])> {
+pub(super) fn sample(mut read: impl FnMut(usize) -> Result<u32>) -> Result<([u32; 8], [u32; 6])> {
     let frame = snapshot(|reg| {
         let v = read(reg)?;
         if reg == 0x61c984 {
