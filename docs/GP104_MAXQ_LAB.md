@@ -8,24 +8,97 @@ démarrage**, y compris en cas d’échec ultérieur du probe. Le module ne
 reconstitue pas le framebuffer firmware. Il ne faut ni réinitialiser la
 carte ni la rattacher au pilote propriétaire pendant cette session.
 
-## Depuis le clavier du portable
+## État du pilote au 16 décembre 2026
 
-### Cycle du superviseur · prochain contrôle manuel
+**Aucun nouvel essai sur le portable.** La collecte Cycle est terminée.
+Le pilote Rust prépare désormais en mémoire système une image de 256 Kio
+pour FECS, GPCCS et SEC2. Le chemin d’initialisation GP104 s’arrête
+encore avec `-95` avant toute réservation physique. L’affichage, le PMU et CUDA ne
+sont pas opérationnels avec ce pilote sur le portable.
 
-Les relevés jusqu’à **Classe** sont terminés. Le prochain essai mesure
-en une collecte les 21 mots encore simulés dans les deux variantes du
-superviseur ci-dessous. Le but est de chiffrer les écarts supplémentaires
-qu’elles laisseraient sur ce portable. Même avec 21 écarts nuls, la
-restitution de la tête 0 reste à résoudre séparément.
+### Restitution de la console
 
-Sur le portable, dans une console texte locale active du démarrage
-Laboratory, lancer `~/tmp/gp104-cycle essai` avec le compte habituel.
-Lire les conditions et confirmer par `OUI CYCLE` ou annuler par Entrée.
-Une lecture peut bloquer la machine et imposer un redémarrage manuel
-qui peut lui aussi se bloquer. **Ne pas relancer après refus ou blocage.**
-Conserver le dossier. Relire le résultat avec `~/tmp/gp104-cycle bilan`.
-Le contrôle `~/tmp/gp104-cycle check` fonctionne hors ligne. Les lanceurs
-locaux et leurs archives privées ne sont pas distribués avec les sources.
+**[D/E]** Une expiration du délai peut laisser une demande en cours même
+si la routine NVIDIA renvoie zéro. Dans les deux banques de test, la
+pré-restitution prématurée est suivie d’un écrasement du champ sauvegardé
+de la tête 0 dans 16 des 48 scénarios. Le résultat attendu après transfert
+est 0 à `0x619e08` et 1 à `0x619e0c` pour ce profil.
+
+**[Rust, modèle de registres]** Le module
+[`residency/display.rs`](../src/nvidia/src/gpu/gp10x_secure_transport/residency/display.rs)
+conserve la sauvegarde avec le propriétaire de la carte. Il attend
+la fin du traitement de l’événement 2 et refuse de restaurer pendant
+une réservation active. Une fois la restitution engagée, les nouvelles
+réservations sont bloquées jusqu’à vérification. Une interruption après
+le début de la séquence interdit une deuxième tentative avec la même clé.
+
+Les 60 accès de la pré-restitution correspondent aux instructions de
+580.178.04 dans chacune des 48 traces. La décision d’attendre et les
+12 relectures supplémentaires après restitution sont des contrôles du
+pilote Rust. Ils ne font pas partie de cette comparaison. La politique
+VGA testée est celle par défaut, avec quatre têtes et sans services VBE.
+Seul le banc fournit les événements et les rappels `Console`. Il reste à
+les raccorder à l’affichage réel et à prouver le retour de la dalle.
+
+### Chargement et retrait du firmware
+
+**[Rust, mémoire système]** Un même ensemble de 19 fichiers Linux sert à
+la préparation. Le pilote conserve les deux paires image et chargeur ACR
+et les quatre tables graphiques. Les onze fichiers des trois clients
+sont libérés après assemblage. Les six adresses relatives du code et
+des données sont fixées à partir de la zone protégée lors de la
+préparation d’une réservation du même propriétaire PCI. Le test compare
+les 262 144 octets à ceux de la sérialisation directe pour quatre
+adresses. Le pilote vérifie avant transfert les limites après alignement
+du code sécurisé et les tailles des deux chargeurs.
+
+Il s’agit du chemin à trois clients sans modification des fréquences.
+L’image à cinq clients et ses contraintes de placement restent distinctes.
+Le contrôle du format ne prouve aucune authentification matérielle.
+Le chemin physique ne possède toujours ni les listes d’exécution ni
+l’inventaire exclusif de la VRAM. Aucune adresse de la carte de bureau
+n’est appliquée au portable.
+
+Le [retour d’expérience sur la 1080 de bureau](https://github.com/nvdriver/nvdriver/issues/616#issuecomment-7673676810)
+décrit une création de contexte CUDA et une copie aller-retour après
+initialisation par le pilote NVIDIA. Les [essais de calcul suivants](https://github.com/nvdriver/nvdriver/pull/1483#issuecomment-7772855660)
+portent sur la carte `10de:1b80`. Ces résultats ne qualifient ni un
+démarrage à froid ni la gestion de la dalle de la Max-Q `10de:1be0`.
+
+### Reproduire les tests hors ligne
+
+Les trois premières suites utilisent les fichiers Linux GP104 pour les
+cas marqués `ignored`. Elles remplacent les accès matériels par un modèle.
+La comparaison binaire de la quatrième suite nécessite les archives privées.
+
+```sh
+cargo test --offline -p nv-rs-core --test gp104_first_open_inputs \
+  --test gp104_secure_staging --test gp104_wpr_readback -- --include-ignored
+cargo test --offline -p nv-rs-core --test gp104_display_return
+```
+
+Pour la comparaison, activer `NV_RS_GP104_TRACE_VT=1` pendant les deux
+rejeux de `emulate_pad_links.py` avec les archives jusqu’à `--cycle`,
+d’abord sans puis avec `--occupied`. Conserver leur sortie commune dans
+un fichier privé. Extraire les seules lignes commençant par `VT ` en
+retirant ce préfixe et indiquer le chemin absolu du fichier obtenu
+dans `NV_RS_GP104_VT_ORACLE`. Lancer la quatrième suite avec
+`-- --include-ignored`. Les fichiers du firmware, les relevés bruts et
+la ROM du portable restent locaux.
+
+**[QEMU/KVM]** Les 23 tests ciblés, comparaison incluse, passent aussi
+dans un invité 7.3.9-1-MANJARO sans périphérique transmis. Les tests
+exécutent le code Rust en espace utilisateur et simulent les registres.
+
+## Archives des essais sur le portable
+
+### Cycle du superviseur · collecte terminée le 16 décembre 2026
+
+**[Portable, utilisateur]** Deux passes identiques sous 7.3.9-1-MANJARO,
+`CYCLE_EXIT=0`. Les quatre seuils valent déjà 63. Les deux projections
+simulées diffèrent des lectures sur trois mots. L’écart XOR vaut 0x0f
+pour 0x00e610 et 0x00e61c et 0x01800000 pour 0x00e1b8. Les lectures
+n’établissent aucun changement physique.
 
 Le courtier ouvre uniquement BAR0 en lecture seule et abandonne ses
 privilèges avant le lecteur Rust. simpledrm reste attaché. Aucun module
