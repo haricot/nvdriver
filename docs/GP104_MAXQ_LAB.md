@@ -8,13 +8,99 @@ démarrage**, y compris en cas d’échec ultérieur du probe. Le module ne
 reconstitue pas le framebuffer firmware. Il ne faut ni réinitialiser la
 carte ni la rattacher au pilote propriétaire pendant cette session.
 
-## État du pilote au 16 décembre 2026
+## État du pilote au 17 décembre 2026
 
-**Aucun nouvel essai sur le portable.** La collecte Cycle est terminée.
-Le pilote Rust prépare désormais en mémoire système une image de 256 Kio
-pour FECS, GPCCS et SEC2. Le chemin d’initialisation GP104 s’arrête
-encore avec `-95` avant toute réservation physique. L’affichage, le PMU et CUDA ne
-sont pas opérationnels avec ce pilote sur le portable.
+**Aucun essai à relancer.** Le dernier relevé sur le portable, Cycle,
+est terminé. La dalle reste en balayage après le retrait de la console
+Linux. Les relevés ne disent pas quelle plage de mémoire elle utilise
+encore. Désactiver le framebuffer dans GRUB ne fournirait pas cette preuve.
+
+**La première ouverture GP104 s’arrête encore à `-95`** dans
+[adapter_start.rs](../src/nvidia/kernel/adapter_start.rs#L2487-L2554).
+Le pilote refuse de réserver une zone physique sans en avoir l’usage
+exclusif. L’écran, le PMU et CUDA ne fonctionnent pas encore avec ce
+pilote sur la Max-Q. Le pilote Rust utilise des microprogrammes signés
+par NVIDIA.
+
+![Du premier affichage à CUDA, étapes observées et limites des essais](GP104_PARCOURS.svg)
+
+[Ouvrir le schéma avec ses liens vers le code](GP104_PARCOURS.svg)
+
+### Ce qui a changé dans le pilote
+
+- **Ouverture Linux.** Le [nœud de la carte](../kernel-open/nvidia/rmapi_node.c)
+  reçoit son propriétaire PCI et son lecteur de registres avant les
+  rappels. Après une attente, le code vérifie que cette même carte est
+  encore présente. Une erreur remonte à la couche d’affichage avant le
+  mappage. L’ouverture automatique de l’affichage reste interdite pour
+  `10de:1be0`, même si les moteurs sont désactivés.
+- **Canal de commandes.** Le [canal Core](../src/nvidia/kernel/gp104_residency/channel.rs)
+  peut préparer une page DMA de 4 Kio avec le masque PCI de 32 bits déjà
+  détenu. En émulation, il ouvre et ferme une file vide. Sa fermeture
+  retire une seule des seize entrées créées. Le pilote garde les autres
+  réservées et exige une preuve séparée de fin des transferts avant de
+  libérer la page exposée. Aucun appel automatique sur le portable.
+- **Mémoire du PMU.** Le [gestionnaire de réservations](../src/nvidia/kernel/gp104_residency.rs)
+  arbitre désormais entre deux images. Celle de la première ouverture
+  occupe 256 Kio en mémoire système pour FECS, GPCCS et SEC2. Le
+  [profil à cinq composants](../src/nvidia/src/gpu/gp10x_secure_transport/residency/pmu.rs)
+  inclut aussi le PMU et NVDEC. Il réserve ensemble les tables, la surface
+  PMU, l’instance et deux zones de 896 Kio dans le modèle de mémoire.
+  L’image utile de 811 008 octets concorde octet par octet avec la
+  référence pour les deux variantes NVDEC. La carte ne l’a ni reçue ni
+  authentifiée. Le transport des trois composants ne peut pas la charger.
+
+### Pourquoi une file vide peut donner un faux succès
+
+**[D/E, NVIDIA 580.178.04]** Le code de la classe Core Pascal `987d`
+utilise la méthode `UPDATE` à `0x80`. Seul le format des paquets est
+commun avec l’encodeur NvDisplay du projet. Dans le chemin synchrone
+étudié, le processeur efface d’abord l’ancienne réponse, publie 24 octets
+et attend le bit 0 dans une zone distincte. Après la réponse, il publie
+16 octets supplémentaires pour désactiver la notification.
+
+Quand le délai expire et que les positions de lecture et d’écriture
+coïncident, la fonction NVIDIA `_nv000172kms` peut signaler une réponse
+perdue et écrire elle-même la valeur 1. Cette dernière lecture ne permet
+donc plus de savoir si le GPU a répondu. Le [modèle Rust](../tools/gp104/core_987d.rs)
+s’arrête avant cette écriture. Il refuse aussi un recul d’horloge et borne
+l’attente si la file ne se vide jamais. Ces refus sont délibérés.
+
+**[Banc hors ligne]** Le [rejeu Unicorn](../tools/gp104/emulate_core_update.py)
+exécute l’appelant `_nv002923kms`, la sélection des méthodes et l’attente.
+Sur 60 scénarios, 36 réponses sont injectées par le banc et 24 replis
+logiciels sont refusés par Rust. Les comparaisons élémentaires couvrent
+aussi 768 mises à jour, trois cas de place insuffisante et 4 096 encodages
+de notification. Le banc simule la mémoire, l’horloge et les réponses.
+Le module ne publie aucune de ces commandes sur la Max-Q.
+
+**Prochain essai utile.** Il faut d’abord relier un canal et une zone
+de réponse au même propriétaire, puis vérifier le retour de la console
+après une réponse manquante. Une notification, même authentique, ne
+prouve ni l’arrêt du balayage ni la disponibilité de la VRAM. Il faudra
+contrôler séparément l’affichage, les listes d’exécution, les moteurs,
+les transferts et les plages protégées avant tout chargement.
+
+### Refaire la comparaison sans carte
+
+Depuis la racine du dépôt, le banc ci-dessous nécessite Rust et les
+dépendances Cargo en cache, ainsi que Python avec Unicorn et pyelftools.
+La variable `NV_RS_580_BINARY` pointe sur l’objet privé
+`nvidia/nv-kernel.o_binary` extrait de la version 580.178.04. L’objet
+`nvidia-modeset/nv-modeset-kernel.o_binary` doit se trouver dans le
+répertoire voisin. Le banc contrôle son empreinte avant l’émulation.
+
+```sh
+python3 -IB tests/offline/test_gp104_display_owner.py
+python3 -B tools/gp104/emulate_core_update.py
+```
+
+Le premier test utilise un modèle C. Le second s’exécute en mémoire et
+vérifie 60 scénarios synchrones, 4 096 notifications, 768 mises à jour et
+trois refus avant une demande de place. Il ne demande aucun privilège.
+La validation générale sur le noyau 7.3.9-1-MANJARO a réussi les 35
+contrôles hors ligne. Les 42 tests GP104 ciblés ont aussi réussi sur
+l’hôte et dans QEMU. Le contrôle sur le GPU reste à faire.
 
 ### Comprendre le passage de la console au pilote
 
@@ -56,9 +142,12 @@ de la source `0x619e08`. Une confusion entre les deux ajoutait trois
 lectures dans la première version Rust.
 
 Ces nombres concernent les blocs comparés de l’initialisation et du
-superviseur. Les services de configuration entre les blocs, la création
-et la fermeture du canal, les réponses matérielles et la livraison des
-interruptions restent des entrées du banc. Le rejeu exclut volontairement
+superviseur. La création et la fermeture du canal ont leur propre
+[comparaison](../src/nvidia/tests/gp104/channel.rs). Elle porte sur 388
+scénarios et 48 064 opérations, avec 128 fermetures directes, 128 après
+correction, 128 expirations finales et quatre refus à l’ouverture.
+Les services de configuration, les réponses matérielles et la livraison
+des interruptions restent simulés. Le rejeu du superviseur exclut
 les 16 scénarios de restitution prématurée décrits ci-dessous. Le Rust
 refuse aussi un événement disparu avant acquittement et un état VGA
 incohérent, même si le pilote de référence peut journaliser puis continuer.
