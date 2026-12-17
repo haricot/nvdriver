@@ -15,6 +15,13 @@ est terminé. La dalle reste en balayage après le retrait de la console
 Linux. Les relevés ne disent pas quelle plage de mémoire elle utilise
 encore. Désactiver le framebuffer dans GRUB ne fournirait pas cette preuve.
 
+**Ce que la branche sait faire en simulation.** Le pilote réserve la
+mémoire de sa table, transmet une commande et traite l’interruption qui
+déclenche la restitution de l’écran. Il vérifie ensuite que le balayage
+a repris sur la bonne sortie. Dans le test, le matériel simulé fournit
+les plages libres et remet la dalle dans son état initial. Il reste à
+réaliser ces deux opérations sur le portable.
+
 **La première ouverture GP104 s’arrête encore à `-95`** dans
 [adapter_start.rs](../src/nvidia/kernel/adapter_start.rs#L2487-L2554).
 Le pilote refuse de réserver une zone physique sans en avoir l’usage
@@ -37,11 +44,12 @@ La dalle a continué à lire l’image après le retrait de `simpledrm`.
 
 Pour afficher sa propre image, Nouveau [réserve une page de réponse et
 crée le canal Core](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/dispnv50/disp.c#L2855-L2864).
-Il dispose déjà d’un gestionnaire de mémoire vidéo. Notre branche doit
-encore réserver sur la carte la table qui relie chaque identifiant de
-commande à la bonne page. Le pilote dispose maintenant du chemin en mémoire
-système. La configuration GP104 émulée sans réglage supplémentaire place
-cette table en mémoire vidéo. Rendre la mémoire et rétablir l’image sont
+La configuration GP104 émulée sans réglage supplémentaire place la table
+qui relie les commandes à la page de réponse en mémoire vidéo. Notre
+branche sait maintenant réserver cette table dans le gestionnaire de
+mémoire et y accéder par la fenêtre PRAMIN. Sur le portable, il manque
+encore l’inventaire physique que le gestionnaire doit recevoir avant
+d’allouer une zone. Rendre la mémoire et rétablir l’image sont
 deux opérations distinctes. Retirer le module ne réinstalle
 pas automatiquement la console de démarrage.
 
@@ -60,8 +68,9 @@ EVO 0205 et la classe 957d. Le portable utilise EVO 0208 et la classe
 placement en haut de la VRAM et de retour de la sortie demandent une
 vérification propre au portable. Le [travail sur les interruptions
 Pascal](https://github.com/nvdriver/nvdriver/pull/1611) concerne le moteur
-graphique et les files de commandes. Il reste à gérer les interruptions
-d’affichage pour la restitution.
+graphique et les files de commandes. Notre branche traite la restitution
+de la dalle dans le gestionnaire d’interruptions d’affichage. La source
+matérielle de ces interruptions reste à qualifier sur le portable.
 
 ### Ce qui a changé dans le pilote
 
@@ -176,9 +185,11 @@ occupée avant la reprise. Il vérifie ensuite le propriétaire, les deux mots
 de l’entrée et les six mots du descripteur avant l’envoi. En cas de perte
 de réponse, la [session](../src/nvidia/kernel/gp104_residency/console.rs)
 tente de fermer le canal et de retirer la liaison. Elle vérifie les deux
-copies avant de commencer la restitution. Une fermeture incertaine, une
-entrée résiduelle ou un échec du contrôle de la dalle bloque toute
-réutilisation. La session ne redémarre jamais la machine.
+copies après la fermeture. Dans le chemin vidéo, un défaut de retrait
+laisse la mémoire réservée et permet encore la tentative de restitution
+si la base appartient toujours au même propriétaire. Une fermeture
+incertaine, une entrée résiduelle ou un échec du contrôle de la dalle
+bloquent toute réutilisation. La session ne redémarre jamais la machine.
 
 ### Où placer la table sur GP104
 
@@ -212,6 +223,41 @@ La localisation réelle du VBIOS, les surfaces en cours de lecture et les
 autres réservations ne se déduisent pas de cette comparaison. Aucune adresse
 du banc ne doit être utilisée telle quelle sur le portable.
 
+### Que réserve le pilote pour la table en VRAM ?
+
+**[Rust, carte simulée]** La [réservation vidéo](../src/nvidia/kernel/gp104_residency/video.rs)
+concerne la configuration GP104 par défaut, avec quatre têtes. Elle
+vérifie la capacité, l’identité de la capture et les six catégories de
+plages connues, dont la surface de la console, les régions de protection
+WPR et VPR et les deux extrémités réservées au firmware. Une zone que
+le gestionnaire dit libre et que l’inventaire dit occupée fait échouer
+la réservation. Si le propriétaire du pilote ignore encore l’état des
+moteurs ou de la console Linux, la réservation échoue aussi.
+
+Le pilote prépare la nouvelle carte mémoire dans une copie de travail.
+Après les contrôles, il l’installe sous verrou et conserve l’original.
+La réservation inclut les zones adjacentes demandées par le calcul Pascal,
+dont le préfixe éventuel de 64 Kio. Seule la vue de 32 Kio de la table
+est accessible à ce code. La réservation bloque les deux chargeurs de
+firmware jusqu’à son retrait explicite. Perdre le propriétaire logiciel
+ne libère aucune plage.
+
+Le pilote exige une table neuve et vide. Il contrôle le sélecteur de
+fenêtre avant les transferts, vérifie ses changements et rétablit sa
+valeur initiale. Il écrit le descripteur de six mots puis l’entrée de
+deux mots. Il les relit avant d’envoyer la commande. Après une écriture
+partielle, il conserve la réservation même si l’écran revient.
+
+**[E, NVIDIA 580.178.04]** Le [banc vidéo](../tools/gp104/emulate_core_video.py)
+relie trois émulateurs CPU. Il réutilise le calcul d’adresse, les octets
+produits par le gestionnaire d’objets et la commande de notification.
+Il transmet explicitement ces octets aux fonctions de copie
+`_nv039507rm` et `_nv039508rm`. Le [comparateur Rust](../tools/gp104/emulate_core_video.rs)
+retrouve les 1 728 opérations des 24 scénarios, y compris les adresses
+supérieures à 4 Gio et le retrait de l’entrée. La sélection du mécanisme
+de copie et les registres de la carte sont simulés. La vérification
+supplémentaire de chaque changement du sélecteur relève du pilote Rust.
+
 ### Quand le retour de l’écran est-il reconnu ?
 
 La session vérifie l’ancienne base avant toute installation et la nouvelle
@@ -222,13 +268,49 @@ progression du balayage de la tête 0. Une lecture normale après une
 erreur ne permet pas de libérer la mémoire d’une session interrompue.
 La fin des transferts DMA reste à confirmer indépendamment.
 
-Dans les essais, un acteur simulé remet la carte dans son état initial
-entre deux interruptions. **Le retour physique de l’image reste à réaliser.**
-Il faut encore raccorder le propriétaire du canal et des interruptions,
-obtenir la carte des zones vidéo réellement réservées et disposer d’un
-mécanisme de restauration de la dalle. Le code refuse les deux placements
-en VRAM tant que cette réservation manque. Le pilote ne démarre pas le PMU.
-Son état physique antérieur reste inconnu.
+Le [gestionnaire MSI](../src/nvidia/kernel/gp104_residency/interrupt.rs)
+accepte un seul vecteur dédié à l’affichage. La partie immédiate réveille
+le traitement différé. Ce dernier reprend le verrou de la carte,
+vérifie la capture et contrôle le bit 26 du registre global `0x100`.
+Les lectures PCI ordinaires peuvent attendre un verrou Linux. Elles
+restent donc en dehors de la partie immédiate. Le superviseur contrôle
+les événements 1, 2 et 4. Une expiration ne permet ni d’inventer le
+premier événement ni de répéter un acquittement.
+
+**[E, masquage de l’affichage]** Le [test du pilote 580](../tools/gp104/emulate_display_mask.py)
+exécute les méthodes sélectionnées sur GP104, avec 80 configurations
+simulées et six relectures. À l’initialisation, le masque global couvre
+plusieurs moteurs. Le test limite ensuite explicitement les droits du
+propriétaire à l’affichage. Le pilote Rust exige cette portée réduite
+avant d’agir. Il ne la déduit jamais de la simple présence d’une
+interruption. Il refuse un vecteur déjà actif, vérifie le changement de
+masque par relecture et bloque l’envoi si la carte a ignoré la commande.
+
+| Incident simulé | Conséquence vérifiée |
+| --- | --- |
+| Réservation contradictoire ou carte mémoire saturée | Le gestionnaire garde les régions initiales. |
+| Activation de l’interruption ignorée | Le canal reste fermé. Après masquage confirmé, la réservation inutilisée peut être annulée. |
+| Réponse perdue | Le pilote ferme le canal, puis attend l’événement de restitution. |
+| Écriture partielle de la table | Aucune commande ne part. La mémoire reste réservée même si la dalle revient. |
+| Interruption étrangère ou événement absent | Aucun acquittement de l’affichage. |
+| Masquage final refusé | La table reste réservée même si le balayage est revenu. |
+
+Les [tests vidéo](../src/nvidia/tests/gp104/video.rs) appellent les mêmes
+rappels que l’adaptateur Linux, avec une source d’interruptions simulée.
+Seul le modèle de plateforme rétablit la base précédente. Si le service
+annonce un succès sans ce retour, si le balayage reste immobile ou si la
+capture a changé, la mémoire reste réservée. Même après un retour
+confirmé, la libération exige le masquage de la source, la fermeture
+synchrone du gestionnaire et la fin des accès DMA. Ces deux dernières
+garanties appartiennent à l’appelant.
+
+**Le retour physique de l’image reste à réaliser.** L’adaptateur de la
+carte doit fournir les plages occupées, les droits exclusifs sur le
+canal et sa source d’interruptions, ainsi que le service qui rétablit
+la dalle. La valeur initiale `1` lue en `0x610010` ne documente aucune
+commande de retour. L’ouverture normale
+et les paramètres Laboratory n’activent pas ce chemin. Le pilote n’a
+lancé aucune commande de démarrage du PMU. Son état physique reste inconnu.
 
 ### Refaire la comparaison sans carte
 
@@ -247,6 +329,9 @@ python3 -B tools/gp104/emulate_core_policy.py
 python3 -B tools/gp104/emulate_core_reservation.py
 python3 -B tools/gp104/emulate_core_hash.py
 python3 -B tools/gp104/emulate_core_chain.py
+python3 -B tools/gp104/emulate_core_video.py
+python3 -B tools/gp104/emulate_display_mask.py
+cargo test --locked --offline -p nv-rs-core --test gp104_first_open_inputs '::video::'
 (
     set -eu
     sortie=$(mktemp)
@@ -259,15 +344,21 @@ python3 -B tools/gp104/emulate_core_chain.py
 ```
 
 Ces tests n’ouvrent aucun périphérique et ne demandent aucun privilège.
-Le dernier compare la séquence de création et la première synchronisation.
+Le dernier test compare la séquence de création et la première synchronisation.
 La suite ciblée étendue utilise aussi des archives de validation privées.
-Les 50 tests GP104 ciblés ont réussi sur l’hôte et dans QEMU.
-Sur un clone propre à `6ad216aa`, la validation hors ligne a réussi
-ses 35 contrôles sur le noyau 7.3.9-1-MANJARO. La suite Rust compte
-1 853 réussites et aucun échec. La pile maximale mesurée est de
-1 016 octets par fonction. Les ajouts ultérieurs aux bancs de comparaison
-et au test de mutation ont été vérifiés séparément. Le contrôle
-sur le GPU reste à faire.
+Les 54 tests GP104 ciblés ont réussi sur l’hôte et dans QEMU. Le banc
+d’interruptions appelle les fonctions Rust avec des registres simulés.
+Le [contrôle de compilation](../src/nvidia/kernel/codegen_audit.rs)
+conserve aussi huit fonctions de gestion vidéo et celle de masquage
+pour contrôler le code produit avec les options du noyau, même lorsque
+le module final ne les appelle pas. Le calcul du placement utilise
+520 octets de pile. La limite du projet est de 1 024 par fonction.
+
+**[Validation hors ligne]** Dans un clone propre à `d67aeab4`, le script
+`tools/validate_all.sh --offline` a réussi ses 35 contrôles sur le noyau
+7.3.9-1-MANJARO. La suite Rust compte 1 857 réussites et aucun échec.
+La pile maximale mesurée dans le module est de 1 016 octets par fonction.
+Le contrôle sur le portable est resté désactivé.
 
 **[QEMU, Linux]** Deux pages de 4 Kio et un bloc de 92 Kio aligné sur
 64 Kio restent sous le même masque DMA de 32 bits. Le [périphérique EDU](../tests/vm/edu_adapter_test.c)
