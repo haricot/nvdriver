@@ -4,23 +4,23 @@
 
 Le mode Laboratory cible uniquement `0000:01:00.0`, `10de:1be0`, sous-système
 `1043:1bf0`. La reprise peut **éteindre la console locale jusqu’au prochain
-démarrage**, y compris en cas d’échec ultérieur du probe. Le module ne
-reconstitue pas le framebuffer firmware. Il ne faut ni réinitialiser la
+démarrage**, y compris en cas d’échec ultérieur du probe. La sonde ne
+rétablit pas la console du firmware. Il ne faut ni réinitialiser la
 carte ni la rattacher au pilote propriétaire pendant cette session.
 
 ## État du pilote au 17 décembre 2026
 
 **Aucun essai à relancer.** Le dernier relevé sur le portable, Cycle,
-est terminé. La dalle reste en balayage après le retrait de la console
-Linux. Les relevés ne disent pas quelle plage de mémoire elle utilise
-encore. Désactiver le framebuffer dans GRUB ne fournirait pas cette preuve.
+est terminé. Le retrait de la console Linux laisse la dalle en balayage.
+Les relevés antérieurs permettent maintenant de protéger trois plages
+de VRAM. Ils ne donnent pas la liste complète des zones libres.
 
-**Ce que la branche sait faire en simulation.** Le pilote réserve la
-mémoire de sa table, transmet une commande et traite l’interruption qui
-déclenche la restitution de l’écran. Il vérifie ensuite que le balayage
-a repris sur la bonne sortie. Dans le test, le matériel simulé fournit
-les plages libres et remet la dalle dans son état initial. Il reste à
-réaliser ces deux opérations sur le portable.
+**Retour de l’image.** Le pilote sait sauvegarder puis réparer les pixels
+si le mode vidéo et le lien vers la dalle sont revenus. Ce chemin utilise
+les accès PCI et VRAM du pilote. Seuls les bancs de test l’ont exécuté.
+Il manque encore le service de plateforme qui reprend la sortie, vérifie
+que la dalle répond et garantit l’usage exclusif de la mémoire. Une
+console Linux interactive exige également de rétablir son pilote.
 
 **La première ouverture GP104 s’arrête encore à `-95`** dans
 [adapter_start.rs](../src/nvidia/kernel/adapter_start.rs#L2487-L2554).
@@ -32,6 +32,80 @@ par NVIDIA.
 ![Du premier affichage à CUDA, étapes observées et limites des essais](GP104_PARCOURS.svg)
 
 [Ouvrir le schéma avec ses liens vers le code](GP104_PARCOURS.svg)
+
+### Quelles plages faut-il protéger sur ce portable ?
+
+Les bornes de fin sont exclues. Une fenêtre PCI donne une adresse au
+processeur. Son décalage dans la fenêtre ne situe pas les pixels en VRAM.
+
+| Espace | Début | Fin exclue | Preuve et portée |
+| --- | ---: | ---: | --- |
+| PCI, BOOTFB dans BAR3 | `0xc1000000` | `0xc17e9000` | [Portable, EVO] 1 080 lignes de 7 680 octets, soit 8 294 400 octets. |
+| VRAM, écran VGA | `0` | `0x007f0000` | [Portable + E] Base VGA locale relue quatre fois. Étendue protégée selon la taille arrondie et l’effacement VESA émulé. L’alias physique de BOOTFB reste à confirmer. |
+| VRAM, zone de travail VGA | `0x020e0000` | `0x02100000` | [Portable + E] Base locale relue quatre fois. Le pilote 580 émulé y lit 128 Kio. |
+| VRAM, destination possible | `0x1fffe0000` | `0x200000000` | [E] Les 128 derniers Kio des 8 Gio. Le déplacement dépend de l’état logiciel. Aucune copie observée sur la carte. |
+
+**[D/E, 580.178.04]** Le [banc de déplacement VGA](../tools/gp104/emulate_workspace.py)
+vérifie l’identité de l’archive EVO et les quatre paires de registres
+`0x619f00` et `0x619f04`. Dans le cas où le déplacement est permis,
+`_nv044084rm` appelle `_nv060399rm` avant la comptabilisation finale.
+Le banc compare les 32 768 mots lus et recopiés dans la mémoire simulée.
+Il vérifie le changement de base de `0x00020e09` à `0x01fffe09` et quatre
+cas sans déplacement. Le pilote Rust exige que l’inventaire couvre les
+trois plages de VRAM avant le placement de la table. Il ne déplace rien.
+Les protections WPR et VPR, les autres occupants, la fin des transferts
+et l’arrêt des moteurs exigent leurs propres preuves dans la même session.
+
+### Pourquoi le retour du BIOS peut laisser l’écran noir
+
+**[E, BIOS privé et 580.178.04]** Le [banc VESA](../tools/gp104/emulate_vesa.py)
+exécute les instructions INT 10h du BIOS archivé sur un processeur x86
+émulé. Il utilise un second processeur pour les fonctions 580
+`_nv022255rm` et `_nv000839rm`. Seuls les registres de l’appel VBE
+passent entre les deux. Les services système, la zone de données du BIOS,
+les registres matériels et la dalle restent simulés. Le BIOS et les
+binaires NVIDIA ne sont pas distribués avec le banc.
+
+1. Le mode `0x014d` reproduit la géométrie, le pas et l’adresse observés.
+   Le type vidéo Linux `0x23` ne donne pas le numéro de mode actif.
+   Avec ce mode simulé, le pilote 580 le relit et le redemande tel quel.
+   Le BIOS efface 127 banques de 64 Kio. Le cas de comparaison `0x814d`
+   n’en efface aucune. Le pilote 580 masque les deux bits hauts à la
+   sauvegarde.
+2. La demande VGA par le registre indexé `E8` attend le bit 1 de
+   `0x6194e8`. Une valeur figée à `0x800` ou `0x801` provoque 12 750
+   échecs de lecture avant le premier délai expiré. Le banc fournit
+   séparément la transition vers `0x803`. Il vérifie aussi les blocages
+   sur `0x61c804` et `0x61c834`. Un délai simulé ne mesure pas celui
+   du portable.
+3. Le BIOS demande le réveil de la dalle par le canal auxiliaire
+   DisplayPort. Les [définitions DPCD de Linux](https://github.com/torvalds/linux/blob/master/include/drm/display/drm_dp.h)
+   identifient la commande d’alimentation à `0x600`, l’état des lignes
+   à `0x202–203` et leur alignement à `0x204`. Avec la réponse normale
+   ou retardée du banc, le BIOS effectue 27 transactions. Quand les
+   lignes restent désynchronisées, il en effectue 116. **Dans les deux
+   cas**, il programme `0x901` à `0x61cf00`, rend `AX=004f` et le pilote
+   580 transmet le même indicateur de succès à POST. Ces valeurs ne
+   suffisent donc pas à établir que la dalle affiche une image.
+
+**[Rust, carte simulée]** La [copie de l’image](../src/nvidia/kernel/gp104_residency/scanout.rs)
+requiert une autorisation indépendante sur la surface et deux tampons
+privés préalloués. Avant d’armer les interruptions, elle vérifie la
+géométrie de démarrage et compare les 2 073 600 pixels par BAR3 et par
+la fenêtre VRAM PRAMIN. Une image uniforme ou incohérente est refusée.
+Une égalité de contenu ne prouve pas que deux adresses désignent la
+même mémoire.
+
+Après la vérification de la sortie par la plateforme et la fermeture
+synchrone du gestionnaire d’interruptions, le pilote revérifie le mode,
+la route et le balayage. Il répare une seule fois les pixels modifiés en
+contexte de processus et relit les deux vues complètes. Il ne touche pas
+aux 28 672 octets d’arrondi. Les [tests de retour](../src/nvidia/tests/gp104/video.rs)
+couvrent notamment le premier et le dernier pixel, la perte du propriétaire,
+l’attente VGA, une écriture incomplète et la mémoire modifiée en cours de
+copie. Tant que la carte pointe sur la nouvelle table, sa réservation reste
+active, même après une copie réussie. Le pilote ne force pas l’ancienne
+valeur `1` dans `0x610010`.
 
 ### Pourquoi Nouveau sait reprendre l’écran
 
@@ -261,11 +335,13 @@ supplémentaire de chaque changement du sélecteur relève du pilote Rust.
 ### Quand le retour de l’écran est-il reconnu ?
 
 La session vérifie l’ancienne base avant toute installation et la nouvelle
-base avant les commandes. À la fin, le service de plateforme doit avoir
-rétabli et vérifié la sortie. Le code contrôle encore l’ancienne base,
-les sept liens, les deux vues des sorties, l’alimentation de SOR1 et la
-progression du balayage de la tête 0. Une lecture normale après une
-erreur ne permet pas de libérer la mémoire d’une session interrompue.
+base avant les commandes. Le service de plateforme doit avoir
+rétabli et vérifié la sortie. Le code contrôle les sept liens, les deux
+vues des sorties, l’alimentation de SOR1 et la progression du balayage de
+la tête 0. Le chemin avec copie des pixels exige la base active pendant
+la réparation. Le retrait de la table exige le retour de l’ancienne base.
+Une relecture correcte après une erreur ne suffit pas pour libérer
+la mémoire d’une session interrompue.
 La fin des transferts DMA reste à confirmer indépendamment.
 
 Le [gestionnaire MSI](../src/nvidia/kernel/gp104_residency/interrupt.rs)
@@ -304,8 +380,8 @@ confirmé, la libération exige le masquage de la source, la fermeture
 synchrone du gestionnaire et la fin des accès DMA. Ces deux dernières
 garanties appartiennent à l’appelant.
 
-**Le retour physique de l’image reste à réaliser.** L’adaptateur de la
-carte doit fournir les plages occupées, les droits exclusifs sur le
+**Le réveil physique de la dalle reste à réaliser.** L’adaptateur doit
+compléter les plages occupées, fournir les droits exclusifs sur le
 canal et sa source d’interruptions, ainsi que le service qui rétablit
 la dalle. La valeur initiale `1` lue en `0x610010` ne documente aucune
 commande de retour. L’ouverture normale
@@ -331,6 +407,7 @@ python3 -B tools/gp104/emulate_core_hash.py
 python3 -B tools/gp104/emulate_core_chain.py
 python3 -B tools/gp104/emulate_core_video.py
 python3 -B tools/gp104/emulate_display_mask.py
+python3 -B tools/gp104/emulate_workspace.py
 cargo test --locked --offline -p nv-rs-core --test gp104_first_open_inputs '::video::'
 (
     set -eu
@@ -346,18 +423,30 @@ cargo test --locked --offline -p nv-rs-core --test gp104_first_open_inputs '::vi
 Ces tests n’ouvrent aucun périphérique et ne demandent aucun privilège.
 Le dernier test compare la séquence de création et la première synchronisation.
 La suite ciblée étendue utilise aussi des archives de validation privées.
-Les 54 tests GP104 ciblés ont réussi sur l’hôte et dans QEMU. Le banc
+Avec une archive EVO complète, une image locale de la ROM et son empreinte
+archivée séparément, les deux vérifications supplémentaires se lancent ainsi.
+
+```sh
+python3 -B tools/gp104/emulate_workspace.py "$EVO_RUN"
+python3 -B tools/gp104/emulate_vesa.py "$ROM" --sha256 "$ROM_SHA256"
+```
+
+Les 55 tests GP104 ciblés ont réussi sur l’hôte et dans QEMU. Le banc
 d’interruptions appelle les fonctions Rust avec des registres simulés.
 Le [contrôle de compilation](../src/nvidia/kernel/codegen_audit.rs)
-conserve aussi huit fonctions de gestion vidéo et celle de masquage
-pour contrôler le code produit avec les options du noyau, même lorsque
-le module final ne les appelle pas. Le calcul du placement utilise
-520 octets de pile. La limite du projet est de 1 024 par fonction.
+conserve les fonctions de gestion vidéo, de masquage et de copie
+des pixels pour contrôler le code produit avec les options du noyau,
+même lorsque le module final ne les appelle pas. Le calcul du placement
+utilise 520 octets de pile. La limite du projet est de 1 024 par fonction.
 
-**[Validation hors ligne]** Dans un clone propre à `d67aeab4`, le script
-`tools/validate_all.sh --offline` a réussi ses 35 contrôles sur le noyau
-7.3.9-1-MANJARO. La suite Rust compte 1 857 réussites et aucun échec.
-La pile maximale mesurée dans le module est de 1 016 octets par fonction.
+**[Validation hors ligne]** Le code du pilote à `418e2ff2` a passé les
+35 contrôles de `tools/validate_all.sh --offline` dans un clone propre
+pour 7.3.9-1-MANJARO. Les 1 858 tests Rust ont réussi. La pile maximale
+par fonction atteint 1 016 octets dans le module et 840 octets dans
+l’objet d’audit. Le contrôle IBT du module était actif. Le premier essai
+à `03705a61` avait repéré un appel indirect à `memcmp`. La comparaison
+vérifie maintenant chaque pixel sans cet appel. Le rejeu étendu à
+`96b0b3dd` inclut les deux programmes émulés reliés par VBE.
 Le contrôle sur le portable est resté désactivé.
 
 **[QEMU, Linux]** Deux pages de 4 Kio et un bloc de 92 Kio aligné sur
