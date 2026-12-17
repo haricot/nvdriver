@@ -41,11 +41,11 @@ def snapshot(directory, phase):
     return bars, owners
 
 
-def check(directory, phase):
+def check(directory, phase, *, retained=False):
     if phase not in ("before", "after"):
         raise ValueError("Expected before or after")
     # A failed recheck must not leave the previous derived verdict in force.
-    for marker in ("claims", "detached"):
+    for marker in ("claims", "detached", "console"):
         (directory / marker).unlink(missing_ok=True)
     if phase == "before":
         (directory / "fb.aperture").unlink(missing_ok=True)
@@ -70,6 +70,9 @@ def check(directory, phase):
             or not names <= {"BOOTFB", "simpledrm", "simple-framebuffer", match["name"]}):
         raise ValueError("Ambiguous firmware range or competing BAR owner")
     bar, lo, hi = ranges.pop()
+    if retained and (before != {1: (0xb0000000, 0xbfffffff), 3: (0xc0000000, 0xc1ffffff)}
+                     or (bar, lo, hi) != (3, 0xc1000000, 0xc17e8fff) or "BOOTFB" not in names):
+        raise ValueError("Unexpected retained BOOTFB or BAR geometry")
     extent = f"{bar} {lo} {hi}\n"
     aperture = directory / "fb.aperture"
     if phase == "before":
@@ -82,7 +85,13 @@ def check(directory, phase):
         print(f"AFTER_BAR{bar}={lo:#x}-{hi:#x} {name}")
     if before != after:
         raise ValueError("BAR addresses changed")
-    if (directory / "after.fb").read_text().strip() or (directory / "after.platform").read_text().strip():
+    fb = (directory / "after.fb").read_text().splitlines()
+    if retained:
+        parent = str(Path(match["device"]).parent)
+        if len(fb) != 1 or not re.fullmatch(r"/sys/class/graphics/fb[0-9]+ nvrs-gp104 " +
+                                           re.escape(parent), fb[0]):
+            raise ValueError("Expected the retained PCI text console only")
+    if (fb and not retained) or (directory / "after.platform").read_text().strip():
         raise ValueError("Linux framebuffer or platform device remains")
     if any(name != CLAIM for _, _, _, name in owners):
         raise ValueError("Residual framebuffer resource or competing BAR owner")
@@ -91,10 +100,12 @@ def check(directory, phase):
     if sorted(claims) != [(bar, *after[bar]) for bar in (1, 3)]:
         raise ValueError("Both complete exclusive resource claims required")
     (directory / "claims").write_text("1 3")
+    if retained:
+        (directory / "console").write_text("nvrs-gp104")
 
 
 if __name__ == "__main__":
     try:
-        check(Path(sys.argv[1]), sys.argv[2])
+        check(Path(sys.argv[1]), sys.argv[2], retained=sys.argv[3:] == ["mire-observe"])
     except (OSError, ValueError, IndexError) as error:
         sys.exit(str(error))

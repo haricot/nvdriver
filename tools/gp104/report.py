@@ -783,6 +783,30 @@ def surface_findings(notes, result, read):
     return True
 
 
+def retained_findings(notes, result, read):
+    # Preserve the last completed stage even if fbcon registration fails.
+    expected = [(0xc00, 0x803), (0xc01, 8294400), (0xc02, 98304),
+                (0xc03, 8294400), (0xc04, 0x803), (0xcff, 0)]
+    cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xc00), len(notes))
+    tail = notes[cut:]
+    if tail and tail[-1][0] == 0xcff:
+        rc = tail[-1][1]
+        result["MIRE_RC"] = rc - 2**32 if rc >> 31 else rc
+    if not dma_findings(notes[:cut], result):
+        return False
+    for pair, wanted, label in zip(tail, expected, ("SCANOUT_BEFORE", "IMAGE_SAVED",
+                                                   "MIRE_READBACK", "IMAGE_RESTORED",
+                                                   "SCANOUT_AFTER")):
+        if pair != wanted:
+            return False
+        result[label] = "PASS"
+    if (tail != expected or read("console") != "nvrs-gp104" or
+            result["FIFO_DECISION"] != "AUCUN_BIT_ACTIF_SUR_DEUX_LECTURES"):
+        return False
+    result["CONSOLE_FB"] = "nvrs-gp104"
+    return True
+
+
 def verdict(directory, mode):
     def read(name):
         path = directory / name
@@ -812,19 +836,28 @@ def verdict(directory, mode):
                and read("claims") == "1 3")
     if claimed:
         result["HOST_APERTURES"] = "PASS"
-    if mode in ("dma-observe", "scan-observe", "surface-observe"):
+    if mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe"):
+        if mode == "mire-observe":
+            result.update(MIRE_VISIBLE="NON_CONFIRMEE", IMAGE_RESTORED="NON_CONFIRMEE",
+                          CONSOLE_FB="NON_CONFIRMEE", LINK_RETRAIN="NON_TENTE")
         if mode == "surface-observe":
             result.update(SURFACE_OBSERVATION="FAIL", DISPLAY_STOP_DECISION="DONNEES_INCOMPLETES")
+        if mode in ("scan-observe", "surface-observe"):
+            result.update(SCAN_OBSERVATION="FAIL")
         if mode != "dma-observe":
-            result.update(SCAN_OBSERVATION="FAIL", VRAM_REUSE="REFUSEE")
+            result["VRAM_REUSE"] = "REFUSEE"
         result.update(PCI_DMA_DRAIN="UNVERIFIED", FIFO_OBSERVATION="FAIL",
                       RUNLIST_OWNERSHIP="NON_ETABLIE", DISPLAY_ENGINE_STOP="NON_ATTEINT",
                       VRAM_OWNERSHIP="NON_ETABLIE", FIRMWARE_AUTH="NON_ATTEINT",
                       PMU_RESET="NON_ATTEINT", PMU_START="NON_ATTEINT")
+        if mode == "mire-observe" and not claimed and ordered and probe == PROBE and read("identity") == "verified":
+            retained_findings(notes, result, read)
         if (not claimed or (directory / "first-open.errno").exists() or
                 any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
             return result, False
-        if mode == "surface-observe":
+        if mode == "mire-observe":
+            ok = retained_findings(notes, result, read)
+        elif mode == "surface-observe":
             ok = surface_findings(notes, result, read)
             if ok:
                 cached = directory / "screen.info"

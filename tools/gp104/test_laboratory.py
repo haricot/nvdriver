@@ -65,6 +65,26 @@ class Laboratory(unittest.TestCase):
         self.write("kernel.log", "".join(f"nvidia_rs {bdf}: {line}\n" for line in lines))
         return report.verdict(self.directory, mode)
 
+    def test_retained_console_requires_exact_aperture_parent_and_exclusive_claims(self):
+        node = "/sys/class/graphics/fb0 nvrs-gp104 /sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0"
+        self.write("after.fb", node)
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError):
+                resources.check(self.directory, "before", retained=True)
+            self.write("before.iomem", " c1000000-c17e8fff : BOOTFB\n c1000000-c17e8fff : simpledrm\n")
+            resources.check(self.directory, "before", retained=True)
+            with self.assertRaises(ValueError):
+                resources.check(self.directory, "after")
+            for bad in ("", node+"\n"+node, node[:-1]+"1", node.replace("nvrs-gp104", "simpledrmdrmfb")):
+                self.write("after.fb", node)
+                resources.check(self.directory, "after", retained=True)
+                self.assertEqual((self.directory/"console").read_text(), "nvrs-gp104")
+                self.write("after.fb", bad)
+                with self.assertRaises(ValueError):
+                    resources.check(self.directory, "after", retained=True)
+                for marker in ("claims", "console", "detached"):
+                    self.assertFalse((self.directory/marker).exists())
+
     def test_pmu_observation_is_separate_from_handoff_and_recovery(self):
         self.check_resources()
         line = ("gp104 pmu observe reset=00000000 allowed=00000010 cpuctl=00000032 "

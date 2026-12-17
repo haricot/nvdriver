@@ -111,6 +111,14 @@ class Session(unittest.TestCase):
             (self.root / name).write_text(value + "\n")
         cmd = f'bdf={gates.BDF}; fail() {{ exit 1; }}; verify_module_parameters . '
         self.shell(cmd + "dma-observe")
+        retained = self.root / "gp104_retained_console"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "mire-observe")
+        retained.write_text("Y")
+        self.shell(cmd + "mire-observe")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "dma-observe")
+        retained.write_text("N")
         with self.assertRaises(subprocess.CalledProcessError):
             self.shell(cmd + "scan-observe")
         scan = self.root / "gp104_scan_observe"
@@ -149,12 +157,12 @@ class Session(unittest.TestCase):
     def test_local_confirmations_are_distinct(self):
         for mode, word in (("local", "OUI"), ("pmu-observe", "OUI PMU"),
                            ("dma-observe", "OUI DMA"), ("scan-observe", "OUI ECRAN"),
-                           ("surface-observe", "OUI EVO")):
+                           ("surface-observe", "OUI EVO"), ("mire-observe", "OUI MIRE")):
             command = f'mode={mode}; fail() {{ exit 1; }}; confirm_local'
             self.shell(command + f' <<< "{word}"')
             for other in ("", "OUI", "OUI PMU", "OUI PMU ", "OUI DMA", "OUI DMA ",
                           "OUI ECRAN", "OUI ECRAN ", "OUI SURFACES", "OUI VGA", "OUI CRTC",
-                          "OUI ROUTES", "OUI SOR1", "OUI EVO", "OUI EVO "):
+                          "OUI ROUTES", "OUI SOR1", "OUI EVO", "OUI EVO ", "OUI MIRE", "OUI MIRE "):
                 if other != word:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.shell(command + f' <<< "{other}"')
@@ -198,7 +206,9 @@ class Session(unittest.TestCase):
                 ("ECRAN", 1, "OUI ECRAN", False), ("ECRAN", 0, "", False),
                 ("ECRAN", 0, "OUI DMA", False), ("ECRAN", 0, "OUI ECRAN", True),
                 ("EVO", 1, "OUI EVO", False), ("EVO", 0, "", False),
-                ("EVO", 0, "OUI SOR1", False), ("EVO", 0, "OUI EVO", True)):
+                ("EVO", 0, "OUI SOR1", False), ("EVO", 0, "OUI EVO", True),
+                ("MIRE", 1, "OUI MIRE", False), ("MIRE", 0, "", False),
+                ("MIRE", 0, "OUI EVO", False), ("MIRE", 0, "OUI MIRE", True)):
             master, slave = pty.openpty()
             try:
                 os.write(master, (word + "\n").encode())
@@ -253,7 +263,7 @@ class Session(unittest.TestCase):
             signal_rc=$1
             finish
         """
-        for mode in ("dma-observe", "scan-observe", "surface-observe"):
+        for mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe"):
             for status, value in ((0, "OUI"), (1, "NON_CONFIRMEE")):
                 p = subprocess.run(["bash", "-euc", script, "mock", str(status), mode],
                                    text=True, capture_output=True, cwd=self.root, timeout=4)

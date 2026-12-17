@@ -100,6 +100,35 @@ class Dma(unittest.TestCase):
             with self.assertRaises(ValueError):
                 replay_dma.parse(stale, receipt, boot)
 
+    def test_retained_console_requires_complete_ordered_roundtrip(self):
+        tail = [(0xc00, 0x803), (0xc01, 8294400), (0xc02, 98304),
+                (0xc03, 8294400), (0xc04, 0x803), (0xcff, 0)]
+        mode = "mire-observe"
+
+        def check(notes, expected=False):
+            self.decode(notes)
+            data, ok = report.verdict(self.root, mode)
+            self.assertEqual(ok, expected)
+            self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+            self.assertEqual(data["MIRE_VISIBLE"], "NON_CONFIRMEE")
+            self.assertEqual(data["PMU_START"], "NON_ATTEINT")
+            return data
+
+        check(fixture()+tail)
+        (self.root/"console").write_text("nvrs-gp104")
+        data = check(fixture()+tail, True)
+        self.assertEqual(data["CONSOLE_FB"], "nvrs-gp104")
+        self.assertEqual(data["IMAGE_RESTORED"], "PASS")
+        for i in range(len(tail)):
+            check(fixture()+tail[:i]+tail[i+1:])
+            check(fixture()+tail[:i]+tail[i:]+[tail[i]])
+        check(fixture()[:-1]+tail)
+        data = check(fixture()+tail[:3]+[(0xcff, 2**32-110)])
+        self.assertEqual(data["MIRE_RC"], -110)
+        self.assertEqual(data["IMAGE_RESTORED"], "NON_CONFIRMEE")
+        (self.root/"first-open.errno").write_text("0")
+        check(fixture()+tail)
+
     def test_idle_samples_never_authorize(self):
         data = self.decode(fixture(), True)
         self.assertEqual(data["PCI_DMA_DRAIN"], "PASS")
