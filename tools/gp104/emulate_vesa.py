@@ -273,11 +273,21 @@ def verify_panel(rom):
         assert tx[-1] == (8, 0x102, b"\x00")
         assert (0x612488, 0x732) in writes and (0x61c834, 0x80000000) in writes
         assert writes.index((0x61c834, 0x80000000)) < writes.index((0x61cf00, 0x901))
+        # Final receiver state left by the script. It can select a
+        # lower rate and still leave every lane unsynchronized.
+        rates = [value[0] for op, addr, value in tx if op == 8 and addr == 0x100]
+        assert sink.dpcd[0x600] == 1
+        assert sink.dpcd[0x101:0x103] == bytes([0x84, 0])
+        assert sink.dpcd[0x100] == rates[-1]
         if fault == "lanes":
+            assert rates == [0x14, 0x0a, 0x06]
+            assert sink.dpcd[0x202:0x205] == bytes(3)
             assert len(tx) == 116 and statuses
             assert all(pair == (0x202, b"\0\0") for pair in statuses)
             training = "FAILED"
         else:
+            assert rates == [0x14]
+            assert sink.dpcd[0x202:0x205] == bytes([0x77, 0x77, 1])
             assert len(tx) == 27 and statuses == [
                 (0x202, b"\x11\x11"), (0x202, b"\x77\x77"), (0x204, b"\x01")]
             training = "SIMULATED"
