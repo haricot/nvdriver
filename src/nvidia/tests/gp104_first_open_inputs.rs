@@ -5,6 +5,8 @@
 mod console_services;
 #[path = "../kernel/dma.rs"]
 mod dma;
+#[path = "gp104/edp_mock.rs"]
+mod edp_mock;
 #[path = "../kernel/firmware_pack.rs"]
 mod firmware_pack;
 #[path = "../kernel/gp104_gr.rs"]
@@ -97,6 +99,7 @@ mod gpu {
     }
     #[derive(Clone, Default, Debug, PartialEq)]
     pub struct GpuRegisters {
+        pub aux: Option<crate::edp_mock::Bank>,
         window: u32,
         pub pixels: Option<std::rc::Rc<std::cell::RefCell<Vec<u32>>>>,
         memory: std::collections::BTreeMap<u64, u32>,
@@ -217,6 +220,11 @@ mod gpu {
     }
     impl nv_rs_core::gpu::registers::RegisterIo for GpuRegisters {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if let Some(aux) = &mut self.aux
+                && aux.covers(offset)
+            {
+                return aux.read(offset);
+            }
             if offset == 0x1700 {
                 return Ok(self.window);
             }
@@ -254,6 +262,11 @@ mod gpu {
             Ok(word)
         }
         fn write32(&mut self, offset: u32, word: u32) -> Result<(), NvStatus> {
+            if let Some(aux) = &mut self.aux
+                && aux.covers(offset)
+            {
+                return aux.write(offset, word);
+            }
             const SEC2: u32 = nv_rs_core::gpu::gp106_sec2_boot::BASE;
             if offset == 0x1700 {
                 if !self.ignore_window {

@@ -1,6 +1,8 @@
 //! ASUS GX501VIK VESA surface, retained mode only. No modeset, workspace
 //! move, framebuffer registration or boot-time entry. BAR3 is a PCI view,
 //! never a VRAM allocator. An alias comparison cannot grant write access.
+#[path = "edp.rs"]
+pub(crate) mod edp;
 use super::*;
 use core::ffi::c_void;
 
@@ -54,7 +56,9 @@ pub(super) fn check_ranges(
 
 /// From the same boot's PCI resources and x86 screen_info. Require the
 /// complete VBIOS layout, including the observed byte pitch and type.
-pub(crate) struct Boot {
+pub(crate) struct Boot<'a> {
+    /// Immutable x86 video shadow supplied by this capture's ROM owner.
+    pub shadow: &'a [u8],
     pub bar3: Range,
     pub bootfb: Range,
     pub lfb_base: u64,
@@ -62,7 +66,7 @@ pub(crate) struct Boot {
     pub geometry: [u32; 4],
 }
 
-impl Boot {
+impl Boot<'_> {
     fn check(&self) -> Result<(), Failure> {
         if self.video_type != 0x23
             || self.geometry != [1920, 1080, 32, 7680]
@@ -75,7 +79,7 @@ impl Boot {
         {
             return Err(Failure::Readback);
         }
-        Ok(())
+        edp::check_rom(self.shadow)
     }
 }
 
@@ -188,6 +192,7 @@ fn returned_mode(io: &mut GpuRegisters) -> Result<(), Failure> {
 }
 
 pub(crate) struct Image<'a> {
+    receiver: edp::Receiver,
     bar3: u64,
     saved: &'a [u8],
     current: &'a mut [u8],
@@ -198,6 +203,11 @@ impl<'a> Image<'a> {
     /// Retain the same powered GPU, full BAR ownership, PRAMIN exclusion,
     /// validated physical scanout backing, unchanged BIOS mapping and frozen
     /// display writers throughout. These grants are external to this module.
+    /// Pin the current board's ROM and the internal D panel. Retain the
+    /// powered, exclusive AUX1/pad owner, PTIMER and software serialization
+    /// against firmware, hotplug and automatic AUX traffic through restore.
+    /// No other source may acknowledge AUX status. On an uncertain
+    /// transfer quarantine the channel even when save itself fails.
     /// Both buffers are private, preallocated and wiped by their owner.
     pub(crate) unsafe fn save(
         gpu: &GpuLease,
@@ -226,7 +236,10 @@ impl<'a> Image<'a> {
         Aperture::map(gpu)?.compare(saved)?;
         check_bases(io)?;
         panel(io, 1)?;
+        let receiver = edp::Receiver::capture(io)?;
+        panel(io, 1)?;
         Ok(Self {
+            receiver,
             bar3: boot.bar3.start,
             saved,
             current,
@@ -252,6 +265,12 @@ impl<'a> Image<'a> {
         check_bases(io)?;
         returned_mode(io)?;
         link.retained(io)?;
+        // No receiver power request until the two views, SOR and
+        // inherited scanout have survived the independent checks.
+        self.receiver.wake(io)?;
+        returned_mode(io)?;
+        link.retained(io)?;
+        check_bases(io)?;
         aperture.repair(self.current, self.saved)?;
         aperture.compare(self.saved)?;
         drop(aperture);
@@ -271,6 +290,7 @@ impl<'a> Image<'a> {
         if delta != 0 {
             return Err(Failure::Readback);
         }
+        self.receiver.verify(io)?;
         returned_mode(io)?;
         link.retained(io)
     }

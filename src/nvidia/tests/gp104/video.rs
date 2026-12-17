@@ -392,6 +392,9 @@ extern "C" fn nv_rs_pci_bar2_write32(_: *mut core::ffi::c_void, addr: u64, v: u3
 fn retained_pixels_need_two_views_an_owned_irq_and_synchronous_close() {
     for case in [
         "pixels",
+        "edp_down",
+        "edp_late_loss",
+        "edp_nack",
         "vga_wait",
         "head_busy",
         "core_busy",
@@ -414,6 +417,9 @@ fn exercise(case: &'static str) {
     let pixels = matches!(
         case,
         "pixels"
+            | "edp_down"
+            | "edp_late_loss"
+            | "edp_nack"
             | "vga_wait"
             | "head_busy"
             | "core_busy"
@@ -509,7 +515,11 @@ fn exercise(case: &'static str) {
             pixels: surface,
             ..Display::default()
         });
+        let shadow = crate::edp_mock::shadow();
+        guard.borrow_mut().io.timer_step = 1280;
+        guard.borrow_mut().io.aux = Some(crate::edp_mock::Bank::new());
         let boot = Boot {
+            shadow: &shadow,
             bar3: Range {
                 start: 0xc0000000,
                 end: 0xc2000000,
@@ -708,10 +718,22 @@ fn exercise(case: &'static str) {
         if case == "image_stale" {
             id.set(foreign);
         }
+        {
+            let mut g = guard.borrow_mut();
+            let aux = g.io.aux.as_mut().unwrap();
+            assert!(aux.wakes.is_empty());
+            aux.power = 2;
+            aux.status_samples = 0;
+            aux.fault = case;
+        }
         let result = unsafe { irq.restore_image(&mut guard.borrow_mut(), &video) };
         if case == "pixels" {
             assert_eq!(result, Ok(Outcome::Returned));
             assert_eq!(irq.outcome(), Ok(Outcome::Returned));
+            let g = guard.borrow();
+            let aux = g.io.aux.as_ref().unwrap();
+            assert_eq!(aux.wakes, [1, 1]);
+            assert_eq!(aux.status_samples, 4);
         } else {
             assert!(result.is_err(), "{case}");
             assert_eq!(irq.outcome(), Err(Failure::Interrupted));
@@ -719,7 +741,7 @@ fn exercise(case: &'static str) {
         assert!(unsafe { irq.restore_image(&mut guard.borrow_mut(), &video) }.is_err());
         ALIAS.with_borrow(|d| {
             assert!(!d.mapped);
-            if matches!(case, "pixels" | "write" | "late") {
+            if matches!(case, "pixels" | "write" | "late" | "edp_late_loss") {
                 assert_eq!(d.stores, [0, LAST]);
             } else {
                 assert!(d.stores.is_empty());

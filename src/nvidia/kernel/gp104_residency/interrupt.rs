@@ -172,7 +172,8 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
     }
 
     /// # Safety
-    /// Require Image::save's physical grants and new's ownership. Call
+    /// Require Image::save's physical grants (including exclusive AUX,
+    /// its status and continuous PTIMER) and new's ownership. Call
     /// before pinning and Linux registration, in process context only.
     pub(crate) unsafe fn save_image(
         &mut self,
@@ -329,7 +330,9 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
     /// # Safety
     /// Complete synchronous Linux IRQ close and drain all queued work
     /// outside the device lock. Retain the same power, console, physical
-    /// grants and lock as save_image. No bulk transfer occurs in the IRQ.
+    /// grants and lock as save_image. The powered display transmitter and
+    /// VGA mode must already be back. Authorize the internal receiver D0
+    /// request here only. No AUX transfer or bulk copy occurs in the IRQ.
     pub(crate) unsafe fn restore_image(
         &self,
         guard: &mut LockedGpuRegisters,

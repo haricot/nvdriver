@@ -95,7 +95,7 @@ class Sink:
 
 
 def execute(rom, ax, mode=0, *, switch=0, old=3, bar=0xc0000000, control=0x803, transition=None,
-            sink=None):
+            sink=None, observe=None):
     cpu = Uc(UC_ARCH_X86, UC_MODE_16)
     cpu.mem_map(0, 0x200000)
     cpu.mem_write(0xc0000, rom)
@@ -144,7 +144,10 @@ def execute(rom, ax, mode=0, *, switch=0, old=3, bar=0xc0000000, control=0x803, 
                 indexed[0xe8] = 3
             if reg in (0x6194e8, 0x619418, 0x610490, 0x619f00):
                 trace.append(("read", reg, bank.get(reg, 0)))
-            return sink.status(bank, reg) if sink else bank.get(reg, 0)
+            value = sink.status(bank, reg) if sink else bank.get(reg, 0)
+            if observe:
+                observe("r", reg, value)
+            return value
         return switch if port == 0x3ca else 0
 
     def port_out(_, port, size, value, ctx):
@@ -162,6 +165,8 @@ def execute(rom, ax, mode=0, *, switch=0, old=3, bar=0xc0000000, control=0x803, 
         if port in (base+12, base+20):
             assert size == 4
             reg = selected[port-4]
+            if observe:
+                observe("w", reg, value)
             writes.append((reg, value))
             bank[reg] = value
             if sink and reg == 0xd9a4 and value & 0x10000:
