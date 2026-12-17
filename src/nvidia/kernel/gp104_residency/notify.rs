@@ -67,6 +67,11 @@ impl Slot {
 /// partial binds too. Keep the instance alive until the final readback.
 /// Require invalidation and independent DMA drain before releasing pages.
 pub(crate) unsafe trait ContextOwner {
+    fn video(
+        &self,
+    ) -> Option<&nv_rs_core::gpu::gp10x_secure_transport::residency::display::VideoClaim> {
+        None
+    }
     /// # Safety
     /// The caller exclusively controls this display instance and saved
     /// base on the same live device. No fetches or peer writers. All
@@ -74,14 +79,27 @@ pub(crate) unsafe trait ContextOwner {
     unsafe fn install(
         &mut self,
         gpu: &GpuLease,
-        io: &mut impl RegisterIo,
+        io: &mut crate::gpu::GpuRegisters,
         expected: u32,
     ) -> Result<Connection, Failure>;
     fn plan_reply(&self, request: Request) -> Result<Object, NvStatus>;
-    fn slot(&mut self, index: usize) -> Result<Slot, NvStatus>;
-    fn descriptor(&mut self, offset: u32) -> Result<[u32; 6], NvStatus>;
-    fn bind_reply(&mut self, request: Request, record: &Record) -> Result<(), NvStatus>;
-    fn retire(&mut self, request: Request) -> Result<(), NvStatus>;
+    fn slot(&mut self, io: &mut crate::gpu::GpuRegisters, index: usize) -> Result<Slot, NvStatus>;
+    fn descriptor(
+        &mut self,
+        io: &mut crate::gpu::GpuRegisters,
+        offset: u32,
+    ) -> Result<[u32; 6], NvStatus>;
+    fn bind_reply(
+        &mut self,
+        io: &mut crate::gpu::GpuRegisters,
+        request: Request,
+        record: &Record,
+    ) -> Result<(), NvStatus>;
+    fn retire(
+        &mut self,
+        io: &mut crate::gpu::GpuRegisters,
+        request: Request,
+    ) -> Result<(), NvStatus>;
 }
 
 pub(crate) trait Timing: Authority {
@@ -180,7 +198,7 @@ impl Page {
         &mut self,
         reply: &mut Page,
         binding: &mut Binding<'_, impl ContextOwner>,
-        io: &mut impl RegisterIo,
+        io: &mut crate::gpu::GpuRegisters,
         owner: &mut impl Timing,
         limit: NonZeroU32,
     ) -> Result<Completion, Fault> {
@@ -190,18 +208,18 @@ impl Page {
         reply.state = State::Exposed;
         binding
             .table
-            .bind_reply(request, &record)
+            .bind_reply(io, request, &record)
             .map_err(Fault::Owner)?;
         let handle = record.entry[0];
         let bound = Slot {
             owner: Some((request, handle)),
             words: record.entry,
         };
-        if binding.table.slot(record.first).map_err(Fault::Owner)? != bound
+        if binding.table.slot(io, record.first).map_err(Fault::Owner)? != bound
             || super::instance::differs(
                 binding
                     .table
-                    .descriptor(record.offset)
+                    .descriptor(io, record.offset)
                     .map_err(Fault::Owner)?,
                 record.words,
             )
@@ -233,29 +251,30 @@ impl<'a, T: ContextOwner> Binding<'a, T> {
     pub(crate) fn prepare(
         owner: &'a mut T,
         request: Request,
-        install: impl FnOnce(&mut T) -> Result<Connection, Failure>,
+        io: &mut crate::gpu::GpuRegisters,
+        install: impl FnOnce(&mut T, &mut crate::gpu::GpuRegisters) -> Result<Connection, Failure>,
     ) -> Result<Self, Failure> {
         let object = owner.plan_reply(request)?;
         let record = object
             .record(request.client.get(), 0, request.response)
             .ok_or(Failure::Sequence)?;
-        if owner.slot(record.first)? != Slot::EMPTY {
+        if owner.slot(io, record.first)? != Slot::EMPTY {
             return Err(Failure::Foreign);
         }
         Ok(Self {
             request,
             record,
-            connection: install(owner)?,
+            connection: install(owner, io)?,
             table: owner,
         })
     }
 
-    pub(crate) fn retire(self, io: &mut impl RegisterIo) -> Result<(), Failure> {
+    pub(crate) fn retire(self, io: &mut crate::gpu::GpuRegisters) -> Result<(), Failure> {
         self.connection.check(io)?;
-        self.table.retire(self.request)?;
+        self.table.retire(io, self.request)?;
         // _nv037490rm ignores a failed zero write in _nv013835rm.
         // _nv037460rm can leave a software owner after failed publication.
-        if self.table.slot(self.record.first)? != Slot::EMPTY {
+        if self.table.slot(io, self.record.first)? != Slot::EMPTY {
             return Err(Failure::Readback);
         }
         Ok(())

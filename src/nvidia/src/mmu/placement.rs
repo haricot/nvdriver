@@ -284,6 +284,23 @@ impl<const N: usize> RegionTable<N> {
         }
         Ok(table)
     }
+    /// Reuse preallocated planner storage. No large temporary table on
+    /// the kernel stack. Entries outside the active prefix are never read.
+    pub fn copy_regions_from(&mut self, source: &Self) {
+        for (dst, src) in self.regions.iter_mut().zip(source.regions()) {
+            *dst = core::hint::black_box(*src);
+        }
+        self.count = source.count;
+    }
+
+    /// Commit or roll back a completed plan under the allocator lock.
+    pub fn exchange_regions(&mut self, other: &mut Self) {
+        for (a, b) in self.regions.iter_mut().zip(&mut other.regions) {
+            core::mem::swap(core::hint::black_box(a), b);
+        }
+        core::mem::swap(&mut self.count, &mut other.count);
+    }
+
     /// Append one region as a table initializer does.
     pub fn push(&mut self, region: Region) -> Result<(), Error> {
         if self.count >= N {

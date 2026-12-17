@@ -68,6 +68,7 @@ struct Active {
 pub struct Residency {
     active: Option<Active>,
     display: Option<display::Pending>,
+    video: Option<(u64, Range)>,
     // Retain the high-water mark across retirement. A previous inventory
     // must never grant the same memory again after a later hardware user.
     last_generation: u64,
@@ -79,13 +80,17 @@ impl Residency {
         Self {
             active: None,
             display: None,
+            video: None,
             last_generation: 0,
             window: pramin::Window::new(),
         }
     }
 
     pub fn occupied(&self) -> Option<Range> {
-        self.active.as_ref().map(|a| a.span)
+        self.active
+            .as_ref()
+            .map(|a| a.span)
+            .or_else(|| self.video.map(|(_, span)| span))
     }
 
     /// Consume the validated capture once on this retained adapter. The
@@ -103,7 +108,7 @@ impl Residency {
     }
 
     fn check_generation(&self, generation: core::num::NonZeroU64) -> Result<(), Error> {
-        if self.active.is_some() || self.display_return_pending() {
+        if self.occupied().is_some() || self.display_return_pending() {
             return Err(Error::Busy);
         }
         if generation.get() <= self.last_generation {
@@ -113,7 +118,7 @@ impl Residency {
     }
 
     fn reserve_span(&mut self, span: Range) -> Result<u64, Error> {
-        if self.active.is_some() || self.display_return_pending() {
+        if self.occupied().is_some() || self.display_return_pending() {
             return Err(Error::Busy);
         }
         let id = NEXT
@@ -128,7 +133,7 @@ impl Residency {
     }
 
     pub fn reserve(&mut self, heap: Projection) -> Result<Claim, Error> {
-        if self.active.is_some() || self.display_return_pending() {
+        if self.occupied().is_some() || self.display_return_pending() {
             return Err(Error::Busy);
         }
         let (placement, graphics) = Placement::split(heap).ok_or(Error::Geometry)?;

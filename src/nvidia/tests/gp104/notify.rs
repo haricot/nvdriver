@@ -120,7 +120,7 @@ unsafe impl ContextOwner for Owner<'_> {
     unsafe fn install(
         &mut self,
         _: &crate::gpu::GpuLease,
-        _: &mut impl nv_rs_core::gpu::registers::RegisterIo,
+        _: &mut crate::gpu::GpuRegisters,
         _: u32,
     ) -> Result<Connection, Failure> {
         Ok(Connection::Fixture)
@@ -135,7 +135,7 @@ unsafe impl ContextOwner for Owner<'_> {
             flag_124: false,
         }))
     }
-    fn slot(&mut self, index: usize) -> Result<Slot, NvStatus> {
+    fn slot(&mut self, _: &mut crate::gpu::GpuRegisters, index: usize) -> Result<Slot, NvStatus> {
         Ok(MEM.with_borrow(|m| {
             if m.base == 0x210 {
                 assert_eq!(index, 93);
@@ -143,7 +143,11 @@ unsafe impl ContextOwner for Owner<'_> {
             m.slot.unwrap_or(Slot::EMPTY)
         }))
     }
-    fn descriptor(&mut self, offset: u32) -> Result<[u32; 6], NvStatus> {
+    fn descriptor(
+        &mut self,
+        _: &mut crate::gpu::GpuRegisters,
+        offset: u32,
+    ) -> Result<[u32; 6], NvStatus> {
         assert_eq!(offset, 0x1020);
         Ok(MEM.with_borrow(|m| {
             let mut words = m.record.unwrap().words;
@@ -154,7 +158,12 @@ unsafe impl ContextOwner for Owner<'_> {
             words
         }))
     }
-    fn bind_reply(&mut self, req: Request, record: &Record) -> Result<(), NvStatus> {
+    fn bind_reply(
+        &mut self,
+        _: &mut crate::gpu::GpuRegisters,
+        req: Request,
+        record: &Record,
+    ) -> Result<(), NvStatus> {
         assert_eq!(
             (req.queue, req.response, req.id, req.client.get()),
             (QUEUE, REPLY, self.id.get(), 77)
@@ -191,7 +200,7 @@ unsafe impl ContextOwner for Owner<'_> {
             Ok(())
         })
     }
-    fn retire(&mut self, req: Request) -> Result<(), NvStatus> {
+    fn retire(&mut self, _: &mut crate::gpu::GpuRegisters, req: Request) -> Result<(), NvStatus> {
         self.check("retire")?;
         assert_eq!(self.control.slots.get(), 0xfffe);
         MEM.with_borrow_mut(|m| {
@@ -730,3 +739,6 @@ fn failed_install_and_foreign_entry_never_reach_the_doorbell() {
         }
     }
 }
+
+#[path = "video.rs"]
+mod video;

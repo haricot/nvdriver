@@ -1,4 +1,4 @@
-//! EVO 0208, single fresh system instance. The PCI owner supplies the
+//! EVO 0208, single fresh system or video instance. The PCI owner supplies the
 //! placement and the allocated RM object. No policy selection at probe.
 use super::{
     cleanup, coherent, errno, expect,
@@ -6,8 +6,11 @@ use super::{
     read, Failure, GpuLease, Handle, LinuxDma, Manager, NvStatus, Page, RegisterIo, State, BYTES,
     PROBE_DMA_BITS,
 };
-use crate::gpu::LockedGpuRegisters;
+#[path = "video.rs"]
+pub(crate) mod video;
+use crate::gpu::{GpuRegisters, LockedGpuRegisters};
 use nv_rs_core::gpu::display::evo_context::{Object, Record};
+use nv_rs_core::gpu::gp10x_secure_transport::residency::display::VideoClaim;
 
 const BASE: u32 = 0x610010;
 const PARENT: u64 = 0x17000;
@@ -31,7 +34,7 @@ pub(super) fn differs(a: [u32; 6], b: [u32; 6]) -> bool {
     a.into_iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) != 0
 }
 
-struct Storage {
+pub(crate) struct Storage {
     memory: Manager<LinuxDma, 1>,
     handle: Handle,
     word: u32,
@@ -64,8 +67,16 @@ impl Storage {
             word: ((base >> 16) as u32) << 8 | low,
         })
     }
+}
 
-    fn load<const N: usize>(&mut self, offset: u64) -> Result<[u32; N], i32> {
+impl<I> Words<I> for Storage {
+    fn word(&self) -> u32 {
+        self.word
+    }
+    fn touched(&mut self) -> &mut bool {
+        &mut self.touched
+    }
+    fn load<const N: usize>(&mut self, _: &mut I, offset: u64) -> Result<[u32; N], i32> {
         let i = self.memory.info(self.handle).map_err(errno)?;
         let m = i.mapping.ok_or(-5)?;
         let mut words = [0; N];
@@ -85,7 +96,7 @@ impl Storage {
         Ok(words)
     }
 
-    fn store(&mut self, offset: u64, words: &[u32]) -> Result<(), i32> {
+    fn store(&mut self, _: &mut I, offset: u64, words: &[u32]) -> Result<(), i32> {
         let i = self.memory.info(self.handle).map_err(errno)?;
         let m = i.mapping.ok_or(-5)?;
         for (n, word) in words.iter().enumerate() {
@@ -104,27 +115,40 @@ impl Storage {
             .map_err(errno)?;
         Ok(())
     }
+}
+
+trait Words<I> {
+    fn word(&self) -> u32;
+    fn touched(&mut self) -> &mut bool;
+    fn video(&self) -> Option<&VideoClaim> {
+        None
+    }
+    fn fresh(&mut self, _io: &mut I) -> Result<(), i32> {
+        Ok(())
+    }
+    fn load<const N: usize>(&mut self, io: &mut I, offset: u64) -> Result<[u32; N], i32>;
+    fn store(&mut self, io: &mut I, offset: u64, words: &[u32]) -> Result<(), i32>;
 
     // _nv037460rm publishes the object before the hash entry. Refuse
     // partial descriptors before publishing a name, even on coherent DMA.
-    fn publish(&mut self, record: &Record) -> Result<(), i32> {
+    fn publish(&mut self, io: &mut I, record: &Record) -> Result<(), i32> {
         let offset = u64::from(record.offset);
         let slot = (record.first * 8) as u64;
-        if self.load::<2>(slot)? != [0; 2] || differs(self.load(offset)?, [0; 6]) {
+        if self.load::<2>(io, slot)? != [0; 2] || differs(self.load(io, offset)?, [0; 6]) {
             return Err(-16);
         }
-        self.store(offset, &record.words)?;
-        if differs(self.load(offset)?, record.words) || self.load::<2>(slot)? != [0; 2] {
+        self.store(io, offset, &record.words)?;
+        if differs(self.load(io, offset)?, record.words) || self.load::<2>(io, slot)? != [0; 2] {
             return Err(-5);
         }
-        self.touched = true;
-        self.store(slot, &record.entry)
+        *self.touched() = true;
+        self.store(io, slot, &record.entry)
     }
 
-    fn clear(&mut self, record: &Record) -> Result<(), i32> {
+    fn clear(&mut self, io: &mut I, record: &Record) -> Result<(), i32> {
         let slot = (record.first * 8) as u64;
-        let seen = self.load::<2>(slot)?;
-        if !self.touched {
+        let seen = self.load::<2>(io, slot)?;
+        if !*self.touched() {
             // A late occupant, even with the same name, is never ours.
             return if seen == [0; 2] { Ok(()) } else { Err(-16) };
         }
@@ -133,8 +157,8 @@ impl Storage {
         if seen != record.entry && seen != [record.entry[0], 0] && seen != [0; 2] {
             return Err(-16);
         }
-        self.store(slot, &[0; 2])?;
-        if self.load::<2>(slot)? != [0; 2] {
+        self.store(io, slot, &[0; 2])?;
+        if self.load::<2>(io, slot)? != [0; 2] {
             return Err(-5);
         }
         Ok(())
@@ -166,7 +190,7 @@ fn panel(io: &mut impl RegisterIo, base: u32) -> Result<(), Failure> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Connection {
-    System {
+    Installed {
         previous: u32,
         active: u32,
     },
@@ -177,7 +201,7 @@ pub(crate) enum Connection {
 impl Connection {
     pub(crate) fn check(self, io: &mut impl RegisterIo) -> Result<(), Failure> {
         match self {
-            Self::System { active, .. } => expect(io, BASE, active),
+            Self::Installed { active, .. } => expect(io, BASE, active),
             #[cfg(test)]
             Self::Fixture => Ok(()),
         }
@@ -185,19 +209,19 @@ impl Connection {
 
     pub(crate) fn returned(self, io: &mut impl RegisterIo) -> Result<(), Failure> {
         match self {
-            Self::System { previous, .. } => panel(io, previous),
+            Self::Installed { previous, .. } => panel(io, previous),
             #[cfg(test)]
             Self::Fixture => Ok(()),
         }
     }
 }
 
-/// Linux retains the PCI reference and the coherent mapping on any
+/// Linux retains the exclusive memory grant on any
 /// uncertain publication, including a failed MMIO readback.
 #[must_use]
-pub(crate) struct Instance {
+pub(crate) struct Instance<T = Storage> {
     gpu: GpuLease,
-    storage: Storage,
+    storage: T,
     request: Request,
     object: Object,
     record: Record,
@@ -288,7 +312,11 @@ fn failed(_: i32) -> NvStatus {
 
 // All access is restricted to the original two page addresses, client,
 // generation and device. Binding reads the actual bytes after each write.
-unsafe impl ContextOwner for Instance {
+unsafe impl<T: Words<GpuRegisters>> ContextOwner for Instance<T> {
+    fn video(&self) -> Option<&VideoClaim> {
+        self.storage.video()
+    }
+
     /// # Safety
     /// Only at the display owner's instance installation boundary. Requires
     /// independent exclusion of fetches and all other writers, a verified
@@ -298,22 +326,25 @@ unsafe impl ContextOwner for Instance {
     unsafe fn install(
         &mut self,
         gpu: &GpuLease,
-        io: &mut impl RegisterIo,
+        io: &mut GpuRegisters,
         expected: u32,
     ) -> Result<Connection, Failure> {
-        if self.state != State::Fresh || !gpu.same_owner(&self.gpu) || expected == self.storage.word
+        if self.state != State::Fresh
+            || !gpu.same_owner(&self.gpu)
+            || expected == self.storage.word()
         {
             return Err(Failure::Foreign);
         }
         panel(io, expected)?;
+        self.storage.fresh(io).map_err(|_| Failure::Readback)?;
         self.previous = Some(expected);
         self.state = State::Exposed;
-        io.write32(BASE, self.storage.word)?;
-        expect(io, BASE, self.storage.word)?;
+        io.write32(BASE, self.storage.word())?;
+        expect(io, BASE, self.storage.word())?;
         self.connected = true;
-        Ok(Connection::System {
+        Ok(Connection::Installed {
             previous: expected,
-            active: self.storage.word,
+            active: self.storage.word(),
         })
     }
 
@@ -328,24 +359,33 @@ unsafe impl ContextOwner for Instance {
         Ok(self.object)
     }
 
-    fn slot(&mut self, index: usize) -> Result<Slot, NvStatus> {
+    fn slot(&mut self, io: &mut crate::gpu::GpuRegisters, index: usize) -> Result<Slot, NvStatus> {
         if index != self.record.first || !matches!(self.state, State::Fresh | State::Exposed) {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         Ok(Slot {
             owner: self.owned.then_some((self.request, self.object.name)),
-            words: self.storage.load((index * 8) as u64).map_err(failed)?,
+            words: self.storage.load(io, (index * 8) as u64).map_err(failed)?,
         })
     }
 
-    fn descriptor(&mut self, offset: u32) -> Result<[u32; 6], NvStatus> {
+    fn descriptor(
+        &mut self,
+        io: &mut crate::gpu::GpuRegisters,
+        offset: u32,
+    ) -> Result<[u32; 6], NvStatus> {
         if !self.owned || offset != self.record.offset || self.state != State::Exposed {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        self.storage.load(u64::from(offset)).map_err(failed)
+        self.storage.load(io, u64::from(offset)).map_err(failed)
     }
 
-    fn bind_reply(&mut self, request: Request, record: &Record) -> Result<(), NvStatus> {
+    fn bind_reply(
+        &mut self,
+        io: &mut crate::gpu::GpuRegisters,
+        request: Request,
+        record: &Record,
+    ) -> Result<(), NvStatus> {
         self.plan_reply(request)?;
         if self.state != State::Exposed
             || !self.connected
@@ -357,14 +397,18 @@ unsafe impl ContextOwner for Instance {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         self.owned = true;
-        self.storage.publish(record).map_err(failed)
+        self.storage.publish(io, record).map_err(failed)
     }
 
-    fn retire(&mut self, request: Request) -> Result<(), NvStatus> {
+    fn retire(
+        &mut self,
+        io: &mut crate::gpu::GpuRegisters,
+        request: Request,
+    ) -> Result<(), NvStatus> {
         if self.request != request || !self.owned || self.state != State::Exposed {
             return Err(NvStatus::INVALID_LOCK_STATE);
         }
-        self.storage.clear(&self.record).map_err(failed)?;
+        self.storage.clear(io, &self.record).map_err(failed)?;
         self.owned = false;
         self.retired = true;
         Ok(())
@@ -497,8 +541,10 @@ impl Storage {
             return Err(-34);
         }
         let slot = (r.first * 8) as u64;
-        self.publish(&r)?;
-        if self.load::<2>(slot)? != r.entry || differs(self.load(u64::from(r.offset))?, r.words) {
+        self.publish(&mut (), &r)?;
+        if self.load::<2>(&mut (), slot)? != r.entry
+            || differs(self.load(&mut (), u64::from(r.offset))?, r.words)
+        {
             return Err(-5);
         }
         self.memory
@@ -506,7 +552,7 @@ impl Storage {
             .map_err(errno)?;
         verify(base + slot, &r.entry)?;
         verify(base + u64::from(r.offset), &r.words)?;
-        self.clear(&r)?;
+        self.clear(&mut (), &r)?;
         self.memory
             .sync_for_device(self.handle, 0, TABLE)
             .map_err(errno)?;

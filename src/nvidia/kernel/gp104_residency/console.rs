@@ -1,6 +1,8 @@
 //! GP104 0208, four heads, no VBE, default VGA policy. No automatic entry.
 //! The service owner must provide interrupt ownership, OS work, clock
 //! methods and independent panel verification. A register bank is insufficient.
+#[path = "interrupt.rs"]
+pub(crate) mod interrupt;
 use super::channel::{instance::Connection, Authority, Page};
 use super::supervisor::{Dispatcher, Handler};
 use crate::gpu::{GpuLease, GpuRegisters, LockedGpuRegisters};
@@ -53,7 +55,11 @@ pub(crate) trait Services {
     fn poll_limit(&self) -> NonZeroU32;
     fn diagnostic(&mut self, event: delay::Diagnostic);
     /// Complete the software POST and independently check the output.
-    fn post_and_verify(&mut self) -> Result<(), NvStatus>;
+    fn post_and_verify(
+        &mut self,
+        io: &mut GpuRegisters,
+        connection: Option<Connection>,
+    ) -> Result<(), NvStatus>;
 }
 
 // _nv050971rm / _nv019952rm. The second indexed lookup fetches the
@@ -204,7 +210,7 @@ impl<S: Services> Console for Backend<'_, S> {
         if self.bios.blocked {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        self.services.post_and_verify()?;
+        self.services.post_and_verify(self.io, self.connection)?;
         // Never retire the exclusion on a service status alone. Check the
         // live route, raster and prior base even for a deferred IRQ.
         if let Some(c) = self.connection {
@@ -463,14 +469,19 @@ impl<S: Services + Timing> Session<S> {
         }
         let client = self.services.core_client(self.id)?;
         let request = page.request(reply, client)?;
-        let mut binding = Binding::prepare(table, request, |owner| {
+        let (slot, io) = guard.gp104_residency_io();
+        if !slot.matches_video(&self.ticket, table.video()) {
+            return Err(Failure::Foreign);
+        }
+        let video = table.video().is_some();
+        let mut binding = Binding::prepare(table, request, io, |owner, io| {
             page.prepare_prefix()?;
-            let (slot, io) = guard.gp104_residency_io();
             slot.prepare_display_with(&self.ticket, || unsafe {
                 owner.install(&self.gpu, io, previous)
             })
         })?;
-        self.connection = Some(binding.connection);
+        let connection = binding.connection;
+        self.connection = Some(connection);
         let mut notification = None;
         self.handoff(guard, true, |b, saved| {
             let limit = b.services.poll_limit();
@@ -480,14 +491,55 @@ impl<S: Services + Timing> Session<S> {
                 // the former and always run the bounded close on this owner.
                 notification = Some(page.submit(reply, &mut binding, io, owner, limit));
             })?;
-            binding.retire(b.io)?;
+            if let Err(failure) = binding.retire(b.io) {
+                // A failed video-table cleanup after a verified channel
+                // close pins the physical grant. It must not suppress the
+                // independent display return while the base is still ours.
+                if !video {
+                    return Err(failure);
+                }
+                connection.check(b.io)?;
+                notification = Some(Err(super::channel::notify::Fault::Access(failure)));
+            }
             Ok(())
         })?;
-        // No release or retry on a lost response. Immediately begin the
-        // usual supervisor return, including its late completion path.
+        // For video, only the threaded MSI owner initiates return.
+        // Losing a response never frees or retries this transaction.
         Ok(Report {
             notification: notification.ok_or(Failure::Sequence)?,
-            restoration: unsafe { self.resume(guard) },
+            restoration: if video {
+                Ok(Outcome::Waiting)
+            } else {
+                unsafe { self.resume(guard) }
+            },
         })
+    }
+}
+
+use super::channel::instance::{
+    video::{Plan, Video},
+    Instance,
+};
+use nv_rs_core::gpu::display::evo_context::Object;
+
+impl<S: Services + Authority> Session<S> {
+    /// # Safety
+    /// The caller owns the authoritative region table, its backup and the
+    /// physical grant for this capture. Keep all other allocators, writers,
+    /// display fetches from the new range and PRAMIN users excluded until
+    /// explicit retirement. Require a fully initialized, zeroed instance.
+    pub(crate) unsafe fn reserve_video<'a>(
+        &self,
+        guard: &mut LockedGpuRegisters,
+        page: &Page,
+        reply: &Page,
+        object: Object,
+        plan: Plan<'a>,
+    ) -> Result<Instance<Video<'a>>, i32> {
+        self.validate(guard).map_err(|_| -116)?;
+        page.check(&self.gpu, self.id).map_err(|_| -116)?;
+        let client = self.services.core_client(self.id).map_err(|_| -116)?;
+        let request = page.request(reply, client).map_err(|_| -116)?;
+        Instance::reserve(&self.ticket, guard, page, request, object, plan)
     }
 }

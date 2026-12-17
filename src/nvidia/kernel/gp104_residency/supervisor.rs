@@ -157,6 +157,10 @@ impl Dispatcher {
         Ok(())
     }
 
+    pub(super) fn waiting(&self) -> bool {
+        matches!(self.phase, Phase::One | Phase::Two | Phase::Done)
+    }
+
     pub(super) fn queued(&self) -> bool {
         self.phase == Phase::Worker
     }

@@ -13,6 +13,8 @@ mod gp104_gr;
 mod gp104_residency;
 #[path = "../kernel/gp10x_secure.rs"]
 mod gp10x_secure;
+#[path = "../kernel/irq_callbacks.rs"]
+mod irq;
 #[path = "gp104/pmu_reservation.rs"]
 mod pmu_reservation;
 
@@ -105,6 +107,8 @@ mod gpu {
         pub timer_step: u32,
         pub scan_step: u32,
         pub drop_base_write: bool,
+        pub ignore_window: bool,
+        pub fail_video_store: Option<u64>,
         pub vga: std::collections::VecDeque<u32>,
         pub events: std::collections::VecDeque<u32>,
         pub core_ctrl: std::collections::VecDeque<u32>,
@@ -245,12 +249,18 @@ mod gpu {
         fn write32(&mut self, offset: u32, word: u32) -> Result<(), NvStatus> {
             const SEC2: u32 = nv_rs_core::gpu::gp106_sec2_boot::BASE;
             if offset == 0x1700 {
-                self.window = word;
+                if !self.ignore_window {
+                    self.window = word;
+                }
                 return Ok(());
             }
             if (0x700000..0x800000).contains(&offset) {
                 let address = (u64::from(self.window) << 16) + u64::from(offset - 0x700000);
                 self.memory.insert(address, word);
+                super::console_services::log("video", address as u32, word);
+                if self.fail_video_store == Some(address) {
+                    return Err(NvStatus(0x65));
+                }
                 return Ok(());
             }
             super::console_services::log("w", offset, word);

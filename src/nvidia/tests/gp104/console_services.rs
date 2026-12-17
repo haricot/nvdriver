@@ -96,7 +96,24 @@ impl Services for Owner<'_> {
     fn diagnostic(&mut self, _: delay::Diagnostic) {
         panic!("unexpected timer trace")
     }
-    fn post_and_verify(&mut self) -> Result<(), NvStatus> {
+    fn post_and_verify(
+        &mut self,
+        io: &mut crate::gpu::GpuRegisters,
+        connection: Option<crate::gp104_residency::channel::instance::Connection>,
+    ) -> Result<(), NvStatus> {
+        // Only this fixture simulates the platform restoring its own state.
+        if self.fault == "platform" {
+            let Some(crate::gp104_residency::channel::instance::Connection::Installed {
+                previous,
+                active,
+            }) = connection
+            else {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            };
+            assert_eq!(io.registers[&0x610010], active);
+            log("platform", active, previous);
+            io.registers.insert(0x610010, previous);
+        }
         self.check("panel")
     }
 }

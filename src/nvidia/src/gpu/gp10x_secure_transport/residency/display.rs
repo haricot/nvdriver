@@ -146,7 +146,69 @@ impl Pending {
     }
 }
 
+/// The display can return while its own instance is retained. It cannot
+/// return across a firmware allocation. Dropping this key never frees VRAM.
+#[must_use]
+pub struct VideoClaim(u64);
+
 impl Residency {
+    /// Retain the complete system reservation, including the display
+    /// prefix and adjacent BAR/page-table storage. The physical allocator
+    /// must commit the same interval before leaving the device lock.
+    pub fn hold_video(&mut self, ticket: &Ticket, span: super::Range) -> Result<VideoClaim, Error> {
+        if self.occupied().is_some() {
+            return Err(Error::Busy);
+        }
+        if span.start >= span.end || span.start & 0xffff != 0 || span.end > (1 << 40) {
+            return Err(Error::Geometry);
+        }
+        if !self
+            .display
+            .as_ref()
+            .is_some_and(|p| p.id == ticket.0 && p.phase == Phase::Captured)
+        {
+            return Err(Error::Foreign);
+        }
+        self.video = Some((ticket.0, span));
+        Ok(VideoClaim(ticket.0))
+    }
+
+    pub fn matches_video(&self, ticket: &Ticket, key: Option<&VideoClaim>) -> bool {
+        match (self.video, key) {
+            (None, None) => true,
+            (Some((id, _)), Some(k)) => id == k.0 && id == ticket.0,
+            _ => false,
+        }
+    }
+
+    /// Only a still captured, unmodified console can cancel an unused
+    /// grant. A failed installation leaves the display interrupted.
+    pub fn cancel_video(&mut self, key: &VideoClaim) -> Result<(), Error> {
+        if !self.video.is_some_and(|(id, _)| id == key.0)
+            || !self
+                .display
+                .as_ref()
+                .is_some_and(|p| p.id == key.0 && p.phase == Phase::Captured)
+        {
+            return Err(Error::Foreign);
+        }
+        self.video = None;
+        Ok(())
+    }
+
+    /// Retain the allocator and device lock. All uses of this reservation
+    /// have ended, including outstanding fetches, IRQ work and DMA.
+    pub fn release_video(&mut self, key: &VideoClaim) -> Result<(), Error> {
+        if !self.video.is_some_and(|(id, _)| id == key.0) {
+            return Err(Error::Foreign);
+        }
+        if self.display_held() {
+            return Err(Error::Busy);
+        }
+        self.video = None;
+        Ok(())
+    }
+
     pub fn display_return_pending(&self) -> bool {
         self.display
             .as_ref()
@@ -188,7 +250,7 @@ impl Residency {
         generation: NonZeroU64,
         io: &mut impl RegisterIo,
     ) -> Result<Ticket, Error> {
-        if self.active.is_some() || self.display.is_some() {
+        if self.occupied().is_some() || self.display.is_some() {
             return Err(Error::Busy);
         }
         if generation.get() <= self.last_generation {
