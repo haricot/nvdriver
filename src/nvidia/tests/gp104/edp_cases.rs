@@ -107,6 +107,33 @@ fn edp_power_is_masked_timed_and_does_not_repeat_an_uncertain_write() {
 }
 
 #[test]
+fn edp_timer_accepts_valid_bad_prefix_and_rejects_unstable_words() {
+    // At 0xbad00100 the common register filter used to abort the
+    // transaction before the lane status could be sampled.
+    for start in [0xbacfff00, 0xbad00100, 0xbadfffe0, 0xffffffe0] {
+        let mut io = device();
+        io.registers.insert(TIME_LO, start);
+        let receiver = Receiver::capture(&mut io).unwrap();
+        bank(&mut io).power = 2;
+        receiver.wake(&mut io).unwrap();
+        assert_eq!(bank(&mut io).wakes, [1, 1]);
+        assert_eq!(bank(&mut io).status_samples, 4);
+    }
+    for (start, step) in [
+        (0xbad00101, 1280),
+        (u32::MAX, 1280),
+        (0, 1281),
+        (32, 0xffffffe0),
+    ] {
+        let mut io = device();
+        io.registers.insert(TIME_LO, start);
+        io.timer_step = step;
+        assert!(Receiver::capture(&mut io).is_err());
+        assert!(bank(&mut io).trace.iter().all(|(op, _, _)| *op == 'r'));
+    }
+}
+
+#[test]
 fn edp_busy_channel_stalled_timer_and_lost_grant_are_bounded() {
     for (reg, bit) in [
         (POLLING, 16),

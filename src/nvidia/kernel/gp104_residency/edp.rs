@@ -70,12 +70,24 @@ pub(crate) fn check_rom(rom: &[u8]) -> Result<(), Failure> {
     Ok(())
 }
 
+// PTIMER is a counter. Even 0xbadxxxxx can be a valid time, so the
+// generic register sentinel check would periodically abort AUX. Use the
+// direct sample rule of _nv059598rm as in the GP104 console backend.
+// This path cannot invoke timer recovery on an unstable low word.
+fn time_low(io: &mut impl RegisterIo) -> Result<u32, Failure> {
+    let low = io.read32(TIME_LO)?;
+    if low & 31 != 0 {
+        return Err(Failure::Readback);
+    }
+    Ok(low)
+}
+
 // ROM 321b. A stalled or discontinuous timer cannot complete a wait.
 // Bound reads independently of PTIMER, including on the error path.
 fn delay(io: &mut impl RegisterIo, ns: u32) -> Result<(), Failure> {
-    let start = read(io, TIME_LO)?;
+    let start = time_low(io)?;
     for _ in 0..65536 {
-        let delta = read(io, TIME_LO)?.wrapping_sub(start);
+        let delta = time_low(io)?.wrapping_sub(start);
         if delta > i32::MAX as u32 {
             return Err(Failure::Interrupted);
         }
