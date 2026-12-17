@@ -207,6 +207,14 @@ impl Connection {
         }
     }
 
+    pub(crate) fn retained(self, io: &mut impl RegisterIo) -> Result<(), Failure> {
+        match self {
+            Self::Installed { active, .. } => panel(io, active),
+            #[cfg(test)]
+            Self::Fixture => Err(Failure::Foreign),
+        }
+    }
+
     pub(crate) fn returned(self, io: &mut impl RegisterIo) -> Result<(), Failure> {
         match self {
             Self::Installed { previous, .. } => panel(io, previous),

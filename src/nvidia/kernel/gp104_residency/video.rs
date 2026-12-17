@@ -1,5 +1,7 @@
 //! GP104 EVO 0208 video instance. No automatic placement, fallback to
 //! host memory or transfer of the table to the firmware allocator.
+#[path = "scanout.rs"]
+pub(crate) mod scanout;
 use super::*;
 use nv_rs_core::{
     gpu::gp10x_secure_transport::residency::display::Ticket,
@@ -112,6 +114,7 @@ impl Plan<'_> {
         )
         .map_err(|_| -22)?;
         self.validate(capacity.addressable_bytes())?;
+        scanout::check_ranges(guard.gp104_residency_io().1, &self.snapshot)?;
         // _nv044065rm includes the optional 64 KiB prefix. Reserve the
         // whole allocation, never just the 32 KiB view at its beginning.
         self.scratch.copy_regions_from(self.regions);
@@ -320,6 +323,7 @@ impl Words<GpuRegisters> for Video<'_> {
     }
 
     fn fresh(&mut self, io: &mut GpuRegisters) -> Result<(), i32> {
+        scanout::check_bases(io).map_err(|_| -116)?;
         // No destructive clearing of stale names or unrelated descriptors.
         let mut bytes = [0; 128];
         for offset in (0..TABLE).step_by(bytes.len()) {

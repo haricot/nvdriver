@@ -23,6 +23,11 @@ pub trait Console: RegisterIo {
     fn route_head(&mut self, index: u32) -> Result<(), Failure>;
     /// Complete _nv057598rm and confirm independent console restoration.
     fn post_and_verify(&mut self) -> Result<(), NvStatus>;
+    /// An owner with a captured surface finishes in process context after
+    /// IRQ close. Keep the same ticket and exclusion across that boundary.
+    fn pixels_pending(&self) -> bool {
+        false
+    }
 }
 
 /// Software state sampled under the supervisor lock. These are not MMIO
@@ -69,6 +74,7 @@ pub struct Ticket(u64);
 enum Phase {
     Captured,
     Saved,
+    Pixels,
     Waiting,
     Interrupted,
 }
@@ -132,6 +138,10 @@ impl Pending {
             }
         }
         io.post_and_verify()?;
+        self.verify_heads(io)
+    }
+
+    fn verify_heads(&self, io: &mut impl RegisterIo) -> Result<(), Failure> {
         // Additional driver validation, outside the original VT_PRE trace.
         // A late event 2 can copy the now cleared +8 back over +12.
         for (base, (enable, saved)) in HEADS.into_iter().zip(self.saved) {
@@ -207,6 +217,33 @@ impl Residency {
         }
         self.video = None;
         Ok(())
+    }
+
+    pub fn pixels_pending(&self, ticket: &Ticket) -> bool {
+        self.display
+            .as_ref()
+            .is_some_and(|p| p.id == ticket.0 && p.phase == Phase::Pixels)
+    }
+
+    /// One attempt, after POST and synchronous IRQ drain. A changed head,
+    /// partial transfer or stale claim cannot be retried on this ticket.
+    pub fn finish_pixels<I: RegisterIo>(
+        &mut self,
+        ticket: &Ticket,
+        video: &VideoClaim,
+        io: &mut I,
+        restore: impl FnOnce(&mut I) -> Result<(), Failure>,
+    ) -> Result<Outcome, Failure> {
+        if !self.matches_video(ticket, Some(video)) || !self.pixels_pending(ticket) {
+            return Err(Failure::Foreign);
+        }
+        let pending = self.display.as_mut().ok_or(Failure::Sequence)?;
+        pending.phase = Phase::Interrupted;
+        pending.verify_heads(io)?;
+        restore(io)?;
+        pending.verify_heads(io)?;
+        self.display = None;
+        Ok(Outcome::Returned)
     }
 
     pub fn display_return_pending(&self) -> bool {
@@ -353,7 +390,7 @@ impl Residency {
             .as_mut()
             .filter(|p| p.id == ticket.0)
             .ok_or(Failure::Foreign)?;
-        if pending.phase == Phase::Captured {
+        if matches!(pending.phase, Phase::Captured | Phase::Pixels) {
             return Err(Failure::Sequence);
         }
         if pending.phase == Phase::Interrupted {
@@ -383,6 +420,13 @@ impl Residency {
         }
         pending.phase = Phase::Interrupted;
         pending.restore(io)?;
+        if io.pixels_pending() {
+            if !self.video.is_some_and(|(id, _)| id == ticket.0) {
+                return Err(Failure::Foreign);
+            }
+            pending.phase = Phase::Pixels;
+            return Ok(Outcome::Waiting);
+        }
         self.display = None;
         Ok(Outcome::Returned)
     }

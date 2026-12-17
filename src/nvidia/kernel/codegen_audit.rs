@@ -578,7 +578,10 @@ mod gp104_video {
     use crate::gp104_residency::{
         channel::{
             instance::{
-                video::{Plan, Video},
+                video::{
+                    scanout::{Boot, Image},
+                    Plan, Video,
+                },
                 Connection, Instance,
             },
             notify::{ContextOwner, Request, Slot},
@@ -600,6 +603,21 @@ mod gp104_video {
         bool,
         bool,
     ) -> Result<(), Failure> = Route::program;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_IMAGE_SAVE: unsafe fn(
+        &GpuLease,
+        &mut GpuRegisters,
+        &Boot,
+        &'static mut [u8],
+        &'static mut [u8],
+    ) -> Result<Image<'static>, Failure> = Image::save;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_IMAGE_RESTORE: unsafe fn(
+        &mut Image<'static>,
+        &GpuLease,
+        &mut GpuRegisters,
+        Connection,
+    ) -> Result<(), Failure> = Image::restore;
     type Table = Instance<Video<'static>>;
     #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_GP104_VIDEO_RESERVE: fn(

@@ -205,7 +205,16 @@ int main(void)
     lease->bar1 = NULL;
     CHECK(!nv_rs_pci_gp104_handoff(lease) && requests == 5 && acquired == 10);
     CHECK(nv_rs_pci_gp104_handoff(lease) == -EINVAL && handoffs == 2);
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000) == -ESTALE);
     CHECK(!nv_rs_pci_gp104_claim_framebuffer(lease, &primary) && primary == 1);
+    CHECK(!nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000));
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xb0000000) == -ESTALE);
+    p.resource[1].start++;
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000) == -ESTALE);
+    p.resource[1].start--;
+    lease->bar2 = mmio;
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000) == -ESTALE);
+    lease->bar2 = NULL;
     CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY && requests == 5);
     CHECK(nv_rs_pci_get(lease));
     nv_rs_pci_put(lease);
@@ -216,6 +225,7 @@ int main(void)
     p.resource[3].start++;
     CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -ESTALE);
     p.resource[3].start--;
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000) == -ESTALE);
     CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY);
     nv_rs_pci_put(lease);
     CHECK(!acquired);

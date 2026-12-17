@@ -1,9 +1,9 @@
 //! No device access. Native region descriptors and target words from
-//! emulate_core_reservation.py, 4 MiB console, 1 MiB ROM guard.
+//! emulate_core_reservation.py, GP104 VGA workspace and 1 MiB ROM guard.
 use super::*;
 use crate::{
     gp104_residency::{
-        channel::instance::video::Plan,
+        channel::instance::video::{scanout::Boot, Plan},
         console::interrupt::{ReturnIrq, Route, Source},
     },
     irq::{HANDLED, NONE, WAKE_THREAD},
@@ -22,13 +22,18 @@ const BASE: u64 = 0x1ffee0000;
 const END: u64 = TOP - (1 << 20);
 const SCREEN: Range = Range {
     start: 0,
-    end: 4 << 20,
+    end: 0x7f0000,
+};
+
+const WORKSPACE: Range = Range {
+    start: 0x20e0000,
+    end: 0x2100000,
 };
 
 fn plan<'a>(regions: &'a mut RegionTable, scratch: &'a mut RegionTable) -> Plan<'a> {
     let f = posted_gp104(&mut loader());
     let mut snapshot = f.snapshot;
-    snapshot.inventory.display = Some(&[SCREEN]);
+    snapshot.inventory.display = Some(&[SCREEN, WORKSPACE]);
     let inputs = Inputs {
         framebuffer_range: 0x208,
         ltc_count: 8,
@@ -60,9 +65,15 @@ fn plan<'a>(regions: &'a mut RegionTable, scratch: &'a mut RegionTable) -> Plan<
     }
 }
 
+fn screen_setup() -> (LockedGpuRegisters, Cell<CaptureId>) {
+    let (mut g, id) = setup();
+    g.io.registers.extend([(0x619f00, 9), (0x619f04, 0x20e09)]);
+    (g, id)
+}
+
 fn initial(end: u64) -> RegionTable {
     let low = Region {
-        limit: SCREEN.end - 1,
+        limit: WORKSPACE.end - 1,
         reserved_bytes: 1 << 20,
         performance: 1,
         compressed: true,
@@ -71,7 +82,7 @@ fn initial(end: u64) -> RegionTable {
         ..Region::default()
     };
     let free = Region {
-        base: SCREEN.end,
+        base: WORKSPACE.end,
         limit: end - 1,
         performance: 8,
         compressed: true,
@@ -109,6 +120,10 @@ fn failed_grants_never_commit_a_partial_plan() {
         "detached",
         "guard",
         "inventory",
+        "short",
+        "workspace",
+        "target",
+        "wrong_base",
         "screen",
         "other",
         "vpr",
@@ -122,7 +137,7 @@ fn failed_grants_never_commit_a_partial_plan() {
         "overlap",
         "internal",
     ] {
-        let (mut g, id) = setup();
+        let (mut g, id) = screen_setup();
         let control = Control::default();
         let session = capture(&mut g, &id, &control, "");
         let (mut page, mut reply) = pair(&g, id.get(), REPLY);
@@ -133,6 +148,22 @@ fn failed_grants_never_commit_a_partial_plan() {
             "engine" => input.owner.prior_engines_quiesced = Evidence::Unknown,
             "detached" => input.owner.display_detached = Evidence::Refused,
             "inventory" => input.snapshot.inventory.firmware = None,
+            "short" => {
+                input.snapshot.inventory.display = Some(&[
+                    Range {
+                        start: 0,
+                        end: 0x7e9000,
+                    },
+                    WORKSPACE,
+                ])
+            }
+            "workspace" => input.snapshot.inventory.display = Some(&[SCREEN]),
+            "target" => {
+                g.io.registers.insert(0x619f04, 0x20e0a);
+            }
+            "wrong_base" => {
+                g.io.registers.insert(0x619f00, 0x109);
+            }
             "screen" => input.snapshot.inventory.display = Some(&[]),
             "other" => {
                 input.snapshot.inventory.other = Some(&[Range {
@@ -213,7 +244,7 @@ fn route(id: CaptureId) -> Route {
 #[test]
 fn disp_owned_mask_does_not_consume_or_enable_other_engines() {
     const BIT: u32 = 1 << 26;
-    let (mut g, id) = setup();
+    let (mut g, id) = screen_setup();
     let key = id.get();
     let good = route(key);
     for invalid in [
@@ -292,8 +323,104 @@ fn video_instance_and_linux_msi_return_are_one_transaction() {
     }
 }
 
+const FRAME: usize = 1080 * 7680;
+const LAST: usize = FRAME / 4 - 1;
+const PCI_OFFSET: u64 = 16 << 20;
+#[derive(Default)]
+struct Display {
+    pixels: std::rc::Rc<RefCell<Vec<u32>>>,
+    mapped: bool,
+    stores: Vec<usize>,
+    fault: &'static str,
+}
+
+thread_local! {
+    static ALIAS: RefCell<Display> = RefCell::default();
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_pci_gp104_bootfb_owned(_: *mut core::ffi::c_void, bar3: u64) -> i32 {
+    assert_eq!(bar3, 0xc0000000);
+    ALIAS.with_borrow(|d| if d.fault == "owner" { -116 } else { 0 })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_pci_bar2_map(_: *mut core::ffi::c_void, bytes: u64) -> i32 {
+    ALIAS.with_borrow_mut(|d| {
+        assert!(!d.mapped);
+        assert_eq!(bytes, PCI_OFFSET + FRAME as u64);
+        d.mapped = true;
+        0
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_pci_bar2_unmap(_: *mut core::ffi::c_void) {
+    ALIAS.with_borrow_mut(|d| assert!(std::mem::take(&mut d.mapped)))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_pci_bar2_read32(
+    _: *mut core::ffi::c_void,
+    addr: u64,
+    out: *mut u32,
+) -> i32 {
+    ALIAS.with_borrow(|d| {
+        assert!(d.mapped && addr.is_multiple_of(4));
+        let i = ((addr - PCI_OFFSET) / 4) as usize;
+        let v = d.pixels.borrow()[i];
+        unsafe { *out = v ^ u32::from(d.fault == "alias" && i == LAST) };
+        0
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_pci_bar2_write32(_: *mut core::ffi::c_void, addr: u64, v: u32) -> i32 {
+    ALIAS.with_borrow_mut(|d| {
+        assert!(d.mapped && addr.is_multiple_of(4));
+        let i = ((addr - PCI_OFFSET) / 4) as usize;
+        d.stores.push(i);
+        if d.fault == "write" && i == LAST {
+            return -5;
+        }
+        d.pixels.borrow_mut()[i] = v;
+        if d.fault == "late" && i == LAST {
+            d.pixels.borrow_mut()[0] ^= 1;
+        }
+        0
+    })
+}
+
+#[test]
+fn retained_pixels_need_two_views_an_owned_irq_and_synchronous_close() {
+    for case in [
+        "pixels",
+        "owner",
+        "alias",
+        "write",
+        "late",
+        "changed",
+        "moved",
+        "image_stale",
+        "flat",
+        "pitch",
+    ] {
+        exercise(case);
+    }
+}
+
 fn exercise(case: &'static str) {
-    let (mut g, id) = setup();
+    let (mut g, id) = screen_setup();
+    let pixels = matches!(
+        case,
+        "pixels"
+            | "owner"
+            | "alias"
+            | "write"
+            | "late"
+            | "changed"
+            | "moved"
+            | "image_stale"
+            | "flat"
+            | "pitch"
+    );
     let control = Control {
         deferred: case == "deferred",
         ..Control::default()
@@ -310,7 +437,7 @@ fn exercise(case: &'static str) {
         &mut g,
         &id,
         &control,
-        if case == "no_platform" {
+        if case == "no_platform" || pixels {
             ""
         } else {
             "platform"
@@ -362,8 +489,55 @@ fn exercise(case: &'static str) {
     g.io.write32(0x1700, 0x12).unwrap();
     g.io.ignore_window = case == "selector";
     let guard = RefCell::new(g);
-    let irq =
-        std::pin::pin!(unsafe { ReturnIrq::new(&mut session, Line(&guard), route(key)) }.unwrap());
+    let mut saved = Vec::new();
+    let mut current = Vec::new();
+    let mut owner = unsafe { ReturnIrq::new(&mut session, Line(&guard), route(key)) }.unwrap();
+    if pixels {
+        let surface = std::rc::Rc::new(RefCell::new(vec![0; FRAME / 4]));
+        if case != "flat" {
+            surface.borrow_mut()[0] = 15;
+            surface.borrow_mut()[LAST] = 31;
+        }
+        guard.borrow_mut().io.pixels = Some(surface.clone());
+        ALIAS.set(Display {
+            pixels: surface,
+            ..Display::default()
+        });
+        let boot = Boot {
+            bar3: Range {
+                start: 0xc0000000,
+                end: 0xc2000000,
+            },
+            bootfb: Range {
+                start: 0xc1000000,
+                end: 0xc17e9000,
+            },
+            lfb_base: 0xc1000000,
+            video_type: 0x23,
+            geometry: [1920, 1080, 32, if case == "pitch" { 7676 } else { 7680 }],
+        };
+        saved.resize(FRAME, 0);
+        current.resize(FRAME, 0);
+        let rc = unsafe {
+            owner.save_image(
+                &mut guard.borrow_mut(),
+                &video,
+                &boot,
+                &mut saved,
+                &mut current,
+            )
+        };
+        if matches!(case, "flat" | "pitch") {
+            assert!(rc.is_err());
+            assert!(ALIAS.with_borrow(|d| !d.mapped && d.stores.is_empty()));
+            video.cancel(&mut guard.borrow_mut()).unwrap();
+            queue.release().unwrap();
+            reply.release().unwrap();
+            return;
+        }
+        rc.unwrap();
+    }
+    let irq = std::pin::pin!(owner);
     let ctx = std::ptr::from_ref(irq.as_ref().get_ref()).cast_mut().cast();
     let ops = ReturnIrq::<Owner<'_>, Line<'_>>::OPS;
     let top = |v| unsafe { (ops.top)(ctx, v) };
@@ -494,6 +668,57 @@ fn exercise(case: &'static str) {
         assert_eq!(irq.wait(&mut guard.borrow_mut()), Ok(Outcome::Returned));
     }
     let events = TRACE.take().unwrap();
+    if pixels {
+        assert_eq!(acks(&events), [1, 2, 4]);
+        assert!(irq.image_pending());
+        assert_eq!(irq.outcome(), Ok(Outcome::Waiting));
+        assert!(guard.borrow().slot.display_held());
+        assert!(unsafe { irq.restore_image(&mut guard.borrow_mut(), &video) }.is_err());
+        assert_eq!(top(0), NONE);
+        assert_eq!(unsafe { (ops.mask)(ctx) }, 0);
+        ALIAS.with_borrow_mut(|d| {
+            assert!(d.stores.is_empty() && !d.mapped);
+            d.pixels.borrow_mut()[0] = 8;
+            d.pixels.borrow_mut()[LAST] = 9;
+            d.fault = case;
+        });
+        if case == "changed" {
+            guard.borrow_mut().io.registers.insert(0x619e0c, 0);
+        }
+        if case == "moved" {
+            guard.borrow_mut().io.registers.insert(0x619f04, 0x1fffe09);
+        }
+        if case == "image_stale" {
+            id.set(foreign);
+        }
+        let result = unsafe { irq.restore_image(&mut guard.borrow_mut(), &video) };
+        if case == "pixels" {
+            assert_eq!(result, Ok(Outcome::Returned));
+            assert_eq!(irq.outcome(), Ok(Outcome::Returned));
+        } else {
+            assert!(result.is_err(), "{case}");
+            assert_eq!(irq.outcome(), Err(Failure::Interrupted));
+        }
+        assert!(unsafe { irq.restore_image(&mut guard.borrow_mut(), &video) }.is_err());
+        ALIAS.with_borrow(|d| {
+            assert!(!d.mapped);
+            if matches!(case, "pixels" | "write" | "late") {
+                assert_eq!(d.stores, [0, LAST]);
+            } else {
+                assert!(d.stores.is_empty());
+            }
+            if case == "pixels" {
+                assert_eq!(d.pixels.borrow()[0], 15);
+                assert_eq!(d.pixels.borrow()[LAST], 31);
+            }
+        });
+        assert_eq!(guard.borrow().slot.display_held(), case != "pixels");
+        assert_eq!(guard.borrow_mut().io.read32(0x1700).unwrap(), 0x12);
+        assert_eq!(guard.borrow().io.registers[&0x610010], 0x1ffee09);
+        assert!(unsafe { irq.retire_video(&mut guard.borrow_mut(), key, &mut video) }.is_err());
+        assert_eq!(guard.borrow().slot.occupied(), Some(span));
+        return;
+    }
     if matches!(
         case,
         "stale_capture" | "invalid" | "bad_panel" | "no_platform"
@@ -550,7 +775,7 @@ fn exercise(case: &'static str) {
 
 #[test]
 fn cancel_before_msi_arming_preserves_the_original_console() {
-    let (mut g, id) = setup();
+    let (mut g, id) = screen_setup();
     let control = Control::default();
     let session = capture(&mut g, &id, &control, "");
     let (mut queue, mut reply) = pair(&g, id.get(), REPLY);

@@ -1,0 +1,254 @@
+//! ASUS GX501VIK VESA surface, retained mode only. No modeset, workspace
+//! move, framebuffer registration or boot-time entry. BAR3 is a PCI view,
+//! never a VRAM allocator. An alias comparison cannot grant write access.
+use super::*;
+use core::ffi::c_void;
+
+const TOP: u64 = 8 << 30;
+const OFFSET: u64 = 16 << 20;
+const FRAME: usize = 1080 * 7680;
+const SCREEN: Range = Range {
+    start: 0,
+    end: 0x7f0000,
+};
+const WORK: Range = Range {
+    start: 0x20e0000,
+    end: 0x2100000,
+};
+const DEST: Range = Range {
+    start: TOP - 0x20000,
+    end: TOP,
+};
+
+// _nv060352rm / _nv060370rm. Valid local target, no unknown bits.
+// Strictly qualify this profile before and after the operation.
+pub(super) fn check_bases(io: &mut GpuRegisters) -> Result<(), Failure> {
+    for _ in 0..2 {
+        expect(io, 0x619f00, 9)?;
+        expect(io, 0x619f04, ((WORK.start >> 8) as u32) | 9)?;
+    }
+    Ok(())
+}
+
+// _nv044084rm invokes _nv060399rm *before* rereading the workspace.
+// Protect both ends of that possible copy. We never perform the move.
+// SCREEN is a conservative exclusion, not proof of the VESA mapping.
+pub(super) fn check_ranges(
+    io: &mut GpuRegisters,
+    snapshot: &ReservationSnapshot<'_>,
+) -> Result<(), i32> {
+    let inv = snapshot.inventory;
+    if snapshot.capacity.addressable_bytes() != TOP
+        || ![SCREEN, WORK, DEST].iter().all(|span| {
+            [inv.display, inv.firmware]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|r| r.start <= span.start && r.end >= span.end)
+        })
+    {
+        return Err(-16);
+    }
+    check_bases(io).map_err(|_| -116)
+}
+
+/// From the same boot's PCI resources and x86 screen_info. Require the
+/// complete VBIOS layout, including the observed byte pitch and type.
+pub(crate) struct Boot {
+    pub bar3: Range,
+    pub bootfb: Range,
+    pub lfb_base: u64,
+    pub video_type: u8,
+    pub geometry: [u32; 4],
+}
+
+impl Boot {
+    fn check(&self) -> Result<(), Failure> {
+        if self.video_type != 0x23
+            || self.geometry != [1920, 1080, 32, 7680]
+            || self.bar3.start == 0
+            || self.bar3.start & 0x1ffffff != 0
+            || self.bar3.end.checked_sub(self.bar3.start) != Some(32 << 20)
+            || self.bootfb.start.checked_sub(self.bar3.start) != Some(OFFSET)
+            || self.bootfb.end.checked_sub(self.bootfb.start) != Some(FRAME as u64)
+            || self.lfb_base != self.bootfb.start
+        {
+            return Err(Failure::Readback);
+        }
+        Ok(())
+    }
+}
+
+unsafe extern "C" {
+    fn nv_rs_pci_gp104_bootfb_owned(pci: *mut c_void, bar3: u64) -> i32;
+    fn nv_rs_pci_bar2_map(pci: *mut c_void, bytes: u64) -> i32;
+    fn nv_rs_pci_bar2_unmap(pci: *mut c_void);
+    fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+}
+
+// The Linux adapter calls PCI resource 3 BAR2. The GPU lease pins the
+// physical device. No pre-existing mapping may be shared or torn down.
+struct Aperture<'a>(&'a GpuLease);
+impl Drop for Aperture<'_> {
+    fn drop(&mut self) {
+        unsafe { nv_rs_pci_bar2_unmap(self.0.pci_token()) }
+    }
+}
+
+impl<'a> Aperture<'a> {
+    fn owned(gpu: &GpuLease, bar3: u64) -> Result<(), Failure> {
+        if unsafe { nv_rs_pci_gp104_bootfb_owned(gpu.pci_token(), bar3) } != 0 {
+            return Err(Failure::Foreign);
+        }
+        Ok(())
+    }
+
+    fn map(gpu: &'a GpuLease) -> Result<Self, Failure> {
+        if unsafe { nv_rs_pci_bar2_map(gpu.pci_token(), OFFSET + FRAME as u64) } != 0 {
+            return Err(Failure::Interrupted);
+        }
+        Ok(Self(gpu))
+    }
+
+    fn word(&self, addr: u64) -> Result<u32, Failure> {
+        let mut v = 0;
+        if unsafe { nv_rs_pci_bar2_read32(self.0.pci_token(), addr, &mut v) } != 0 {
+            return Err(Failure::Interrupted);
+        }
+        Ok(v)
+    }
+
+    fn compare(&self, ram: &[u8]) -> Result<(), Failure> {
+        for (i, bytes) in ram.as_chunks::<4>().0.iter().enumerate() {
+            if self.word(OFFSET + i as u64 * 4)? != u32::from_le_bytes(*bytes) {
+                return Err(Failure::Readback);
+            }
+        }
+        Ok(())
+    }
+
+    fn repair(&self, live: &[u8], saved: &[u8]) -> Result<(), Failure> {
+        for (i, (a, b)) in live
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(saved.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if a == b {
+                continue;
+            }
+            let addr = OFFSET + i as u64 * 4;
+            if self.word(addr)? != u32::from_le_bytes(*a) {
+                return Err(Failure::Readback);
+            }
+            let pixel = u32::from_le_bytes(*b);
+            if unsafe { nv_rs_pci_bar2_write32(self.0.pci_token(), addr, pixel) } != 0
+                || self.word(addr)? != pixel
+            {
+                return Err(Failure::Readback);
+            }
+        }
+        Ok(())
+    }
+}
+
+// Read only VRAM through the checked PRAMIN selector. The return copy
+// writes only the exact BOOTFB extent, never the aligned guard tail.
+fn mirror(io: &mut GpuRegisters, image: &mut [u8]) -> Result<(), Failure> {
+    check_bases(io)?;
+    let mut window = pramin::Window::new();
+    let raw = read(io, 0x1700)?;
+    window.observe_window(raw).map_err(|_| Failure::Readback)?;
+    let mut checked = Checked(io);
+    let result = window.read(&mut checked, SCREEN.start, image);
+    if result.is_err() {
+        window
+            .recover(&mut checked)
+            .map_err(|_| Failure::Interrupted)?;
+    }
+    expect(io, 0x1700, raw)?;
+    result.map_err(|_| Failure::Readback)?;
+    check_bases(io)
+}
+
+pub(crate) struct Image<'a> {
+    bar3: u64,
+    saved: &'a [u8],
+    current: &'a mut [u8],
+}
+
+impl<'a> Image<'a> {
+    /// # Safety
+    /// Retain the same powered GPU, full BAR ownership, PRAMIN exclusion,
+    /// validated physical scanout backing, unchanged BIOS mapping and frozen
+    /// display writers throughout. These grants are external to this module.
+    /// Both buffers are private, preallocated and wiped by their owner.
+    pub(crate) unsafe fn save(
+        gpu: &GpuLease,
+        io: &mut GpuRegisters,
+        boot: &Boot,
+        saved: &'a mut [u8],
+        current: &'a mut [u8],
+    ) -> Result<Self, Failure> {
+        boot.check()?;
+        if saved.len() != FRAME || current.len() != FRAME {
+            return Err(Failure::Sequence);
+        }
+        Aperture::owned(gpu, boot.bar3.start)?;
+        panel(io, 1)?;
+        mirror(io, saved)?;
+        // A flat field (including a failed read returning all ones) has
+        // no discriminating information for this comparison.
+        if saved
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|word| word == &saved[..4])
+        {
+            return Err(Failure::Readback);
+        }
+        Aperture::map(gpu)?.compare(saved)?;
+        check_bases(io)?;
+        panel(io, 1)?;
+        Ok(Self {
+            bar3: boot.bar3.start,
+            saved,
+            current,
+        })
+    }
+
+    /// # Safety
+    /// As for save. Synchronous IRQ close, application quiescence and the
+    /// same dedicated write grant are required. No replay after a failure.
+    pub(crate) unsafe fn restore(
+        &mut self,
+        gpu: &GpuLease,
+        io: &mut GpuRegisters,
+        link: Connection,
+    ) -> Result<(), Failure> {
+        Aperture::owned(gpu, self.bar3)?;
+        link.retained(io)?;
+        mirror(io, self.current)?;
+        Aperture::owned(gpu, self.bar3)?;
+        let aperture = Aperture::map(gpu)?;
+        aperture.compare(self.current)?;
+        check_bases(io)?;
+        link.retained(io)?;
+        aperture.repair(self.current, self.saved)?;
+        aperture.compare(self.saved)?;
+        drop(aperture);
+        mirror(io, self.current)?;
+        if self.current != self.saved {
+            return Err(Failure::Readback);
+        }
+        link.retained(io)
+    }
+}
+
+impl Instance<Video<'_>> {
+    pub(crate) fn claim(&self) -> &VideoClaim {
+        &self.storage.claim
+    }
+}

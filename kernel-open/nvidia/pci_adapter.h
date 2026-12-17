@@ -38,6 +38,7 @@ bool nv_rs_pci_gp104_handoff_allowed(struct pci_dev *pdev);
 int nv_rs_pci_gp104_handoff(struct nv_rs_pci *pci);
 /* GP104 Max-Q lab only: claim CPU apertures, report primary-display status.
  * Does not establish ownership of physical VRAM or stop scanout. */
+int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *pci, u64 bar3);
 int nv_rs_pci_gp104_claim_framebuffer(struct nv_rs_pci *pci, u32 *primary);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);

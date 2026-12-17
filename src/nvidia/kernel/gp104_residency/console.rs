@@ -99,6 +99,7 @@ struct Backend<'a, S> {
     bios: &'a mut Bios,
     services: &'a mut S,
     connection: Option<Connection>,
+    pixels: bool,
 }
 
 impl<S> RegisterIo for Backend<'_, S> {
@@ -205,14 +206,24 @@ impl<S: Services> Console for Backend<'_, S> {
         }
         Ok(())
     }
+    fn pixels_pending(&self) -> bool {
+        self.pixels
+    }
     fn post_and_verify(&mut self) -> Result<(), NvStatus> {
         // _nv057598rm tests +929 again, *after* the route dispatch.
         if self.bios.blocked {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         self.services.post_and_verify(self.io, self.connection)?;
-        // Never retire the exclusion on a service status alone. Check the
-        // live route, raster and prior base even for a deferred IRQ.
+        // A retained scanout can be repaired while our instance remains
+        // installed. Keep the display ticket until the independent copy
+        // and both readbacks. Table retirement still requires the old base.
+        if self.pixels {
+            let c = self.connection.ok_or(NvStatus::INVALID_LOCK_STATE)?;
+            return c
+                .retained(self.io)
+                .map_err(|_| NvStatus::INVALID_LOCK_STATE);
+        }
         if let Some(c) = self.connection {
             c.returned(self.io)
                 .map_err(|_| NvStatus::INVALID_LOCK_STATE)?;
@@ -232,6 +243,7 @@ pub(crate) struct Session<S> {
     bios: Bios,
     services: S,
     connection: Option<Connection>,
+    pixels: bool,
 }
 
 fn check(lease: &GpuLease, guard: &LockedGpuRegisters, id: CaptureId) -> Result<(), Failure> {
@@ -278,6 +290,7 @@ impl<S: Services> Session<S> {
             ticket,
             events: Dispatcher::new(),
             connection: None,
+            pixels: false,
             id,
             bios,
             services,
@@ -309,6 +322,7 @@ impl<S: Services> Session<S> {
                 bios: &mut self.bios,
                 services: &mut self.services,
                 connection: self.connection,
+                pixels: self.pixels,
             },
         )
     }
@@ -327,6 +341,7 @@ impl<S: Services> Session<S> {
                 bios: &mut self.bios,
                 services: &mut self.services,
                 connection: self.connection,
+                pixels: self.pixels,
             },
             |backend| dispatch(&mut self.events, backend),
         )
@@ -372,6 +387,7 @@ impl<S: Services + Handler> Session<S> {
             bios: &mut self.bios,
             services: &mut self.services,
             connection: self.connection,
+            pixels: self.pixels,
         };
         let handoff = |b: &mut Backend<'_, S>| {
             self.events

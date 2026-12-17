@@ -58,6 +58,7 @@ struct nv_rs_pci {
     resource_size_t gp104_fb_start[2];
     resource_size_t gp104_fb_size[2];
     bool gp104_probe_claim;
+    bool gp104_console_owner;
     struct mutex access;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
@@ -576,8 +577,10 @@ int nv_rs_pci_gp104_claim_framebuffer(struct nv_rs_pci *p, u32 *primary)
         }
     }
     /* A probe grant can be consumed exactly once, with both BARs unchanged. */
-    if (p->gp104_probe_claim)
+    if (p->gp104_probe_claim) {
+        p->gp104_console_owner = *primary == 1;
         goto out;
+    }
     for (i = 0; i < 2; i++) {
         int bar = gp104_bars[i];
         resource_size_t start = pci_resource_start(pdev, bar);
@@ -597,6 +600,37 @@ int nv_rs_pci_gp104_claim_framebuffer(struct nv_rs_pci *p, u32 *primary)
     }
 out:
     p->gp104_probe_claim = false;
+    mutex_unlock(&p->access);
+    return error;
+}
+
+/* No new claim. Only a successfully consumed primary-display handoff
+ * qualifies. The caller serializes the whole transfer under the device
+ * operation lock and holds power through unmap. */
+int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *p, u64 bar3)
+{
+    struct pci_dev *pdev;
+    int i, error = -ESTALE;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    pdev = p->pdev;
+    if (nv_rs_pci_is_removed(p) || !pdev->driver ||
+        strcmp(pdev->driver->name, "nvidia_rs") || !p->gp104_console_owner ||
+        !nv_rs_pci_gp104_handoff_allowed(pdev) || p->gp104_probe_claim ||
+        p->bar1 || p->bar1_wc || p->bar2 ||
+        p->gp104_fb_start[1] != bar3 || p->gp104_fb_size[1] != (32ULL << 20))
+        goto out;
+    for (i = 0; i < 2; i++) {
+        int bar = gp104_bars[i];
+
+        if (pci_resource_start(pdev, bar) != p->gp104_fb_start[i] ||
+            pci_resource_len(pdev, bar) != p->gp104_fb_size[i])
+            goto out;
+    }
+    error = 0;
+out:
     mutex_unlock(&p->access);
     return error;
 }

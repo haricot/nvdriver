@@ -1,5 +1,6 @@
 //! GP104 single MSI, exclusive DISP source, physical index zero, no
 //! software KDISP mask. The PCI access path sleeps. No MMIO or ACK in top.
+use super::super::channel::instance::video::scanout::{Boot, Image};
 use super::*;
 use crate::irq::{IrqCallbacks, HANDLED, NONE, WAKE_THREAD};
 use core::{
@@ -108,6 +109,7 @@ const BUSY: u8 = 2;
 const DONE: u8 = 3;
 const FAILED: u8 = 4;
 const ARMED: u8 = 5;
+const PIXELS: u8 = 6;
 
 #[must_use]
 pub(crate) struct ReturnIrq<'a, S, L> {
@@ -116,6 +118,7 @@ pub(crate) struct ReturnIrq<'a, S, L> {
     source: L,
     route: Route,
     session: UnsafeCell<&'a mut Session<S>>,
+    image: Option<UnsafeCell<Image<'a>>>,
     phase: AtomicU8,
     enabled: AtomicBool,
     pending: AtomicBool,
@@ -160,11 +163,42 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
             source,
             route,
             session: UnsafeCell::new(session),
+            image: None,
             phase: AtomicU8::new(NEW),
             enabled: AtomicBool::new(false),
             pending: AtomicBool::new(false),
             _pin: PhantomPinned,
         })
+    }
+
+    /// # Safety
+    /// Require Image::save's physical grants and new's ownership. Call
+    /// before pinning and Linux registration, in process context only.
+    pub(crate) unsafe fn save_image(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        table: &Instance<Video<'_>>,
+        boot: &Boot,
+        saved: &'a mut [u8],
+        current: &'a mut [u8],
+    ) -> Result<(), Failure> {
+        if *self.phase.get_mut() != NEW || self.image.is_some() {
+            return Err(Failure::Sequence);
+        }
+        let session = self.session.get_mut();
+        session.validate(guard)?;
+        let (slot, io) = guard.gp104_residency_io();
+        if !slot.matches_video(&session.ticket, Some(table.claim()))
+            || !session.services.may_sleep()
+        {
+            return Err(Failure::Foreign);
+        }
+        *self.phase.get_mut() = FAILED;
+        let image = unsafe { Image::save(&self.gpu, io, boot, saved, current) }?;
+        self.image = Some(UnsafeCell::new(image));
+        session.pixels = true;
+        *self.phase.get_mut() = NEW;
+        Ok(())
     }
 
     /// # Safety
@@ -178,6 +212,9 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
         table: &mut Instance<Video<'_>>,
         previous: u32,
     ) -> Result<Report, Failure> {
+        if self.image.is_some() && previous != 1 {
+            return Err(Failure::Sequence);
+        }
         if !self.enabled.load(Ordering::Acquire)
             || !guard.matches_gpu(&self.gpu)
             || self
@@ -248,6 +285,11 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
             unsafe { session.resume(guard) }
         })();
         let phase = match result {
+            Ok(Outcome::Waiting)
+                if guard.gp104_residency_io().0.pixels_pending(&session.ticket) =>
+            {
+                PIXELS
+            }
             Ok(Outcome::Returned) => DONE,
             Ok(Outcome::Waiting) | Err(Failure::Wait(_)) => WAIT,
             Err(_) => FAILED,
@@ -278,6 +320,50 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
             FAILED => Err(Failure::Interrupted),
             _ => Ok(Outcome::Waiting),
         }
+    }
+
+    pub(crate) fn image_pending(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == PIXELS
+    }
+
+    /// # Safety
+    /// Complete synchronous Linux IRQ close and drain all queued work
+    /// outside the device lock. Retain the same power, console, physical
+    /// grants and lock as save_image. No bulk transfer occurs in the IRQ.
+    pub(crate) unsafe fn restore_image(
+        &self,
+        guard: &mut LockedGpuRegisters,
+        table: &Instance<Video<'_>>,
+    ) -> Result<Outcome, Failure> {
+        let image = self.image.as_ref().ok_or(Failure::Sequence)?;
+        if !guard.matches_gpu(&self.gpu)
+            || self.enabled.load(Ordering::Acquire)
+            || self.pending.load(Ordering::Acquire)
+            || self
+                .phase
+                .compare_exchange(PIXELS, BUSY, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return Err(Failure::Sequence);
+        }
+        // BUSY serializes mutable access to both cells. Never reset PIXELS.
+        let session = unsafe { &mut **self.session.get() };
+        let result = (|| {
+            session.validate(guard)?;
+            if !session.services.may_sleep() {
+                return Err(Failure::Sequence);
+            }
+            let link = session.connection.ok_or(Failure::Foreign)?;
+            let (slot, io) = guard.gp104_residency_io();
+            slot.finish_pixels(&session.ticket, table.claim(), io, |io| unsafe {
+                (&mut *image.get()).restore(&self.gpu, io, link)
+            })
+        })();
+        self.phase.store(
+            if result.is_ok() { DONE } else { FAILED },
+            Ordering::Release,
+        );
+        result
     }
 
     /// # Safety
@@ -358,7 +444,10 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
         if index != 0 || !s.enabled.load(Ordering::Acquire) {
             return NONE;
         }
-        if matches!(s.phase.load(Ordering::Acquire), DONE | FAILED | NEW | ARMED) {
+        if matches!(
+            s.phase.load(Ordering::Acquire),
+            DONE | FAILED | NEW | ARMED | PIXELS
+        ) {
             return NONE;
         }
         if s.pending.swap(true, Ordering::AcqRel) {
@@ -406,6 +495,9 @@ impl<S: Services + Timing> ReturnIrq<'_, S, LinuxSource> {
         self: core::pin::Pin<&Self>,
         pci: &crate::pci::LinuxPci,
     ) -> Result<crate::irq::LinuxIrq, i32> {
+        if self.image.is_none() || self.phase.load(Ordering::Acquire) != NEW {
+            return Err(-22);
+        }
         if self.gpu.pci_token() != pci.lease_pointer() {
             return Err(-19);
         }

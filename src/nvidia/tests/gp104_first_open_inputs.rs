@@ -98,6 +98,7 @@ mod gpu {
     #[derive(Clone, Default, Debug, PartialEq)]
     pub struct GpuRegisters {
         window: u32,
+        pub pixels: Option<std::rc::Rc<std::cell::RefCell<Vec<u32>>>>,
         memory: std::collections::BTreeMap<u64, u32>,
         pub registers: std::collections::BTreeMap<u32, u32>,
         pub descriptor: Vec<u32>,
@@ -221,6 +222,11 @@ mod gpu {
             }
             if (0x700000..0x800000).contains(&offset) {
                 let address = (u64::from(self.window) << 16) + u64::from(offset - 0x700000);
+                if let Some(pixels) = &self.pixels {
+                    if let Some(word) = pixels.borrow().get((address / 4) as usize) {
+                        return Ok(*word);
+                    }
+                }
                 return Ok(
                     *self.memory.get(&address).unwrap_or(&0) ^ u32::from(self.fail_pramin_readback)
                 );
