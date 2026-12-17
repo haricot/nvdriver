@@ -12,6 +12,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = [
+    'GP104_VIDEO_RESERVE', 'GP104_VIDEO_INSTALL',
+    'GP104_VIDEO_SLOT', 'GP104_VIDEO_DESCRIPTOR',
+    'GP104_VIDEO_BIND', 'GP104_VIDEO_RETIRE',
+    'GP104_VIDEO_DRAINED', 'GP104_VIDEO_CANCEL',
     'SMALL_VM_PREPARE', 'SMALL_VM_FREEZE', 'SMALL_VM_CLOSE', 'NATIVE_POPULATE',
     'VRAM_PREPARE', 'VRAM_CLOSE', 'VRAM_CREATE', 'VRAM_ALLOCATE', 'VRAM_MAP',
     'VRAM_COPY', 'VRAM_UNMAP', 'VRAM_RELEASE', 'VRAM_READ', 'VRAM_READ_LOCKED',
@@ -101,7 +105,8 @@ def main(argv=None) -> None:
         'undefined_symbols': undefined_symbols,
         'scope': (
             'Compile-only retained production SmallVm prepare/freeze/close and native payload '
-            'composition/writers plus VRAM owner methods firmware unpack/close, and native WPR '
+            'composition/writers plus GP104 EVO video reservation, installation, slot, descriptor, '
+            'binding, retirement, drain and cancel, VRAM owner methods, firmware unpack/close and native WPR '
             'policy/gather and selected LSF image construction/headers/boot descriptors and '
             'concrete shared BAR2 prepare/close/freeze/bind/retire/reference/insert/remove and '
             'its actual fault prepare/default/close/retire, and actual canonical timeout field '

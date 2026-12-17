@@ -572,3 +572,77 @@ pub static NV_RS_AUDIT_PUSHBUFFER: fn(
     Validated,
     u8,
 ) -> Result<(), nv_rs_core::channels::EncodeError> = gv100::write_pushbuffer;
+
+// Retain the GP104 video path without supplying missing platform services.
+mod gp104_video {
+    use crate::gp104_residency::{
+        channel::{
+            instance::{
+                video::{Plan, Video},
+                Connection, Instance,
+            },
+            notify::{ContextOwner, Request, Slot},
+            Page,
+        },
+        console::interrupt::Stopped,
+    };
+    use crate::gpu::{GpuLease, GpuRegisters, LockedGpuRegisters};
+    use nv_rs_abi::NvStatus;
+    use nv_rs_core::gpu::{
+        display::evo_context::{Object, Record},
+        gp10x_secure_transport::residency::display::{Failure, Ticket},
+    };
+    type Table = Instance<Video<'static>>;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_VIDEO_RESERVE: fn(
+        &Ticket,
+        &mut LockedGpuRegisters,
+        &Page,
+        Request,
+        Object,
+        Plan<'static>,
+    ) -> Result<Table, i32> = Table::reserve;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_VIDEO_INSTALL: unsafe fn(
+        &mut Table,
+        &GpuLease,
+        &mut GpuRegisters,
+        u32,
+    ) -> Result<Connection, Failure> = Table::install;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_VIDEO_SLOT: fn(
+        &mut Table,
+        &mut GpuRegisters,
+        usize,
+    ) -> Result<Slot, NvStatus> = Table::slot;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_VIDEO_DESCRIPTOR: fn(
+        &mut Table,
+        &mut GpuRegisters,
+        u32,
+    ) -> Result<[u32; 6], NvStatus> = Table::descriptor;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_VIDEO_BIND: fn(
+        &mut Table,
+        &mut GpuRegisters,
+        Request,
+        &Record,
+    ) -> Result<(), NvStatus> = Table::bind_reply;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_VIDEO_RETIRE: fn(
+        &mut Table,
+        &mut GpuRegisters,
+        Request,
+    ) -> Result<(), NvStatus> = Table::retire;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_VIDEO_DRAINED: unsafe fn(
+        &mut Table,
+        &mut LockedGpuRegisters,
+        Stopped<'_>,
+    ) -> Result<(), i32> = Table::drained;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_VIDEO_CANCEL: fn(
+        &mut Table,
+        &mut LockedGpuRegisters,
+    ) -> Result<(), i32> = Table::cancel;
+}

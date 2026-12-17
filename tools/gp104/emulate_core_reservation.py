@@ -110,6 +110,10 @@ def main():
     if args.emit:
         print(samples, end="")
         return
+    compare(samples, Path(__file__).resolve().with_suffix(".rs"))
+
+
+def compare(samples, source):
     root = Path(__file__).resolve().parents[2]
     build = subprocess.run(["cargo", "build", "--locked", "--offline", "--lib",
                             "-p", "nv-rs-core", "--message-format=json"],
@@ -123,7 +127,8 @@ def main():
         subprocess.run(["rustc", "--edition=2024", "-D", "warnings",
                         "-L", f"dependency={libs['nv_rs_abi'].parent}",
                         "--extern", f"nv_rs_core={libs['nv_rs_core']}",
-                        Path(__file__).resolve().with_suffix(".rs"), "-o", binary],
+                        "--extern", f"nv_rs_abi={libs['nv_rs_abi']}",
+                        source, "-o", binary],
                        cwd=root, check=True)
         subprocess.run([binary], text=True, input=samples, check=True)
 
