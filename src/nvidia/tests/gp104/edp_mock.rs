@@ -115,6 +115,12 @@ impl Bank {
                         let value = self.words[&0xd980];
                         assert_eq!(value & 7, 1);
                         self.wakes.push(value as u8);
+                        if self.fault == "write_count" {
+                            status = 1;
+                        }
+                        if self.fault == "invalid_count" {
+                            status = 0x21;
+                        }
                         if self.fault == "edp_nack" {
                             status = 1 << 16;
                         } else if self.fault != "asleep" {

@@ -11,7 +11,7 @@ const REQ: u32 = 0x0020_0000;
 const GRANT: u32 = 0x0200_0000;
 const BUSY: u32 = 0x10000;
 const STATUS: u32 = 0xd9a8;
-const TIMEOUT: u32 = 0xd9b8;
+const POLLING: u32 = 0xd9b8;
 const POWER: u32 = 0x600;
 
 // DCB 41, connector 0, eDP on assignment D. The ROM helper at 41f6
@@ -139,8 +139,8 @@ fn release(io: &mut impl RegisterIo, saved: Option<u32>) -> Result<(), Failure> 
     }
     io.write32(CTRL, c & !0x00700000)?;
     if let Some(old) = saved {
-        io.write32(TIMEOUT, old)?;
-        if read(io, TIMEOUT)? != old {
+        io.write32(POLLING, old)?;
+        if read(io, POLLING)? != old {
             return Err(Failure::Readback);
         }
     }
@@ -167,15 +167,24 @@ fn transfer(
     bytes: u32,
     wake: Option<u8>,
 ) -> Result<u32, Failure> {
+    // GP104 RM +298 (_nv026228rm) suspends automatic DPCD polling
+    // and checks +2a8 (_nv026160rm) for idle. We do not own automatic
+    // polling and require the platform to have stopped it before entry.
+    if read(io, POLLING)? & 0x10000 != 0 || read(io, STATUS)? & 0x00f00000 != 0 {
+        return Err(Failure::Foreign);
+    }
     take(io)?;
     let mut saved = None;
     let result = (|| {
         let ticks = ((read(io, 0xd9b4)? >> 16) as u16)
             .checked_add(1)
             .ok_or(Failure::Readback)?;
-        let old = read(io, TIMEOUT)?;
+        let old = read(io, POLLING)?;
+        if old & 0x10000 != 0 {
+            return Err(Failure::Foreign);
+        }
         saved = Some(old);
-        io.write32(TIMEOUT, (old & 0xffff0000) | u32::from(ticks))?;
+        io.write32(POLLING, (old & 0xffff0000) | u32::from(ticks))?;
         let op = if let Some(value) = wake {
             io.write32(0xd980, u32::from(value))?;
             for reg in [0xd984, 0xd988, 0xd98c] {
@@ -205,9 +214,16 @@ fn transfer(
                 continue;
             }
             let status = read(io, STATUS)?;
+            if status & 0x00f00000 != 0 {
+                return Err(Failure::Interrupted);
+            }
             io.write32(STATUS, status)?;
-            let expected = if wake.is_some() { 0 } else { bytes };
-            if remaining == 0 || status & 0x000f0f1f != expected {
+            // RM reports the low byte separately from its ACK flag.
+            // A native write can return no data or the accepted count.
+            // A truncated read must never become an apparent link sample.
+            let count = status & 0xff;
+            let complete = count == bytes || (wake.is_some() && count == 0);
+            if remaining == 0 || status & 0x000f0f00 != 0 || !complete {
                 return Err(Failure::Readback);
             }
             if wake.is_some() {

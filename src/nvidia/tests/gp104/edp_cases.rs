@@ -80,6 +80,8 @@ fn edp_power_is_masked_timed_and_does_not_repeat_an_uncertain_write() {
         ("", 0xa5, 2, true),
         ("", 7, 0, false),
         ("edp_nack", 2, 1, false),
+        ("write_count", 2, 2, true),
+        ("invalid_count", 2, 1, false),
         ("asleep", 2, 2, false),
         ("short", 2, 0, false),
     ] {
@@ -90,14 +92,14 @@ fn edp_power_is_masked_timed_and_does_not_repeat_an_uncertain_write() {
         b.trace.clear();
         b.power = power;
         b.fault = fault;
-        b.words.insert(TIMEOUT, 0x45671234);
+        b.words.insert(POLLING, 0x45661234);
         b.words.insert(0xd9b4, 0x12340000);
         assert_eq!(receiver.wake(&mut io).is_ok(), ok, "{fault} {power}");
         let b = bank(&mut io);
         assert_eq!(b.wakes, vec![(power as u8 & 0xf8) | 1; count]);
-        assert_eq!(b.words[&TIMEOUT], 0x45671234);
+        assert_eq!(b.words[&POLLING], 0x45661234);
         assert_eq!(b.words[&CTRL] & 0x00710000, 0);
-        assert!(b.trace.contains(&('w', TIMEOUT, 0x45671235)));
+        assert!(b.trace.contains(&('w', POLLING, 0x45661235)));
         if count == 2 {
             assert!(io.registers[&TIME_LO].wrapping_sub(0xfffe0000) >= 2_000_000);
         }
@@ -106,6 +108,18 @@ fn edp_power_is_masked_timed_and_does_not_repeat_an_uncertain_write() {
 
 #[test]
 fn edp_busy_channel_stalled_timer_and_lost_grant_are_bounded() {
+    for (reg, bit) in [
+        (POLLING, 16),
+        (STATUS, 20),
+        (STATUS, 21),
+        (STATUS, 22),
+        (STATUS, 23),
+    ] {
+        let mut io = device();
+        bank(&mut io).words.insert(reg, 1 << bit);
+        assert!(Receiver::capture(&mut io).is_err());
+        assert!(bank(&mut io).trace.iter().all(|(op, _, _)| *op == 'r'));
+    }
     for (word, step) in [
         (0, 0),
         (0x100000, 1280),
@@ -117,14 +131,16 @@ fn edp_busy_channel_stalled_timer_and_lost_grant_are_bounded() {
         bank(&mut io).words.insert(CTRL, word);
         assert!(Receiver::capture(&mut io).is_err());
         let b = bank(&mut io);
-        assert!(b.trace.len() <= 1000);
+        assert_eq!(&b.trace[..2], &[('r', POLLING, 0), ('r', STATUS, 0)]);
+        assert!(b.trace[2..].len() <= 1000);
+        assert!(b.trace[2..].iter().all(|&(_, reg, _)| reg == CTRL));
         assert!(b.trace.iter().all(|(op, _, _)| *op == 'r'));
     }
     let mut io = device();
     bank(&mut io).fault = "no_grant";
     assert!(Receiver::capture(&mut io).is_err());
     assert_eq!(bank(&mut io).words[&CTRL], 0);
-    assert!(!bank(&mut io).words.contains_key(&TIMEOUT));
+    assert!(!bank(&mut io).words.contains_key(&POLLING));
     let mut io = device();
     bank(&mut io).words.insert(0xd654, 0x4000);
     assert!(Receiver::capture(&mut io).is_err());
@@ -164,6 +180,10 @@ fn edp_compare_receiver_wake_to_vbe() {
             let mut trace = bank(&mut io).trace.iter().copied();
             assert_eq!(lines.next().unwrap(), format!("CASE {power} {latency}"));
             for phase in 0..4 {
+                // In addition to the VBE path Rust refuses a competing
+                // automatic DPCD owner and a non-idle AUX engine.
+                assert_eq!(trace.next(), Some(('r', POLLING, 0)));
+                assert_eq!(trace.next(), Some(('r', STATUS, 0)));
                 loop {
                     let (op, addr, word) = trace.next().unwrap();
                     // ROM bbf9 copies four stack words. CTRL declares ONE
@@ -192,10 +212,10 @@ fn edp_compare_receiver_wake_to_vbe() {
                         format!("{op} {addr:04x} {original:08x}")
                     );
                     events += 1;
-                    if (op, addr, word) == ('w', TIMEOUT, 0) {
+                    if (op, addr, word) == ('w', POLLING, 0) {
                         // Rust also checks timeout restoration and ownership
                         // release before allowing the next transaction.
-                        assert_eq!(trace.next(), Some(('r', TIMEOUT, 0)));
+                        assert_eq!(trace.next(), Some(('r', POLLING, 0)));
                         let ('r', CTRL, v) = trace.next().unwrap() else {
                             panic!("release");
                         };
