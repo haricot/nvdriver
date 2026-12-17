@@ -129,6 +129,43 @@ class Dma(unittest.TestCase):
         (self.root/"first-open.errno").write_text("0")
         check(fixture()+tail)
 
+    def test_window_rejects_partial_or_wrong_generation(self):
+        from test_scan import fifo
+        initial = [4096, 0, 0x77, 32, 0, 0, 0x400e0100, 0, 1, 0x20420100, 0, 0]
+        words = [2, 3, 0, 1, 4, 5, 0, 1, 8, 9, 0x3a]
+        masks = [1, 3, 7, 15, 31, 63, 127]
+        notes = [*enumerate([1, *initial, 65536, 32768, 4096], 0xd00),
+                 (0xd18, 1), (0xd19, 0x3a), *enumerate(masks, 0xd10),
+                 (0xd17, 127), (0xd1a, 4096), *enumerate(words, 0xd20),
+                 *enumerate(words, 0xd30), *enumerate(initial, 0xd40),
+                 (0xd4d, 4096), (0xd4c, 127), *enumerate(masks[-2::-1], 0xd50),
+                 *enumerate([0]*5, 0xd56), (0xd5c, 4096), (0xd5b, 1),
+                 (0xd60, 1), (0xdff, 0)]
+
+        def check(rows, expected=False):
+            self.decode(fifo() + rows)
+            data, ok = report.verdict(self.root, "window-observe")
+            self.assertEqual(ok, expected)
+            self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+            self.assertEqual(data["PMU_START"], "NON_ATTEINT")
+            self.assertEqual(data["RUNLIST_OWNERSHIP"], "NON_ETABLIE")
+            return data
+
+        check(notes)
+        (self.root/"console").write_text("nvrs-gp104")
+        result = check(notes, True)
+        self.assertEqual(result["LISTES_RESTITUEES"], "7/7")
+        self.assertEqual(result["PMU_HALT_BIT"], 0)
+        self.assertEqual(result["WPR_VPR_CAPTURE"], "PASS")
+        for i, (k, v) in enumerate(notes):
+            check(notes[:i] + notes[i+1:])
+            check(notes[:i] + [notes[i]] + notes[i:])
+            check(notes[:i] + [(k, 0xffffffff)] + notes[i+1:])
+        for index in (0x19, 0x17, 0x2a, 0x32, 0x40, 0x53, 0x58, 0x59, 0x5a, 0x5c):
+            check([(k, v ^ int(k == 0xd00 + index)) for k, v in notes])
+        (self.root/"first-open.errno").write_text("95")
+        check(notes)
+
     def test_idle_samples_never_authorize(self):
         data = self.decode(fixture(), True)
         self.assertEqual(data["PCI_DMA_DRAIN"], "PASS")

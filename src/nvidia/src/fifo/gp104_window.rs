@@ -1,0 +1,338 @@
+//! One reversible scheduling bracket during the private Max-Q PCI probe.
+//! No RUNLIST_BASE, SUBMIT, PREEMPT, instance memory, DMA or Falcon writes.
+//! The existing lists remain foreign even when scheduling is disabled.
+use super::{fifo, init, request, row, validate_records, ChipId, TopologyScratch};
+use crate::{
+    fifo::{load::SCHEDULING_DISABLE, preempt::PREEMPT},
+    gpu::timeout::GpuId,
+    mmu::{
+        engine_cache::EngineCache,
+        engine_discovery::Topology,
+        gp10x_probe::{self, Probe, VPR_INDEX, WPR_INDEX},
+        gp10x_reservations::Gp104ProtectionCandidates,
+    },
+};
+use core::mem::MaybeUninit;
+
+pub trait Io: gp10x_probe::Io<Error = i32> {
+    /// Same private PCI lease, D0, BARs, DMA drain and registered console.
+    fn owned(&mut self) -> Result<(), i32>;
+    fn note(&mut self, index: u32, value: u32);
+}
+
+// Zeroed devres storage is valid: EngineCache's empty representation,
+// integer arrays, false for skip_unknown_devices, and uninitialized Probe.
+// The probe is initialized in place exactly once. Pending selector state
+// stays with this device until teardown. No other user can open it.
+pub struct Storage {
+    cache: EngineCache<10>,
+    topology: Topology,
+    scratch: TopologyScratch,
+    probe: MaybeUninit<Probe>,
+    used: u32,
+    attempted: u32,
+}
+
+fn read(io: &mut impl Io, offset: u32) -> Result<u32, i32> {
+    let v = io.read32(offset)?;
+    if v == u32::MAX || v >> 20 == 0xbad {
+        return Err(-5);
+    }
+    Ok(v)
+}
+
+fn expect(io: &mut impl Io, offset: u32, wanted: u32) -> Result<(), i32> {
+    let actual = read(io, offset)?;
+    if actual != wanted {
+        io.note(0x70, offset);
+        io.note(0x71, actual);
+        io.note(0x72, wanted);
+        return Err(-116);
+    }
+    Ok(())
+}
+
+fn identity(io: &mut impl Io) -> Result<(), i32> {
+    io.owned()?;
+    for (r, v) in [
+        (0, 0x134000a1),
+        (0xa00, 0x134a1000),
+        (0x200, 0x40002121),
+        (0x100ce0, 0x208),
+        (0x619f00, 9),
+        (0x619f04, 0x20e09),
+        (0x6194e8, 0x803),
+        (0x610490, 0x48070088),
+    ] {
+        expect(io, r, v)?;
+    }
+    Ok(())
+}
+
+fn sample(io: &mut impl Io, base: u32) -> Result<[u32; 12], i32> {
+    let mut values = [0; 12];
+    for (i, reg) in [
+        0x2008, 0x10a3c0, 0x10a3c4, 0x10a100, 0x10a10c, 0x10a04c, 0x10a108, 0x10ac08, 0x21644,
+        0x87108, 0x87100, 0x8710c,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let v = read(io, reg)?;
+        io.note(base + i as u32, v);
+        values[i] = v;
+        if (i == 1 && v & 1 != 0) || (i == 2 && v & 0x10 == 0) {
+            return Err(-16);
+        }
+    }
+    if values[4] & 6 != 0 || values[5] & 0xffff != 0 || values[11] & 6 != 0 {
+        return Err(-16);
+    }
+    Ok(values)
+}
+
+// _nv027729rm, _nv027777rm, _nv028206rm, _nv028191rm.
+// Require the full known empty profile, including unbound nonzero pairs.
+// Never cancel a channel or poll a pending list inherited from firmware.
+fn empty(io: &mut impl Io, mask: u32, code: u32) -> Result<(), i32> {
+    identity(io)?;
+    expect(io, SCHEDULING_DISABLE, mask)?;
+    expect(io, PREEMPT, 0)?;
+    expect(io, 0x2008, 4096)?;
+    for list in 0..7 {
+        expect(io, 0x2284 + list * 8, 0)?;
+    }
+    for id in 0..4096 {
+        expect(io, 0x800000 + id * 8, 0)?;
+        expect(io, 0x800004 + id * 8, 0)?;
+    }
+    expect(io, 0x2008, 4096)?;
+    expect(io, PREEMPT, 0)?;
+    expect(io, SCHEDULING_DISABLE, mask)?;
+    io.note(code, 4096);
+    Ok(())
+}
+
+fn indices(io: &mut impl Io) -> Result<[u32; 2], i32> {
+    let pair = [read(io, WPR_INDEX)?, read(io, VPR_INDEX)?];
+    // Do not write back a selector outside the observed reader's domain.
+    if pair[0] & 15 > 5 || pair[1] & 3 > 2 {
+        return Err(-95);
+    }
+    Ok(pair)
+}
+
+#[inline(never)]
+fn protections(
+    io: &mut impl Io,
+    probe: &mut Probe,
+    saved: [u32; 2],
+    base: u32,
+) -> Result<[u32; 11], i32> {
+    if indices(io)? != saved {
+        return Err(-116);
+    }
+    let (wpr, vpr) = probe
+        .model_gp104_protections(ChipId::Gp104, io)
+        .map_err(|e| match e {
+            gp10x_probe::Error::Restore { .. } | gp10x_probe::Error::RecoveryRequired => -16,
+            _ => -5,
+        })?;
+    if probe.recovery_required() || indices(io)? != saved || wpr.capacity.raw() != 0x208 {
+        return Err(-116);
+    }
+    let w = wpr.raw_reads;
+    let mut words = [0; 11];
+    words[..8].copy_from_slice(&w);
+    words[8..].copy_from_slice(&vpr.raw);
+    for (i, v) in words.iter().enumerate() {
+        io.note(base + i as u32, *v);
+    }
+    if w[2..4] != w[6..8] {
+        return Err(-116);
+    }
+    Gp104ProtectionCandidates::from_raw(wpr.capacity, w, vpr.raw).map_err(|_| -71)?;
+    Ok(words)
+}
+
+// Keep comparisons in the kernel object, without external memory calls.
+#[inline(never)]
+fn matches<const N: usize>(a: &[u32; N], b: &[u32; N]) -> bool {
+    a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+fn unchanged(scratch: &TopologyScratch, topo: &Topology) -> bool {
+    matches(&scratch.words, &topo.device_words) && matches(&scratch.masks, &topo.runlist_masks)
+}
+
+fn parked(io: &mut impl Io, scratch: &mut TopologyScratch, topo: &Topology) -> Result<(), i32> {
+    identity(io)?;
+    fifo::check_parked(scratch, |r| read(io, r))?;
+    if !unchanged(scratch, topo) {
+        return Err(-116);
+    }
+    Ok(())
+}
+
+// The RMW in _nv028277rm with its last argument zero (private, no LPWR
+// manager). The caller has already checked the complete GP104 engine cache.
+// Never write over an unrelated change or touch a bit we didn't attempt.
+fn change(
+    io: &mut impl Io,
+    current: u32,
+    next: u32,
+    before_write: impl FnOnce(),
+) -> Result<(), i32> {
+    identity(io)?;
+    expect(io, PREEMPT, 0)?;
+    expect(io, SCHEDULING_DISABLE, current)?;
+    before_write();
+    io.write32(SCHEDULING_DISABLE, next)?;
+    expect(io, SCHEDULING_DISABLE, next)
+}
+
+fn restore(
+    io: &mut impl Io,
+    masks: &[u32; 7],
+    attempted: &mut u32,
+    mut uncertain: bool,
+) -> Result<(), i32> {
+    if *attempted == 0 {
+        return Ok(());
+    }
+    identity(io)?;
+    let mut current = read(io, SCHEDULING_DISABLE)?;
+    for (i, &after) in masks.iter().enumerate().rev() {
+        if i >= *attempted as usize {
+            continue;
+        }
+        let before = if i == 0 { 0 } else { masks[i - 1] };
+        if current == after {
+            change(io, current, before, || {})?;
+        } else if !uncertain || current != before {
+            return Err(-116);
+        }
+        uncertain = false;
+        current = before;
+        *attempted = i as u32;
+        io.note(0x56 - i as u32, before);
+    }
+    expect(io, SCHEDULING_DISABLE, 0)?;
+    io.note(0x57, 0);
+    Ok(())
+}
+
+impl Storage {
+    #[inline(never)]
+    fn prepare(&mut self, io: &mut impl Io) -> Result<[u32; 7], i32> {
+        identity(io)?;
+        fifo::check_enabled(&mut self.scratch, |r| read(io, r))?;
+        self.topology.pbdma_count = 4;
+        self.topology.runlist_masks = self.scratch.masks;
+        for (dst, &word) in self
+            .topology
+            .device_words
+            .iter_mut()
+            .zip(&self.scratch.words)
+        {
+            if word == u32::MAX || word >> 20 == 0xbad {
+                return Err(-5);
+            }
+            *dst = word;
+        }
+        // The PCI probe only admits 0000:01:00.0. As in PciIdentity::gpu_id.
+        let owner = self.cache.adopt(GpuId(0x100)).map_err(|_| -16)?;
+        self.cache
+            .construct_gp104(owner, &self.topology)
+            .map_err(|_| -71)?;
+        let cache = self.cache.published(owner).map_err(|_| -71)?;
+        validate_records(cache.records()).map_err(|_| -71)?;
+        let mut masks = [0; 7];
+        let mut mask = 0u32;
+        for i in 0..9 {
+            let (list, _, _) = row(cache.records(), i).map_err(|_| -71)?;
+            let n = mask.count_ones() as usize;
+            if mask & (1 << list) == 0 {
+                mask |= 1 << list;
+                masks[n] = mask;
+            }
+        }
+        if mask != 127 {
+            return Err(-71);
+        }
+        Ok(masks)
+    }
+
+    /// Requires a fresh, exclusive, unpublished scheduler. Keep active
+    /// power, PCI ownership and exclusion across success AND recovery.
+    /// No path through this method can publish an allocation or start RM.
+    #[inline(never)]
+    pub fn run(&mut self, io: &mut impl Io) -> Result<(), i32> {
+        if self.used != 0 {
+            return Err(-16);
+        }
+        self.used = 1;
+        let masks = self.prepare(io)?;
+        let initial = sample(io, 1)?;
+        let capacity = init::capacity(initial[0], None).map_err(|_| -22)?;
+        for (code, gr) in [(0xd, true), (0xe, false)] {
+            let size = request(capacity, gr).map_err(|_| -22)?.size;
+            io.note(code, u32::try_from(size).map_err(|_| -22)?);
+        }
+        empty(io, 0, 0x0f)?;
+        fifo::check_enabled(&mut self.scratch, |r| read(io, r))?;
+        if !unchanged(&self.scratch, &self.topology) {
+            return Err(-116);
+        }
+        let saved = indices(io)?;
+        io.note(0x18, saved[0]);
+        io.note(0x19, saved[1]);
+        let probe = self.probe.write(Probe::new());
+        let mut uncertain = false;
+        let op = (|| {
+            let mut current = 0;
+            for (i, &next) in masks.iter().enumerate() {
+                change(io, current, next, || {
+                    self.attempted = i as u32 + 1;
+                    uncertain = true;
+                })?;
+                uncertain = false;
+                current = next;
+                io.note(0x10 + i as u32, current);
+            }
+            parked(io, &mut self.scratch, &self.topology)?;
+            io.note(0x17, 127);
+            empty(io, 127, 0x1a)?;
+            let first = protections(io, probe, saved, 0x20)?;
+            parked(io, &mut self.scratch, &self.topology)?;
+            if !matches(&protections(io, probe, saved, 0x30)?, &first) {
+                return Err(-116);
+            }
+            if !matches(&sample(io, 0x40)?, &initial) {
+                return Err(-116);
+            }
+            empty(io, 127, 0x4d)?;
+            parked(io, &mut self.scratch, &self.topology)?;
+            io.note(0x4c, 127);
+            Ok(())
+        })();
+        let restored = restore(io, &masks, &mut self.attempted, uncertain);
+        io.note(0x58, op.as_ref().err().copied().unwrap_or(0) as u32);
+        io.note(0x59, self.attempted);
+        io.note(0x5a, probe.recovery_required() as u32);
+        restored?;
+        op?;
+        identity(io)?;
+        fifo::check_enabled(&mut self.scratch, |r| read(io, r))?;
+        if !unchanged(&self.scratch, &self.topology) || indices(io)? != saved {
+            return Err(-116);
+        }
+        empty(io, 0, 0x5c)?;
+        io.note(0x5b, 1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "gp104_window_tests.rs"]
+mod tests;

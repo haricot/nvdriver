@@ -116,6 +116,16 @@ class Session(unittest.TestCase):
             self.shell(cmd + "mire-observe")
         retained.write_text("Y")
         self.shell(cmd + "mire-observe")
+        window = self.root / "gp104_schedule_window"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "window-observe")
+        window.write_text("Y")
+        self.shell(cmd + "window-observe")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "mire-observe")
+        window.write_text("N")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "window-observe")
         with self.assertRaises(subprocess.CalledProcessError):
             self.shell(cmd + "dma-observe")
         retained.write_text("N")
@@ -157,12 +167,14 @@ class Session(unittest.TestCase):
     def test_local_confirmations_are_distinct(self):
         for mode, word in (("local", "OUI"), ("pmu-observe", "OUI PMU"),
                            ("dma-observe", "OUI DMA"), ("scan-observe", "OUI ECRAN"),
-                           ("surface-observe", "OUI EVO"), ("mire-observe", "OUI MIRE")):
+                           ("surface-observe", "OUI EVO"), ("mire-observe", "OUI MIRE"),
+                           ("window-observe", "OUI LISTES")):
             command = f'mode={mode}; fail() {{ exit 1; }}; confirm_local'
             self.shell(command + f' <<< "{word}"')
             for other in ("", "OUI", "OUI PMU", "OUI PMU ", "OUI DMA", "OUI DMA ",
                           "OUI ECRAN", "OUI ECRAN ", "OUI SURFACES", "OUI VGA", "OUI CRTC",
-                          "OUI ROUTES", "OUI SOR1", "OUI EVO", "OUI EVO ", "OUI MIRE", "OUI MIRE "):
+                          "OUI ROUTES", "OUI SOR1", "OUI EVO", "OUI EVO ", "OUI MIRE", "OUI MIRE ",
+                          "OUI LISTES", "OUI LISTES "):
                 if other != word:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.shell(command + f' <<< "{other}"')
@@ -263,7 +275,7 @@ class Session(unittest.TestCase):
             signal_rc=$1
             finish
         """
-        for mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe"):
+        for mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe", "window-observe"):
             for status, value in ((0, "OUI"), (1, "NON_CONFIRMEE")):
                 p = subprocess.run(["bash", "-euc", script, "mock", str(status), mode],
                                    text=True, capture_output=True, cwd=self.root, timeout=4)

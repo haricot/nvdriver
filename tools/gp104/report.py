@@ -807,6 +807,94 @@ def retained_findings(notes, result, read):
     return True
 
 
+def window_findings(notes, result, read):
+    """Only a complete single transaction proves a temporary scheduling hold."""
+    cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
+    tail = [(k - 0xd00, v) for k, v in notes[cut:]]
+    values = dict(tail)
+    if 0xff in values:
+        rc = values[0xff]
+        result["LISTES_RC"] = rc - 2**32 if rc >> 31 else rc
+    for code, key in [(0x58, "OPERATION_RC"), (0x59, "RETOUR_LISTES_RESTANT"),
+                      (0x5a, "RETOUR_SELECTEUR_RESTANT")]:
+        if code in values:
+            v = values[code]
+            result[key] = v - 2**32 if v >> 31 else v
+    result["LISTES_BRUT"] = " ".join(f"{k:02x}={v:08x}" for k, v in tail[:90])
+    if not dma_findings(notes[:cut], result):
+        return False
+    if (read("console") != "nvrs-gp104" or
+            result["FIFO_DECISION"] != "AUCUN_BIT_ACTIF_SUR_DEUX_LECTURES"):
+        return False
+    result["CONSOLE_FB"] = "nvrs-gp104"
+    dma = dict(notes[:cut])
+    if ([dma[k] for k in (0x409, 0x40a, 0x408, *range(0x410, 0x414))] !=
+            [0x134000a1, 4, 0x40002121, 1, 1, 0x26, 0x58]):
+        return False
+    if any(dma[b] or dma[b + 1] or any(dma.get(b + 32 + j, 0xffffffff) & 0x8000e000
+                                       for j in range(9)) for b in (0x490, 0x4d0)):
+        return False
+    masks, seen, tags = [], 0, set()
+    for i in range(64):
+        v = dma[0x440+i]
+        if v & 0x23 != 0x22:
+            continue
+        tag, route = v >> 26 & 15, v >> 21 & 15
+        if tag in tags or route != (tag if tag < 7 else 0):
+            return False
+        tags.add(tag)
+        if not (seen >> route & 1):
+            seen |= 1 << route
+            masks.append(seen)
+    if tags != set(range(9)) or seen != 127:
+        return False
+    order = [*range(16), 0x18, 0x19, *range(0x10, 0x18), 0x1a,
+             *range(0x20, 0x2b), *range(0x30, 0x3b), *range(0x40, 0x4c),
+             0x4d, 0x4c, *range(0x50, 0x5b), 0x5c, 0x5b, 0x60, 0xff]
+    if ([k for k, _ in tail] != order or
+            any(v == 0xffffffff or v >> 20 == 0xbad for _, v in tail)):
+        return False
+
+    def block(base, count):
+        return [values[k] for k in range(base, base + count)]
+
+    initial = block(1, 12)
+    if (values[0] != 1 or initial != block(0x40, 12) or initial[0] != 4096 or
+            initial[1] & 1 or not initial[2] & 0x10 or initial[5] & 65535 or
+            (initial[4] | initial[11]) & 6 or block(13, 3) != [65536, 32768, 4096] or
+            values[0x18] & 15 > 5 or values[0x19] & 3 > 2 or
+            block(0x10, 8) != masks + [127] or values[0x1a] != 4096 or
+            values[0x4d] != 4096 or values[0x4c] != 127 or
+            block(0x50, 7) != masks[-2::-1] + [0] or any(block(0x57, 4)) or
+            [values[k] for k in (0x5c, 0x5b, 0x60, 0xff)] != [4096, 1, 1, 0]):
+        return False
+    w, v = block(0x20, 8), block(0x28, 3)
+    if (block(0x30, 11) != w + v or w[2:4] != w[6:8] or
+            [i & 15 for i in w] != [2, 3, 0, 1, 4, 5, 0, 1] or
+            [i & 3 for i in v] != [0, 1, 2]):
+        return False
+    for saved, words, mask in ((values[0x18], w, 15), (values[0x19], v, 3)):
+        if any((word & mask) == (saved & mask) and word != saved for word in words):
+            return False
+    for name, pair in [("WPR1", w[:2]), ("WPR2", w[4:6]), ("VPR", v[:2])]:
+        start, high = [(x >> 4) << 12 for x in pair]
+        end = ((high | 0xfffff) + 1) if name == "VPR" else (high + 0x20000)
+        result[name + "_CANDIDAT"] = ("BORNES_INVERSEES" if high < start else
+                                        "HORS_CAPACITE" if end > 8 << 30 else
+                                        f"[0x{start:x},0x{end:x})")
+    result.update(LISTES_SUSPENDUES="7/7", LISTES_RESTITUEES="7/7",
+                  CANAUX_VIDES="4096/4096", CONTROLES_CANAUX=4,
+                  MOTEURS_INACTIFS_PENDANT_SUSPENSION="9/9",
+                  WPR_VPR_CAPTURE="PASS", SELECTEURS_RESTITUES="PASS",
+                  WPR_WORDS=" ".join(f"{word:08x}" for word in w),
+                  VPR_WORDS=" ".join(f"{word:08x}" for word in v),
+                  PMU_CPUCTL=f"{initial[3]:08x}", SEC2_CPUCTL=f"{initial[10]:08x}",
+                  PMU_HALT_BIT=int(bool(initial[3] & 16)),
+                  SEC2_HALT_BIT=int(bool(initial[10] & 16)),
+                  SCANOUT_AFTER="PASS", ETAT_FINAL="PROGRAMMATION_RETABLIE")
+    return True
+
+
 def verdict(directory, mode):
     def read(name):
         path = directory / name
@@ -836,7 +924,7 @@ def verdict(directory, mode):
                and read("claims") == "1 3")
     if claimed:
         result["HOST_APERTURES"] = "PASS"
-    if mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe"):
+    if mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe", "window-observe"):
         if mode == "mire-observe":
             result.update(MIRE_VISIBLE="NON_CONFIRMEE", IMAGE_RESTORED="NON_CONFIRMEE",
                           CONSOLE_FB="NON_CONFIRMEE", LINK_RETRAIN="NON_TENTE")
@@ -855,7 +943,9 @@ def verdict(directory, mode):
         if (not claimed or (directory / "first-open.errno").exists() or
                 any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
             return result, False
-        if mode == "mire-observe":
+        if mode == "window-observe":
+            ok = window_findings(notes, result, read)
+        elif mode == "mire-observe":
             ok = retained_findings(notes, result, read)
         elif mode == "surface-observe":
             ok = surface_findings(notes, result, read)

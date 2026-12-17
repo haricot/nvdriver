@@ -161,7 +161,12 @@ fn validate_records(records: &[EngineRecord]) -> Result<(), Error> {
         let graphics = records[index as usize].descriptor() == clock_gating::GRAPHICS_DESCRIPTOR;
         if graphics != (tag == 0)
             || list != (if tag < 7 { tag } else { 0 })
-            || records[index as usize].pbdmas() != lanes
+            || records[index as usize].pbdmas().len() != lanes.len()
+            || records[index as usize]
+                .pbdmas()
+                .iter()
+                .zip(lanes)
+                .any(|(a, b)| a != b)
             || seen & (1 << tag) != 0
         {
             return Err(Error::Owner);
@@ -183,3 +188,6 @@ fn gp104_stop_original_requests() {
         }
     }
 }
+
+#[path = "gp104_window.rs"]
+pub mod window;

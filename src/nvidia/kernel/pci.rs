@@ -2,6 +2,9 @@
 use core::{ffi::c_void, ptr::NonNull};
 use nv_rs_abi::NvStatus;
 
+#[path = "gp104_window.rs"]
+mod gp104_window;
+
 /// # Safety
 /// Private PCI lease after a successful drain. The caller retains the same
 /// exclusive, initially zeroed 4098-u64 allocation across both passes.

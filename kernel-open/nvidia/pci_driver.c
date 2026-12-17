@@ -56,6 +56,69 @@ MODULE_PARM_DESC(gp104_pmu_observe, "Read GP104 Max-Q PMU state once during Labo
 static bool gp104_retained_console;
 module_param(gp104_retained_console, bool, 0400);
 MODULE_PARM_DESC(gp104_retained_console, "Laboratory only: test retained GP104 BOOTFB and register a fixed text console");
+static bool gp104_schedule_window;
+module_param(gp104_schedule_window, bool, 0400);
+MODULE_PARM_DESC(gp104_schedule_window,
+    "Laboratory only: temporarily suspend GP104 scheduling and read indexed protections with fbcon retained");
+
+#if defined(NV_RS_RETAINED_AVAILABLE) && !defined(NV_RS_PCI_TEST_EDU)
+extern int nv_rs_gp104_window(void *lease, void *owner, void *memory,
+                              int (*check)(void *, void *));
+
+/* Private probe under the PCI device lock. fbcon can use the fixed CPU
+ * mapping, but no RM owner, interrupt, DMA producer or user BAR mapping
+ * exists. Revalidate PCI ownership and the drain before every MMIO store. */
+static int window_owned(void *lease, void *owner)
+{
+    struct nv_rs_retained *p = owner;
+    struct nv_rs_gp104_screen screen;
+
+    if (!gp104_schedule_window || !p || p->lease != lease ||
+        !p->registered || !atomic_read(&p->console_opens) ||
+        !p->fb->screen_base || pci_get_drvdata(p->pdev) ||
+        pci_channel_offline(p->pdev))
+        return -ESTALE;
+    return retained_owned(p, &screen);
+}
+
+static int window_run(struct nv_rs_retained *p, void *memory)
+{
+    struct nv_rs_gp104_screen screen;
+    u32 primary;
+    int rc = nv_rs_pci_gp104_claim_framebuffer(p->lease, &primary);
+
+    if (rc || primary != 1 || retained_owned(p, &screen))
+        return -ESTALE;
+    rc = nv_rs_gp104_signal(p->lease);
+    if (rc)
+        return rc;
+    p->fb->fix.smem_start = screen.base;
+    p->fb->screen_base = ioremap_wc(screen.base, RS_FRAME);
+    if (!p->fb->screen_base)
+        return -ENOMEM;
+    /* Register first. No test pattern or dependency on a later modeset. */
+    rc = nv_rs_gp104_screen_io(p, 3, p->live, RS_FRAME);
+    retained_scrub(p);
+    if (rc || window_owned(p->lease, p))
+        return rc ? rc : -ESTALE;
+    rc = nv_rs_gp104_signal(p->lease);
+    if (rc)
+        return rc;
+    nv_rs_bringup_note(p->lease, 0x4c470d00, 1);
+    rc = nv_rs_gp104_window(p->lease, p, memory, window_owned);
+    if (rc)
+        return rc;
+    rc = window_owned(p->lease, p);
+    if (!rc)
+        rc = nv_rs_gp104_signal(p->lease);
+    if (!rc)
+        nv_rs_bringup_note(p->lease, 0x4c470d60, 1);
+    return rc;
+}
+#else
+static int window_run(struct nv_rs_retained *p, void *memory) { return -EOPNOTSUPP; }
+#endif
+
 static bool gp104_dma_observe;
 module_param(gp104_dma_observe, bool, 0400);
 MODULE_PARM_DESC(gp104_dma_observe, "Laboratory only: drain GP104 PCI DMA and sample FIFO without runtime ownership");
@@ -126,6 +189,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * userspace open. Validate policy before even considering ReBAR. */
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
         return -EINVAL;
+    if (gp104_schedule_window && !gp104_retained_console)
+        return -EINVAL;
     if (gp104_retained_console && (!gp104_dma_observe || gp104_scan_observe ||
                                    gp104_surface_observe || gp104_pmu_observe))
         return -EINVAL;
@@ -161,7 +226,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * operation mutex or open callback can race the platform removal. */
     if (gp104_dma_observe) {
         u32 config, pass;
-        void *scan = NULL;
+        void *scan = NULL, *window = NULL;
         struct nv_rs_retained *retained = NULL;
         /* Rust TopologyScratch, repr(C), 16 masks and 64 PTOP words. */
         void *scratch = devm_kcalloc(&pdev->dev, 80, sizeof(u32), GFP_KERNEL);
@@ -169,6 +234,11 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         if (!scratch) {
             error = -ENOMEM;
             goto fail_lease;
+        }
+        if (gp104_schedule_window) {
+            window = devm_kzalloc(&pdev->dev, 4096, GFP_KERNEL);
+            if (!window)
+                return -ENOMEM;
         }
         if (gp104_scan_observe) {
             scan = devm_kcalloc(&pdev->dev, 4098, sizeof(u64), GFP_KERNEL);
@@ -199,8 +269,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         nv_rs_bringup_note(lease, 0x4c470405, error);
         if (retained) {
             if (!error)
-                error = retained_run(retained);
-            nv_rs_bringup_note(lease, 0x4c470cff, error);
+                error = window ? window_run(retained, window) : retained_run(retained);
+            nv_rs_bringup_note(lease, window ? 0x4c470dff : 0x4c470cff, error);
             return 0;
         }
         for (pass = 0; scan && !error && pass < (gp104_surface_observe ? 4 : 2); pass++) {

@@ -106,6 +106,6 @@ def check(directory, phase, *, retained=False):
 
 if __name__ == "__main__":
     try:
-        check(Path(sys.argv[1]), sys.argv[2], retained=sys.argv[3:] == ["mire-observe"])
+        check(Path(sys.argv[1]), sys.argv[2], retained=sys.argv[3:] in (["mire-observe"], ["window-observe"]))
     except (OSError, ValueError, IndexError) as error:
         sys.exit(str(error))
