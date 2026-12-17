@@ -40,6 +40,8 @@ void *nv_rs_uvm_kvzalloc(size_t size) { return kvzalloc(size, GFP_KERNEL); }
 void nv_rs_uvm_kvfree(void *ptr) { kvfree(ptr); }
 extern size_t vm_rust_backing_size(void);
 extern size_t vm_rust_backing_align(void);
+extern int vm_gp104_dma(struct nv_rs_pci *, void *);
+void vm_gp104_irq_copy(void *, u64, u64, u32);
 extern int vm_rust_backing(struct nv_rs_pci *, void *, size_t);
 extern size_t vm_gpu_lease_size(void);
 extern int vm_gpu_lease_acquire(void *, void *);
@@ -298,6 +300,14 @@ static void transfer(struct test_device*t,u64 source,u64 destination,u32 bytes,u
  CHECK(!error);
  CHECK(!(busy&1));CHECK(wait_for_completion_timeout(&t->interrupt,HZ)!=0);
 }
+/* The same IRQ and transfer deadline as the existing 64-byte check.
+ * Both transfers complete before Rust reads or releases either mapping. */
+void vm_gp104_irq_copy(void *ctx, u64 src, u64 dst, u32 bytes)
+{
+ struct test_device *t = ctx;
+ transfer(t, src, 0x40000, bytes, 1);
+ transfer(t, 0x40000, dst, bytes, 3);
+}
 static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
 {
  struct test_device t;struct nv_rs_dma_context*dma;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;struct nv_rs_irq*irq;
@@ -323,6 +333,7 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  CHECK(!nv_rs_irq_prepare_cold_pci(t.pci, irq_allowed == NV_RS_IRQ_MSI, 0,
                                   irq_allowed == NV_RS_IRQ_MSI, irq_allowed == NV_RS_IRQ_INTX,
                                   &ops, &t, &irq));CHECK(nv_rs_irq_vectors(irq)==1);mode=nv_rs_irq_mode(irq);CHECK(mode==irq_allowed);CHECK(!nv_rs_irq_arm(irq));
+ CHECK(!vm_gp104_dma(t.pci,&t));
  for(i=0;i<sizeof data;i++)data[i]=(u8)(i^0x5a);
  CHECK(!nv_rs_dma_write(dma,&b,0,data,sizeof data));CHECK(!nv_rs_dma_sync_device(dma,&b,&m,0,sizeof data));
  transfer(&t,m.address,0x40000,sizeof data,1);

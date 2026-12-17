@@ -150,7 +150,7 @@ unsafe fn coherent(
     Ok((memory, handle, addr))
 }
 
-/// Exercise three real coherent Linux mappings under an existing PCI lease.
+/// Exercise two real coherent Linux mappings under an existing PCI lease.
 /// The EDU guest gets no addresses. Values below are CPU test patterns.
 ///
 /// # Safety
@@ -171,7 +171,6 @@ pub(crate) unsafe fn check_unpublished_pair(pci: *mut core::ffi::c_void) -> Resu
             let ri = reply.info(r).map_err(errno)?;
             let qm = qi.mapping.ok_or(-5)?;
             let rm = ri.mapping.ok_or(-5)?;
-            unsafe { instance::check_private(pci, qm.address, rm.address)? };
             // Each allocation is still private. Test the same single-word
             // and barrier operations used by the direct transport.
             unsafe {

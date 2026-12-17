@@ -371,43 +371,125 @@ unsafe impl ContextOwner for Instance {
     }
 }
 
-/// EDU guest only. Never write a PCI register or publish an address.
-/// Exercise the real Linux allocation, descriptor, slot and barriers.
+// Guest-only EDU DMA loopback. There is no NVIDIA MMIO or reply here.
+// The callback must synchronously complete each copy and consume its IRQ
+// before returning. A wedged virtual device terminates the guest.
 #[inline(never)]
-pub(super) unsafe fn check_private(
+pub(crate) unsafe fn check_edu(
     pci: *mut core::ffi::c_void,
-    queue: u64,
-    reply: u64,
+    mut copy: impl FnMut(u64, u64, u32),
 ) -> Result<(), i32> {
-    let object = Object {
-        name: 0x211,
-        unit: 0x102,
-        kind: 1,
-        tag: 0,
-        flag_120: false,
-        flag_124: false,
-    };
-    let r = object.record(77, 0, reply).ok_or(-22)?;
-    for placement in [1, 2] {
-        let mut storage = unsafe { Storage::allocate(pci, queue, reply, placement << 14) }?;
-        let result = (|| {
-            if storage.word & 255 != 12 - placement
-                || r.first != 93
-                || r.offset != 0x1020
-                || u64::from(r.words[1]) << 8 != reply
-            {
-                return Err(-5);
+    let (mut queue, q, src) = unsafe { coherent(pci, PROBE_DMA_BITS, BYTES, BYTES, BYTES - 1) }?;
+    let result = (|| {
+        let (mut reply, r, dst) =
+            unsafe { coherent(pci, PROBE_DMA_BITS, BYTES, BYTES, BYTES - 1) }?;
+        let verified = (|| {
+            if src == dst {
+                return Err(-34);
             }
-            storage.publish(&r)?;
-            if storage.load::<2>((r.first * 8) as u64)? != r.entry
-                || differs(storage.load(u64::from(r.offset))?, r.words)
-            {
-                return Err(-5);
+            let qi = queue.info(q).map_err(errno)?;
+            let qm = qi.mapping.ok_or(-5)?;
+            let ri = reply.info(r).map_err(errno)?;
+            let rm = ri.mapping.ok_or(-5)?;
+            for placement in [1, 2] {
+                let pattern = 0x13572460 | placement;
+                unsafe {
+                    queue
+                        .backend()
+                        .write_shared_word(&qi.backing, &qm, 0, pattern)
+                        .map_err(|e| e.0)?;
+                    reply
+                        .backend()
+                        .write_shared_word(&ri.backing, &rm, 0, !pattern)
+                        .map_err(|e| e.0)?;
+                }
+                queue.sync_for_device(q, 0, BYTES).map_err(errno)?;
+                reply.sync_for_device(r, 0, BYTES).map_err(errno)?;
+                let mut storage = unsafe { Storage::allocate(pci, src, dst, placement << 14) }?;
+                let result = storage.echo(dst, placement, |address, expected| {
+                    copy(address, src + 8, (expected.len() * 4) as u32);
+                    queue.sync_for_cpu(q, 8, 24).map_err(errno)?;
+                    for (n, &word) in expected.iter().enumerate() {
+                        let observed = unsafe {
+                            queue
+                                .backend()
+                                .read_shared_word(&qi.backing, &qm, 8 + n as u64 * 4)
+                        }
+                        .map_err(|e| e.0)?;
+                        if observed != word {
+                            return Err(-5);
+                        }
+                    }
+                    queue.sync_for_device(q, 8, 24).map_err(errno)
+                });
+                cleanup(&mut storage.memory)?;
+                result?;
+                copy(src, dst, 4);
+                reply.sync_for_cpu(r, 0, 4).map_err(errno)?;
+                let seen = unsafe { reply.backend().read_shared_word(&ri.backing, &rm, 0) }
+                    .map_err(|e| e.0)?;
+                if seen != pattern {
+                    return Err(-5);
+                }
             }
-            storage.clear(&r)
+            Ok(())
         })();
-        cleanup(&mut storage.memory)?;
-        result?;
+        cleanup(&mut reply)?;
+        verified
+    })();
+    cleanup(&mut queue)?;
+    result
+}
+
+impl Storage {
+    #[inline(never)]
+    fn echo(
+        &mut self,
+        reply: u64,
+        placement: u32,
+        mut verify: impl FnMut(u64, &[u32]) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let object = Object {
+            name: 0x211,
+            unit: 0x102,
+            kind: 1,
+            tag: 0,
+            flag_120: false,
+            flag_124: false,
+        };
+        let r = object.record(77, 0, reply).ok_or(-22)?;
+        if self.word & 255 != 12 - placement
+            || r.first != 93
+            || r.offset != 0x1020
+            || u64::from(r.words[1]) << 8 != reply
+        {
+            return Err(-5);
+        }
+        let base = self
+            .memory
+            .info(self.handle)
+            .map_err(errno)?
+            .mapping
+            .ok_or(-5)?
+            .address;
+        // Never feed an unverified address from a descriptor to a DMA engine.
+        if (u64::from(self.word) >> 8) << 16 != base {
+            return Err(-34);
+        }
+        let slot = (r.first * 8) as u64;
+        self.publish(&r)?;
+        if self.load::<2>(slot)? != r.entry || differs(self.load(u64::from(r.offset))?, r.words) {
+            return Err(-5);
+        }
+        self.memory
+            .sync_for_device(self.handle, 0, TABLE)
+            .map_err(errno)?;
+        verify(base + slot, &r.entry)?;
+        verify(base + u64::from(r.offset), &r.words)?;
+        self.clear(&r)?;
+        self.memory
+            .sync_for_device(self.handle, 0, TABLE)
+            .map_err(errno)?;
+        verify(base + slot, &[0; 2])
     }
-    Ok(())
 }

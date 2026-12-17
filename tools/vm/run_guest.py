@@ -118,7 +118,7 @@ def main(argv=None):
         "timeout": timeout,
         "guest_results": results,
         "command": args,
-        "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
+        "scope": "Linux PCI/MMIO, coherent DMA and IRQ adapters in QEMU EDU. Includes GP104 instance DMA loopback and unpublished GV100-format page tables. NVIDIA hardware and CUDA remain untested.",
         "inputs": input_hashes,
         "specification": "https://www.qemu.org/docs/master/specs/edu.html",
     }

@@ -703,6 +703,25 @@ pub extern "C" fn vm_rust_backing_size() -> usize {
 pub extern "C" fn vm_rust_backing_align() -> usize {
     mem::align_of::<Workspace>()
 }
+unsafe extern "C" {
+    fn vm_gp104_irq_copy(ctx: *mut c_void, src: u64, dst: u64, bytes: u32);
+}
+
+/// Guest only. The EDU probe owns the armed device and IRQ for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vm_gp104_dma(pci: *mut c_void, ctx: *mut c_void) -> i32 {
+    if pci.is_null() || ctx.is_null() {
+        return -22;
+    }
+    unsafe {
+        gp104_residency::channel::instance::check_edu(pci, |src, dst, bytes| {
+            vm_gp104_irq_copy(ctx, src, dst, bytes);
+        })
+    }
+    .err()
+    .unwrap_or(0)
+}
+
 /// Storage is caller-owned aligned kernel memory; PCI pointer is an owned lease.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_rust_backing(pci: *mut c_void, storage: *mut u8, bytes: usize) -> i32 {

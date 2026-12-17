@@ -23,13 +23,15 @@ def validate_guest_results(results, serial, iommu):
         errors.append("expected ordered MSI and INTx results")
     for index, result in enumerate(results):
         # Fixed probe, transfer, cold-policy and GPU/event lifetime assertions.
+        # GP104 adds two placements x four copies x two transfers x 11
+        # assertions and one Rust result. 144 + 176 + 1 = 321.
         # Variable DMA polling reads are counted separately.
-        if not _exact_int(result, "checks", 144):
-            errors.append(f"result {index}: expected 144 distinct assertions")
+        if not _exact_int(result, "checks", 321):
+            errors.append(f"result {index}: expected 321 distinct assertions")
         for field, minimum in (("rust_backing_checks", 35),
                                ("gpu_cleanup_retries", 1), ("gpu_register_checks", 11),
                                ("gpu_operation_checks", 22),
-                               ("dma_poll_reads", 2)):
+                               ("dma_poll_reads", 18)):
             value = result.get(field)
             if type(value) is not int or value < minimum:
                 errors.append(f"result {index}: missing/incomplete {field}")

@@ -21,7 +21,7 @@ class ResultGate(unittest.TestCase):
 
         for field, value in (
             ("irq_mode", 2.0),
-            ("checks", 144.0),
+            ("checks", 321.0),
             ("thread_state_checks", 12.0),
             ("rom_fw_removed", True),
             ("rom_fw_uc_pages", 133.0),
@@ -45,12 +45,12 @@ class ResultGate(unittest.TestCase):
             results = report["guest_results"]
             with self.subTest(iommu=iommu, mutation="unchanged"):
                 self.assertEqual(validate_guest_results(results, serial, iommu), [])
-            for field, value in (("checks", 143), ("checks", 145), ("rust_backing_checks", 34),
+            for field, value in (("checks", 144), ("checks", 320), ("checks", 322), ("rust_backing_checks", 34),
                                  ("native_memory_checks", 0), ("native_memory_checks", None), ("native_memory_checks", 23), ("native_memory_checks", 25), ("native_memory_checks", 24.0),
                                  ("gpu_cleanup_retries", 0), ("gpu_cleanup_retries", None),
                                  ("gpu_register_checks", 0), ("gpu_register_checks", None),
                                  ("gpu_operation_checks", 0), ("gpu_operation_checks", None),
-                                 ("dma_poll_reads", 0), ("dma_poll_reads", None),
+                                 ("dma_poll_reads", 0), ("dma_poll_reads", 17), ("dma_poll_reads", None),
                                  ("device_software_checks", 0), ("device_software_checks", None), ("device_software_checks", 15), ("device_software_checks", 17), ("device_software_checks", 16.0),
                                  ("host_os_checks", 0), ("host_os_checks", None), ("host_os_checks", 8),
                                  ("fault_word_checks", 0), ("fault_word_checks", None), ("fault_word_checks", 44), ("fault_word_checks", 46), ("fault_word_checks", 45.0), ("fault_word_checks", True), ("fault_word_checks", "45"),
