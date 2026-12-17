@@ -195,6 +195,8 @@ def vt_switch(rom_service=None):
     """
     pre, post = 0x20800a76, 0x20800a77
     services = ("os_pci_read_word", "os_disable_console_access", "os_enable_console_access")
+    if rom_service is None:
+        services += ("nv_get_screen_info", "nv_printf")
     count = 0
     with Legacy(f) as d, patch.dict(f.HANDLERS, dict.fromkeys(services)):
         d.bind_208()
@@ -282,6 +284,73 @@ def vt_switch(rom_service=None):
             rc = f.call("_nv022255rm", dev, d.out) & 0xffffffff
             require(rc == 0 and log == [("ref", 1)] and f.d(priv+0x40) == mode,
                     f"VT_SWITCH suspend {case} {log}")
+        if rom_service is None:
+            # Execute the caller's store to nv_state_t.client_managed_console
+            # and feed that very same object to both VT_SWITCH directions.
+            # Only the OS screen_info reply is supplied. The PCI command and
+            # primary VGA predicate alone cannot tell us whether VBE runs.
+            def screen(device, base, *geometry):
+                nonlocal queries
+                size = f.q(f.cpu.reg_read(f.UC_X86_REG_RSP)+8)
+                require(device == nv and len(geometry) == 4, "nv_get_screen_info")
+                f.wq(base, address)
+                for ptr, field in zip(geometry, fields):
+                    f.wd(ptr, field)
+                f.wq(size, length)
+                queries += 1
+                return 0
+
+            command, vbe, early, locked_out, fault = 3, 1, 0, 0, 0
+            d.hook(f.externals["nv_get_screen_info"], screen)
+            d.hook(f.externals["nv_printf"], lambda *_: 0)
+            f.cpu.ctl_flush_tb()
+            start = f.by_name["_nv000790rm"] + 0xcab
+            stop = f.by_name["_nv000790rm"] + 0xd1b
+            require(start == f.BASES[".text"] + 0xd6e91b, "Version de la sélection console")
+            totals = [0, 0]
+            for primary in (0, 1):
+                for address, fields, length in [
+                    (0, (0, 0, 0, 0), 0),
+                    (0xc1000000, (1920, 1080, 32, 7680), 0),
+                    (0xc1000000, (1920, 1080, 32, 7680), 1080*7680),
+                    (0xc1000000, (0, 0, 0, 0), 0x7e9000),
+                    (0xb0000000, (1920, 1080, 32, 7680), 1080*7680),
+                    (0xb0000000, (0, 0, 0, 0), 1 << 32),
+                ]:
+                    f.wb(nv+0x28b, primary)
+                    f.wb(nv+0x30c, int(not length))
+                    f.wb(f.GPU+0x90f, 0x5a)
+                    queries = 0
+                    for reg, value in ((f.UC_X86_REG_RBX, nv), (f.UC_X86_REG_R15, f.GPU),
+                                       (f.UC_X86_REG_RBP, f.STACK+0x80000),
+                                       (f.UC_X86_REG_RSP, f.STACK+0xf0000)):
+                        f.cpu.reg_write(reg, value)
+                    f.cpu.emu_start(start, stop, count=160)
+                    require(f.cpu.reg_read(f.UC_X86_REG_RIP) == stop and queries == 1
+                            and f.b(nv+0x30c) == int(bool(length))
+                            and f.b(f.GPU+0x90f) == int(bool(length or primary)),
+                            "Décision du propriétaire de console")
+                    f.wd(priv+0x40, 0x555)
+                    for save_state in (1, 0):
+                        log = []
+                        f.wd(d.out, 2-save_state)
+                        rc = f.call("_nv022255rm", dev, d.out) & 0xffffffff
+                        expected = [("ref", 1-save_state), ("lock", 0x80002)]
+                        if primary:
+                            expected.append("pci")
+                        if not length:
+                            expected.extend(["off", (pre, save_state, primary, 0)])
+                            if primary:
+                                expected.append(("vbe", 0x4f03, 0) if save_state
+                                                else ("vbe", 0x4f02, 0x123))
+                            expected.extend([(post, save_state, primary, primary*(1-save_state)), "on"])
+                        expected.append("unlock")
+                        mode = 0x123 if primary and not length else 0x555
+                        require(not rc and log == expected and f.d(priv+0x40) == mode,
+                                f"Console {primary} {length} {save_state} {log}")
+                        totals[bool(length)] += 1
+            require(totals == [8, 16], "Matrice des tailles de console")
+            print("VT_CLIENT_580=PASS TAILLE_NULLE=8 TAILLE_NON_NULLE=16 PRE_VBE_POST_SAUTES=16")
     if rom_service is not None:
         require(count == 2, "Paire de retour VBE incomplète")
         return

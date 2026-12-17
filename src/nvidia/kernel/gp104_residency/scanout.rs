@@ -54,28 +54,34 @@ pub(super) fn check_ranges(
     check_bases(io).map_err(|_| -116)
 }
 
-/// From the same boot's PCI resources and x86 screen_info. Require the
-/// complete VBIOS layout, including the observed byte pitch and type.
+/// The Linux PCI owner captures this before detaching the console and
+/// compares the cached kernel metadata on each subsequent ownership check.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct LinuxScreen {
+    pub base: u64,
+    pub video_type: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub pitch: u32,
+}
+
+/// Independent ROM and PCI resource information from the same capture.
 pub(crate) struct Boot<'a> {
     /// Immutable x86 video shadow supplied by this capture's ROM owner.
     pub shadow: &'a [u8],
     pub bar3: Range,
     pub bootfb: Range,
-    pub lfb_base: u64,
-    pub video_type: u8,
-    pub geometry: [u32; 4],
 }
 
 impl Boot<'_> {
     fn check(&self) -> Result<(), Failure> {
-        if self.video_type != 0x23
-            || self.geometry != [1920, 1080, 32, 7680]
-            || self.bar3.start == 0
+        if self.bar3.start == 0
             || self.bar3.start & 0x1ffffff != 0
             || self.bar3.end.checked_sub(self.bar3.start) != Some(32 << 20)
             || self.bootfb.start.checked_sub(self.bar3.start) != Some(OFFSET)
             || self.bootfb.end.checked_sub(self.bootfb.start) != Some(FRAME as u64)
-            || self.lfb_base != self.bootfb.start
         {
             return Err(Failure::Readback);
         }
@@ -84,7 +90,7 @@ impl Boot<'_> {
 }
 
 unsafe extern "C" {
-    fn nv_rs_pci_gp104_bootfb_owned(pci: *mut c_void, bar3: u64) -> i32;
+    fn nv_rs_pci_gp104_bootfb_owned(pci: *mut c_void, bar3: u64, screen: *mut LinuxScreen) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -102,8 +108,18 @@ impl Drop for Aperture<'_> {
 
 impl<'a> Aperture<'a> {
     fn owned(gpu: &GpuLease, bar3: u64) -> Result<(), Failure> {
-        if unsafe { nv_rs_pci_gp104_bootfb_owned(gpu.pci_token(), bar3) } != 0 {
+        let mut screen = LinuxScreen::default();
+        if unsafe { nv_rs_pci_gp104_bootfb_owned(gpu.pci_token(), bar3, &mut screen) } != 0 {
             return Err(Failure::Foreign);
+        }
+        // _nv054158rm uses a nonzero screen size to select client console
+        // management. Only the exact GX501VIK VESA surface qualifies here.
+        if screen.video_type != 0x23
+            || [screen.width, screen.height, screen.depth, screen.pitch] != [1920, 1080, 32, 7680]
+            || screen.base.checked_sub(bar3) != Some(OFFSET)
+            || u64::from(screen.height) * u64::from(screen.pitch) != FRAME as u64
+        {
+            return Err(Failure::Readback);
         }
         Ok(())
     }

@@ -59,6 +59,12 @@ ifeq ($(shell grep -Eq '(const[[:space:]]+)?char[[:space:]]+\*date;' $(NV_RS_DRM
 ccflags-y += -DNV_RS_HAVE_DRM_DRIVER_DATE
 endif
 
+# Use only exported, typed firmware screen metadata. No kernel version
+# inference and no lookup of unexported symbols on older kernels.
+ifeq ($(shell grep -qs 'extern struct sysfb_display_info sysfb_primary_display;' $(srctree)/include/linux/sysfb.h && grep -Eq '[[:space:]]sysfb_primary_display[[:space:]]+vmlinux[[:space:]]+EXPORT_SYMBOL([[:space:]]|$$)' $(objtree)/Module.symvers 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+endif
+
 ifeq ($(shell test -f $(srctree)/include/linux/aperture.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_LINUX_APERTURE_H
 endif

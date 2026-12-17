@@ -3,6 +3,15 @@
 #define NV_RS_PCI_TEST_REBAR
 #define NV_RS_HAVE_LINUX_APERTURE_H
 #define CONFIG_APERTURE_HELPERS 1
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+#define VIDEO_CAPABILITY_64BIT_BASE 2
+struct screen_info {
+    unsigned int lfb_base, ext_lfb_base, capabilities;
+    unsigned short lfb_width, lfb_height, lfb_depth, lfb_linelength;
+    unsigned char orig_video_isVGA;
+};
+static struct { struct screen_info screen; } sysfb_primary_display;
+#endif
 #include "../../../kernel-open/nvidia/pci_adapter.c"
 #include <stdio.h>
 
@@ -170,6 +179,14 @@ int main(void)
 
     /* Max-Q probe runs before the first-open lease is published. */
     u32 primary;
+    struct nv_rs_gp104_screen boot;
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    struct screen_info *si = &sysfb_primary_display.screen;
+    *si = (struct screen_info){
+        .orig_video_isVGA = 0x23, .lfb_base = 0xc1000000, .ext_lfb_base = 2,
+        .lfb_width = 1920, .lfb_height = 1080, .lfb_depth = 32, .lfb_linelength = 7680
+    };
+#endif
     p = base_rebar_dev();
     reset_rebar_mocks(&p);
     p.device = 0x1be0;
@@ -205,15 +222,34 @@ int main(void)
     lease->bar1 = NULL;
     CHECK(!nv_rs_pci_gp104_handoff(lease) && requests == 5 && acquired == 10);
     CHECK(nv_rs_pci_gp104_handoff(lease) == -EINVAL && handoffs == 2);
-    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000) == -ESTALE);
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
     CHECK(!nv_rs_pci_gp104_claim_framebuffer(lease, &primary) && primary == 1);
-    CHECK(!nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000));
-    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xb0000000) == -ESTALE);
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, NULL) == -EINVAL);
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    CHECK(!nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot));
+    CHECK(boot.base == 0xc1000000 && boot.type == 0x23 && boot.width == 1920 &&
+          boot.height == 1080 && boot.depth == 32 && boot.pitch == 7680);
+    si->capabilities = VIDEO_CAPABILITY_64BIT_BASE;
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
+    CHECK(boot.base == 0 && boot.pitch == 0);
+    si->capabilities = 0;
+    si->lfb_linelength = 0;
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -EOPNOTSUPP);
+    si->lfb_linelength = 7680;
+    si->lfb_width--;
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
+    si->lfb_width++;
+    CHECK(!nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot));
+#else
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -EOPNOTSUPP);
+    CHECK(!boot.base && !boot.type);
+#endif
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xb0000000, &boot) == -ESTALE);
     p.resource[1].start++;
-    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000) == -ESTALE);
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
     p.resource[1].start--;
     lease->bar2 = mmio;
-    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000) == -ESTALE);
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
     lease->bar2 = NULL;
     CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY && requests == 5);
     CHECK(nv_rs_pci_get(lease));
@@ -225,10 +261,20 @@ int main(void)
     p.resource[3].start++;
     CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -ESTALE);
     p.resource[3].start--;
-    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000) == -ESTALE);
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
     CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY);
     nv_rs_pci_put(lease);
     CHECK(!acquired);
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    /* Data that appears only after detaching simpledrm is not a capture. */
+    si->lfb_linelength = 0;
+    CHECK(!nv_rs_pci_open(&p, &lease) && !nv_rs_pci_gp104_handoff(lease));
+    si->lfb_linelength = 7680;
+    CHECK(!nv_rs_pci_gp104_claim_framebuffer(lease, &primary));
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
+    nv_rs_pci_put(lease);
+    CHECK(!acquired);
+#endif
     CHECK(allocations == 0 && warnings == 0);
     printf("{\"production_rebar_checks\":%u,\"physical_device_access\":false}\n", checks);
     return 0;

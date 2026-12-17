@@ -12,6 +12,9 @@
 #include <linux/string.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+#include <linux/sysfb.h>
+#endif
 #ifdef NV_RS_HAVE_LINUX_APERTURE_H
 #include <linux/aperture.h>
 #endif
@@ -59,6 +62,7 @@ struct nv_rs_pci {
     resource_size_t gp104_fb_size[2];
     bool gp104_probe_claim;
     bool gp104_console_owner;
+    struct nv_rs_gp104_screen gp104_screen;
     struct mutex access;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
@@ -508,23 +512,49 @@ bool nv_rs_pci_gp104_handoff_allowed(struct pci_dev *pdev)
            gp104_valid_bar(pdev, 1) && gp104_valid_bar(pdev, 3);
 }
 
+/* Same OS data source as nv_get_screen_info on kernels exporting
+ * sysfb_primary_display. Capture before removing the conflicting driver.
+ * Avoid traversing a live PCI child resource list during removal. A missing
+ * source leaves the diagnostic handoff unchanged but cannot authorize copy. */
+static void gp104_boot_screen(struct nv_rs_gp104_screen *screen)
+{
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    const struct screen_info *si = &sysfb_primary_display.screen;
+
+    screen->base = si->lfb_base;
+    if (si->capabilities & VIDEO_CAPABILITY_64BIT_BASE)
+        screen->base |= (u64)si->ext_lfb_base << 32;
+    screen->type = si->orig_video_isVGA;
+    screen->width = si->lfb_width;
+    screen->height = si->lfb_height;
+    screen->depth = si->lfb_depth;
+    screen->pitch = si->lfb_linelength;
+#else
+    *screen = (struct nv_rs_gp104_screen){0};
+#endif
+}
+
 /* No access mutex across the synchronous sysfb/platform removal. The
  * caller owns the unpublished lease. A failed claim aborts probe, without
  * trying to reconstruct the firmware console or reset the device. */
 int nv_rs_pci_gp104_handoff(struct nv_rs_pci *p)
 {
 #if defined(NV_RS_HAVE_LINUX_APERTURE_H) && IS_ENABLED(CONFIG_APERTURE_HELPERS)
+    struct nv_rs_gp104_screen screen = {0};
     u32 primary;
     int error;
     if (!nv_rs_pci_gp104_handoff_allowed(p->pdev) || p->gp104_probe_claim)
         return -EINVAL;
+    gp104_boot_screen(&screen);
     error = aperture_remove_conflicting_pci_devices(p->pdev, "nvidia_rs");
     dev_info(&p->pdev->dev, "gp104 handoff rc=%d\n", error);
     if (error)
         return error;
     error = nv_rs_pci_gp104_claim_framebuffer(p, &primary);
-    if (!error)
+    if (!error) {
+        p->gp104_screen = screen;
         p->gp104_probe_claim = true;
+    }
     return error;
 #else
     return -EOPNOTSUPP;
@@ -607,13 +637,16 @@ out:
 /* No new claim. Only a successfully consumed primary-display handoff
  * qualifies. The caller serializes the whole transfer under the device
  * operation lock and holds power through unmap. */
-int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *p, u64 bar3)
+int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *p, u64 bar3,
+                                struct nv_rs_gp104_screen *screen)
 {
+    struct nv_rs_gp104_screen now = {0};
     struct pci_dev *pdev;
     int i, error = -ESTALE;
 
-    if (!p)
+    if (!p || !screen)
         return -EINVAL;
+    *screen = now;
     mutex_lock(&p->access);
     pdev = p->pdev;
     if (nv_rs_pci_is_removed(p) || !pdev->driver ||
@@ -629,6 +662,16 @@ int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *p, u64 bar3)
             pci_resource_len(pdev, bar) != p->gp104_fb_size[i])
             goto out;
     }
+    gp104_boot_screen(&now);
+    if (!now.type || !now.height || !now.pitch) {
+        error = -EOPNOTSUPP;
+        goto out;
+    }
+    if (now.base != p->gp104_screen.base || now.type != p->gp104_screen.type ||
+        now.width != p->gp104_screen.width || now.height != p->gp104_screen.height ||
+        now.depth != p->gp104_screen.depth || now.pitch != p->gp104_screen.pitch)
+        goto out;
+    *screen = now;
     error = 0;
 out:
     mutex_unlock(&p->access);

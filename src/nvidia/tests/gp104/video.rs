@@ -3,7 +3,10 @@
 use super::*;
 use crate::{
     gp104_residency::{
-        channel::instance::video::{scanout::Boot, Plan},
+        channel::instance::video::{
+            scanout::{Boot, LinuxScreen},
+            Plan,
+        },
         console::interrupt::{ReturnIrq, Route, Source},
     },
     irq::{HANDLED, NONE, WAKE_THREAD},
@@ -339,9 +342,33 @@ thread_local! {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn nv_rs_pci_gp104_bootfb_owned(_: *mut core::ffi::c_void, bar3: u64) -> i32 {
+unsafe extern "C" fn nv_rs_pci_gp104_bootfb_owned(
+    _: *mut core::ffi::c_void,
+    bar3: u64,
+    screen: *mut LinuxScreen,
+) -> i32 {
     assert_eq!(bar3, 0xc0000000);
-    ALIAS.with_borrow(|d| if d.fault == "owner" { -116 } else { 0 })
+    ALIAS.with_borrow(|d| {
+        if d.fault == "owner" {
+            return -116;
+        }
+        let mut info = LinuxScreen {
+            base: 0xc1000000,
+            video_type: 0x23,
+            width: 1920,
+            height: 1080,
+            depth: 32,
+            pitch: 7680,
+        };
+        match d.fault {
+            "pitch" => info.pitch = 7676,
+            "efi" => info.video_type = 0x70,
+            "high_base" | "late_base" => info.base |= 1 << 32,
+            _ => {}
+        }
+        unsafe { screen.write(info) };
+        0
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -407,6 +434,9 @@ fn retained_pixels_need_two_views_an_owned_irq_and_synchronous_close() {
         "image_stale",
         "flat",
         "pitch",
+        "efi",
+        "high_base",
+        "late_base",
     ] {
         exercise(case);
     }
@@ -432,6 +462,9 @@ fn exercise(case: &'static str) {
             | "image_stale"
             | "flat"
             | "pitch"
+            | "efi"
+            | "high_base"
+            | "late_base"
     );
     let control = Control {
         deferred: case == "deferred",
@@ -513,6 +546,11 @@ fn exercise(case: &'static str) {
         guard.borrow_mut().io.pixels = Some(surface.clone());
         ALIAS.set(Display {
             pixels: surface,
+            fault: if matches!(case, "pitch" | "efi" | "high_base") {
+                case
+            } else {
+                ""
+            },
             ..Display::default()
         });
         let shadow = crate::edp_mock::shadow();
@@ -528,9 +566,6 @@ fn exercise(case: &'static str) {
                 start: 0xc1000000,
                 end: 0xc17e9000,
             },
-            lfb_base: 0xc1000000,
-            video_type: 0x23,
-            geometry: [1920, 1080, 32, if case == "pitch" { 7676 } else { 7680 }],
         };
         saved.resize(FRAME, 0);
         current.resize(FRAME, 0);
@@ -543,7 +578,8 @@ fn exercise(case: &'static str) {
                 &mut current,
             )
         };
-        if matches!(case, "flat" | "pitch") {
+        if matches!(case, "flat" | "pitch" | "efi" | "high_base") {
+            assert!(guard.borrow().io.aux.as_ref().unwrap().trace.is_empty());
             assert!(rc.is_err());
             assert!(ALIAS.with_borrow(|d| !d.mapped && d.stores.is_empty()));
             video.cancel(&mut guard.borrow_mut()).unwrap();
@@ -727,6 +763,11 @@ fn exercise(case: &'static str) {
             aux.fault = case;
         }
         let result = unsafe { irq.restore_image(&mut guard.borrow_mut(), &video) };
+        if case == "late_base" {
+            let g = guard.borrow();
+            let aux = g.io.aux.as_ref().unwrap();
+            assert!(aux.wakes.is_empty() && aux.status_samples == 0);
+        }
         if case == "pixels" {
             assert_eq!(result, Ok(Outcome::Returned));
             assert_eq!(irq.outcome(), Ok(Outcome::Returned));
