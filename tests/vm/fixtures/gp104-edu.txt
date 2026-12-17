@@ -1,0 +1,9 @@
+NV_RS_VM_START
+NV_RS_VM_PASS {"checks":321,"rust_backing_checks":36,"gpu_cleanup_retries":1,"gpu_register_checks":11,"gpu_operation_checks":22,"dma_poll_reads":324,"host_os_checks":9,"host_irq_checks":72,"thread_state_checks":12,"nano_timer_checks":29,"os_event_checks":32,"device_software_checks":16,"gpu_registry_checks":16,"native_memory_checks":24,"gpu_registry_cleanup_retries":1,"rom_cpu_checks":5,"fault_word_checks":45,"rom_fw_checks":947,"rom_fw_uc_pages":133,"rom_fw_cached_pages":2,"rom_fw_wb_pages":135,"rom_fw_wb_retries":1,"rom_fw_dma_bytes":12305,"rom_fw_removed":1,"dma_roundtrip_bytes":64,"irq_mode":2,"iommu_dma_domain":false,"gpu_parity":false}
+NV_RS_VM_MODULE_LOADED_2
+NV_RS_VM_RMAPI_PASS {"checks":457,"gpus":1,"gpu_id":1}
+NV_RS_VM_CLEAN_UNLOAD_2
+NV_RS_VM_PASS {"checks":321,"rust_backing_checks":36,"gpu_cleanup_retries":1,"gpu_register_checks":11,"gpu_operation_checks":22,"dma_poll_reads":313,"host_os_checks":9,"host_irq_checks":72,"thread_state_checks":12,"nano_timer_checks":29,"os_event_checks":32,"device_software_checks":16,"gpu_registry_checks":16,"native_memory_checks":24,"gpu_registry_cleanup_retries":1,"rom_cpu_checks":5,"fault_word_checks":45,"rom_fw_checks":947,"rom_fw_uc_pages":133,"rom_fw_cached_pages":2,"rom_fw_wb_pages":135,"rom_fw_wb_retries":1,"rom_fw_dma_bytes":12305,"rom_fw_removed":1,"dma_roundtrip_bytes":64,"irq_mode":4,"iommu_dma_domain":false,"gpu_parity":false}
+NV_RS_VM_MODULE_LOADED_4
+NV_RS_VM_RMAPI_PASS {"checks":457,"gpus":1,"gpu_id":1}
+NV_RS_VM_CLEAN_UNLOAD_4

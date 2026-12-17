@@ -10,11 +10,19 @@ sys.path.insert(0, str(ROOT / "tools/vm"))
 from guest_results import validate_guest_results
 
 
+def recorded(suffix=""):
+    # Guest result lines only. Keep the mutation tests independent of the
+    # local reports directory, which the VM runner rewrites during a run.
+    # run_guest.py separately validates every complete fresh serial log.
+    serial = (Path(__file__).parent / "fixtures" / f"gp104-edu{suffix}.txt").read_text()
+    results = [json.loads(line.split(" ", 1)[1]) for line in serial.splitlines()
+               if line.startswith("NV_RS_VM_PASS ")]
+    return results, serial
+
+
 class ResultGate(unittest.TestCase):
     def test_incomplete_and_differently_typed_json_records_are_rejected(self):
-        report = json.loads((ROOT / "reports/vm-adapter-validation.json").read_text())
-        serial = (ROOT / "reports/vm-adapter-serial.log").read_text()
-        results = report["guest_results"]
+        results, serial = recorded()
 
         with self.subTest(row=None):
             self.assertTrue(validate_guest_results([None, results[1]], serial, False))
@@ -40,9 +48,7 @@ class ResultGate(unittest.TestCase):
 
     def test_recorded_runs_and_tampered_evidence(self):
         for iommu, suffix in ((False, ""), (True, "-iommu")):
-            report = json.loads((ROOT / f"reports/vm-adapter{suffix}-validation.json").read_text())
-            serial = (ROOT / f"reports/vm-adapter{suffix}-serial.log").read_text()
-            results = report["guest_results"]
+            results, serial = recorded(suffix)
             with self.subTest(iommu=iommu, mutation="unchanged"):
                 self.assertEqual(validate_guest_results(results, serial, iommu), [])
             for field, value in (("checks", 144), ("checks", 320), ("checks", 322), ("rust_backing_checks", 34),
