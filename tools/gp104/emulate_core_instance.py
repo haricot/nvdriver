@@ -16,7 +16,7 @@ from replay_vga import Legacy, require
 from emulate_vga_release import bind
 
 
-def scenario(d, disp, placement, page, fault="", exercise=None):
+def scenario(d, disp, placement, page, fault="", exercise=None, *, policy=None, region=None):
     gpu = f.GPU
     kd, table, mm, node, ctx, user, resource = (
         f.allocate(n) for n in (0x400, 0x100, 0x500, 0x20, 0x80, 0x200, 0x100))
@@ -28,7 +28,8 @@ def scenario(d, disp, placement, page, fault="", exercise=None):
     require(f.q(table+0x48) == f.by_name["_nv037476rm"] and
             f.q(disp+0x3f8) == f.by_name["_nv025112rm"], "EVO 0208 dispatch")
     f.wq(mm+0x460, 4096)
-    f.wq(mm+0x488, 0xf0000000 + (page << 16))
+    reserved, prefix = region if region is not None else (0xf0000000 + (page << 16), 0)
+    f.wq(mm+0x488, reserved)
     f.wq(gpu+0x4298, f.STOP+0x508)
     f.wq(disp+0x19d8, node)
     f.wd(node, 15)
@@ -36,11 +37,14 @@ def scenario(d, disp, placement, page, fault="", exercise=None):
     f.wq(user+0x158, resource)
     f.wq(resource+0xe0, gpu)
     require(not f.b(gpu+0x921) and not f.b(gpu+0xe01) and not f.b(disp+0x190a), "profile")
-    f.wd(gpu+0x5300, placement << 14)
+    if policy is None:
+        f.wd(gpu+0x5300, placement << 14)
+    else:
+        require(f.d(gpu+0x5300) == policy, "policy changed before placement")
     base = 0x30000000 + (page << (12 if fault == "alignment" else 16))
     target = (base + 65535) & ~65535
     kind, cache = ((2, 2), (1, 0), (1, 1), (2, 2))[placement]
-    address = target if kind == 1 else f.q(mm+0x488)
+    address = target if kind == 1 else f.q(mm+0x488) + prefix
     packet = []
     calls = []
 
@@ -79,7 +83,7 @@ def scenario(d, disp, placement, page, fault="", exercise=None):
         f.cpu.ctl_flush_tb()
         require(f.call("_nv044065rm", gpu, mm) == 0, "placement")
         require((f.d(table+0x88), f.d(table+0x8c), f.q(table+0x90), f.d(table+0x98)) ==
-                (kind, cache, 0, 32768), "memory class")
+                (kind, cache, prefix, 32768), "memory class")
         rc = f.call("_nv037486rm", gpu, table)
         require(f.state["requests"] == ([(94208, 65536, 1, 100)] if kind == 1 else [])
                 and len(calls) == 1 and not f.state["continuations"], "allocation")
