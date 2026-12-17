@@ -12,6 +12,12 @@ struct Model {
     ignore: usize,
     activity: bool,
     foreign: bool,
+    sec2_cpu: u32,
+    sec2_dma: u32,
+    sec2_changed: bool,
+    pmu_dma: u32,
+    bit_delta: u32,
+    pmc_extra: u32,
     calls: usize,
     writes: Vec<(usize, u32, u32)>,
     notes: Vec<(u32, u32)>,
@@ -21,6 +27,8 @@ impl Model {
         Self {
             wpr: 1,
             vpr: 2,
+            sec2_cpu: 0x10,
+            sec2_dma: 7,
             ..Self::default()
         }
     }
@@ -65,7 +73,7 @@ impl gp10x_probe::Io for Model {
         self.check()?;
         Ok(match reg {
             0 => 0x134000a1,
-            0x200 => 0x40002121,
+            0x200 => 0x40002121 | self.pmc_extra,
             0xa00 => 0x134a1000,
             0x2004 => 4,
             0x2008 => 4096,
@@ -92,8 +100,10 @@ impl gp10x_probe::Io for Model {
                 ];
                 if let Some(&(tag, kind, instance)) = rows.get((i / 3) as usize) {
                     let list = if tag < 7 { tag } else { 0 };
+                    let bit = [12, 15, 18, 14, 19, 21, 22, 6, 7][tag as usize]
+                        ^ if tag == 3 { self.bit_delta } else { 0 };
                     [
-                        0x8000003e | tag << 26 | list << 21,
+                        0x8000003e | tag << 26 | list << 21 | bit << 9,
                         0x80000003 | kind << 2,
                         5 | instance << 26 | if tag == 1 { 0x84010 } else { 0 },
                     ][i as usize % 3]
@@ -110,7 +120,10 @@ impl gp10x_probe::Io for Model {
             0x10a108 => 0x400e0100,
             0x87108 => 0x20420100,
             0x21644 => 1,
-            0x10a3c0 | 0x10a10c | 0x10a04c | 0x10ac08 | 0x87100 | 0x8710c => 0,
+            0x87100 => self.sec2_cpu,
+            0x8710c => self.sec2_dma ^ u32::from(self.sec2_changed && self.scheduler == 127),
+            0x10a10c => self.pmu_dma,
+            0x10a3c0 | 0x10a04c | 0x10ac08 => 0,
             SCHEDULING_DISABLE => self.scheduler,
             WPR_INDEX => 0x1000 + self.wpr,
             VPR_INDEX => 0x38 + self.vpr,
@@ -220,4 +233,61 @@ fn reject_busy_or_foreign_without_blind_undo() {
     };
     assert!(m.run().is_err());
     assert!(m.writes.is_empty());
+}
+
+#[test]
+fn disabled_sec2_does_not_grant_firmware_readiness() {
+    for sec2_dma in [0, 1, 6, 7] {
+        let mut m = Model {
+            sec2_dma,
+            ..Model::new()
+        };
+        m.run().unwrap();
+        assert!(m.notes.contains(&(0x61, 0x6cd0c0)));
+        for base in [1, 0x80, 0x40, 0x90] {
+            assert!(m.notes.contains(&(base + 11, sec2_dma)));
+        }
+        assert_eq!(m.writes.len(), 40);
+    }
+    for mut m in [
+        Model {
+            pmc_extra: 1 << 14,
+            ..Model::new()
+        },
+        Model {
+            bit_delta: 1,
+            ..Model::new()
+        },
+        Model {
+            sec2_cpu: 0x20,
+            ..Model::new()
+        },
+        Model {
+            sec2_cpu: 0,
+            sec2_dma: 0,
+            ..Model::new()
+        },
+        Model {
+            pmu_dma: 6,
+            ..Model::new()
+        },
+        Model {
+            sec2_dma: 0xbad00000,
+            ..Model::new()
+        },
+        Model {
+            sec2_dma: u32::MAX,
+            ..Model::new()
+        },
+    ] {
+        assert!(m.run().is_err());
+        assert!(m.writes.is_empty());
+    }
+    let mut m = Model {
+        sec2_changed: true,
+        ..Model::new()
+    };
+    assert_eq!(m.run(), Err(-116));
+    assert_eq!(m.scheduler, 0);
+    assert!(!m.notes.contains(&(0x5b, 1)));
 }

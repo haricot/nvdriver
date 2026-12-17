@@ -131,19 +131,29 @@ class Dma(unittest.TestCase):
 
     def test_window_rejects_partial_or_wrong_generation(self):
         from test_scan import fifo
-        initial = [4096, 0, 0x77, 32, 0, 0, 0x400e0100, 0, 1, 0x20420100, 0, 0]
+        initial = [4096, 0, 0x77, 32, 0, 0, 0x400e0100, 0, 1, 0x20420100, 16, 7]
         words = [2, 3, 0, 1, 4, 5, 0, 1, 8, 9, 0x3a]
         masks = [1, 3, 7, 15, 31, 63, 127]
-        notes = [*enumerate([1, *initial, 65536, 32768, 4096], 0xd00),
+        table = dict(fifo())
+        for tag, (kind, instance, bit) in enumerate([
+                (0, 0, 12), (16, 0, 15), (14, 0, 18), (13, 0, 14), (14, 1, 19),
+                (19, 2, 21), (19, 3, 22), (19, 0, 6), (19, 1, 7)]):
+            i = 0x440 + 3*tag
+            table[i] |= instance << 26
+            table[i+1] = (table[i+1] & ~(31 << 9)) | bit << 9
+            table[i+2] = kind << 2 | 3
+        notes = [(0xd00, 1), (0xd61, 0x6cd0c0),
+                 *enumerate([*initial, 65536, 32768, 4096], 0xd01),
+                 *enumerate(initial, 0xd80),
                  (0xd18, 1), (0xd19, 0x3a), *enumerate(masks, 0xd10),
                  (0xd17, 127), (0xd1a, 4096), *enumerate(words, 0xd20),
                  *enumerate(words, 0xd30), *enumerate(initial, 0xd40),
                  (0xd4d, 4096), (0xd4c, 127), *enumerate(masks[-2::-1], 0xd50),
-                 *enumerate([0]*5, 0xd56), (0xd5c, 4096), (0xd5b, 1),
+                 *enumerate([0]*5, 0xd56), (0xd5c, 4096), *enumerate(initial, 0xd90), (0xd5b, 1),
                  (0xd60, 1), (0xdff, 0)]
 
         def check(rows, expected=False):
-            self.decode(fifo() + rows)
+            self.decode(list(table.items()) + rows)
             data, ok = report.verdict(self.root, "window-observe")
             self.assertEqual(ok, expected)
             self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
@@ -157,6 +167,21 @@ class Dma(unittest.TestCase):
         self.assertEqual(result["LISTES_RESTITUEES"], "7/7")
         self.assertEqual(result["PMU_HALT_BIT"], 0)
         self.assertEqual(result["WPR_VPR_CAPTURE"], "PASS")
+        self.assertEqual(result["SEC2_DMACTL"], "00000007")
+        self.assertEqual(result["SEC2_SCRUB"], "NON_VALIDE")
+        self.assertEqual(result["LISTES_MOTEURS_DESACTIVES"], "9/9")
+        self.assertEqual(len(result["LISTES_BRUT"].split()), len(notes))
+        legacy = check([*enumerate([1, *initial], 0xd00), (0xdff, 0xfffffff0)])
+        self.assertEqual(legacy["LISTES_REFUS"], "AVANT_SUSPENSION_SEC2_DMACTL")
+        for idx in (0x408, 0x44a, 0x44b):
+            table[idx] ^= 1 << {0x408: 14, 0x44a: 9, 0x44b: 2}[idx]
+            check(notes)
+            table[idx] ^= 1 << {0x408: 14, 0x44a: 9, 0x44b: 2}[idx]
+        for offset in (0x61, 0x0c, 0x8b, 0x4b, 0x9b):
+            check([(k, v ^ int(k == 0xd00 + offset)) for k, v in notes])
+        for column, value in ((10, 0x20), (4, 6)):
+            check([(k, value if k in [b+column for b in (0xd01, 0xd80, 0xd40, 0xd90)] else v)
+                   for k, v in notes])
         for i, (k, v) in enumerate(notes):
             check(notes[:i] + notes[i+1:])
             check(notes[:i] + [notes[i]] + notes[i:])

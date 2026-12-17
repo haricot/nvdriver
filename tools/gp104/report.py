@@ -807,6 +807,31 @@ def retained_findings(notes, result, read):
     return True
 
 
+def window_pmc_mask(table):
+    # Independent projection of (device type, instance, reset bit) by FIFO tag.
+    # fifo_routes already validated the chains and the host tags.
+    expected = [(0, 0, 12), (16, 0, 15), (14, 0, 18), (13, 0, 14),
+                (14, 1, 19), (19, 2, 21), (19, 3, 22), (19, 0, 6), (19, 1, 7)]
+    mask, chain = 0, {}
+    for raw in table:
+        if not raw & 3:
+            continue
+        chain[raw & 3] = raw
+        if raw >> 31:
+            continue
+        header = chain.get(2, 0)
+        if header & 0x20:
+            if set(chain) != {1, 2, 3} or chain[1] & 0x40000004 != 4:
+                return None
+            tag, bit = header >> 26 & 15, header >> 9 & 31
+            if tag >= len(expected) or expected[tag] != (
+                    chain[3] >> 2 & 0x1fffffff, chain[1] >> 26 & 15, bit):
+                return None
+            mask |= 1 << bit
+        chain.clear()
+    return mask if mask.bit_count() == len(expected) else None
+
+
 def window_findings(notes, result, read):
     """Only a complete single transaction proves a temporary scheduling hold."""
     cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
@@ -820,7 +845,13 @@ def window_findings(notes, result, read):
         if code in values:
             v = values[code]
             result[key] = v - 2**32 if v >> 31 else v
-    result["LISTES_BRUT"] = " ".join(f"{k:02x}={v:08x}" for k, v in tail[:90])
+    if [k for k, _ in tail[-4:]] == [0x70, 0x71, 0x72, 0xff]:
+        result["LISTES_REGISTRE"] = f"{values[0x70]:06x}"
+        result["LISTES_LU"] = f"{values[0x71]:08x}"
+        result["LISTES_ATTENDU"] = f"{values[0x72]:08x}"
+    if 0x63 in values:
+        result["LISTES_PMC_MODIFIE"] = f"{values[0x63]:08x}"
+    result["LISTES_BRUT"] = " ".join(f"{k:02x}={v:08x}" for k, v in tail[:128])
     if not dma_findings(notes[:cut], result):
         return False
     if (read("console") != "nvrs-gp104" or
@@ -848,9 +879,20 @@ def window_findings(notes, result, read):
             masks.append(seen)
     if tags != set(range(9)) or seen != 127:
         return False
-    order = [*range(16), 0x18, 0x19, *range(0x10, 0x18), 0x1a,
+    mask = window_pmc_mask([dma[0x440+i] for i in range(64)])
+    if mask is None or dma[0x408] & mask:
+        return False
+    if [k for k, _ in tail] == [*range(13), 0xff] and values[0xff] == 0xfffffff0:
+        # Legacy module refused a disabled SEC2 before touching scheduling.
+        if (values[0] == 1 and not (values[5] & 6 or values[6] & 65535)
+                and values[11] & 16 and values[12] & 6):
+            result["LISTES_REFUS"] = "AVANT_SUSPENSION_SEC2_DMACTL"
+            result["SEC2_DMACTL"] = f"{values[12]:08x}"
+        return False
+    order = [0, 0x61, *range(1, 16), *range(0x80, 0x8c),
+             0x18, 0x19, *range(0x10, 0x18), 0x1a,
              *range(0x20, 0x2b), *range(0x30, 0x3b), *range(0x40, 0x4c),
-             0x4d, 0x4c, *range(0x50, 0x5b), 0x5c, 0x5b, 0x60, 0xff]
+             0x4d, 0x4c, *range(0x50, 0x5b), 0x5c, *range(0x90, 0x9c), 0x5b, 0x60, 0xff]
     if ([k for k, _ in tail] != order or
             any(v == 0xffffffff or v >> 20 == 0xbad for _, v in tail)):
         return False
@@ -859,9 +901,10 @@ def window_findings(notes, result, read):
         return [values[k] for k in range(base, base + count)]
 
     initial = block(1, 12)
-    if (values[0] != 1 or initial != block(0x40, 12) or initial[0] != 4096 or
+    if (values[0] != 1 or values[0x61] != mask or initial[0] != 4096 or
+            any(initial != block(base, 12) for base in (0x80, 0x40, 0x90)) or
             initial[1] & 1 or not initial[2] & 0x10 or initial[5] & 65535 or
-            (initial[4] | initial[11]) & 6 or block(13, 3) != [65536, 32768, 4096] or
+            initial[4] & 6 or not initial[10] & 16 or block(13, 3) != [65536, 32768, 4096] or
             values[0x18] & 15 > 5 or values[0x19] & 3 > 2 or
             block(0x10, 8) != masks + [127] or values[0x1a] != 4096 or
             values[0x4d] != 4096 or values[0x4c] != 127 or
@@ -888,6 +931,9 @@ def window_findings(notes, result, read):
                   WPR_VPR_CAPTURE="PASS", SELECTEURS_RESTITUES="PASS",
                   WPR_WORDS=" ".join(f"{word:08x}" for word in w),
                   VPR_WORDS=" ".join(f"{word:08x}" for word in v),
+                  LISTES_MASQUE_PMC=f"{mask:08x}", LISTES_MOTEURS_DESACTIVES="9/9",
+                  SEC2_DMACTL=f"{initial[11]:08x}", SEC2_ETAT="DESACTIVE_ET_HALTED",
+                  SEC2_SCRUB="NON_VALIDE", SEC2_RELEVES_STABLES="4/4",
                   PMU_CPUCTL=f"{initial[3]:08x}", SEC2_CPUCTL=f"{initial[10]:08x}",
                   PMU_HALT_BIT=int(bool(initial[3] & 16)),
                   SEC2_HALT_BIT=int(bool(initial[10] & 16)),

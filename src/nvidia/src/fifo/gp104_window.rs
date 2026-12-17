@@ -1,13 +1,13 @@
 //! One reversible scheduling bracket during the private Max-Q PCI probe.
 //! No RUNLIST_BASE, SUBMIT, PREEMPT, instance memory, DMA or Falcon writes.
 //! The existing lists remain foreign even when scheduling is disabled.
-use super::{fifo, init, request, row, validate_records, ChipId, TopologyScratch};
+use super::{fifo, init, request, row, validate_records, ChipId, EngineRecord, TopologyScratch};
 use crate::{
     fifo::{load::SCHEDULING_DISABLE, preempt::PREEMPT},
     gpu::timeout::GpuId,
     mmu::{
         engine_cache::EngineCache,
-        engine_discovery::Topology,
+        engine_discovery::{translate, Column, Selector, Topology},
         gp10x_probe::{self, Probe, VPR_INDEX, WPR_INDEX},
         gp10x_reservations::Gp104ProtectionCandidates,
     },
@@ -69,7 +69,56 @@ fn identity(io: &mut impl Io) -> Result<(), i32> {
     Ok(())
 }
 
-fn sample(io: &mut impl Io, base: u32) -> Result<[u32; 12], i32> {
+// _nv040255rm: descriptor -> MC engine -> reset bit. _nv043618rm
+// produces one low PMC_ENABLE bit for each of these GP104 host engines.
+// Check the complete table, not a hard-coded SEC2 bit alone.
+#[inline(never)]
+fn disabled_mask(records: &[EngineRecord]) -> Result<u32, i32> {
+    // By FIFO tag on this Max-Q: (descriptor, MC engine, reset bit).
+    const PROFILE: [(u32, u32, u32); 9] = [
+        (0xd334df00, 0x54, 12),
+        (0x8f99e100, 0x41, 15),
+        (0xe97b6c00, 0x26, 18),
+        (0x28c40800, 0x2f, 14),
+        (0xe97b6c01, 0x27, 19),
+        (0x793ceb02, 0x11, 21),
+        (0x793ceb03, 0x12, 22),
+        (0x793ceb00, 0xf, 6),
+        (0x793ceb01, 0x10, 7),
+    ];
+    let mut mask = 0u32;
+    let reset = Column::new(6).map_err(|_| -71)?;
+    for (tag, &(descriptor, mc, bit)) in PROFILE.iter().enumerate() {
+        let find = |input, value, output| {
+            translate(records, Selector::Column(input, value), output).map_err(|_| -71)
+        };
+        let id = find(Column::DESCRIPTOR, descriptor, Column::MC_ENGINE)?;
+        let enable = find(Column::MC_ENGINE, mc, reset)?;
+        let host = find(Column::FIFO_TAG, tag as u32, Column::DESCRIPTOR)?;
+        if id.value != mc
+            || enable.value != bit
+            || host.value != descriptor
+            || id.record != enable.record
+            || id.record != host.record
+        {
+            return Err(-71);
+        }
+        mask |= 1 << enable.value;
+    }
+    Ok(mask)
+}
+
+fn disabled(io: &mut impl Io, mask: u32) -> Result<(), i32> {
+    let pmc = read(io, 0x200)?;
+    if mask != 0x006c_d0c0 || pmc & mask != 0 || pmc != 0x40002121 {
+        io.note(0x63, pmc);
+        return Err(-116);
+    }
+    Ok(())
+}
+
+fn sample(io: &mut impl Io, base: u32, mask: u32) -> Result<[u32; 12], i32> {
+    disabled(io, mask)?;
     let mut values = [0; 12];
     for (i, reg) in [
         0x2008, 0x10a3c0, 0x10a3c4, 0x10a100, 0x10a10c, 0x10a04c, 0x10a108, 0x10ac08, 0x21644,
@@ -85,7 +134,12 @@ fn sample(io: &mut impl Io, base: u32) -> Result<[u32; 12], i32> {
             return Err(-16);
         }
     }
-    if values[4] & 6 != 0 || values[5] & 0xffff != 0 || values[11] & 6 != 0 {
+    disabled(io, mask)?;
+    // _nv028467rm skips the disable sequence when PMC already gates
+    // SEC2. _nv055400rm tests DMACTL[2:1] during reset, not here.
+    // Require HALTED (_nv028552rm) and stable raw words for this
+    // observation only. No reset, scrub completion or firmware grant.
+    if values[4] & 6 != 0 || values[5] & 0xffff != 0 || values[10] & 0x10 == 0 {
         return Err(-16);
     }
     Ok(values)
@@ -224,7 +278,7 @@ fn restore(
 
 impl Storage {
     #[inline(never)]
-    fn prepare(&mut self, io: &mut impl Io) -> Result<[u32; 7], i32> {
+    fn prepare(&mut self, io: &mut impl Io) -> Result<([u32; 7], u32), i32> {
         identity(io)?;
         fifo::check_enabled(&mut self.scratch, |r| read(io, r))?;
         self.topology.pbdma_count = 4;
@@ -260,7 +314,10 @@ impl Storage {
         if mask != 127 {
             return Err(-71);
         }
-        Ok(masks)
+        let engines = disabled_mask(cache.records())?;
+        disabled(io, engines)?;
+        io.note(0x61, engines);
+        Ok((masks, engines))
     }
 
     /// Requires a fresh, exclusive, unpublished scheduler. Keep active
@@ -272,8 +329,8 @@ impl Storage {
             return Err(-16);
         }
         self.used = 1;
-        let masks = self.prepare(io)?;
-        let initial = sample(io, 1)?;
+        let (masks, engines) = self.prepare(io)?;
+        let initial = sample(io, 1, engines)?;
         let capacity = init::capacity(initial[0], None).map_err(|_| -22)?;
         for (code, gr) in [(0xd, true), (0xe, false)] {
             let size = request(capacity, gr).map_err(|_| -22)?.size;
@@ -282,6 +339,11 @@ impl Storage {
         empty(io, 0, 0x0f)?;
         fifo::check_enabled(&mut self.scratch, |r| read(io, r))?;
         if !unchanged(&self.scratch, &self.topology) {
+            return Err(-116);
+        }
+        // Reconfirm the same Falcon state immediately before the first
+        // change, after scanning the full 4096 channel table.
+        if !matches(&sample(io, 0x80, engines)?, &initial) {
             return Err(-116);
         }
         let saved = indices(io)?;
@@ -308,7 +370,7 @@ impl Storage {
             if !matches(&protections(io, probe, saved, 0x30)?, &first) {
                 return Err(-116);
             }
-            if !matches(&sample(io, 0x40)?, &initial) {
+            if !matches(&sample(io, 0x40, engines)?, &initial) {
                 return Err(-116);
             }
             empty(io, 127, 0x4d)?;
@@ -328,6 +390,9 @@ impl Storage {
             return Err(-116);
         }
         empty(io, 0, 0x5c)?;
+        if !matches(&sample(io, 0x90, engines)?, &initial) {
+            return Err(-116);
+        }
         io.note(0x5b, 1);
         Ok(())
     }

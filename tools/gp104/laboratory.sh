@@ -280,7 +280,12 @@ echo verified > "$out/identity"
 capture
 probe_mode=handoff
 if [[ $mode == pmu-observe || $mode == @(dma|scan|surface|mire|window)-observe ]]; then probe_mode=$mode; fi
-python3 -IB tools/gp104/report.py "$out" "$probe_mode" > "$out/probe.verdict" || fail "Probe evidence incomplete or unexpected open"
+python3 -IB tools/gp104/report.py "$out" "$probe_mode" > "$out/probe.verdict" || {
+    if [[ $mode == window-observe ]]; then
+        fail "Contrôle des listes refusé ou incomplet. Conserver le bilan sans relancer."
+    fi
+    fail "Probe evidence incomplete or unexpected open"
+}
 [[ $mode == inventory ]] || exit 0
 node=/dev/nvidia-rs-$bdf
 [[ -c $node ]] || fail "Device node missing"
