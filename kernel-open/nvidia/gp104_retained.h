@@ -28,6 +28,7 @@ struct nv_rs_retained {
     struct fb_info *fb;
     u32 *saved, *live;
     u32 palette[16];
+    atomic_t console_opens;
     bool registered;
 };
 
@@ -35,7 +36,21 @@ struct nv_rs_retained {
  * panning. This device has no authority to alter the firmware mode. */
 static int retained_open(struct fb_info *fb, int user)
 {
-    return user ? -EPERM : 0;
+    struct nv_rs_retained *p = fb->par;
+
+    if (user)
+        return -EPERM;
+    atomic_inc(&p->console_opens);
+    return 0;
+}
+
+static int retained_close(struct fb_info *fb, int user)
+{
+    struct nv_rs_retained *p = fb->par;
+
+    if (!user)
+        atomic_dec(&p->console_opens);
+    return 0;
 }
 
 static int retained_color(unsigned int i, unsigned int red, unsigned int green,
@@ -60,6 +75,7 @@ static void retained_destroy(struct fb_info *fb)
 static const struct fb_ops retained_ops = {
     .owner = THIS_MODULE,
     .fb_open = retained_open,
+    .fb_release = retained_close,
     .fb_setcolreg = retained_color,
     .fb_fillrect = cfb_fillrect,
     .fb_copyarea = cfb_copyarea,
@@ -122,6 +138,7 @@ static int retained_prepare(struct pci_dev *pdev, struct nv_rs_pci *lease,
     p->lease = lease;
     p->pdev = pdev;
     p->fb = fb;
+    atomic_set(&p->console_opens, 0);
     fb->fbops = &retained_ops;
     fb->flags = FBINFO_HWACCEL_DISABLED | FBINFO_HIDE_SMEM_START;
     fb->fix = (struct fb_fix_screeninfo){
@@ -197,9 +214,14 @@ int nv_rs_gp104_screen_io(struct nv_rs_retained *p, u32 op, u32 *pixels, u64 byt
         msleep(2500);
         return 0;
     case 3:
+        /* Linux assigns node after its early refusals, then publishes
+         * registered_fb[node] before calling fbcon_fb_registered(). A
+         * late fbcon error still requires unregister on teardown. */
+        p->fb->node = -1;
         rc = register_framebuffer(p->fb);
-        if (!rc)
-            p->registered = true;
+        p->registered = !rc || p->fb->node >= 0;
+        if (!rc && !atomic_read(&p->console_opens))
+            return -ENXIO;
         return rc;
     default:
         return -EINVAL;
