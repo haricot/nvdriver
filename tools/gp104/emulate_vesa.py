@@ -3,8 +3,9 @@
 No firmware in the tree. Inputs must be a regular, previously identified
 ROM and its separate archived digest. Only Unicorn's private RAM, hooks
 for all input/output and bounded execution. No hardware provider.
-Stop the mode-setting path at the first timed-out predicate or the end
-of the banked screen clear. Neither is evidence that the panel is back.
+First stop at the banked screen clear or a timed-out predicate. Then run
+the ROM through IRET with a synthetic sink, including failed training.
+Neither the status nor this emulator proves that the panel is back.
 """
 import argparse
 from collections import Counter
@@ -42,7 +43,59 @@ def load(path, digest):
     return rom
 
 
-def execute(rom, ax, mode=0, *, switch=0, old=3, bar=0xc0000000, control=0x803, transition=None):
+class Sink:
+    """Synthetic DPCD, not a way to control physical AUX or a DP trace.
+
+    The ROM emits native AUX transactions to the bank at d980. Only
+    model the transfers it issues. Do not copy the addresses of the
+    generic dp_aux.rs transport onto the GP104. The capabilities, timing,
+    completion, power state and training replies below are test inputs.
+    """
+    def __init__(self, fault=None):
+        self.fault = fault
+        self.dpcd = bytearray(0x700)
+        self.dpcd[:4] = bytes([0x12, 0x14, 0x84, 0])
+        self.dpcd[0x600] = 2
+        self.transactions = []
+        self.pending = 0
+
+    def request(self, bank, control):
+        opcode, size = control >> 12 & 15, (control & 255) + 1
+        addr = bank[0xd9a0]
+        assert opcode in (8, 9) and not control & 0x100
+        assert size <= 16 and addr + size <= len(self.dpcd)
+        if opcode == 8:
+            block = b"".join(struct.pack("<I", bank[0xd980+i]) for i in range(0, 16, 4))
+            self.dpcd[addr:addr+size] = block[:size]
+        else:
+            if addr == 0x202:
+                # Model clock recovery, then equalization and symbol lock.
+                pattern = self.dpcd[0x102] & 3
+                status = {1: 0x11, 2: 0x77}.get(pattern, 0)
+                if self.fault == "lanes":
+                    status = 0
+                self.dpcd[0x202:0x205] = bytes([status, status, int(status == 0x77)])
+            block = self.dpcd[addr:addr+size].ljust(16, b"\0")
+            for i in range(0, 16, 4):
+                bank[0xd990+i], = struct.unpack_from("<I", block, i)
+        self.transactions.append((opcode, addr, bytes(self.dpcd[addr:addr+size])))
+        bank[0xd9a8] = size if opcode == 9 else 0
+        self.pending = 2 if self.fault == "late" else 0
+
+    def status(self, bank, reg):
+        value = bank.get(reg, 0)
+        if reg == 0xd9a4:
+            if self.pending:
+                self.pending -= 1
+                return value
+            return (value & ~0x03010000) | ((value & 0x300000) << 4)
+        if reg in (0x61c804, 0x61c834) and reg != self.fault:
+            return value & 0x7fffffff
+        return value
+
+
+def execute(rom, ax, mode=0, *, switch=0, old=3, bar=0xc0000000, control=0x803, transition=None,
+            sink=None):
     cpu = Uc(UC_ARCH_X86, UC_MODE_16)
     cpu.mem_map(0, 0x200000)
     cpu.mem_write(0xc0000, rom)
@@ -57,6 +110,12 @@ def execute(rom, ax, mode=0, *, switch=0, old=3, bar=0xc0000000, control=0x803, 
         cpu.reg_write(reg, value)
     base, = struct.unpack_from("<H", rom, 0x129)
     bank = {0x8801c: bar, 0x6194e8: control, 0x610490: 0x48070088, 0x619f00: 9, 0x619f04: 0x20e09}
+    if sink:
+        # Seed the archived routing values. Changes after this point
+        # belong to the emulator. No hardware readback is fabricated.
+        bank.update({0x61c804: 1, 0x61c800: 0xb000b00, 0x612b00: 0x03d10040,
+                     0x61c984: 0, 0x660220: 0x901, 0x640220: 0x901})
+        bank.update({0x612308+128*i: 0x732 if i == 3 else 0x800 for i in range(7)})
     selected, counts, reads = {}, Counter(), Counter()
     writes, hits, pages = [], [], []
     # CRTC index readback is separate from asynchronous MMIO status.
@@ -67,6 +126,9 @@ def execute(rom, ax, mode=0, *, switch=0, old=3, bar=0xc0000000, control=0x803, 
 
     def port_in(_, port, size, ctx):
         counts[port] += 1
+        if sink and port == 0x80:
+            # 1ab9 polls the legacy BDA tick counter with an IN delay.
+            cpu.mem_write(0x46c, struct.pack("<I", counts[port]))
         if port in (0x3b4, 0x3d4):
             return latch | (indexed.get(latch, 0) << 8 if size == 2 else 0)
         if port in (0x3ba, 0x3da):
@@ -82,7 +144,7 @@ def execute(rom, ax, mode=0, *, switch=0, old=3, bar=0xc0000000, control=0x803, 
                 indexed[0xe8] = 3
             if reg in (0x6194e8, 0x619418, 0x610490, 0x619f00):
                 trace.append(("read", reg, bank.get(reg, 0)))
-            return bank.get(reg, 0)
+            return sink.status(bank, reg) if sink else bank.get(reg, 0)
         return switch if port == 0x3ca else 0
 
     def port_out(_, port, size, value, ctx):
@@ -102,6 +164,8 @@ def execute(rom, ax, mode=0, *, switch=0, old=3, bar=0xc0000000, control=0x803, 
             reg = selected[port-4]
             writes.append((reg, value))
             bank[reg] = value
+            if sink and reg == 0xd9a4 and value & 0x10000:
+                sink.request(bank, value)
 
     def checkpoint(c, addr, length, ctx):
         pc = addr - 0xc0000
@@ -116,16 +180,19 @@ def execute(rom, ax, mode=0, *, switch=0, old=3, bar=0xc0000000, control=0x803, 
         if pc == 0x30e2:
             assert not any(c.mem_read(0xa0000, 65536))
             pages.append(c.reg_read(x.UC_X86_REG_DX))
-        if pc in (0x30eb, 0xa0b):
+        if pc == 0xa0b or (not sink and pc == 0x30eb):
             c.emu_stop()
 
     cpu.hook_add(UC_HOOK_INSN, port_in, None, 1, 0, x.UC_X86_INS_IN)
     cpu.hook_add(UC_HOOK_INSN, port_out, None, 1, 0, x.UC_X86_INS_OUT)
     for pc in (0x30ce, 0x30e2, 0x30eb, 0x82df, 0x337b, 0x18a8, 0xa0b, 0x9de):
         cpu.hook_add(UC_HOOK_CODE, checkpoint, None, 0xc0000+pc, 0xc0000+pc)
-    cpu.emu_start(0xc181a, 0x10000, count=4500000)
+    cpu.emu_start(0xc181a, 0x10000, count=18000000 if sink else 4500000)
     returned = cpu.reg_read(x.UC_X86_REG_CS) == 0x1000 and not cpu.reg_read(x.UC_X86_REG_IP)
-    assert returned or hits[-1] in (0x30eb, 0xa0b)
+    assert returned or hits[-1] == 0xa0b or (not sink and hits[-1] == 0x30eb)
+    if sink:
+        assert cpu.mem_read(0x449, 1) == bytes([mode & 255])
+        assert not any(reg in (0x610010, 0x619f04) for reg, _ in writes)
     if returned:
         assert cpu.reg_read(x.UC_X86_REG_AX) == 0x4f
     if ax == 0x4f02 and not switch:
@@ -134,15 +201,17 @@ def execute(rom, ax, mode=0, *, switch=0, old=3, bar=0xc0000000, control=0x803, 
         if control & 2 or transition:
             misses = transition - 1 if transition else 0
             ready = ("read", 0x6194e8, 0x803 if transition else control)
-            assert trace[3:] == [initial]*misses + [
+            prefix = [initial]*misses + [
                 ready, ("crtc", 0x19, 8), ready, ("read", 0x619418, 0),
                 ("read", 0x610490, 0x48070088), ("read", 0x610490, 0x48070088),
                 ("crtc", 0x94, 8), ("crtc", 0xe8, 7), ready,
                 ("read", 0x619f00, 9), ("read", 0x619f00, 1)]
+            assert (trace[3:3+len(prefix)] if sink else trace[3:]) == prefix
         else:
             misses = 255 * 50
             assert trace[3:] == [initial]*misses
-        assert reads[0x9400] == 2*misses
+        if not sink:
+            assert reads[0x9400] == 2*misses
     return (cpu.mem_read(0x20000, 256), cpu.reg_read(x.UC_X86_REG_BX),
             reads, writes, pages, hits, returned)
 
@@ -171,6 +240,46 @@ def compare_crtc():
     print(f"CRTC_580={count}/20")
 
 
+def verify_panel(rom):
+    for fault in [None, "late", "lanes", 0x61c804, 0x61c834, "preserve"]:
+        sink = Sink(fault)
+        mode = 0x814d if fault == "preserve" else 0x14d
+        _, _, reads, writes, pages, hits, returned = execute(
+            rom, 0x4f02, mode, control=0x800, transition=4, sink=sink)
+        tx = sink.transactions
+        # DPCD 600h, power D3 at entry. Firmware requests D0 twice.
+        # Neither the requests nor an AX=004f at IRET qualify the link.
+        assert tx[:4] == [(9, 0x600, b"\x02"), (8, 0x600, b"\x01"),
+                          (9, 0x600, b"\x01"), (8, 0x600, b"\x01")]
+        assert pages == ([] if mode & 0x8000 else list(range(127)))
+        assert (0x61c804, 0x80000001) in writes
+        assert reads[0xd9a4] == len(tx) * (8 if fault == "late" else 6)
+        statuses = [(addr, value) for op, addr, value in tx if op == 9 and addr in (0x202, 0x204)]
+        routed = [v for reg, v in writes if reg == 0x61cf00]
+        toggles = [v for reg, v in writes if reg == 0x619f00]
+        if fault in (0x61c804, 0x61c834):
+            assert not returned and hits[-1] == 0xa0b
+            assert not statuses and not routed and toggles == [1, 9]
+            before, count = (2, 4) if fault == 0x61c804 else (1, 11)
+            assert reads[fault] == 12750 + before and len(tx) == count
+            print(f"VBE_WAIT={fault:06x} MISSES=12750 STOP=TIMEOUT AUX={count}")
+            continue
+        assert returned and routed == [0x901] and toggles == [1, 9, 1, 9]
+        assert tx[-1] == (8, 0x102, b"\x00")
+        assert (0x612488, 0x732) in writes and (0x61c834, 0x80000000) in writes
+        assert writes.index((0x61c834, 0x80000000)) < writes.index((0x61cf00, 0x901))
+        if fault == "lanes":
+            assert len(tx) == 116 and statuses
+            assert all(pair == (0x202, b"\0\0") for pair in statuses)
+            training = "FAILED"
+        else:
+            assert len(tx) == 27 and statuses == [
+                (0x202, b"\x11\x11"), (0x202, b"\x77\x77"), (0x204, b"\x01")]
+            training = "SIMULATED"
+        print(f"VBE_CASE={fault or 'normal'} AX=004f SOR=0901 AUX={len(tx)} "
+              f"BANKS={len(pages)} TRAINING={training}")
+
+
 def verify(rom):
     for bar in (0xc0000000, 0xa000000c):
         for index, depth in enumerate((8, 16, 32)):
@@ -196,6 +305,7 @@ def verify(rom):
         print(f"VBE_CTRL={value:03x} TRANSITION_AT={transition or 0} POLLS={reads[0x6194e8]} "
               f"CLEARED={len(pages)*65536:#x} STOP_PC={hits[-1]:04x}")
     compare_crtc()
+    verify_panel(rom)
     print("ROM_CPU_ONLY=PASS PHYSICAL_OUTPUT=UNTESTED")
 
 
