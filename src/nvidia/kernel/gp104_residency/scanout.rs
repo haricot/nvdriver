@@ -60,6 +60,8 @@ pub(super) fn check_ranges(
 #[derive(Default)]
 pub(crate) struct LinuxScreen {
     pub base: u64,
+    pub resource_start: u64,
+    pub resource_bytes: u64,
     pub video_type: u32,
     pub width: u32,
     pub height: u32,
@@ -72,7 +74,6 @@ pub(crate) struct Boot<'a> {
     /// Immutable x86 video shadow supplied by this capture's ROM owner.
     pub shadow: &'a [u8],
     pub bar3: Range,
-    pub bootfb: Range,
 }
 
 impl Boot<'_> {
@@ -80,8 +81,6 @@ impl Boot<'_> {
         if self.bar3.start == 0
             || self.bar3.start & 0x1ffffff != 0
             || self.bar3.end.checked_sub(self.bar3.start) != Some(32 << 20)
-            || self.bootfb.start.checked_sub(self.bar3.start) != Some(OFFSET)
-            || self.bootfb.end.checked_sub(self.bootfb.start) != Some(FRAME as u64)
         {
             return Err(Failure::Readback);
         }
@@ -116,6 +115,8 @@ impl<'a> Aperture<'a> {
         // management. Only the exact GX501VIK VESA surface qualifies here.
         if screen.video_type != 0x23
             || [screen.width, screen.height, screen.depth, screen.pitch] != [1920, 1080, 32, 7680]
+            || screen.resource_start != screen.base
+            || screen.resource_bytes != FRAME as u64
             || screen.base.checked_sub(bar3) != Some(OFFSET)
             || u64::from(screen.height) * u64::from(screen.pitch) != FRAME as u64
         {

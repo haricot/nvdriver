@@ -5,6 +5,7 @@
 #define CONFIG_APERTURE_HELPERS 1
 #ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
 #define VIDEO_CAPABILITY_64BIT_BASE 2
+#define VIDEO_TYPE_VLFB 0x23
 struct screen_info {
     unsigned int lfb_base, ext_lfb_base, capabilities;
     unsigned short lfb_width, lfb_height, lfb_depth, lfb_linelength;
@@ -181,6 +182,10 @@ int main(void)
     u32 primary;
     struct nv_rs_gp104_screen boot;
 #ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    struct resource fb = {.start = 0xc1000000, .len = 8294400, .flags = IORESOURCE_MEM};
+    mock_fb[0] = (struct platform_device){.name = "simple-framebuffer", .mem = {&fb, NULL}};
+    mock_fb[1] = mock_fb[0];
+    mock_children = 1;
     struct screen_info *si = &sysfb_primary_display.screen;
     *si = (struct screen_info){
         .orig_video_isVGA = 0x23, .lfb_base = 0xc1000000, .ext_lfb_base = 2,
@@ -227,6 +232,7 @@ int main(void)
     CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, NULL) == -EINVAL);
 #ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
     CHECK(!nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot));
+    CHECK(!mock_children && boot.resource_start == boot.base && boot.resource_bytes == fb.len);
     CHECK(boot.base == 0xc1000000 && boot.type == 0x23 && boot.width == 1920 &&
           boot.height == 1080 && boot.depth == 32 && boot.pitch == 7680);
     si->capabilities = VIDEO_CAPABILITY_64BIT_BASE;
@@ -257,6 +263,9 @@ int main(void)
     CHECK(acquired == 10);
     nv_rs_pci_put(lease);
     CHECK(!acquired);
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    mock_children = 1;
+#endif
     CHECK(!nv_rs_pci_open(&p, &lease) && !nv_rs_pci_gp104_handoff(lease));
     p.resource[3].start++;
     CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -ESTALE);
@@ -266,14 +275,44 @@ int main(void)
     nv_rs_pci_put(lease);
     CHECK(!acquired);
 #ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
-    /* Data that appears only after detaching simpledrm is not a capture. */
-    si->lfb_linelength = 0;
-    CHECK(!nv_rs_pci_open(&p, &lease) && !nv_rs_pci_gp104_handoff(lease));
-    si->lfb_linelength = 7680;
-    CHECK(!nv_rs_pci_gp104_claim_framebuffer(lease, &primary));
-    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
-    nv_rs_pci_put(lease);
-    CHECK(!acquired);
+    /* Refuse before evicting the console or claiming either BAR. */
+    int old_handoffs = handoffs;
+    unsigned int old_requests = requests;
+    for (int fault = 0; fault < 18; ++fault) {
+        struct screen_info saved = *si;
+        fb = (struct resource){.start = 0xc1000000, .len = 8294400, .flags = IORESOURCE_MEM};
+        mock_fb[0] = mock_fb[1];
+        mock_children = 1;
+        switch (fault) {
+        case 0: mock_children = 0; break;
+        case 1: mock_children = 2; break;
+        case 2: fb.start++; break;
+        case 3: fb.len--; break;
+        case 4: fb.flags |= IORESOURCE_UNSET; break;
+        case 5: mock_fb[0].mem[0] = NULL; break;
+        case 6: mock_fb[0].mem[1] = &fb; break;
+        case 7: mock_fb[0].name = "other"; break;
+        case 8: si->orig_video_isVGA = 0x70; break;
+        case 9: si->lfb_width--; break;
+        case 10: si->lfb_height--; break;
+        case 11: si->lfb_depth = 24; break;
+        case 12: si->lfb_linelength = 0; break;
+        case 13: si->lfb_base = 0xb0000000; break;
+        case 14: si->capabilities = VIDEO_CAPABILITY_64BIT_BASE; break;
+        case 15: rebar_vga_default = NULL; break;
+        case 16: p.resource[3].len--; break;
+        case 17: si->lfb_base++; fb.start++; break;
+        }
+        CHECK(!nv_rs_pci_open(&p, &lease));
+        CHECK(nv_rs_pci_gp104_handoff(lease) == -ESTALE);
+        CHECK(handoffs == old_handoffs && requests == old_requests && !acquired);
+        CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
+        CHECK(!boot.base && !boot.resource_bytes);
+        nv_rs_pci_put(lease);
+        *si = saved;
+        rebar_vga_default = &p;
+        p.resource[3].len = 32ULL << 20;
+    }
 #endif
     CHECK(allocations == 0 && warnings == 0);
     printf("{\"production_rebar_checks\":%u,\"physical_device_access\":false}\n", checks);

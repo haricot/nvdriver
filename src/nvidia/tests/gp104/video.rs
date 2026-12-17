@@ -354,6 +354,8 @@ unsafe extern "C" fn nv_rs_pci_gp104_bootfb_owned(
         }
         let mut info = LinuxScreen {
             base: 0xc1000000,
+            resource_start: 0xc1000000,
+            resource_bytes: FRAME as u64,
             video_type: 0x23,
             width: 1920,
             height: 1080,
@@ -363,7 +365,12 @@ unsafe extern "C" fn nv_rs_pci_gp104_bootfb_owned(
         match d.fault {
             "pitch" => info.pitch = 7676,
             "efi" => info.video_type = 0x70,
-            "high_base" | "late_base" => info.base |= 1 << 32,
+            "high_base" | "late_base" => {
+                info.base |= 1 << 32;
+                info.resource_start = info.base;
+            }
+            "child_start" => info.resource_start += 4,
+            "child_size" => info.resource_bytes += 4,
             _ => {}
         }
         unsafe { screen.write(info) };
@@ -437,6 +444,8 @@ fn retained_pixels_need_two_views_an_owned_irq_and_synchronous_close() {
         "efi",
         "high_base",
         "late_base",
+        "child_start",
+        "child_size",
     ] {
         exercise(case);
     }
@@ -465,6 +474,8 @@ fn exercise(case: &'static str) {
             | "efi"
             | "high_base"
             | "late_base"
+            | "child_start"
+            | "child_size"
     );
     let control = Control {
         deferred: case == "deferred",
@@ -544,13 +555,13 @@ fn exercise(case: &'static str) {
             surface.borrow_mut()[LAST] = 31;
         }
         guard.borrow_mut().io.pixels = Some(surface.clone());
+        let bad_screen = matches!(
+            case,
+            "pitch" | "efi" | "high_base" | "child_start" | "child_size"
+        );
         ALIAS.set(Display {
             pixels: surface,
-            fault: if matches!(case, "pitch" | "efi" | "high_base") {
-                case
-            } else {
-                ""
-            },
+            fault: if bad_screen { case } else { "" },
             ..Display::default()
         });
         let shadow = crate::edp_mock::shadow();
@@ -561,10 +572,6 @@ fn exercise(case: &'static str) {
             bar3: Range {
                 start: 0xc0000000,
                 end: 0xc2000000,
-            },
-            bootfb: Range {
-                start: 0xc1000000,
-                end: 0xc17e9000,
             },
         };
         saved.resize(FRAME, 0);
@@ -578,7 +585,7 @@ fn exercise(case: &'static str) {
                 &mut current,
             )
         };
-        if matches!(case, "flat" | "pitch" | "efi" | "high_base") {
+        if case == "flat" || bad_screen {
             assert!(guard.borrow().io.aux.as_ref().unwrap().trace.is_empty());
             assert!(rc.is_err());
             assert!(ALIAS.with_borrow(|d| !d.mapped && d.stores.is_empty()));

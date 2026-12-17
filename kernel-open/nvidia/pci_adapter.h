@@ -38,7 +38,7 @@ bool nv_rs_pci_gp104_handoff_allowed(struct pci_dev *pdev);
 int nv_rs_pci_gp104_handoff(struct nv_rs_pci *pci);
 /* Snapshot of Linux's boot screen. No GPU addresses or ownership grant. */
 struct nv_rs_gp104_screen {
-    u64 base;
+    u64 base, resource_start, resource_bytes;
     u32 type, width, height, depth, pitch;
 };
 int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *pci, u64 bar3,

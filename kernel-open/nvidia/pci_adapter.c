@@ -14,6 +14,7 @@
 #include <linux/ioport.h>
 #ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
 #include <linux/sysfb.h>
+#include <linux/platform_device.h>
 #endif
 #ifdef NV_RS_HAVE_LINUX_APERTURE_H
 #include <linux/aperture.h>
@@ -514,8 +515,8 @@ bool nv_rs_pci_gp104_handoff_allowed(struct pci_dev *pdev)
 
 /* Same OS data source as nv_get_screen_info on kernels exporting
  * sysfb_primary_display. Capture before removing the conflicting driver.
- * Avoid traversing a live PCI child resource list during removal. A missing
- * source leaves the diagnostic handoff unchanged but cannot authorize copy. */
+ * Avoid traversing a live PCI child resource list during removal. Older
+ * kernels without the export retain diagnostic-only handoff. */
 static void gp104_boot_screen(struct nv_rs_gp104_screen *screen)
 {
 #ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
@@ -534,6 +535,33 @@ static void gp104_boot_screen(struct nv_rs_gp104_screen *screen)
 #endif
 }
 
+#if defined(NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY) && defined(NV_RS_HAVE_LINUX_APERTURE_H) && IS_ENABLED(CONFIG_APERTURE_HELPERS)
+/* Linux owns the platform resource. Take only the values while the
+ * iterator pins this PCI child. Never keep a pointer across removal.
+ * A second framebuffer or ambiguous extent invalidates the capture. */
+static int gp104_boot_child(struct device *dev, void *data)
+{
+    struct nv_rs_gp104_screen *s = data;
+    struct platform_device *fb;
+    const struct resource *r;
+
+    if (!dev_is_platform(dev))
+        return 0;
+    fb = to_platform_device(dev);
+    if (strcmp(fb->name, "simple-framebuffer"))
+        return 0;
+    r = platform_get_resource(fb, IORESOURCE_MEM, 0);
+    if (s->resource_bytes || !r || (r->flags & IORESOURCE_UNSET) ||
+        platform_get_resource(fb, IORESOURCE_MEM, 1) ||
+        !s->height || !s->pitch || r->start != s->base ||
+        resource_size(r) != (u64)s->height * s->pitch)
+        return -ESTALE;
+    s->resource_start = r->start;
+    s->resource_bytes = resource_size(r);
+    return 0;
+}
+#endif
+
 /* No access mutex across the synchronous sysfb/platform removal. The
  * caller owns the unpublished lease. A failed claim aborts probe, without
  * trying to reconstruct the firmware console or reset the device. */
@@ -546,6 +574,20 @@ int nv_rs_pci_gp104_handoff(struct nv_rs_pci *p)
     if (!nv_rs_pci_gp104_handoff_allowed(p->pdev) || p->gp104_probe_claim)
         return -EINVAL;
     gp104_boot_screen(&screen);
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    /* The GX501VIK boot surface is the VESA view at IMEM BAR + 16 MiB.
+     * Refuse a different console before the irreversible platform removal.
+     * A successful check alone cannot authorize a VRAM transfer. */
+    if (!nv_rs_pci_is_primary_display(p->pdev) ||
+        screen.type != VIDEO_TYPE_VLFB || screen.width != 1920 ||
+        screen.height != 1080 || screen.depth != 32 || screen.pitch != 7680 ||
+        pci_resource_len(p->pdev, 3) != (32ULL << 20) ||
+        screen.base < pci_resource_start(p->pdev, 3) ||
+        screen.base - pci_resource_start(p->pdev, 3) != (16ULL << 20) ||
+        device_for_each_child(&p->pdev->dev, &screen, gp104_boot_child) ||
+        !screen.resource_bytes)
+        return -ESTALE;
+#endif
     error = aperture_remove_conflicting_pci_devices(p->pdev, "nvidia_rs");
     dev_info(&p->pdev->dev, "gp104 handoff rc=%d\n", error);
     if (error)
@@ -671,7 +713,9 @@ int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *p, u64 bar3,
         now.width != p->gp104_screen.width || now.height != p->gp104_screen.height ||
         now.depth != p->gp104_screen.depth || now.pitch != p->gp104_screen.pitch)
         goto out;
-    *screen = now;
+    if (!p->gp104_screen.resource_bytes)
+        goto out;
+    *screen = p->gp104_screen;
     error = 0;
 out:
     mutex_unlock(&p->access);

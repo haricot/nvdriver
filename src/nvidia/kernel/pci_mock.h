@@ -115,12 +115,47 @@ static resource_size_t pci_resource_start(struct pci_dev*p,int bar){return bar==
 static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:p->resource[bar].len;}
 static unsigned long rebar_possible_sizes;
 static struct pci_host_bridge rebar_host_bridge;
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+struct platform_device {
+    struct device dev;
+    const char *name;
+    struct resource *mem[2];
+};
+static struct platform_device mock_fb[2];
+static unsigned int mock_children;
+#define dev_is_platform(d) ((d) == &mock_fb[0].dev || (d) == &mock_fb[1].dev)
+#define to_platform_device(d) ((struct platform_device *)(d))
+#define resource_size(r) ((r)->len)
+static struct resource *platform_get_resource(struct platform_device *d, unsigned long type,
+                                               unsigned int n)
+{
+    assert(n < 2 && type == IORESOURCE_MEM);
+    return d->mem[n];
+}
+static int device_for_each_child(struct device *parent, void *data,
+                                 int (*visit)(struct device *, void *))
+{
+    unsigned int i;
+    struct device unrelated = {0};
+    assert(parent == &current->dev && mock_children <= 2);
+    assert(!visit(&unrelated, data));
+    for (i = 0; i < mock_children; ++i) {
+        int rc = visit(&mock_fb[i].dev, data);
+        if (rc) return rc;
+    }
+    return 0;
+}
+#endif
 static int handoffs, handoff_error, busy_bar;
 static unsigned int acquired, requests;
 static int aperture_remove_conflicting_pci_devices(struct pci_dev *p, const char *name)
 {
     assert(p == current && !strcmp(name, "nvidia_rs"));
     handoffs++;
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    if (!handoff_error)
+        mock_children = 0;
+#endif
     return handoff_error;
 }
 static int mock_bar(resource_size_t start, resource_size_t size)
