@@ -103,6 +103,8 @@ mod gpu {
         pub fail_pramin_readback: bool,
         pub starts: usize,
         pub timer_step: u32,
+        pub scan_step: u32,
+        pub drop_base_write: bool,
         pub vga: std::collections::VecDeque<u32>,
         pub events: std::collections::VecDeque<u32>,
         pub core_ctrl: std::collections::VecDeque<u32>,
@@ -230,6 +232,10 @@ mod gpu {
                 *self.registers.get(&offset).unwrap_or(&0)
             };
             super::console_services::log("r", offset, word);
+            if offset == 0x616340 {
+                self.registers
+                    .insert(offset, word.wrapping_add(self.scan_step));
+            }
             if offset == nv_rs_core::gpu::timer::TIME_LO {
                 self.registers
                     .insert(offset, word.wrapping_add(self.timer_step));
@@ -248,6 +254,9 @@ mod gpu {
                 return Ok(());
             }
             super::console_services::log("w", offset, word);
+            if offset == 0x610010 && self.drop_base_write {
+                return Ok(());
+            }
             // The test device consumes supervisor acknowledgements.
             if offset == 0x6100d0 {
                 self.registers

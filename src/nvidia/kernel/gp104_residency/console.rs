@@ -1,7 +1,7 @@
 //! GP104 0208, four heads, no VBE, default VGA policy. No automatic entry.
 //! The service owner must provide interrupt ownership, OS work, clock
 //! methods and independent panel verification. A register bank is insufficient.
-use super::channel::{Authority, Page};
+use super::channel::{instance::Connection, Authority, Page};
 use super::supervisor::{Dispatcher, Handler};
 use crate::gpu::{GpuLease, GpuRegisters, LockedGpuRegisters};
 use core::num::NonZeroU32;
@@ -92,6 +92,7 @@ struct Backend<'a, S> {
     io: &'a mut GpuRegisters,
     bios: &'a mut Bios,
     services: &'a mut S,
+    connection: Option<Connection>,
 }
 
 impl<S> RegisterIo for Backend<'_, S> {
@@ -203,7 +204,14 @@ impl<S: Services> Console for Backend<'_, S> {
         if self.bios.blocked {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        self.services.post_and_verify()
+        self.services.post_and_verify()?;
+        // Never retire the exclusion on a service status alone. Check the
+        // live route, raster and prior base even for a deferred IRQ.
+        if let Some(c) = self.connection {
+            c.returned(self.io)
+                .map_err(|_| NvStatus::INVALID_LOCK_STATE)?;
+        }
+        Ok(())
     }
 }
 
@@ -217,6 +225,7 @@ pub(crate) struct Session<S> {
     id: CaptureId,
     bios: Bios,
     services: S,
+    connection: Option<Connection>,
 }
 
 fn check(lease: &GpuLease, guard: &LockedGpuRegisters, id: CaptureId) -> Result<(), Failure> {
@@ -262,6 +271,7 @@ impl<S: Services> Session<S> {
             gpu,
             ticket,
             events: Dispatcher::new(),
+            connection: None,
             id,
             bios,
             services,
@@ -292,6 +302,7 @@ impl<S: Services> Session<S> {
                 io,
                 bios: &mut self.bios,
                 services: &mut self.services,
+                connection: self.connection,
             },
         )
     }
@@ -309,6 +320,7 @@ impl<S: Services> Session<S> {
                 io,
                 bios: &mut self.bios,
                 services: &mut self.services,
+                connection: self.connection,
             },
             |backend| dispatch(&mut self.events, backend),
         )
@@ -353,6 +365,7 @@ impl<S: Services + Handler> Session<S> {
             io,
             bios: &mut self.bios,
             services: &mut self.services,
+            connection: self.connection,
         };
         let handoff = |b: &mut Backend<'_, S>| {
             self.events
@@ -425,37 +438,49 @@ impl<S: Services + Authority> Session<S> {
     }
 }
 
-use super::channel::notify::{Binding, ContextOwner, Report};
+use super::channel::notify::{Binding, ContextOwner, Report, Timing};
 
-impl<S: Services + ContextOwner> Session<S> {
+impl<S: Services + Timing> Session<S> {
     /// # Safety
     /// As for finish_save_with_core. Both fresh pages are dedicated to this
     /// transaction. The caller holds the direct system-memory channel lease
-    /// and keeps both pages pinned on any uncertain teardown.
+    /// and the instance installation point, has excluded every competing
+    /// writer and fetch, and has separately qualified the address domain
+    /// and platform return. Keep all three allocations on uncertain exit.
+    /// previous comes from this powered owner's live capture.
     pub(crate) unsafe fn check_core_reply(
         &mut self,
         guard: &mut LockedGpuRegisters,
         page: &mut Page,
         reply: &mut Page,
+        table: &mut impl ContextOwner,
+        previous: u32,
     ) -> Result<Report, Failure> {
         self.validate(guard)?;
         page.check(&self.gpu, self.id)?;
-        if !self.services.may_sleep() {
+        if self.connection.is_some() || !self.services.may_sleep() {
             return Err(Failure::Sequence);
         }
         let client = self.services.core_client(self.id)?;
         let request = page.request(reply, client)?;
-        let binding = Binding::prepare(&mut self.services, request)?;
-        page.prepare_prefix()?;
+        let mut binding = Binding::prepare(table, request, |owner| {
+            page.prepare_prefix()?;
+            let (slot, io) = guard.gp104_residency_io();
+            slot.prepare_display_with(&self.ticket, || unsafe {
+                owner.install(&self.gpu, io, previous)
+            })
+        })?;
+        self.connection = Some(binding.connection);
         let mut notification = None;
         self.handoff(guard, true, |b, saved| {
             let limit = b.services.poll_limit();
+            binding.connection.check(b.io)?;
             page.cycle(b.io, b.services, client, saved, limit, |page, io, owner| {
                 // A notification failure is not a close failure. Preserve
                 // the former and always run the bounded close on this owner.
-                notification = Some(page.submit(reply, &binding, io, owner, limit));
+                notification = Some(page.submit(reply, &mut binding, io, owner, limit));
             })?;
-            binding.retire(b.services)?;
+            binding.retire(b.io)?;
             Ok(())
         })?;
         // No release or retry on a lost response. Immediately begin the

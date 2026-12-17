@@ -1,7 +1,9 @@
 //! GP104 direct system-memory case of 580.178.04 _nv003154kms.
 //! Caller must provide the real EVO object owner. No bind via a guessed
 //! handle, an RM success status alone, or a page's DMA address.
-use super::{read, Authority, Failure, Page, RegisterIo, State, BYTES};
+use super::{
+    instance::Connection, read, Authority, Failure, GpuLease, Page, RegisterIo, State, BYTES,
+};
 use core::num::NonZeroU32;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -64,12 +66,25 @@ impl Slot {
 /// after barriers, never the values passed to bind_reply. retire handles
 /// partial binds too. Keep the instance alive until the final readback.
 /// Require invalidation and independent DMA drain before releasing pages.
-pub(crate) unsafe trait ContextOwner: Authority {
+pub(crate) unsafe trait ContextOwner {
+    /// # Safety
+    /// The caller exclusively controls this display instance and saved
+    /// base on the same live device. No fetches or peer writers. All
+    /// hardware dependencies and recovery have been separately qualified.
+    unsafe fn install(
+        &mut self,
+        gpu: &GpuLease,
+        io: &mut impl RegisterIo,
+        expected: u32,
+    ) -> Result<Connection, Failure>;
     fn plan_reply(&self, request: Request) -> Result<Object, NvStatus>;
     fn slot(&mut self, index: usize) -> Result<Slot, NvStatus>;
     fn descriptor(&mut self, offset: u32) -> Result<[u32; 6], NvStatus>;
     fn bind_reply(&mut self, request: Request, record: &Record) -> Result<(), NvStatus>;
     fn retire(&mut self, request: Request) -> Result<(), NvStatus>;
+}
+
+pub(crate) trait Timing: Authority {
     fn clock_profile(&self) -> u32;
     fn time_usec(&mut self) -> Result<u64, NvStatus>;
 }
@@ -164,22 +179,32 @@ impl Page {
     pub(crate) fn submit(
         &mut self,
         reply: &mut Page,
-        binding: &Binding,
+        binding: &mut Binding<'_, impl ContextOwner>,
         io: &mut impl RegisterIo,
-        owner: &mut impl ContextOwner,
+        owner: &mut impl Timing,
         limit: NonZeroU32,
     ) -> Result<Completion, Fault> {
-        let Binding { request, record } = *binding;
+        let (request, record) = (binding.request, binding.record);
+        binding.connection.check(io).map_err(Fault::Access)?;
         // Even a failed bind may already have exposed the reply object.
         reply.state = State::Exposed;
-        owner.bind_reply(request, &record).map_err(Fault::Owner)?;
+        binding
+            .table
+            .bind_reply(request, &record)
+            .map_err(Fault::Owner)?;
         let handle = record.entry[0];
         let bound = Slot {
             owner: Some((request, handle)),
             words: record.entry,
         };
-        if owner.slot(record.first).map_err(Fault::Owner)? != bound
-            || owner.descriptor(record.offset).map_err(Fault::Owner)? != record.words
+        if binding.table.slot(record.first).map_err(Fault::Owner)? != bound
+            || super::instance::differs(
+                binding
+                    .table
+                    .descriptor(record.offset)
+                    .map_err(Fault::Owner)?,
+                record.words,
+            )
         {
             return Err(Fault::Invalid);
         }
@@ -191,20 +216,24 @@ impl Page {
             owner,
             request,
             cursor: 8,
+            connection: binding.connection,
         };
         core_987d::first(&mut transport, handle, profile, limit)
     }
 }
 
-pub(crate) struct Binding {
+pub(crate) struct Binding<'a, T> {
+    table: &'a mut T,
+    pub(crate) connection: Connection,
     request: Request,
     record: Record,
 }
 
-impl Binding {
+impl<'a, T: ContextOwner> Binding<'a, T> {
     pub(crate) fn prepare(
-        owner: &mut impl ContextOwner,
+        owner: &'a mut T,
         request: Request,
+        install: impl FnOnce(&mut T) -> Result<Connection, Failure>,
     ) -> Result<Self, Failure> {
         let object = owner.plan_reply(request)?;
         let record = object
@@ -213,14 +242,20 @@ impl Binding {
         if owner.slot(record.first)? != Slot::EMPTY {
             return Err(Failure::Foreign);
         }
-        Ok(Self { request, record })
+        Ok(Self {
+            request,
+            record,
+            connection: install(owner)?,
+            table: owner,
+        })
     }
 
-    pub(crate) fn retire(self, owner: &mut impl ContextOwner) -> Result<(), Failure> {
-        owner.retire(self.request)?;
+    pub(crate) fn retire(self, io: &mut impl RegisterIo) -> Result<(), Failure> {
+        self.connection.check(io)?;
+        self.table.retire(self.request)?;
         // _nv037490rm ignores a failed zero write in _nv013835rm.
         // _nv037460rm can leave a software owner after failed publication.
-        if owner.slot(self.record.first)? != Slot::EMPTY {
+        if self.table.slot(self.record.first)? != Slot::EMPTY {
             return Err(Failure::Readback);
         }
         Ok(())
@@ -234,9 +269,10 @@ struct Direct<'a, I, A> {
     owner: &'a mut A,
     request: Request,
     cursor: usize,
+    connection: Connection,
 }
 
-impl<I: RegisterIo, A: ContextOwner> Direct<'_, I, A> {
+impl<I: RegisterIo, A: Timing> Direct<'_, I, A> {
     fn check(&self) -> Result<(), Fault> {
         if self
             .owner
@@ -250,7 +286,7 @@ impl<I: RegisterIo, A: ContextOwner> Direct<'_, I, A> {
     }
 }
 
-impl<I: RegisterIo, A: ContextOwner> Transport for Direct<'_, I, A> {
+impl<I: RegisterIo, A: Timing> Transport for Direct<'_, I, A> {
     type Error = Fault;
 
     fn clear_slot(&mut self) -> Result<(), Fault> {
@@ -277,6 +313,7 @@ impl<I: RegisterIo, A: ContextOwner> Transport for Direct<'_, I, A> {
             self.page.set(self.cursor + n, word)?;
         }
         self.page.flush()?;
+        self.connection.check(self.io).map_err(Fault::Access)?;
         self.io
             .write32(evo_user_area(0).offset, put)
             .map_err(Fault::Owner)?;

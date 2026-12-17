@@ -110,9 +110,58 @@ def scenario(d, disp, placement, page, fault="", exercise=None):
         # 037486 then carves an aligned suballocation. Do not rely on this.
         expected = ["e:e0a8aea:a2c0000", "A:a2c"] if fault == "alignment" else []
         require(f.state["events"] == expected, f"diagnostic {f.state['events']}")
-        # Only the local instance destructor, not a full display shutdown.
-        # It releases the software table, never writes the saved base.
-        f.call("_nv037485rm", gpu, table)
+        # _nv040172rm on the same display owner, including the actual
+        # _nv034554rm lookup, optional callback, table and client teardown.
+        # Supply the callback and client services, never their callers.
+        global_ptr = f.by_name["_nv029075rm"]
+        previous = f.q(global_ptr)
+        root, groups, obj, vtable, api = (
+            f.allocate(n) for n in (0x220, 4*0x178, 0x20, 0x20, 0x100))
+        f.wq(global_ptr, root)
+        f.wq(root+0x1e8, groups)
+        variant = page % 4
+        if variant:
+            f.wd(groups+0x54, 1)
+            f.wd(groups+0x5c, f.d(gpu+0xca4))
+        if variant >= 2:
+            f.wq(groups+0x90, obj)
+            f.wq(obj, vtable)
+            f.wq(vtable+0x10, f.STOP+0x538)
+            f.wd(obj+8, variant-2)
+        f.wq(api+0x20, f.STOP+0x540)
+        f.wd(kd+0x308, 77)
+        f.wd(kd+0x314, 0x211)
+        order = []
+
+        def callback(device, item, *_):
+            require((device, item) == (gpu, obj) and f.q(table+0xc0), "callback order")
+            order.append("callback")
+            return 0
+
+        def release(owner, client, handle, flags, info, *_):
+            require((owner, client, handle, flags, info) ==
+                    (api, 77, 0x211, 0, api+0xb8) and not f.q(table+0xc0), "client order")
+            order.append("client")
+            return 0
+
+        def finish(owner, first, second, third, *_):
+            require((owner, first, second, third) == (api, kd+0x308, kd+0x30c, kd+0x310),
+                    "teardown fields")
+            order.append("finish")
+            return 0
+
+        hooks.hook(f.STOP+0x538, callback)
+        hooks.hook(f.STOP+0x540, release)
+        hooks.hook(f.by_name["_nv054239rm"], lambda what, *_: api if what == 4 else 0)
+        hooks.hook(f.by_name["_nv054282rm"], finish)
+        f.cpu.ctl_flush_tb()
+        try:
+            f.call("_nv040172rm", gpu, kd)
+            require(order == (["callback"] if variant >= 2 else []) + ["client", "finish"]
+                    and not f.q(kd+0x308) and not f.q(kd+0x310)
+                    and f.q(groups+0x90) == (obj if variant == 3 else 0), "release order")
+        finally:
+            f.wq(global_ptr, previous)
         require(not any(f.q(table+off) for off in (0xa0, 0xa8, 0xc0, 0xc8)), "destructor")
         require(d.io == [("w", 0x610010, word)] and f.state["events"] == expected,
                 "unexpected display service")

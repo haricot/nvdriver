@@ -153,6 +153,34 @@ impl Residency {
             .is_some_and(|p| p.phase != Phase::Saved)
     }
 
+    /// Includes a saved console and an interrupted return. Neither may
+    /// lose its backing just because the next register read succeeds.
+    pub fn display_held(&self) -> bool {
+        self.display.is_some()
+    }
+
+    /// The caller holds the same device lock through setup and handoff.
+    /// No setup after save or a failed/late return. An uncertain posted
+    /// write poisons the transaction before a new owner can intervene.
+    pub fn prepare_display_with<T>(
+        &mut self,
+        ticket: &Ticket,
+        install: impl FnOnce() -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let p = self
+            .display
+            .as_mut()
+            .filter(|p| p.id == ticket.0)
+            .ok_or(Failure::Foreign)?;
+        if p.phase != Phase::Captured || self.active.is_some() {
+            return Err(Failure::Sequence);
+        }
+        p.phase = Phase::Interrupted;
+        let installed = install()?;
+        p.phase = Phase::Captured;
+        Ok(installed)
+    }
+
     /// Save before the handoff. A failed save performs no writes. Invalidate
     /// prior inventories, including after a successful return to the console.
     pub fn save_display(

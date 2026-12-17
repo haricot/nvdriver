@@ -50,14 +50,14 @@ unsafe extern "C" fn nv_rs_dma_allocate(
     align: u64,
     out: *mut [u64; 5],
 ) -> i32 {
-    assert_eq!((size, align), (4096, 4096));
+    assert!(matches!((size, align), (4096, 4096) | (0x17000, 0x10000)));
     let coherent = DMA.with_borrow(|m| m.fault != "coherence");
     unsafe { *out = [1, 0x1234, size, align, coherent.into()] };
     step("allocate")
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_dma_map(_: *mut c_void, _: *const c_void, out: *mut [u64; 3]) -> i32 {
-    unsafe { *out = [2, DMA.with_borrow(|m| m.addr), 4096] };
+unsafe extern "C" fn nv_rs_dma_map(_: *mut c_void, b: *const [u64; 5], out: *mut [u64; 3]) -> i32 {
+    unsafe { *out = [2, DMA.with_borrow(|m| m.addr), (*b)[2]] };
     step("map")
 }
 #[unsafe(no_mangle)]
@@ -68,7 +68,10 @@ extern "C" fn nv_rs_dma_sync_device(
     offset: u64,
     size: u64,
 ) -> i32 {
-    assert_eq!((offset, size), (0, 4096));
+    assert!(offset == 0 && matches!(size, 4096 | 0x17000 | 0x8000));
+    if size == 0x8000 {
+        log("table_wmb", 0, 0);
+    }
     step("sync")
 }
 #[unsafe(no_mangle)]

@@ -3,6 +3,8 @@
 //! The default cycle stays empty. An explicit, separately owned reply
 //! context is required for the one-shot notification path. No scanout
 //! stop or firmware grant follows from either.
+#[path = "instance.rs"]
+pub(crate) mod instance;
 #[path = "notify.rs"]
 pub(crate) mod notify;
 use super::supervisor::{change, expect, read, restore_clocks, Handler};
@@ -75,18 +77,26 @@ fn errno(e: Error) -> i32 {
     }
 }
 
-fn prepare(memory: &mut Manager<LinuxDma, 1>) -> Result<(Handle, u32), Error> {
-    let h = memory.allocate(BYTES, BYTES).map_err(|e| e.error)?;
+fn prepare(
+    memory: &mut Manager<LinuxDma, 1>,
+    bytes: u64,
+    align: u64,
+) -> Result<(Handle, u64), Error> {
+    let h = memory.allocate(bytes, align).map_err(|e| e.error)?;
     let info = memory.info(h)?;
     let addr = info.mapping.ok_or(Error::NotMapped)?.address;
     if !info.usable || !info.backing.coherent || addr == 0 {
         return Err(Error::InvalidMapping);
     }
     // dma_adapter.c zeroes the entire allocation. Publish no commands.
-    memory.sync_for_device(h, 0, BYTES)?;
+    memory.sync_for_device(h, 0, bytes)?;
+    Ok((h, addr))
+}
+
+fn page_word(addr: u64) -> u32 {
     // _nv022648rm +25c, descriptor aperture 2. Manager verified the
     // alignment and the inclusive end of the actual DMA mapping.
-    Ok((h, (((addr >> 12) as u32) << 4) | 1))
+    (((addr >> 12) as u32) << 4) | 1
 }
 
 // The device owner holds a 32-bit context throughout the probe.
@@ -101,6 +111,17 @@ unsafe fn allocate_memory(
     pci: *mut core::ffi::c_void,
     width: u8,
 ) -> Result<(Manager<LinuxDma, 1>, Handle, u32), i32> {
+    let (memory, h, addr) = unsafe { coherent(pci, width, BYTES, BYTES, BYTES - 1) }?;
+    Ok((memory, h, page_word(addr)))
+}
+
+unsafe fn coherent(
+    pci: *mut core::ffi::c_void,
+    width: u8,
+    bytes: u64,
+    align: u64,
+    boundary: u64,
+) -> Result<(Manager<LinuxDma, 1>, Handle, u64), i32> {
     if width != PROBE_DMA_BITS && !(cfg!(test) && width == 40) {
         return Err(-22);
     }
@@ -109,8 +130,8 @@ unsafe fn allocate_memory(
         backend,
         Constraints {
             dma_bits: width,
-            max_segment_bytes: BYTES,
-            segment_boundary_mask: BYTES - 1,
+            max_segment_bytes: bytes,
+            segment_boundary_mask: boundary,
         },
     ) {
         Ok(m) => m,
@@ -119,17 +140,17 @@ unsafe fn allocate_memory(
             return Err(errno(error));
         }
     };
-    let (handle, word) = match prepare(&mut memory) {
+    let (handle, addr) = match prepare(&mut memory, bytes, align) {
         Ok(word) => word,
         Err(error) => {
             cleanup(&mut memory)?;
             return Err(errno(error));
         }
     };
-    Ok((memory, handle, word))
+    Ok((memory, handle, addr))
 }
 
-/// Exercise both real coherent Linux mappings under an existing PCI lease.
+/// Exercise three real coherent Linux mappings under an existing PCI lease.
 /// The EDU guest gets no addresses. Values below are CPU test patterns.
 ///
 /// # Safety
@@ -150,6 +171,7 @@ pub(crate) unsafe fn check_unpublished_pair(pci: *mut core::ffi::c_void) -> Resu
             let ri = reply.info(r).map_err(errno)?;
             let qm = qi.mapping.ok_or(-5)?;
             let rm = ri.mapping.ok_or(-5)?;
+            unsafe { instance::check_private(pci, qm.address, rm.address)? };
             // Each allocation is still private. Test the same single-word
             // and barrier operations used by the direct transport.
             unsafe {
