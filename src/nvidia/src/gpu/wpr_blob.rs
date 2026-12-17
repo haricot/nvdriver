@@ -554,6 +554,20 @@ fn small<'s>(
     Ok(&scratch[..record.header.decoded_size as usize])
 }
 
+// The independently selected resident and the five-client container
+// must agree on the entire descriptor, including the PMU boot words.
+pub(crate) fn matches_gp104_resident(
+    pack: &Pack<'_>,
+    resident: &super::gp104_pmu::Resident<'_>,
+    scratch: &mut [u8],
+    workspace: &mut Workspace,
+) -> Result<bool, Error> {
+    let descriptor = small(pack, GP104_RECORDS.pmu.layout, scratch, workspace)?;
+    Ok(descriptor == resident.layout
+        && Loader::parse(descriptor)? == resident.loader
+        && super::pmu_level::boot_words(descriptor) == Some(resident.words))
+}
+
 /// Scratch bytes `compose_gv100` needs for this container: the decoded
 /// netlist, the two 512-byte bootloaders and the largest descriptor.
 pub fn gv100_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {

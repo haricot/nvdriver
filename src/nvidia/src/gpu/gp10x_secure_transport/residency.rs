@@ -27,6 +27,7 @@ pub enum Error {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Reserved,
+    PmuShadow,
     LoadStaged,
     UnloadStaged,
     Interrupted,

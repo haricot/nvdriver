@@ -8,9 +8,38 @@ use crate::fifo::{load, preempt};
 #[inline(never)]
 pub fn capture(
     scratch: &mut TopologyScratch,
+    read: impl FnMut(u32) -> Result<u32, i32>,
+    note: impl FnMut(u32, u32),
+) -> Result<(), i32> {
+    sample_fifo(scratch, read, note, None)
+}
+
+/// Additional veto on an already owned Max-Q adapter. A quiet engine may
+/// still fetch work from an enabled list. Neither this readback nor the
+/// PTOP routes establish ownership of a list or of its backing buffers.
+#[inline(never)]
+pub fn check_parked(
+    scratch: &mut TopologyScratch,
+    read: impl FnMut(u32) -> Result<u32, i32>,
+) -> Result<(), i32> {
+    sample_fifo(scratch, read, |_, _| {}, Some(true))
+}
+
+pub(crate) fn check_enabled(
+    scratch: &mut TopologyScratch,
+    read: impl FnMut(u32) -> Result<u32, i32>,
+) -> Result<(), i32> {
+    sample_fifo(scratch, read, |_, _| {}, Some(false))
+}
+
+#[inline(never)]
+fn sample_fifo(
+    scratch: &mut TopologyScratch,
     mut read: impl FnMut(u32) -> Result<u32, i32>,
     mut note: impl FnMut(u32, u32),
+    parked: Option<bool>,
 ) -> Result<(), i32> {
+    let strict = parked.is_some();
     let mut sample = |reg, code| {
         let value = read(reg).and_then(|v| {
             if v == u32::MAX || v >> 20 == 0xbad {
@@ -63,6 +92,10 @@ pub fn capture(
     let (boot, cfg, pmc) = identity;
     let count = cfg & 255;
     let mut tags = 0u32;
+    let mut lists = 0u32;
+    if strict && (boot != 0x134000a1 || cfg != 4 || scratch.masks[..4] != [1, 1, 0x26, 0x58]) {
+        return Err(-116);
+    }
     for &word in &scratch.words {
         if word & 0x23 != 0x22 {
             continue;
@@ -77,23 +110,52 @@ pub fn capture(
         {
             return Err(-71);
         }
+        // T0, CE0 and CE1 share list zero. Each other engine has
+        // its own list. Check the actual routing, not only the two counts.
+        if strict && route != (if tag >= 1 << 7 { 1 } else { tag }) {
+            return Err(-116);
+        }
+        lists |= route;
         tags |= tag;
     }
     if tags == 0 {
         return Err(-71);
     }
+    if strict && (tags != 0x1ff || lists != 0x7f) {
+        return Err(-116);
+    }
+    let expected = if parked == Some(true) { lists } else { 0 };
     // 580.178.04 _nv027923rm and _nv027859rm. Keep both engine
     // outputs (31 and 15) and the raw scheduling/preempt words.
     for base in [0x490, 0x4d0] {
-        sample(load::SCHEDULING_DISABLE, base)?;
-        sample(preempt::PREEMPT, base + 1)?;
+        // _nv028277rm disables one bit per list. Refuse pending
+        // preemptions and bracket each status pass with both reads.
+        let disabled = sample(load::SCHEDULING_DISABLE, base)?;
+        let pending = sample(preempt::PREEMPT, base + 1)?;
+        if strict && (disabled != expected || pending != 0) {
+            return Err(-16);
+        }
         for lane in 0..count {
-            sample(load::PBDMA_STATUS + 4 * lane, base + 0x10 + lane)?;
+            let value = sample(load::PBDMA_STATUS + 4 * lane, base + 0x10 + lane)?;
+            if strict && value & (1 << 15) != 0 {
+                return Err(-16);
+            }
         }
         for tag in 0..16 {
             if tags & (1 << tag) != 0 {
-                sample(load::ENGINE_STATUS + 8 * tag, base + 0x20 + tag)?;
+                let value = sample(load::ENGINE_STATUS + 8 * tag, base + 0x20 + tag)?;
+                // Conservative handoff policy. Also reject transitional
+                // states (15:13), beyond the original busy test (31).
+                if strict && value & 0x8000_e000 != 0 {
+                    return Err(-16);
+                }
             }
+        }
+        if strict
+            && (sample(preempt::PREEMPT, 0)? != 0
+                || sample(load::SCHEDULING_DISABLE, 0)? != expected)
+        {
+            return Err(-16);
         }
         if sample(0, 0)? != boot || sample(0x2004, 0)? != cfg || sample(0x200, 0)? != pmc {
             return Err(-116);

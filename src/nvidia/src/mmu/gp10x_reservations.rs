@@ -10,6 +10,25 @@ use core::num::NonZeroU64;
 
 pub const VGA_GUARD_BYTES: u64 = 256 * 1024;
 pub const VBIOS_GUARD_BYTES: u64 = 1024 * 1024;
+/// Conservative exclusions for the retained 1920x1080 GP104 console.
+/// _nv060399rm can relocate the workspace to the top of the framebuffer.
+pub mod maxq {
+    use super::Range;
+    pub const TOP: u64 = 8 << 30;
+    pub const SCREEN: Range = Range {
+        start: 0,
+        end: 0x7f0000,
+    };
+    pub const WORK: Range = Range {
+        start: 0x20e0000,
+        end: 0x2100000,
+    };
+    pub const DEST: Range = Range {
+        start: TOP - 0x20000,
+        end: TOP,
+    };
+}
+
 const WPR_GRANULE: u64 = 0x20000;
 
 /// Software correlation label, not a GpuLease or authorization. The future

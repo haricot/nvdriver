@@ -7,25 +7,13 @@ use super::*;
 use core::{ffi::c_void, num::NonZeroU64};
 use nv_rs_core::rmapi::console::ClientConsole;
 
-const TOP: u64 = 8 << 30;
+use nv_rs_core::mmu::gp10x_reservations::maxq::{DEST, SCREEN, TOP, WORK};
 const OFFSET: u64 = 16 << 20;
 const FRAME: usize = 1080 * 7680;
-const SCREEN: Range = Range {
-    start: 0,
-    end: 0x7f0000,
-};
-const WORK: Range = Range {
-    start: 0x20e0000,
-    end: 0x2100000,
-};
-const DEST: Range = Range {
-    start: TOP - 0x20000,
-    end: TOP,
-};
 
 // _nv060352rm / _nv060370rm. Valid local target, no unknown bits.
 // Strictly qualify this profile before and after the operation.
-pub(super) fn check_bases(io: &mut GpuRegisters) -> Result<(), Failure> {
+pub(crate) fn check_bases(io: &mut GpuRegisters) -> Result<(), Failure> {
     for _ in 0..2 {
         expect(io, 0x619f00, 9)?;
         expect(io, 0x619f04, ((WORK.start >> 8) as u32) | 9)?;
@@ -36,7 +24,7 @@ pub(super) fn check_bases(io: &mut GpuRegisters) -> Result<(), Failure> {
 // _nv044084rm invokes _nv060399rm *before* rereading the workspace.
 // Protect both ends of that possible copy. We never perform the move.
 // SCREEN is a conservative exclusion, not proof of the VESA mapping.
-pub(super) fn check_ranges(
+pub(crate) fn check_ranges(
     io: &mut GpuRegisters,
     snapshot: &ReservationSnapshot<'_>,
 ) -> Result<(), i32> {

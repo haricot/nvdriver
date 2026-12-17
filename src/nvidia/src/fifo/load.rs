@@ -498,6 +498,9 @@ fn stop_engine<S: Services>(
     Ok(status)
 }
 
+#[path = "load_gp104.rs"]
+pub mod gp104;
+
 /// OBJFIFO+160 _nv027753rm(gpu, fifo, 0, enable, timeout).
 fn program_context_switch_timeout<S: Services>(
     services: &mut S,

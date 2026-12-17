@@ -536,6 +536,32 @@ struct ReservationFixture {
     request: GeometryRequest,
 }
 
+// Synthetic stopped scheduler. The real retained-console capture has
+// SCHEDULING_DISABLE == 0 and must fail the firmware reservation gate.
+fn parked(io: &mut gpu::GpuRegisters) {
+    io.registers.extend([
+        (0, 0x134000a1),
+        (0x2004, 4),
+        (0x619f00, 9),
+        (0x619f04, 0x20e09),
+        (0x2390, 1),
+        (0x2394, 1),
+        (0x2398, 0x26),
+        (0x239c, 0x58),
+        (0x2630, 0x7f),
+    ]);
+    for (tag, kind) in [0, 16, 14, 13, 14, 19, 19, 19, 19].into_iter().enumerate() {
+        let tag = tag as u32;
+        let list = if tag < 7 { tag } else { 0 };
+        let base = 0x22700 + tag * 12;
+        io.registers.extend([
+            (base, 0x8000003e | tag << 26 | list << 21),
+            (base + 4, 0x80000003 | kind << 2),
+            (base + 8, if tag == 1 { 0x84015 } else { 5 }),
+        ]);
+    }
+}
+
 fn posted_gp104(loader: &mut Loader) -> ReservationFixture {
     use Evidence::Confirmed;
     let lease = gpu::GpuLease(std::ptr::from_mut(loader).cast());
@@ -545,6 +571,7 @@ fn posted_gp104(loader: &mut Loader) -> ReservationFixture {
         probe: nv_rs_core::mmu::gp10x_probe::Probe::new(),
         io: gpu::GpuRegisters::default(),
     };
+    parked(&mut guard.io);
     let post = nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED;
     let capacity_register = nv_rs_core::mmu::gp10x_vram::LOCAL_MEMORY_RANGE;
     guard
@@ -586,7 +613,16 @@ fn posted_gp104(loader: &mut Loader) -> ReservationFixture {
             wpr: Some(&[]),
             vpr: Some(&[]),
             firmware: Some(&FIRMWARE),
-            display: Some(&[]),
+            display: Some(&[
+                Range {
+                    start: 0,
+                    end: 0x7f0000,
+                },
+                Range {
+                    start: 0x20e0000,
+                    end: 0x2100000,
+                },
+            ]),
             existing_allocations: Some(&[]),
             other: Some(&[]),
         },
@@ -868,7 +904,8 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
     // 11 selector restore fails after an otherwise matching readback,
     // 12 WPR2 read access, 13 failed PRAMIN readback before SEC2 publication.
     // 14 POST no longer complete after prepare, 15 valid capacity changed.
-    for fault in 0..16 {
+    // 16 workspace moves after prepare, 17 list 6 is re-enabled.
+    for fault in 0..18 {
         ACR_NOTES.with_borrow_mut(Vec::clear);
         let capture = CaptureId {
             generation: (fault as u64 + 2).try_into().unwrap(),
@@ -912,6 +949,13 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         assert!(r.verified_graphics(&mut guard).is_err());
         guard.io.clear_pramin_fixture();
         guard.io.registers.clear();
+        parked(&mut guard.io);
+        if fault == 16 {
+            guard.io.registers.insert(0x619f04, 0x1fffe09);
+        }
+        if fault == 17 {
+            guard.io.registers.insert(0x2630, 0x3f);
+        }
         guard.io.registers.extend([
             (post, if fault == 14 { 0 } else { 2 }),
             (capacity_register, if fault == 15 { 0x206 } else { 0x208 }),
@@ -975,7 +1019,8 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
         let expected = match fault {
             0 => Ok(()),
             14 => Err(-11),
-            15 => Err(-116),
+            15 | 16 => Err(-116),
+            17 => Err(-16),
             1 => Err(-12),
             2 | 6 | 9 => Err(-110),
             _ => Err(-5),
@@ -985,11 +1030,11 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
             expected.map(|()| (placement.protected, placement.code - 1)),
             "case {fault}",
         );
-        if matches!(fault, 14 | 15) {
+        if matches!(fault, 14..=17) {
             assert_eq!(guard.io.word_at(placement.shadow), None);
             assert_eq!(guard.io.word_at(placement.instance), None);
         }
-        if matches!(fault, 8 | 9 | 13 | 14 | 15) {
+        if matches!(fault, 8 | 9 | 13..=17) {
             assert_eq!(guard.io.starts, 0);
             assert!(guard.io.descriptor.is_empty());
         }
@@ -1022,7 +1067,7 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
             expected.push((code, address as u32));
             expected.push((code + 1, (address >> 32) as u32));
         }
-        if !matches!(fault, 13..=15) {
+        if !matches!(fault, 13..=17) {
             expected.push((0x4c47_0328, 0));
         }
         expected.extend_from_slice(expected_notes);
@@ -1058,6 +1103,7 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
             );
         }
         unsafe { r.retire(&mut guard) }.unwrap();
+        parked(&mut guard.io);
         guard
             .io
             .registers

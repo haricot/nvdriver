@@ -877,3 +877,190 @@ fn traced_read_values_reproduce_the_physical_transcript() {
         assert_eq!(*actual, expected, "transcript line {}", 140_621 + index);
     }
 }
+
+#[test]
+fn gp104_stop_with_shared_list_and_late_faults() {
+    use crate::{
+        gpu::{gp104_nvdec_ownership::TopologyScratch, timeout::GpuId},
+        mmu::{engine_cache::EngineCache, engine_discovery::Topology, vram::Range},
+    };
+    use gp104::{Error, Stop};
+    let mut topo = Topology::EMPTY;
+    topo.pbdma_count = 4;
+    topo.runlist_masks[..4].copy_from_slice(&[1, 1, 0x26, 0x58]);
+    let engines = [
+        (0, 0, 0),
+        (7, 19, 0),
+        (8, 19, 1),
+        (5, 19, 2),
+        (1, 16, 0),
+        (3, 13, 0),
+        (2, 14, 0),
+        (4, 14, 1),
+        (6, 19, 3),
+    ];
+    for (i, (tag, kind, instance)) in engines.into_iter().enumerate() {
+        let list = if tag < 7 { tag } else { 0 };
+        topo.device_words[3 * i..3 * i + 3].copy_from_slice(&[
+            0x8000003e | tag << 26 | list << 21,
+            0x80000003 | kind << 2,
+            5 | instance << 26 | if tag == 1 { 0x84010 } else { 0 },
+        ]);
+    }
+    let mut cache = EngineCache::<10>::new(GpuId(1)).unwrap();
+    let owner = cache.owner();
+    cache.construct_gp104(owner, &topo).unwrap();
+    let published = cache.published(owner).unwrap();
+    let records = published.records();
+    let inputs = Inputs {
+        records,
+        pbdma_count: 4,
+        objmc: true,
+        gpu: GpuFlags {
+            byte_911: true,
+            ..GpuFlags::default()
+        },
+        mc: NO_MC,
+        clock: clock_gating::Inputs {
+            gpu_22c8: None,
+            gpu_6d41: false,
+        },
+        overrides: &[],
+        config: config(None, None, 500_000, 0).0,
+        flags: 0,
+    };
+    let buffers: Vec<_> = (0..14).map(|i| 0x1fd200 - 32 * i).collect();
+    for fault in [
+        "ok", "owner", "overlap", "active", "timeout", "busy", "reopened",
+    ] {
+        let mut owners = owners(records, &buffers, None);
+        let mut grants = core::array::from_fn(|i| {
+            owners[i]
+                .unwrap()
+                .buffers
+                .unwrap()
+                .address
+                .map(|start| Range {
+                    start,
+                    end: start + 0x20000,
+                })
+        });
+        match fault {
+            "owner" => owners[6] = None,
+            "overlap" => {
+                grants[6][1] = grants[2][0];
+                owners[6]
+                    .as_mut()
+                    .unwrap()
+                    .buffers
+                    .as_mut()
+                    .unwrap()
+                    .address[1] = grants[6][1].start;
+            }
+            "active" => {
+                owners[6]
+                    .as_mut()
+                    .unwrap()
+                    .buffers
+                    .as_mut()
+                    .unwrap()
+                    .entries = 1
+            }
+            _ => {}
+        }
+        let mut state = State {
+            mc: MC_STATE,
+            gpu_99f: false,
+            fifo_7f0: 0,
+            debug_80d: 0,
+            owners: &mut owners,
+            lpwr: lpwr::Reference::default(),
+        };
+        let mut io = Model::new();
+        for (reg, v) in [(0, 0x134000a1), (0x2004, 4), (0x100ce0, 0x208)] {
+            io.reads.insert(reg, vec![v]);
+        }
+        for (base, words) in [
+            (0x2390, &topo.runlist_masks[..4]),
+            (0x22700, &topo.device_words[..]),
+        ] {
+            for (i, &word) in words.iter().enumerate() {
+                io.reads.insert(base + i as u32 * 4, vec![word]);
+            }
+        }
+        let mut disabled = vec![0; 4];
+        disabled.extend([
+            0,
+            1,
+            1,
+            1,
+            0x21,
+            0x23,
+            0x2b,
+            0x2f,
+            0x3f,
+            if fault == "reopened" { 0x3f } else { 0x7f },
+        ]);
+        io.reads.insert(SCHEDULING_DISABLE, disabled);
+        if fault == "timeout" {
+            let mut reads = vec![0; 12];
+            reads.push(0x40);
+            io.reads.insert(preempt::PREEMPT, reads);
+            io.check.push(0x65);
+        }
+        if fault == "busy" {
+            io.reads.insert(ENGINE_STATUS + 8 * 6, vec![0, 0, 1 << 31]);
+        }
+        let mut stop = Stop::new(owner);
+        let mut scratch = TopologyScratch {
+            masks: [0; 16],
+            words: [0; 64],
+        };
+        let result = stop.run(
+            &mut io,
+            &published,
+            &inputs,
+            &mut state,
+            &grants,
+            &mut scratch,
+        );
+        let expected = match fault {
+            "owner" | "overlap" | "active" => Err(Error::Owner),
+            "timeout" => Err(Error::Engine {
+                index: 8,
+                status: NvStatus(3),
+            }),
+            "busy" => Err(Error::Engine {
+                index: 8,
+                status: NvStatus(0x3f),
+            }),
+            "reopened" => Err(Error::Readback(-16)),
+            _ => Ok(()),
+        };
+        assert_eq!(result, expected, "{fault}");
+        let count = io.events.len();
+        assert_eq!(
+            stop.run(
+                &mut io,
+                &published,
+                &inputs,
+                &mut state,
+                &grants,
+                &mut scratch
+            ),
+            Err(Error::Consumed)
+        );
+        assert_eq!(io.events.len(), count);
+        if result == Err(Error::Owner) {
+            assert!(io.events.is_empty());
+            continue;
+        }
+        let requests: Vec<_> = io
+            .events
+            .iter()
+            .filter_map(|s| s.strip_prefix("w:2638:"))
+            .collect();
+        let order = ["1", "1", "1", "20", "2", "8", "4", "10", "40"];
+        assert_eq!(requests, order[..if fault == "busy" { 8 } else { 9 }]);
+    }
+}

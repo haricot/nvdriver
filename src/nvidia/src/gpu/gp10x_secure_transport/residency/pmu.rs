@@ -1,7 +1,8 @@
-//! Host preparation of the five signed clients in the *same* residency
+//! Preparation and verified shadow transfer of the five signed clients in the *same* residency
 //! slot as the smaller Linux image. Neither the three-client transport nor
 //! its WPR readback contract accepts this claim.
-use super::{Error, Residency};
+use super::super::{verify_bytes, StageError};
+use super::{Error, Phase, Residency};
 use crate::gpu::{
     acr_load::Request,
     firmware_pack::Pack,
@@ -10,6 +11,7 @@ use crate::gpu::{
     lsf_entry::AllocationRequest,
     wpr_blob::{self, Composed, Inputs},
 };
+use crate::mmu::pramin;
 use crate::rmapi::gp10x_layout::Projection;
 use core::num::NonZeroU64;
 
@@ -48,8 +50,7 @@ impl Residency {
         })
     }
 
-    /// The host-only profile has no device upload or start operation.
-    /// Never reuse this cancellation operation for staged firmware.
+    /// Cancellation is strictly limited to untouched reservations.
     pub fn cancel_pmu(&mut self, claim: &mut PmuClaim) -> Result<(), Error> {
         let active = self
             .active
@@ -87,11 +88,15 @@ pub struct Prepared<'a> {
     claim: &'a PmuClaim,
     bytes: &'a [u8],
     image: &'a Composed,
+    inputs: Inputs,
 }
 
 impl Prepared<'_> {
     pub fn layout(&self) -> &layout::Layout {
         self.claim.layout()
+    }
+    pub fn inputs(&self) -> Inputs {
+        self.inputs
     }
     pub fn bytes(&self) -> &[u8] {
         self.bytes
@@ -138,6 +143,11 @@ impl PmuClaim {
         let output = output
             .get_mut(..self.request.allocation_bytes as usize)
             .ok_or(Profile)?;
+        if !wpr_blob::matches_gp104_resident(pack, resident, scratch, workspace)
+            .map_err(PrepareError::Firmware)?
+        {
+            return Err(ResidentMismatch);
+        }
         wpr_blob::Firmware::Gp104
             .compose_into(pack, &bound, workspace, scratch, output, composed)
             .map_err(PrepareError::Firmware)?;
@@ -162,13 +172,107 @@ impl PmuClaim {
         let pmu = composed.clients[3].ok_or(Profile)?;
         let start = pmu.placement.image_offset as usize;
         let end = start.checked_add(pmu.image_bytes as usize).ok_or(Profile)?;
-        if bytes.get(start..end) != Some(resident.image) {
+        let signature = resident.signature.bytes();
+        let lsb = pmu.placement.lsb_offset as usize;
+        if !pmu.boot_descriptor
+            || bytes.get(lsb..lsb + signature.len()) != Some(signature)
+            || bytes.get(start..end) != Some(resident.image)
+        {
             return Err(ResidentMismatch);
         }
         Ok(Prepared {
             claim: self,
             bytes,
             image: composed,
+            inputs: bound,
         })
+    }
+}
+
+// Only this claim's shadow is writable. As in the existing Pascal
+// transport, the descriptors name the primary but only signed ACR may
+// install WPR. Do not copy uninitialized host padding into the allocation.
+impl Prepared<'_> {
+    fn transfer(
+        &self,
+        window: &mut pramin::Window,
+        io: &mut impl pramin::Registers,
+    ) -> Result<(), StageError> {
+        let span = self.layout().shadow;
+        let size = self.claim.request.allocation_bytes as usize;
+        if self.bytes.is_empty()
+            || span.end.checked_sub(span.start) != Some(size as u64)
+            || self.bytes.len() > size
+            || span.end != self.layout().primary.start
+        {
+            return Err(StageError::Image);
+        }
+        window.observe_window(io.read32(0x1700).map_err(pramin::Error::Register)?)?;
+        static ZERO: [u8; 4096] = [0; 4096];
+        // Verify all bytes after the last store so aliases cannot pass a
+        // per-piece comparison. The logical image remains exactly 0xc6000.
+        for verify in [false, true] {
+            let mut offset = 0;
+            while offset < size {
+                let piece = if offset == 0 {
+                    self.bytes
+                } else {
+                    &ZERO[..ZERO.len().min(size - offset)]
+                };
+                let addr = span.start + offset as u64;
+                if verify {
+                    verify_bytes(window, io, addr, piece)?;
+                } else {
+                    window.write(io, addr, piece)?;
+                }
+                offset += piece.len();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Residency {
+    /// Caller holds exclusive physical ownership, the register lock and
+    /// power, with engines stopped. No start, WPR write or retry on error.
+    pub fn stage_pmu_shadow(
+        &mut self,
+        claim: &PmuClaim,
+        prepared: &Prepared<'_>,
+        io: &mut impl pramin::Registers,
+    ) -> Result<(), Error> {
+        let active = self
+            .active
+            .as_mut()
+            .filter(|a| a.id == claim.id && a.id == prepared.claim.id)
+            .ok_or(Error::Foreign)?;
+        if active.phase != Phase::Reserved || self.window.recovery_required() {
+            return Err(Error::Sequence);
+        }
+        active.phase = Phase::Interrupted;
+        if let Err(error) = prepared.transfer(&mut self.window, io) {
+            // Recover only the shared aperture. The exclusion remains live.
+            self.window.recover(io).map_err(Error::Restore)?;
+            return Err(Error::Transfer(error));
+        }
+        active.phase = Phase::PmuShadow;
+        Ok(())
+    }
+
+    /// Requires independently confirmed quiescence and no remaining WPR
+    /// or DMA references. A failed restore keeps the complete grant pinned.
+    pub fn retire_pmu_after_quiescence(
+        &mut self,
+        claim: &mut PmuClaim,
+        io: &mut impl pramin::Registers,
+    ) -> Result<(), Error> {
+        self.active
+            .as_ref()
+            .filter(|a| a.id == claim.id)
+            .ok_or(Error::Foreign)?;
+        self.window.recover(io).map_err(Error::Restore)?;
+        self.active = None;
+        claim.id = 0;
+        Ok(())
     }
 }

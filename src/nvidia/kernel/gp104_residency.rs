@@ -14,6 +14,7 @@ use crate::{
     gp10x_secure::{self, PreparedSecure, SignatureModes},
     gpu::{GpuLease, GpuRegisters, LockedGpuRegisters},
 };
+use channel::instance::video::scanout;
 use nv_rs_core::{
     gpu::{
         gp10x_secure_transport::{
@@ -30,6 +31,28 @@ use nv_rs_core::{
     },
     rmapi::gp10x_layout::Projection,
 };
+
+use nv_rs_abi::NvStatus;
+
+// Verify selector writes before allowing any access through the aperture.
+// A posted but ignored selector change must never target a different page.
+struct Checked<'a>(&'a mut GpuRegisters);
+impl pramin::Registers for Checked<'_> {
+    fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+        let value = RegisterIo::read32(self.0, reg)?;
+        if reg == 0x1700 && (value == u32::MAX || value >> 20 == 0xbad) {
+            return Err(NvStatus::INVALID_LOCK_STATE);
+        }
+        Ok(value)
+    }
+    fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
+        RegisterIo::write32(self.0, reg, value)?;
+        if reg == 0x1700 && self.read32(reg)? != value {
+            return Err(NvStatus::INVALID_LOCK_STATE);
+        }
+        Ok(())
+    }
+}
 
 impl pramin::Registers for GpuRegisters {
     fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
@@ -53,6 +76,20 @@ pub(crate) struct Reservation {
     gpu: GpuLease,
     claim: Option<Claim>,
     firmware: Option<PreparedSecure>,
+}
+
+// Keep the fixed-size PTOP scratch out of the allocation and launch frames.
+// No selector, scheduler or display writes. The caller still owns the
+// physical grant, list shutdown and continuous power across this check.
+#[inline(never)]
+fn check_maxq_engines(io: &mut GpuRegisters) -> Result<(), i32> {
+    use nv_rs_core::gpu::{gp104_fifo_observe, gp104_nvdec_ownership::TopologyScratch};
+    let mut scratch = TopologyScratch {
+        masks: [0; 16],
+        words: [0; 64],
+    };
+    gp104_fifo_observe::check_parked(&mut scratch, |r| RegisterIo::read32(io, r).map_err(|_| -5))?;
+    scanout::check_bases(io).map_err(|_| -116)
 }
 
 // Keep physical ownership, WPR/VPR coverage and all display interlocks
@@ -106,6 +143,13 @@ fn checked_heap(
         return Err(-16);
     }
     let heap = Projection::new(geometry).map_err(|_| -22)?;
+    if lease.device()? == 0x1be0 {
+        // Removing the firmware framebuffer does not release the scanout
+        // or either workspace. Require explicit coverage in this inventory.
+        let io = guard.gp104_residency_io().1;
+        scanout::check_ranges(io, &snapshot)?;
+        check_maxq_engines(io)?;
+    }
     Ok(heap)
 }
 
@@ -118,7 +162,7 @@ pub(crate) struct PmuReservation {
 impl PmuReservation {
     /// # Safety
     /// Same physical ownership and serialized power invariants as
-    /// Reservation::acquire. Only the five-client host path accepts this type.
+    /// Reservation::acquire. Only the five-client path accepts this type.
     pub(crate) unsafe fn acquire(
         lease: &GpuLease,
         guard: &mut LockedGpuRegisters,
@@ -141,6 +185,67 @@ impl PmuReservation {
         &self,
     ) -> &nv_rs_core::gpu::gp10x_secure_transport::residency::pmu::PmuClaim {
         &self.claim
+    }
+
+    /// # Safety
+    /// The caller continuously owns this generation and the physical
+    /// exclusion. Keep selectors, scheduling, power and removal serialized.
+    /// A stopped Falcon is necessary here but cannot grant the memory.
+    #[inline(never)]
+    pub(crate) unsafe fn stage_shadow(
+        &self,
+        guard: &mut LockedGpuRegisters,
+        prepared: &nv_rs_core::gpu::gp10x_secure_transport::residency::pmu::Prepared<'_>,
+    ) -> Result<(), i32> {
+        use nv_rs_core::gpu::{acr_load, gp106_sec2_boot, nvdec_hs_run as flcn};
+        if !guard.matches_gpu(&self.gpu) || self.gpu.device()? != 0x1be0 {
+            return Err(-19);
+        }
+        if guard.gp10x_recovery_required() {
+            return Err(-16);
+        }
+        if guard.gp104_posted_capacity()? != self.claim.layout().graphics.capacity() {
+            return Err(-116);
+        }
+        let (slot, io) = guard.gp104_residency_io();
+        let inputs = prepared.inputs();
+        check_maxq_engines(io)?;
+        for (reg, expected) in [
+            (0x10ac08, inputs.pmu_debug_word),
+            (0x21644, inputs.nvdec_select_word),
+            (0x10a108, inputs.pmu_hwcfg),
+            (0x87108, inputs.sec2_hwcfg),
+        ] {
+            supervisor::expect(io, reg, expected).map_err(|_| -116)?;
+        }
+        // _nv028552rm. Refuse an unobserved halt, never force a reset.
+        for base in [acr_load::PMU_BASE, gp106_sec2_boot::BASE] {
+            if supervisor::read(io, base + flcn::CPUCTL).map_err(|_| -5)? & flcn::CPUCTL_HALTED == 0
+            {
+                return Err(-16);
+            }
+        }
+        slot.stage_pmu_shadow(&self.claim, prepared, &mut Checked(io))
+            .map_err(|e| match e {
+                Error::Transfer(_) | Error::Restore(_) => -5,
+                Error::Sequence => -16,
+                Error::Foreign => -19,
+                _ => -22,
+            })
+    }
+
+    /// # Safety
+    /// All references have retired and WPR is released. The grant remains
+    /// exclusive until the shared window has also been restored.
+    pub(crate) unsafe fn retire(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), Error> {
+        if !guard.matches_gpu(&self.gpu) || self.gpu.identity().is_err() {
+            return Err(Error::Foreign);
+        }
+        if guard.gp10x_recovery_required() {
+            return Err(Error::Busy);
+        }
+        let (slot, io) = guard.gp104_residency_io();
+        slot.retire_pmu_after_quiescence(&mut self.claim, &mut Checked(io))
     }
 
     pub(crate) fn cancel(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), Error> {
@@ -238,7 +343,7 @@ impl Reservation {
         self.check_gpu(guard)?;
         let claim = self.claim.as_ref().ok_or(Error::Foreign)?;
         let (slot, io) = guard.gp104_residency_io();
-        slot.retire_after_quiescence(claim, io)?;
+        slot.retire_after_quiescence(claim, &mut Checked(io))?;
         self.claim = None;
         self.firmware = None;
         Ok(())
@@ -266,7 +371,7 @@ impl Reservation {
             .as_mut()
             .ok_or(Error::Sequence)?
             .staging_parts(unload);
-        slot.stage(claim, image, tables, io)
+        slot.stage(claim, image, tables, &mut Checked(io))
     }
 
     /// Stage and run the signed load once under a single operation guard.
@@ -302,6 +407,9 @@ impl Reservation {
         self.launch = LaunchState::Attempted;
         if guard.gp104_posted_capacity()? != claim.graphics().capacity() {
             return Err(-116);
+        }
+        if self.gpu.device()? == 0x1be0 {
+            check_maxq_engines(guard.gp104_residency_io().1)?;
         }
         unsafe { self.stage(guard, false) }.map_err(|_| -5)?;
         self.note(guard, 0x4c47_0328, 0);

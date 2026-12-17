@@ -3,6 +3,7 @@
 #[path = "scanout.rs"]
 pub(crate) mod scanout;
 use super::*;
+use crate::gp104_residency::Checked;
 use nv_rs_core::{
     gpu::gp10x_secure_transport::residency::display::Ticket,
     mmu::{
@@ -252,26 +253,6 @@ impl<'a> Instance<Video<'a>> {
         slot.release_video(&self.storage.claim).map_err(|_| -16)?;
         self.storage.regions.exchange_regions(self.storage.backup);
         self.state = State::Released;
-        Ok(())
-    }
-}
-
-// Verify selector writes before allowing any access through the aperture.
-// A posted but ignored selector change must never target a different page.
-struct Checked<'a>(&'a mut GpuRegisters);
-impl pramin::Registers for Checked<'_> {
-    fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
-        let value = RegisterIo::read32(self.0, reg)?;
-        if reg == 0x1700 && (value == u32::MAX || value >> 20 == 0xbad) {
-            return Err(NvStatus::INVALID_LOCK_STATE);
-        }
-        Ok(value)
-    }
-    fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
-        RegisterIo::write32(self.0, reg, value)?;
-        if reg == 0x1700 && self.read32(reg)? != value {
-            return Err(NvStatus::INVALID_LOCK_STATE);
-        }
         Ok(())
     }
 }
