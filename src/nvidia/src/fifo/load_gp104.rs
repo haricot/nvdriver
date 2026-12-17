@@ -2,13 +2,17 @@
 //! acquire a firmware-owned FIFO, create a scheduler or grant VRAM.
 use super::*;
 use crate::{
-    gpu::{gp104_fifo_observe as fifo, gp104_nvdec_ownership::TopologyScratch},
+    gpu::{
+        gp104_fifo_observe as fifo,
+        gp104_nvdec_ownership::TopologyScratch,
+        legacy_hal::{chip::ChipId, fifo as hal},
+    },
     mmu::{
         engine_cache,
         gp10x_reservations::{maxq, VBIOS_GUARD_BYTES},
+        placement::{InternalHeap, Request},
         vram::Range,
     },
-    rmapi::gp10x_layout::RUNLIST_BYTES,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -18,23 +22,76 @@ pub enum Error {
     Service(NvStatus),
     Engine { index: u32, status: NvStatus },
     Consumed,
+    Memory,
 }
 
-/// Hold this state in the scheduler for its entire generation. Even an
-/// incomplete preempt may have changed the hardware. Never release buffers,
-/// retry or enable scheduling on the basis of an error.
+// _nv040411rm selects the GR list. Only that list includes groups in
+// _nv040339rm. Use the channel manager's cached count and _nv040406rm,
+// not the entry size of a GV100. No guest, SLI or size override here.
+fn request(capacity: init::Capacity, graphics: bool) -> Result<Request, Error> {
+    let count = capacity.channels;
+    if count > u32::MAX / 2 || init::capacity(count, None) != Ok(capacity) {
+        return Err(Error::Owner);
+    }
+    let entries = count + if graphics { capacity.groups } else { 0 };
+    Ok(Request {
+        size: u64::from(entries) * u64::from(hal::runlist_entry_size(ChipId::Gp104)),
+        alignment: RUNLIST_BUFFER_ALIGNMENT,
+        small_pages: false,
+    })
+}
+
+/// Keep the borrowed cache and both grants per list in the scheduler for
+/// its entire generation. Even an incomplete preempt can change hardware.
+/// Dropping this object neither releases buffers nor enables scheduling.
 #[must_use]
-pub struct Stop {
-    owner: engine_cache::Owner,
+pub struct Stop<'a> {
+    records: &'a [EngineRecord],
+    spans: [[Range; 2]; 7],
     attempted: bool,
 }
 
-impl Stop {
-    pub fn new(owner: engine_cache::Owner) -> Self {
-        Self {
-            owner,
-            attempted: false,
+impl<'a> Stop<'a> {
+    /// Reserve from a *previously granted* allocator, in first-engine order.
+    /// No partial allocation escapes on failure. The scheduler must initialize
+    /// its own empty owners on these buffers before run can use them.
+    pub fn reserve(
+        cache: &'a engine_cache::Published<'_>,
+        capacity: init::Capacity,
+        heap: &mut InternalHeap<4>,
+    ) -> Result<Self, Error> {
+        let records = cache.records();
+        validate_records(records)?;
+        let mut next = *heap;
+        let mut spans = [[Range { start: 0, end: 0 }; 2]; 7];
+        for i in 0..9 {
+            let (list, _, _) = row(records, i).map_err(Error::Service)?;
+            let pair = &mut spans[list as usize];
+            if pair[0].end != 0 {
+                continue;
+            }
+            let req = request(capacity, list == 0)?;
+            for span in pair {
+                let allocation = next.allocate(req).map_err(|_| Error::Memory)?;
+                let start = allocation.address;
+                let end = start.checked_add(allocation.bytes).ok_or(Error::Memory)?;
+                if start < maxq::WORK.end || end > maxq::TOP - VBIOS_GUARD_BYTES {
+                    return Err(Error::Memory);
+                }
+                *span = Range { start, end };
+            }
         }
+        *heap = next;
+        Ok(Self {
+            records,
+            spans,
+            attempted: false,
+        })
+    }
+
+    /// The allocator must include these ranges in its live inventory.
+    pub fn spans(&self) -> &[Range] {
+        self.spans.as_flattened()
     }
 
     /// The caller retains the power, scheduler and register locks and the
@@ -43,20 +100,33 @@ impl Stop {
     pub fn run(
         &mut self,
         services: &mut impl Services,
-        cache: &engine_cache::Published<'_>,
         inputs: &Inputs<'_>,
         state: &mut State<'_>,
-        grants: &[[Range; 2]; 7],
         scratch: &mut TopologyScratch,
     ) -> Result<(), Error> {
         if self.attempted {
             return Err(Error::Consumed);
         }
         self.attempted = true;
-        if cache.owner() != self.owner || !core::ptr::eq(cache.records(), inputs.records) {
+        if !core::ptr::eq(self.records, inputs.records)
+            || inputs.pbdma_count != 4
+            || inputs.config.wait_timeout_us == 0
+            || inputs.gpu.byte_917
+            || inputs.gpu.word_918 != 0
+            || inputs.gpu.byte_926
+            || state.owners.len() < 7
+            || state.owners[7..].iter().any(Option::is_some)
+        {
             return Err(Error::Owner);
         }
-        validate(inputs, state, grants)?;
+        // _nv028181rm discovers missing owners *after* disabling scheduling.
+        // Check all of them here before the first disable.
+        for (owner, pair) in state.owners.iter().zip(&self.spans) {
+            let init = Buffers::at_init(pair.map(|r| r.start));
+            if !owner.is_some_and(|o| o.buffers == Some(init) && !o.scheduler_50) {
+                return Err(Error::Owner);
+            }
+        }
         let read = |s: &mut dyn RegisterIo, r| s.read32(r).map_err(|_| -5);
         fifo::check_enabled(scratch, |r| read(services, r)).map_err(Error::Readback)?;
         // _nv027770rm visits the whole engine cache, including *three*
@@ -73,22 +143,13 @@ impl Stop {
     }
 }
 
-// Check every owner before the first disable, including the last one.
-// _nv028181rm discovers missing owners *after* disabling scheduling.
-fn validate(inputs: &Inputs<'_>, state: &State<'_>, grants: &[[Range; 2]; 7]) -> Result<(), Error> {
-    if hardware_engine_count(inputs.records) != Ok(9)
-        || inputs.pbdma_count != 4
-        || inputs.config.wait_timeout_us == 0
-        || inputs.gpu.byte_917
-        || inputs.gpu.word_918 != 0
-        || inputs.gpu.byte_926
-        || state.owners.len() < 7
-    {
+fn validate_records(records: &[EngineRecord]) -> Result<(), Error> {
+    if hardware_engine_count(records) != Ok(9) {
         return Err(Error::Owner);
     }
     let mut seen = 0u32;
     for index in 0..9 {
-        let (list, tag, _) = row(inputs.records, index).map_err(Error::Service)?;
+        let (list, tag, _) = row(records, index).map_err(Error::Service)?;
         let lanes: &[u32] = match tag {
             0 => &[0, 1],
             7 => &[0],
@@ -97,36 +158,28 @@ fn validate(inputs: &Inputs<'_>, state: &State<'_>, grants: &[[Range; 2]; 7]) ->
             3 | 4 | 6 => &[3],
             _ => return Err(Error::Owner),
         };
-        if list != (if tag < 7 { tag } else { 0 })
-            || inputs.records[index as usize].pbdmas() != lanes
+        let graphics = records[index as usize].descriptor() == clock_gating::GRAPHICS_DESCRIPTOR;
+        if graphics != (tag == 0)
+            || list != (if tag < 7 { tag } else { 0 })
+            || records[index as usize].pbdmas() != lanes
             || seen & (1 << tag) != 0
         {
             return Err(Error::Owner);
         }
         seen |= 1 << tag;
     }
-    for (owner, pair) in state.owners.iter().zip(grants) {
-        let init = Buffers::at_init(pair.map(|r| r.start));
-        if !owner.is_some_and(|o| o.buffers == Some(init) && !o.scheduler_50) {
-            return Err(Error::Owner);
-        }
-    }
-    for (i, range) in grants.iter().flatten().enumerate() {
-        if range.start < maxq::WORK.end
-            || !range.start.is_multiple_of(RUNLIST_BUFFER_ALIGNMENT)
-            || range.end > maxq::TOP - VBIOS_GUARD_BYTES
-            || range
-                .end
-                .checked_sub(range.start)
-                .is_none_or(|len| len < RUNLIST_BYTES)
-            || grants
-                .iter()
-                .flatten()
-                .take(i)
-                .any(|p| p.start < range.end && range.start < p.end)
-        {
-            return Err(Error::Owner);
-        }
-    }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn gp104_stop_original_requests() {
+    for channels in [1, 32, 1024, 2048, 4096, 8192] {
+        let capacity = init::capacity(channels, None).unwrap();
+        for (graphics, factor) in [(true, 16), (false, 8)] {
+            let req = request(capacity, graphics).unwrap();
+            assert_eq!(req.size, u64::from(channels) * factor);
+            assert_eq!(req.alignment, 4096);
+        }
+    }
 }

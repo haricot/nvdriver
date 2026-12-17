@@ -882,7 +882,7 @@ fn traced_read_values_reproduce_the_physical_transcript() {
 fn gp104_stop_with_shared_list_and_late_faults() {
     use crate::{
         gpu::{gp104_nvdec_ownership::TopologyScratch, timeout::GpuId},
-        mmu::{engine_cache::EngineCache, engine_discovery::Topology, vram::Range},
+        mmu::{engine_cache::EngineCache, engine_discovery::Topology, placement::InternalHeap},
     };
     use gp104::{Error, Stop};
     let mut topo = Topology::EMPTY;
@@ -929,33 +929,38 @@ fn gp104_stop_with_shared_list_and_late_faults() {
         config: config(None, None, 500_000, 0).0,
         flags: 0,
     };
-    let buffers: Vec<_> = (0..14).map(|i| 0x1fd200 - 32 * i).collect();
+    let capacity = init::capacity(4096, None).unwrap();
+    // Exactly 14 page-rounded grants. Abort atomically even if only
+    // the final allocation fails, or a firmware exclusion is touched.
+    let top = 0x1fd210000;
+    for (start, end) in [(top - 0xd0000, top), (0, 0x2110000), (0, 8 << 30)] {
+        let mut heap = InternalHeap::<4>::new(start, end).unwrap();
+        let before = heap;
+        assert!(matches!(
+            Stop::reserve(&published, capacity, &mut heap),
+            Err(Error::Memory)
+        ));
+        assert_eq!(heap, before);
+    }
+    let buffers: Vec<_> = (0..14).map(|i| 0x1fd200 - 16 * i).collect();
     for fault in [
         "ok", "owner", "overlap", "active", "timeout", "busy", "reopened",
     ] {
+        let mut heap = InternalHeap::<4>::new(top - 0xe0000, top).unwrap();
+        let mut stop = Stop::reserve(&published, capacity, &mut heap).unwrap();
+        assert!(heap.free_ranges().is_empty());
+        assert_eq!(stop.spans().len(), 14);
         let mut owners = owners(records, &buffers, None);
-        let mut grants = core::array::from_fn(|i| {
-            owners[i]
-                .unwrap()
-                .buffers
-                .unwrap()
-                .address
-                .map(|start| Range {
-                    start,
-                    end: start + 0x20000,
-                })
-        });
         match fault {
             "owner" => owners[6] = None,
             "overlap" => {
-                grants[6][1] = grants[2][0];
                 owners[6]
                     .as_mut()
                     .unwrap()
                     .buffers
                     .as_mut()
                     .unwrap()
-                    .address[1] = grants[6][1].start;
+                    .address[1] = stop.spans()[4].start;
             }
             "active" => {
                 owners[6]
@@ -1011,19 +1016,11 @@ fn gp104_stop_with_shared_list_and_late_faults() {
         if fault == "busy" {
             io.reads.insert(ENGINE_STATUS + 8 * 6, vec![0, 0, 1 << 31]);
         }
-        let mut stop = Stop::new(owner);
         let mut scratch = TopologyScratch {
             masks: [0; 16],
             words: [0; 64],
         };
-        let result = stop.run(
-            &mut io,
-            &published,
-            &inputs,
-            &mut state,
-            &grants,
-            &mut scratch,
-        );
+        let result = stop.run(&mut io, &inputs, &mut state, &mut scratch);
         let expected = match fault {
             "owner" | "overlap" | "active" => Err(Error::Owner),
             "timeout" => Err(Error::Engine {
@@ -1040,14 +1037,7 @@ fn gp104_stop_with_shared_list_and_late_faults() {
         assert_eq!(result, expected, "{fault}");
         let count = io.events.len();
         assert_eq!(
-            stop.run(
-                &mut io,
-                &published,
-                &inputs,
-                &mut state,
-                &grants,
-                &mut scratch
-            ),
+            stop.run(&mut io, &inputs, &mut state, &mut scratch),
             Err(Error::Consumed)
         );
         assert_eq!(io.events.len(), count);
