@@ -237,8 +237,10 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         }
         if (gp104_schedule_window) {
             window = devm_kzalloc(&pdev->dev, 4096, GFP_KERNEL);
-            if (!window)
-                return -ENOMEM;
+            if (!window) {
+                error = -ENOMEM;
+                goto fail_lease;
+            }
         }
         if (gp104_scan_observe) {
             scan = devm_kcalloc(&pdev->dev, 4098, sizeof(u64), GFP_KERNEL);
