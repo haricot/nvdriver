@@ -15,12 +15,17 @@ est terminé. Le retrait de la console Linux laisse la dalle en balayage.
 Les relevés antérieurs permettent maintenant de protéger trois plages
 de VRAM. Ils ne donnent pas la liste complète des zones libres.
 
-**Retour de l’image.** Le pilote sait sauvegarder puis réparer les pixels
-si le mode vidéo et le lien vers la dalle sont revenus. Ce chemin utilise
-les accès PCI et VRAM du pilote. Seuls les bancs de test l’ont exécuté.
-Il manque encore le service de plateforme qui reprend la sortie, vérifie
-que la dalle répond et garantit l’usage exclusif de la mémoire. Une
-console Linux interactive exige également de rétablir son pilote.
+**Retour de l’image.** Le pilote sait demander le réveil du récepteur
+DisplayPort intégré à la dalle et contrôler sa synchronisation avant
+et après la réparation des pixels. Le code nécessite que la carte
+émette toujours le signal vidéo initial et que la dalle puisse répondre
+sur le canal auxiliaire. Les essais ont utilisé des registres simulés.
+**Le démarrage du pilote n’active pas encore ce code.**
+
+Il reste à relier la gestion de l’écran au propriétaire de la carte sur
+le portable. Il doit notamment garantir l’accès exclusif au canal auxiliaire
+et à la mémoire, puis rétablir le mode vidéo si la carte a cessé d’émettre.
+La console Linux interactive exige également de rétablir son pilote.
 
 **La première ouverture GP104 s’arrête encore à `-95`** dans
 [adapter_start.rs](../src/nvidia/kernel/adapter_start.rs#L2487-L2554).
@@ -106,6 +111,93 @@ l’attente VGA, une écriture incomplète et la mémoire modifiée en cours de
 copie. Tant que la carte pointe sur la nouvelle table, sa réservation reste
 active, même après une copie réussie. Le pilote ne force pas l’ancienne
 valeur `1` dans `0x610010`.
+
+### Comment le pilote vérifie la dalle intégrée
+
+**[Rust, carte simulée]** Le [réveil du récepteur eDP](../src/nvidia/kernel/gp104_residency/edp.rs)
+passe par [la sauvegarde et la restitution de l’image](../src/nvidia/kernel/gp104_residency/scanout.rs),
+appelées par [le gestionnaire de retour](../src/nvidia/kernel/gp104_residency/interrupt.rs).
+Il s’applique à la dalle interne du GX501VIK quand la sortie SOR1_B
+envoie encore le signal de la tête 0. Il ne peut pas rétablir une
+alimentation coupée, redémarrer l’émetteur, renégocier un lien perdu
+ni garantir le rétroéclairage.
+
+Un échec de synchronisation avant la copie interdit toute réparation.
+Si le signal se perd **après** la copie, les pixels ont pu changer mais
+le pilote refuse de déclarer l’écran rétabli. Dans les deux cas, la
+table vidéo reste réservée. Les lectures du récepteur et la copie se
+font hors du gestionnaire d’interruption.
+
+| Moment | Ce que le pilote vérifie |
+| --- | --- |
+| Sauvegarde | ROM de la même capture, sortie interne, caractéristiques du récepteur, débit, nombre de lignes, état de marche et synchronisation initiale. |
+| Après POST et fermeture synchrone des interruptions | Même propriétaire PCI, table toujours réservée, même route, mode VGA rendu, balayage et correspondance des deux vues des pixels. |
+| Avant la copie | Réveil conditionnel, confirmation de l’état D0 et de la configuration, puis deux lectures de la synchronisation. |
+| Après la copie | Relecture des pixels par les deux vues, nouvel examen du récepteur, du mode, de la route et du balayage. |
+
+**[D/E, BIOS]** La première ligne de la table des sorties désigne la
+dalle interne. L’entrée 7 de la table à `0x5586` donne l’indice AUX 1,
+selon les instructions aux décalages `0x41f6` et `0xbdde`. Le registre
+de contrôle est `0xd9a4`. Le code vérifie le profil de ROM,
+la somme et les entrées attendues avant de s’en servir. Il n’exécute
+aucun code de la ROM dans le noyau. Les numéros du lien D, de SOR1 et
+du contrôleur AUX proviennent de mécanismes distincts.
+
+Les [deux demandes de réveil du BIOS](../tools/gp104/emulate_edp.py)
+portent sur un octet à `0x600`. Lorsque le récepteur indique D3 ou
+D3 avec canal auxiliaire actif, le pilote applique le masque du BIOS,
+demande D0, attend une milliseconde, relit la valeur et émet la seconde
+demande. Il attend encore une milliseconde avant le contrôle. Si le
+récepteur est déjà en D0, il ne reçoit aucune commande d’alimentation.
+Même une lecture DPCD nécessite des écritures dans le contrôleur AUX.
+
+La [définition des registres DisplayPort dans Linux](https://github.com/torvalds/linux/blob/master/include/drm/display/drm_dp.h)
+distingue la récupération de l’horloge, l’égalisation et le verrouillage
+des symboles. Le pilote exige les trois pour chaque ligne active, ainsi
+que l’alignement entre lignes. Chaque échantillon regroupe les trois
+octets à `0x202–0x204` dans une seule réponse. La lecture courte, le
+refus du récepteur, le changement de débit, l’horloge bloquée ou la
+perte de synchronisation interrompent la tentative. Si une transaction
+reste en cours, le pilote ne retire pas la requête. Le propriétaire
+doit isoler le canal. Le pilote ne réinitialise pas le contrôleur.
+
+**[E, comparaison]** Quatre cas comparent 352 opérations du BIOS avec
+le pilote Rust. L’ordre, les adresses et tous les octets transmis
+concordent. Sur huit écritures, deux mots hors de l’octet transmis
+contiennent des résidus de la pile du BIOS. Rust les met à zéro.
+Les contrôles supplémentaires avant la prise du canal et après sa
+restitution sont vérifiés séparément. Dans la simulation avec perte
+de signal, le BIOS essaie successivement les débits codés `14h`, `0ah`
+et `06h`. Les trois octets d’état finissent à zéro au lieu de
+`77 77 01` dans le cas synchronisé à quatre lignes. Les deux chemins
+renvoient un succès VBE.
+
+Le [banc du pilote 580](../tools/gp104/emulate_edp_rm.py) vérifie les
+cinq méthodes choisies pour le GP104, les 16 valeurs du champ
+d’activité et 18 transactions. Le chemin du gestionnaire de ressources
+NVIDIA suspend les interrogations automatiques de la dalle. Le code
+Rust exige que leur propriétaire les ait déjà suspendues. Une écriture
+refusée peut rendre un statut de fonction nul avec un code de réponse
+non nul. Une lecture courte peut également rendre zéro. Le contrôle
+porte donc sur la réponse et sa longueur. Le chemin de retour du BIOS
+et ce chemin NVIDIA n’ont pas la même séquence de réinitialisation.
+
+**[E, comparaison indépendante]** Le banc exécute la
+[fonction Linux `drm_dp_channel_eq_ok`](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/display/drm_dp_helper.c#L72-L103)
+sous Unicorn avec les mêmes états simulés que le pilote Rust. Il lit les
+instructions dans le fichier du module Manjaro 7.3.9-1 sans le charger.
+Les 65 536 valeurs des deux premiers octets ont été croisées avec les
+deux valeurs du bit d’alignement pour une, deux et quatre lignes.
+Les 393 216 décisions concordent. La réponse entièrement à `ff`, testée
+séparément, est refusée par le pilote Rust.
+
+Cette comparaison a révélé une interruption prématurée des délais AUX.
+Le filtre d’erreur des registres rejetait aussi une valeur valide de
+l’horloge, `0xbad00100`. Le pilote utilise désormais le contrôle des
+cinq bits de poids faible de `_nv059598rm`, comme le chemin console,
+puis calcule le temps écoulé sur 32 bits comme le BIOS. Une lecture
+instable interrompt l’opération. Le [test de régression](../src/nvidia/tests/gp104/edp_cases.rs)
+couvre aussi le passage par zéro et une horloge qui recule.
 
 ### Pourquoi Nouveau sait reprendre l’écran
 
@@ -380,10 +472,10 @@ confirmé, la libération exige le masquage de la source, la fermeture
 synchrone du gestionnaire et la fin des accès DMA. Ces deux dernières
 garanties appartiennent à l’appelant.
 
-**Le réveil physique de la dalle reste à réaliser.** L’adaptateur doit
+**Le réveil de la dalle reste à vérifier sur le portable.** L’adaptateur doit
 compléter les plages occupées, fournir les droits exclusifs sur le
-canal et sa source d’interruptions, ainsi que le service qui rétablit
-la dalle. La valeur initiale `1` lue en `0x610010` ne documente aucune
+canal et sa source d’interruptions, puis rétablir la sortie si elle a
+cessé d’émettre. La valeur initiale `1` lue en `0x610010` ne documente aucune
 commande de retour. L’ouverture normale
 et les paramètres Laboratory n’activent pas ce chemin. Le pilote n’a
 lancé aucune commande de démarrage du PMU. Son état physique reste inconnu.
@@ -424,14 +516,24 @@ Ces tests n’ouvrent aucun périphérique et ne demandent aucun privilège.
 Le dernier test compare la séquence de création et la première synchronisation.
 La suite ciblée étendue utilise aussi des archives de validation privées.
 Avec une archive EVO complète, une image locale de la ROM et son empreinte
-archivée séparément, les deux vérifications supplémentaires se lancent ainsi.
+archivée séparément, les vérifications supplémentaires se lancent ainsi.
 
 ```sh
 python3 -B tools/gp104/emulate_workspace.py "$EVO_RUN"
 python3 -B tools/gp104/emulate_vesa.py "$ROM" --sha256 "$ROM_SHA256"
+python3 -B tools/gp104/emulate_edp_rm.py
+(
+    set -eu
+    sortie=$(mktemp)
+    trap 'rm -f -- "$sortie"' EXIT
+    python3 -B tools/gp104/emulate_edp.py "$ROM" --sha256 "$ROM_SHA256" > "$sortie"
+    NV_RS_GP104_EDP_SHADOW="$ROM" NV_RS_GP104_EDP_ORACLE="$sortie" \
+        cargo test --locked --offline -p nv-rs-core --test gp104_first_open_inputs \
+        edp_cases -- --include-ignored --nocapture
+)
 ```
 
-Les 55 tests GP104 ciblés ont réussi sur l’hôte et dans QEMU. Le banc
+Les 61 tests GP104 ciblés ont réussi sur l’hôte et dans QEMU. Le banc
 d’interruptions appelle les fonctions Rust avec des registres simulés.
 Le [contrôle de compilation](../src/nvidia/kernel/codegen_audit.rs)
 conserve les fonctions de gestion vidéo, de masquage et de copie
@@ -439,14 +541,13 @@ des pixels pour contrôler le code produit avec les options du noyau,
 même lorsque le module final ne les appelle pas. Le calcul du placement
 utilise 520 octets de pile. La limite du projet est de 1 024 par fonction.
 
-**[Validation hors ligne]** Le code du pilote à `418e2ff2` a passé les
+**[Validation hors ligne]** Le pilote à `fa358885` a passé les
 35 contrôles de `tools/validate_all.sh --offline` dans un clone propre
-pour 7.3.9-1-MANJARO. Les 1 858 tests Rust ont réussi. La pile maximale
+pour 7.3.9-1-MANJARO. Les 1 863 tests Rust ont réussi. La pile maximale
 par fonction atteint 1 016 octets dans le module et 840 octets dans
-l’objet d’audit. Le contrôle IBT du module était actif. Le premier essai
-à `03705a61` avait repéré un appel indirect à `memcmp`. La comparaison
-vérifie maintenant chaque pixel sans cet appel. Le rejeu étendu à
-`96b0b3dd` inclut les deux programmes émulés reliés par VBE.
+l’objet d’audit. Le contrôle IBT du module était actif. Le rejeu étendu
+inclut les deux programmes émulés reliés par VBE, le contrôle du
+réveil de la dalle et les cas de perte de synchronisation.
 Le contrôle sur le portable est resté désactivé.
 
 **[QEMU, Linux]** Deux pages de 4 Kio et un bloc de 92 Kio aligné sur
