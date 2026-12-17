@@ -9,35 +9,94 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
+const DISP: u32 = 1 << 26;
+
+/// Software fields from the retained intr owner. Never derive them from
+/// the pending register. The default cold PF mask covers other engines.
+#[derive(Clone, Copy)]
+pub(crate) struct Route {
+    pub id: CaptureId,
+    pub owned: u32,
+    pub allowed: u32,
+    pub rail_gated: bool,
+}
+
+impl Route {
+    fn check(self, id: CaptureId) -> Result<(), Failure> {
+        if self.id != id || self.owned != DISP || self.allowed & DISP == 0 || self.rail_gated {
+            return Err(Failure::Foreign);
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// Retain the single physical GP104 producer, D0, verified policy,
+    /// exclusive vector and operation lock. Other sources must stay off.
+    /// No source ACK, pending clear or unowned register modification.
+    pub(crate) unsafe fn program(
+        self,
+        io: &mut GpuRegisters,
+        id: CaptureId,
+        was_enabled: bool,
+        masked: bool,
+    ) -> Result<(), Failure> {
+        use super::super::supervisor::{expect, read};
+        use nv_rs_core::gpu::gv100::stall::{program, EnableMode, StallPolicy};
+        self.check(id)?;
+        // Reject an inherited producer before taking over a vector. During
+        // close always try to mask our bit even if another source appeared.
+        if !was_enabled {
+            expect(io, 0x140, 0)?;
+        }
+        if !masked && (was_enabled || read(io, 0x100)? & DISP != 0) {
+            return Err(Failure::Sequence);
+        }
+        // 580 GP104 +398 -> _nv037753rm / _nv037550rm / _nv013845rm.
+        // +3b8 is _nv037748rm (no HUB operations). Only this restricted
+        // two-store path is shared with the GV100 implementation.
+        program(
+            io,
+            StallPolicy {
+                mode: if masked {
+                    EnableMode::Disabled
+                } else {
+                    EnableMode::Hardware
+                },
+                reporting: EnableMode::Disabled,
+                allowed: self.allowed,
+                rm_owned: self.owned,
+                hub_sources: 0,
+                hub_base: 0,
+                rail_gated: self.rail_gated,
+            },
+        )?;
+        // _nv037574rm uses _nv037526rm on GP104. Require the exact raw
+        // mask as well, so other enabled sources inhibit admission.
+        expect(io, 0x140, if masked { 0 } else { DISP })
+    }
+}
+
 /// # Safety
-/// Keep the same powered PCI owner. Mask/unmask must flush and verify
-/// the actual interrupt producer. Serialize removal, PM and callbacks.
+/// Keep the same powered PCI owner. Serialize removal, PM and callbacks.
 /// locked must enter the sleepable device operation mutex exactly once.
 pub(crate) unsafe trait Source {
-    fn mask(&self, masked: bool) -> Result<(), i32>;
-    fn locked(
+    fn locked<T>(
         &self,
         gpu: &GpuLease,
-        f: impl FnOnce(&mut LockedGpuRegisters) -> Result<Outcome, Failure>,
-    ) -> Result<Outcome, Failure>;
+        f: impl FnOnce(&mut LockedGpuRegisters) -> Result<T, Failure>,
+    ) -> Result<T, Failure>;
 }
 
 #[cfg(not(test))]
-pub(crate) struct LinuxSource {
-    pub owner: core::ptr::NonNull<c_void>,
-    pub gate: unsafe fn(core::ptr::NonNull<c_void>, bool) -> Result<(), i32>,
-}
+pub(crate) struct LinuxSource;
 
 #[cfg(not(test))]
 unsafe impl Source for LinuxSource {
-    fn mask(&self, masked: bool) -> Result<(), i32> {
-        unsafe { (self.gate)(self.owner, masked) }
-    }
-    fn locked(
+    fn locked<T>(
         &self,
         gpu: &GpuLease,
-        f: impl FnOnce(&mut LockedGpuRegisters) -> Result<Outcome, Failure>,
-    ) -> Result<Outcome, Failure> {
+        f: impl FnOnce(&mut LockedGpuRegisters) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
         let mut guard = unsafe { gpu.lock_register_io() }.map_err(|_| Failure::Interrupted)?;
         f(&mut guard)
     }
@@ -48,12 +107,14 @@ const WAIT: u8 = 1;
 const BUSY: u8 = 2;
 const DONE: u8 = 3;
 const FAILED: u8 = 4;
+const ARMED: u8 = 5;
 
 #[must_use]
 pub(crate) struct ReturnIrq<'a, S, L> {
     gpu: GpuLease,
     id: CaptureId,
     source: L,
+    route: Route,
     session: UnsafeCell<&'a mut Session<S>>,
     phase: AtomicU8,
     enabled: AtomicBool,
@@ -82,7 +143,14 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
     /// successful Linux close and OS work drain, even on a mask failure.
     /// The one vector belongs exclusively to this source. Require zero
     /// KDISP software flags and the GP104 fixed table, no other engines.
-    pub(crate) unsafe fn new(session: &'a mut Session<S>, source: L) -> Result<Self, i32> {
+    /// Confirm the software-owned route independently and hold it fixed
+    /// across all calls including unmask, close and failure recovery.
+    pub(crate) unsafe fn new(
+        session: &'a mut Session<S>,
+        source: L,
+        route: Route,
+    ) -> Result<Self, i32> {
+        route.check(session.id).map_err(|_| -95)?;
         if session.connection.is_some() || session.id != session.services.capture() {
             return Err(-116);
         }
@@ -90,6 +158,7 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
             id: session.id,
             gpu: session.gpu.try_clone()?,
             source,
+            route,
             session: UnsafeCell::new(session),
             phase: AtomicU8::new(NEW),
             enabled: AtomicBool::new(false),
@@ -113,7 +182,7 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
             || !guard.matches_gpu(&self.gpu)
             || self
                 .phase
-                .compare_exchange(NEW, BUSY, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(ARMED, BUSY, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
         {
             return Err(Failure::Sequence);
@@ -158,7 +227,7 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
                     // _nv037646rm / _nv037675rm, engine 2. A wake alone is
                     // insufficient. The dispatcher checks 6100ac twice.
                     let (_, io) = guard.gp104_residency_io();
-                    if super::super::supervisor::read(io, 0x100)? & (1 << 26) == 0
+                    if super::super::supervisor::read(io, 0x100)? & DISP == 0
                         || session.events.queued()
                     {
                         return Ok(Outcome::Waiting);
@@ -233,9 +302,31 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
         unsafe { table.drained(guard, Stopped(&self.gpu, self.id)) }
     }
 
+    // Linux mask/unmask are sleepable and serialized by the transition
+    // mutex. Never call prepare, arm, quiesce or close under the GPU lock.
+    fn gate(&self, masked: bool) -> Result<(), i32> {
+        self.source
+            .locked(&self.gpu, |guard| {
+                if !guard.matches_gpu(&self.gpu) {
+                    return Err(Failure::Foreign);
+                }
+                let (slot, io) = guard.gp104_residency_io();
+                if !masked && (!slot.display_return_pending() || slot.occupied().is_none()) {
+                    return Err(Failure::Sequence);
+                }
+                let was_enabled = self.enabled.load(Ordering::Acquire);
+                // Retain a possibly live handler on any uncertain unmask.
+                if !masked {
+                    self.enabled.store(true, Ordering::Release);
+                }
+                unsafe { self.route.program(io, self.id, was_enabled, masked) }
+            })
+            .map_err(|_| -5)
+    }
+
     unsafe extern "C" fn mask(ctx: *mut c_void) -> i32 {
         let s = unsafe { &*ctx.cast::<Self>() };
-        if let Err(e) = s.source.mask(true) {
+        if let Err(e) = s.gate(true) {
             return e;
         }
         s.enabled.store(false, Ordering::Release);
@@ -248,10 +339,18 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
         if s.phase.load(Ordering::Acquire) != NEW {
             return -16;
         }
-        s.enabled.store(true, Ordering::Release);
         // Linux calls mask on failure. Keep the handler available until
         // masking was actually confirmed by the chip owner.
-        s.source.mask(false).err().unwrap_or(0)
+        match s.gate(false) {
+            Ok(()) => {
+                s.phase.store(ARMED, Ordering::Release);
+                0
+            }
+            Err(error) => {
+                s.phase.store(FAILED, Ordering::Release);
+                error
+            }
+        }
     }
 
     unsafe extern "C" fn top(ctx: *mut c_void, index: u32) -> u32 {
@@ -259,7 +358,7 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
         if index != 0 || !s.enabled.load(Ordering::Acquire) {
             return NONE;
         }
-        if matches!(s.phase.load(Ordering::Acquire), DONE | FAILED | NEW) {
+        if matches!(s.phase.load(Ordering::Acquire), DONE | FAILED | NEW | ARMED) {
             return NONE;
         }
         if s.pending.swap(true, Ordering::AcqRel) {
@@ -302,6 +401,7 @@ impl<S: Services + Timing> ReturnIrq<'_, S, LinuxSource> {
     /// In addition to new's invariants, the caller retains this pinned
     /// context and PCI power through a successful close. No live shared
     /// vector, INTx fallback, concurrent registration or generic GV100 HAL.
+    /// Drop the device operation guard before all Linux IRQ transitions.
     pub(crate) unsafe fn prepare(
         self: core::pin::Pin<&Self>,
         pci: &crate::pci::LinuxPci,

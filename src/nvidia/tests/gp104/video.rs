@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     gp104_residency::{
         channel::instance::video::Plan,
-        console::interrupt::{ReturnIrq, Source},
+        console::interrupt::{ReturnIrq, Route, Source},
     },
     irq::{HANDLED, NONE, WAKE_THREAD},
 };
@@ -190,20 +190,82 @@ fn failed_grants_never_commit_a_partial_plan() {
     }
 }
 
-struct Line<'a>(&'a RefCell<LockedGpuRegisters>, &'a Cell<bool>);
+struct Line<'a>(&'a RefCell<LockedGpuRegisters>);
 unsafe impl Source for Line<'_> {
-    fn mask(&self, masked: bool) -> Result<(), i32> {
-        if masked && self.1.get() {
-            return Err(-5);
-        }
-        Ok(())
-    }
-    fn locked(
+    fn locked<T>(
         &self,
         _: &crate::gpu::GpuLease,
-        f: impl FnOnce(&mut LockedGpuRegisters) -> Result<Outcome, Failure>,
-    ) -> Result<Outcome, Failure> {
+        f: impl FnOnce(&mut LockedGpuRegisters) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
         f(&mut self.0.borrow_mut())
+    }
+}
+
+fn route(id: CaptureId) -> Route {
+    Route {
+        id,
+        owned: 1 << 26,
+        allowed: 1 << 26,
+        rail_gated: false,
+    }
+}
+
+#[test]
+fn disp_owned_mask_does_not_consume_or_enable_other_engines() {
+    const BIT: u32 = 1 << 26;
+    let (mut g, id) = setup();
+    let key = id.get();
+    let good = route(key);
+    for invalid in [
+        Route {
+            owned: u32::MAX,
+            ..good
+        },
+        Route { owned: 0, ..good },
+        Route {
+            allowed: !BIT,
+            ..good
+        },
+        Route {
+            rail_gated: true,
+            ..good
+        },
+    ] {
+        TRACE.set(Some(Vec::new()));
+        assert!(unsafe { invalid.program(&mut g.io, key, false, false) }.is_err());
+        assert!(TRACE.take().unwrap().is_empty());
+    }
+    for (enabled, pending) in [(1, 0), (BIT, 0), (0, BIT), (0, u32::MAX)] {
+        g.io.registers.extend([(0x140, enabled), (0x100, pending)]);
+        TRACE.set(Some(Vec::new()));
+        assert!(unsafe { good.program(&mut g.io, key, false, false) }.is_err());
+        assert!(!TRACE.take().unwrap().iter().any(|e| e.0 == "w"));
+    }
+    for allowed in [BIT, BIT | 1, u32::MAX] {
+        let r = Route { allowed, ..good };
+        g.io.registers.extend([(0x140, 0), (0x100, 0)]);
+        TRACE.set(Some(Vec::new()));
+        unsafe {
+            r.program(&mut g.io, key, false, false).unwrap();
+        }
+        assert_eq!(
+            TRACE.take().unwrap(),
+            [
+                ("r", 0x140, 0),
+                ("r", 0x100, 0),
+                ("w", 0x180, 0),
+                ("w", 0x160, BIT),
+                ("r", 0x140, BIT)
+            ]
+        );
+        g.io.registers.insert(0x140, BIT | 1);
+        TRACE.set(Some(Vec::new()));
+        assert!(unsafe { r.program(&mut g.io, key, true, true) }.is_err());
+        assert_eq!(
+            TRACE.take().unwrap(),
+            [("w", 0x180, BIT), ("w", 0x160, 0), ("r", 0x140, 1)]
+        );
+        assert_eq!(g.io.registers[&0x140], 1);
     }
 }
 
@@ -211,6 +273,7 @@ unsafe impl Source for Line<'_> {
 fn video_instance_and_linux_msi_return_are_one_transaction() {
     for case in [
         "regular",
+        "unmask",
         "workaround",
         "deferred",
         "missing",
@@ -299,15 +362,36 @@ fn exercise(case: &'static str) {
     g.io.write32(0x1700, 0x12).unwrap();
     g.io.ignore_window = case == "selector";
     let guard = RefCell::new(g);
-    let refuse = Cell::new(false);
     let irq =
-        std::pin::pin!(unsafe { ReturnIrq::new(&mut session, Line(&guard, &refuse)) }.unwrap());
+        std::pin::pin!(unsafe { ReturnIrq::new(&mut session, Line(&guard), route(key)) }.unwrap());
     let ctx = std::ptr::from_ref(irq.as_ref().get_ref()).cast_mut().cast();
     let ops = ReturnIrq::<Owner<'_>, Line<'_>>::OPS;
     let top = |v| unsafe { (ops.top)(ctx, v) };
     let thread = |v| unsafe { (ops.thread)(ctx, v) };
     assert_eq!(unsafe { (ops.mask)(ctx) }, 0);
     assert_eq!(top(0), NONE);
+    if case == "unmask" {
+        guard.borrow_mut().io.drop_disp_mask = true;
+        assert_eq!(unsafe { (ops.unmask)(ctx) }, -5);
+        assert!(unsafe {
+            irq.begin(
+                &mut guard.borrow_mut(),
+                &mut queue,
+                &mut reply,
+                &mut video,
+                1,
+            )
+        }
+        .is_err());
+        assert_eq!(guard.borrow().io.registers[&0x610010], 1);
+        assert_eq!(top(0), NONE);
+        guard.borrow_mut().io.drop_disp_mask = false;
+        assert_eq!(unsafe { (ops.mask)(ctx) }, 0);
+        video.cancel(&mut guard.borrow_mut()).unwrap();
+        queue.release().unwrap();
+        reply.release().unwrap();
+        return;
+    }
     assert_eq!(unsafe { (ops.unmask)(ctx) }, 0);
     assert_eq!(top(0), NONE);
     TRACE.set(Some(Vec::new()));
@@ -428,10 +512,10 @@ fn exercise(case: &'static str) {
     }
     assert_eq!(guard.borrow().slot.occupied(), Some(span));
     assert_eq!(top(0), NONE);
-    refuse.set(true);
+    guard.borrow_mut().io.drop_disp_mask = true;
     assert_eq!(unsafe { (ops.mask)(ctx) }, -5);
     assert!(unsafe { irq.retire_video(&mut guard.borrow_mut(), key, &mut video) }.is_err());
-    refuse.set(false);
+    guard.borrow_mut().io.drop_disp_mask = false;
     assert_eq!(unsafe { (ops.mask)(ctx) }, 0);
     assert_eq!(unsafe { (ops.unmask)(ctx) }, -16);
     thread(0);

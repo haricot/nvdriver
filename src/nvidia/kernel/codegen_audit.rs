@@ -584,7 +584,7 @@ mod gp104_video {
             notify::{ContextOwner, Request, Slot},
             Page,
         },
-        console::interrupt::Stopped,
+        console::interrupt::{Route, Stopped},
     };
     use crate::gpu::{GpuLease, GpuRegisters, LockedGpuRegisters};
     use nv_rs_abi::NvStatus;
@@ -592,6 +592,14 @@ mod gp104_video {
         display::evo_context::{Object, Record},
         gp10x_secure_transport::residency::display::{Failure, Ticket},
     };
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_DISP_SOURCE: unsafe fn(
+        Route,
+        &mut GpuRegisters,
+        nv_rs_core::mmu::gp10x_reservations::CaptureId,
+        bool,
+        bool,
+    ) -> Result<(), Failure> = Route::program;
     type Table = Instance<Video<'static>>;
     #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_GP104_VIDEO_RESERVE: fn(

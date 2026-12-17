@@ -108,6 +108,7 @@ mod gpu {
         pub scan_step: u32,
         pub drop_base_write: bool,
         pub ignore_window: bool,
+        pub drop_disp_mask: bool,
         pub fail_video_store: Option<u64>,
         pub vga: std::collections::VecDeque<u32>,
         pub events: std::collections::VecDeque<u32>,
@@ -264,6 +265,17 @@ mod gpu {
                 return Ok(());
             }
             super::console_services::log("w", offset, word);
+            if matches!(offset, 0x180 | 0x160) {
+                if !self.drop_disp_mask {
+                    let enabled = self.registers.entry(0x140).or_default();
+                    if offset == 0x180 {
+                        *enabled &= !word;
+                    } else {
+                        *enabled |= word;
+                    }
+                }
+                return Ok(());
+            }
             if offset == 0x610010 && self.drop_base_write {
                 return Ok(());
             }
