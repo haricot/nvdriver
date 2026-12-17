@@ -173,6 +173,20 @@ fn mirror(io: &mut GpuRegisters, image: &mut [u8]) -> Result<(), Failure> {
     check_bases(io)
 }
 
+// The ROM waits on these fields before its banked screen clear. Require
+// the complete observed 0x803 state for a retained scanout. Never infer
+// ownership from one bit, force an ACK or issue a second mode request.
+fn returned_mode(io: &mut GpuRegisters) -> Result<(), Failure> {
+    expect(io, 0x6194e8, 0x803)?;
+    if read(io, 0x619418)? & 0x100 != 0
+        || read(io, 0x610490)? & 0x80000000 != 0
+        || read(io, 0x610490)? & 0x80000000 != 0
+    {
+        return Err(Failure::Readback);
+    }
+    expect(io, 0x6194e8, 0x803)
+}
+
 pub(crate) struct Image<'a> {
     bar3: u64,
     saved: &'a [u8],
@@ -229,20 +243,35 @@ impl<'a> Image<'a> {
         link: Connection,
     ) -> Result<(), Failure> {
         Aperture::owned(gpu, self.bar3)?;
+        returned_mode(io)?;
         link.retained(io)?;
         mirror(io, self.current)?;
         Aperture::owned(gpu, self.bar3)?;
         let aperture = Aperture::map(gpu)?;
         aperture.compare(self.current)?;
         check_bases(io)?;
+        returned_mode(io)?;
         link.retained(io)?;
         aperture.repair(self.current, self.saved)?;
         aperture.compare(self.saved)?;
         drop(aperture);
         mirror(io, self.current)?;
-        if self.current != self.saved {
+        // Compare every pixel, including the last. Slice equality lowers
+        // to an unsupported indirect memcmp in the production object.
+        let mut delta = 0u32;
+        for (now, before) in self
+            .current
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(self.saved.as_chunks::<4>().0)
+        {
+            delta |= u32::from_le_bytes(*now) ^ u32::from_le_bytes(*before);
+        }
+        if delta != 0 {
             return Err(Failure::Readback);
         }
+        returned_mode(io)?;
         link.retained(io)
     }
 }

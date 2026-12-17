@@ -1,0 +1,209 @@
+"""Offline INT 10h path in the user's GP104 86.04.6D.00.59 shadow ROM.
+
+No firmware in the tree. Inputs must be a regular, previously identified
+ROM and its separate archived digest. Only Unicorn's private RAM, hooks
+for all input/output and bounded execution. No hardware provider.
+Stop the mode-setting path at the first timed-out predicate or the end
+of the banked screen clear. Neither is evidence that the panel is back.
+"""
+import argparse
+from collections import Counter
+import hashlib
+from pathlib import Path
+import struct
+
+from unicorn import Uc, UC_ARCH_X86, UC_MODE_16, UC_HOOK_CODE, UC_HOOK_INSN
+from unicorn import x86_const as x
+
+
+def load(path, digest):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != 59392:
+        raise ValueError("Expected a regular shadow ROM file")
+    rom = path.read_bytes()
+    if hashlib.sha256(rom).hexdigest() != digest:
+        raise ValueError("Different ROM digest")
+    assert not sum(rom) % 256 and rom[:2] == b"\x55\xaa"
+    pcir, = struct.unpack_from("<H", rom, 0x18)
+    assert struct.unpack_from("<4sHH", rom, pcir) == (b"PCIR", 0x10de, 0x1be0)
+    assert b"86.04.6D.00.59" in rom[:512]
+    # IVT installation at 1140, segment word read from CS:008b.
+    assert struct.unpack_from("<H", rom, 0x1144)[0] == 0x181a
+    assert struct.unpack_from("<H", rom, 0x8b)[0] == 0xc000
+    assert struct.unpack_from("<HHH", rom, 0x420d) == (0x7ff7, 0x82bf, 0x8307)
+    # Condition descriptors resolved by 0xb7e. The 8-bit retry argument
+    # is multiplied by 50 at 0x9e8. Each missed predicate calls 0x325b.
+    waits = [(0x6194e8, 2, 2), (0x6194e8, 0x40, 0), (0x619418, 0x100, 0),
+             (0x610490, 0x80000000, 0), (0x610490, 0x80000000, 0), (0x6194e8, 4, 0)]
+    for pos, condition in zip((0x2e3a, 0x2e42, 0x2e46, 0x2e4a, 0x2e4e, 0x2e64), waits):
+        index, attempts = rom[pos:pos+2]
+        assert index >= 128 and attempts == 255
+        assert struct.unpack_from("<III", rom, 0x4fae+12*(index-128)) == condition
+    assert struct.unpack_from("<H", rom, 0x325d)[0] == 2000
+    return rom
+
+
+def execute(rom, ax, mode=0, *, switch=0, old=3, bar=0xc0000000, control=0x803, transition=None):
+    cpu = Uc(UC_ARCH_X86, UC_MODE_16)
+    cpu.mem_map(0, 0x200000)
+    cpu.mem_write(0xc0000, rom)
+    cpu.mem_write(0x449, bytes([old]))
+    cpu.mem_write(0x463, struct.pack("<H", 0x3d4))
+    # _nv046894rm's return frame. The BDA, monitor and register
+    # responses in this test are synthetic. ES:DI holds mode info.
+    cpu.mem_write(0x10ffa, struct.pack("<HHH", 0, 0x1000, 0x200))
+    for reg, value in [(x.UC_X86_REG_AX, ax), (x.UC_X86_REG_BX, mode if ax == 0x4f02 else 0),
+                       (x.UC_X86_REG_CX, mode if ax == 0x4f01 else 0), (x.UC_X86_REG_ES, 0x2000),
+                       (x.UC_X86_REG_CS, 0xc000), (x.UC_X86_REG_SS, 0x1000), (x.UC_X86_REG_SP, 0xffa)]:
+        cpu.reg_write(reg, value)
+    base, = struct.unpack_from("<H", rom, 0x129)
+    bank = {0x8801c: bar, 0x6194e8: control, 0x610490: 0x48070088, 0x619f00: 9, 0x619f04: 0x20e09}
+    selected, counts, reads = {}, Counter(), Counter()
+    writes, hits, pages = [], [], []
+    # CRTC index readback is separate from asynchronous MMIO status.
+    # A request never manufactures the completion bit or an IRQ.
+    indexed = {0xe8: control & 255}
+    trace = []
+    latch = 0
+
+    def port_in(_, port, size, ctx):
+        counts[port] += 1
+        if port in (0x3b4, 0x3d4):
+            return latch | (indexed.get(latch, 0) << 8 if size == 2 else 0)
+        if port in (0x3ba, 0x3da):
+            return (counts[port] & 1) << 3
+        if port in (base+12, base+20):
+            assert size == 4
+            reg = selected[port-4]
+            reads[reg] += 1
+            if reg == 0x9400:
+                return reads[reg] * 10000000 & 0xffffffff
+            if reg == 0x6194e8 and reads[reg] == transition:
+                bank[reg] = 0x803
+                indexed[0xe8] = 3
+            if reg in (0x6194e8, 0x619418, 0x610490, 0x619f00):
+                trace.append(("read", reg, bank.get(reg, 0)))
+            return bank.get(reg, 0)
+        return switch if port == 0x3ca else 0
+
+    def port_out(_, port, size, value, ctx):
+        nonlocal latch
+        counts[port] += 1
+        if port in (0x3b4, 0x3d4):
+            latch = value & 255
+            if size == 2:
+                indexed[latch] = value >> 8
+                if latch in (0x19, 0xe8, 0x94):
+                    trace.append(("crtc", latch, value >> 8))
+        if port in (base+8, base+16):
+            assert size == 4
+            selected[port] = value
+        if port in (base+12, base+20):
+            assert size == 4
+            reg = selected[port-4]
+            writes.append((reg, value))
+            bank[reg] = value
+
+    def checkpoint(c, addr, length, ctx):
+        pc = addr - 0xc0000
+        hits.append(pc)
+        if pc == 0x30ce:
+            assert c.reg_read(x.UC_X86_REG_ES) == 0xa000
+            assert c.reg_read(x.UC_X86_REG_DI) == 0
+            assert c.reg_read(x.UC_X86_REG_DX) == len(pages)
+            # Poison the window independently for each bank. Check that
+            # the ROM's REP STOS actually clears the complete 64 KiB.
+            c.mem_write(0xa0000, b"\x55" * 65536)
+        if pc == 0x30e2:
+            assert not any(c.mem_read(0xa0000, 65536))
+            pages.append(c.reg_read(x.UC_X86_REG_DX))
+        if pc in (0x30eb, 0xa0b):
+            c.emu_stop()
+
+    cpu.hook_add(UC_HOOK_INSN, port_in, None, 1, 0, x.UC_X86_INS_IN)
+    cpu.hook_add(UC_HOOK_INSN, port_out, None, 1, 0, x.UC_X86_INS_OUT)
+    for pc in (0x30ce, 0x30e2, 0x30eb, 0x82df, 0x337b, 0x18a8, 0xa0b, 0x9de):
+        cpu.hook_add(UC_HOOK_CODE, checkpoint, None, 0xc0000+pc, 0xc0000+pc)
+    cpu.emu_start(0xc181a, 0x10000, count=4500000)
+    returned = cpu.reg_read(x.UC_X86_REG_CS) == 0x1000 and not cpu.reg_read(x.UC_X86_REG_IP)
+    assert returned or hits[-1] in (0x30eb, 0xa0b)
+    if returned:
+        assert cpu.reg_read(x.UC_X86_REG_AX) == 0x4f
+    if ax == 0x4f02 and not switch:
+        assert trace[:3] == [("crtc", 0x19, 8)] * 2 + [("crtc", 0xe8, control & 255 | 1)]
+        initial = ("read", 0x6194e8, control)
+        if control & 2 or transition:
+            misses = transition - 1 if transition else 0
+            ready = ("read", 0x6194e8, 0x803 if transition else control)
+            assert trace[3:] == [initial]*misses + [
+                ready, ("crtc", 0x19, 8), ready, ("read", 0x619418, 0),
+                ("read", 0x610490, 0x48070088), ("read", 0x610490, 0x48070088),
+                ("crtc", 0x94, 8), ("crtc", 0xe8, 7), ready,
+                ("read", 0x619f00, 9), ("read", 0x619f00, 1)]
+        else:
+            misses = 255 * 50
+            assert trace[3:] == [initial]*misses
+        assert reads[0x9400] == 2*misses
+    return (cpu.mem_read(0x20000, 256), cpu.reg_read(x.UC_X86_REG_BX),
+            reads, writes, pages, hits, returned)
+
+
+def compare_crtc():
+    # Separate x86-64 CPU. Cross-check the address and byte lanes only.
+    # This does not substitute RM's MMIO for the VBIOS port protocol.
+    from emulate_vga_release import construct, f, Legacy, bind
+
+    construct(0, 0, 0)
+    count = 0
+    with Legacy(f) as d:
+        bind(d)
+        f.cpu.ctl_flush_tb()
+        leaf = f.q(d.vga+0x58)
+        assert leaf == f.by_name["_nv060423rm"]
+        for index, value, reg, shift in [(0x19, 8, 0x619418, 8), (0x94, 8, 0x619494, 0),
+                                         (0xe8, 1, 0x6194e8, 0), (0xe8, 7, 0x6194e8, 0)]:
+            for initial in (0, 0x800, 0x803, 0xf30000, 0x1234abcd):
+                d.io.clear()
+                d.reads = [initial]
+                f.call(leaf, f.GPU, d.vga, 0, index, value)
+                expected = (initial & ~(255 << shift)) | (value << shift)
+                assert not d.reads and d.io == [("r", reg, initial), ("w", reg, expected)]
+                count += 1
+    print(f"CRTC_580={count}/20")
+
+
+def verify(rom):
+    for bar in (0xc0000000, 0xa000000c):
+        for index, depth in enumerate((8, 16, 32)):
+            mode = 0x14b + index
+            info, _, reads, _, _, _, returned = execute(rom, 0x4f01, mode, bar=bar)
+            assert returned and reads[0x8801c] and info[25] == depth
+            assert struct.unpack_from("<HHH", info, 16) == (1920*depth//8, 1920, 1080)
+            assert struct.unpack_from("<I", info, 40)[0] == (bar & ~15) + 0x1000000
+            assert execute(rom, 0x4f03, old=mode & 255)[1] == mode
+    print("VBE_INFO=6/6 MATCH=014d WIDTH=1920 HEIGHT=1080 PITCH=7680 DEPTH=32")
+    _, _, reads, writes, pages, hits, returned = execute(rom, 0x4f02, 0x14d, switch=8)
+    assert returned and not reads and not writes and not pages and hits == [0x18a8]
+    print("VBE_FAST_PATH AX=004f SET_MODE_HANDLER=SKIPPED")
+    for value, transition in [(0x800, None), (0x801, None), (0x802, None), (0x803, None), (0x800, 4)]:
+        _, _, reads, writes, pages, hits, returned = execute(rom, 0x4f02, 0x14d,
+                                                            control=value, transition=transition)
+        assert not returned and 0x82df in hits
+        if value & 2 or transition:
+            assert hits[-1] == 0x30eb and pages == list(range(127))
+            assert writes == [(0x619f00, 1), (0x619f00, 9)]
+        else:
+            assert hits[-1] == 0xa0b and reads[0x6194e8] == 12750 and not pages and not writes
+        print(f"VBE_CTRL={value:03x} TRANSITION_AT={transition or 0} POLLS={reads[0x6194e8]} "
+              f"CLEARED={len(pages)*65536:#x} STOP_PC={hits[-1]:04x}")
+    compare_crtc()
+    print("ROM_CPU_ONLY=PASS PHYSICAL_OUTPUT=UNTESTED")
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("Enable assertions")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("rom", type=Path)
+    parser.add_argument("--sha256", required=True)
+    args = parser.parse_args()
+    verify(load(args.rom, args.sha256))

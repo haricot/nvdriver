@@ -392,6 +392,9 @@ extern "C" fn nv_rs_pci_bar2_write32(_: *mut core::ffi::c_void, addr: u64, v: u3
 fn retained_pixels_need_two_views_an_owned_irq_and_synchronous_close() {
     for case in [
         "pixels",
+        "vga_wait",
+        "head_busy",
+        "core_busy",
         "owner",
         "alias",
         "write",
@@ -411,6 +414,9 @@ fn exercise(case: &'static str) {
     let pixels = matches!(
         case,
         "pixels"
+            | "vga_wait"
+            | "head_busy"
+            | "core_busy"
             | "owner"
             | "alias"
             | "write"
@@ -682,6 +688,17 @@ fn exercise(case: &'static str) {
             d.pixels.borrow_mut()[LAST] = 9;
             d.fault = case;
         });
+        // Synthetic firmware completion, independent of the interrupt.
+        // Leave the actual 0x800 from handoff in place in the timeout case.
+        if case != "vga_wait" {
+            guard.borrow_mut().io.registers.insert(0x6194e8, 0x803);
+        }
+        if case == "head_busy" {
+            guard.borrow_mut().io.registers.insert(0x619418, 0x100);
+        }
+        if case == "core_busy" {
+            guard.borrow_mut().io.registers.insert(0x610490, 0x80000000);
+        }
         if case == "changed" {
             guard.borrow_mut().io.registers.insert(0x619e0c, 0);
         }
