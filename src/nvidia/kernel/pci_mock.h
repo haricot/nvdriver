@@ -146,6 +146,24 @@ static int device_for_each_child(struct device *parent, void *data,
     return 0;
 }
 #endif
+static bool backup_oom;
+static unsigned int backups;
+static inline void *vzalloc(size_t size)
+{
+    if (backup_oom) return NULL;
+    assert(size == 8294400 && !backups);
+    ++backups;
+    return calloc(1, size);
+}
+#define memzero_explicit(ptr, size) memset(ptr, 0, size)
+static void vfree(void *p)
+{
+    assert(backups == 1);
+    for (size_t i = 0; i < 8294400; ++i)
+        assert(((unsigned char *)p)[i] == 0);
+    --backups;
+    free(p);
+}
 static int handoffs, handoff_error, busy_bar;
 static unsigned int acquired, requests;
 static int aperture_remove_conflicting_pci_devices(struct pci_dev *p, const char *name)

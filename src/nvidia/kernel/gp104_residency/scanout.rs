@@ -4,7 +4,8 @@
 #[path = "edp.rs"]
 pub(crate) mod edp;
 use super::*;
-use core::ffi::c_void;
+use core::{ffi::c_void, num::NonZeroU64};
+use nv_rs_core::rmapi::console::ClientConsole;
 
 const TOP: u64 = 8 << 30;
 const OFFSET: u64 = 16 << 20;
@@ -62,6 +63,7 @@ pub(crate) struct LinuxScreen {
     pub base: u64,
     pub resource_start: u64,
     pub resource_bytes: u64,
+    pub bar1: u64,
     pub video_type: u32,
     pub width: u32,
     pub height: u32,
@@ -88,7 +90,23 @@ impl Boot<'_> {
     }
 }
 
+// nv_rs_gp104_image_op. Only a final, verified readback may discard the copy.
+#[repr(u32)]
+enum ImageOp {
+    Save,
+    Begin,
+    Finish,
+}
+
 unsafe extern "C" {
+    fn nv_rs_pci_gp104_image(
+        pci: *mut c_void,
+        bar3: u64,
+        generation: u64,
+        pixels: *const u8,
+        size: u64,
+        op: u32,
+    ) -> i32;
     fn nv_rs_pci_gp104_bootfb_owned(pci: *mut c_void, bar3: u64, screen: *mut LinuxScreen) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut c_void);
@@ -106,7 +124,7 @@ impl Drop for Aperture<'_> {
 }
 
 impl<'a> Aperture<'a> {
-    fn owned(gpu: &GpuLease, bar3: u64) -> Result<(), Failure> {
+    fn owned(gpu: &GpuLease, bar3: u64) -> Result<ClientConsole, Failure> {
         let mut screen = LinuxScreen::default();
         if unsafe { nv_rs_pci_gp104_bootfb_owned(gpu.pci_token(), bar3, &mut screen) } != 0 {
             return Err(Failure::Foreign);
@@ -117,12 +135,14 @@ impl<'a> Aperture<'a> {
             || [screen.width, screen.height, screen.depth, screen.pitch] != [1920, 1080, 32, 7680]
             || screen.resource_start != screen.base
             || screen.resource_bytes != FRAME as u64
+            || screen.bar1 == 0
+            || screen.bar1 >= bar3
             || screen.base.checked_sub(bar3) != Some(OFFSET)
             || u64::from(screen.height) * u64::from(screen.pitch) != FRAME as u64
         {
             return Err(Failure::Readback);
         }
-        Ok(())
+        Ok(ClientConsole::new(screen.resource_bytes))
     }
 
     fn map(gpu: &'a GpuLease) -> Result<Self, Failure> {
@@ -210,12 +230,44 @@ fn returned_mode(io: &mut GpuRegisters) -> Result<(), Failure> {
 
 pub(crate) struct Image<'a> {
     receiver: edp::Receiver,
+    generation: NonZeroU64,
+    console: ClientConsole,
     bar3: u64,
     saved: &'a [u8],
     current: &'a mut [u8],
 }
 
 impl<'a> Image<'a> {
+    fn backup(&self, gpu: &GpuLease, op: ImageOp) -> Result<(), Failure> {
+        if !self.console.retired(&None) {
+            return Err(Failure::Foreign);
+        }
+        // The FFI copies or compares synchronously under the PCI access
+        // mutex. Neither the pointer nor its lifetime escapes this call.
+        let pixels = match op {
+            ImageOp::Save | ImageOp::Begin => self.saved,
+            ImageOp::Finish => &*self.current,
+        };
+        let rc = unsafe {
+            nv_rs_pci_gp104_image(
+                gpu.pci_token(),
+                self.bar3,
+                self.generation.get(),
+                pixels.as_ptr(),
+                pixels.len() as u64,
+                op as u32,
+            )
+        };
+        if rc != 0 {
+            return Err(Failure::Readback);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self, gpu: &GpuLease) -> Result<(), Failure> {
+        self.backup(gpu, ImageOp::Finish)
+    }
+
     /// # Safety
     /// Retain the same powered GPU, full BAR ownership, PRAMIN exclusion,
     /// validated physical scanout backing, unchanged BIOS mapping and frozen
@@ -230,6 +282,7 @@ impl<'a> Image<'a> {
         gpu: &GpuLease,
         io: &mut GpuRegisters,
         boot: &Boot,
+        generation: NonZeroU64,
         saved: &'a mut [u8],
         current: &'a mut [u8],
     ) -> Result<Self, Failure> {
@@ -237,7 +290,15 @@ impl<'a> Image<'a> {
         if saved.len() != FRAME || current.len() != FRAME {
             return Err(Failure::Sequence);
         }
-        Aperture::owned(gpu, boot.bar3.start)?;
+        // Linux has removed the framebuffer client and the PCI owner has
+        // consumed both claims. No RM BAR1 console mapping on this path.
+        let mut console = Aperture::owned(gpu, boot.bar3.start)?;
+        if !console.managed()
+            || console.disabled(0, &mut None) != nv_rs_abi::NvStatus::OK
+            || !console.retired(&None)
+        {
+            return Err(Failure::Foreign);
+        }
         panel(io, 1)?;
         mirror(io, saved)?;
         // A flat field (including a failed read returning all ones) has
@@ -255,12 +316,16 @@ impl<'a> Image<'a> {
         panel(io, 1)?;
         let receiver = edp::Receiver::capture(io)?;
         panel(io, 1)?;
-        Ok(Self {
+        let image = Self {
             receiver,
+            console,
+            generation,
             bar3: boot.bar3.start,
             saved,
             current,
-        })
+        };
+        image.backup(gpu, ImageOp::Save)?;
+        Ok(image)
     }
 
     /// # Safety
@@ -272,6 +337,7 @@ impl<'a> Image<'a> {
         io: &mut GpuRegisters,
         link: Connection,
     ) -> Result<(), Failure> {
+        self.backup(gpu, ImageOp::Begin)?;
         Aperture::owned(gpu, self.bar3)?;
         returned_mode(io)?;
         link.retained(io)?;

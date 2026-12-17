@@ -333,6 +333,8 @@ const PCI_OFFSET: u64 = 16 << 20;
 struct Display {
     pixels: std::rc::Rc<RefCell<Vec<u32>>>,
     mapped: bool,
+    backup: Option<Vec<u8>>,
+    ops: Vec<u32>,
     stores: Vec<usize>,
     fault: &'static str,
 }
@@ -354,6 +356,7 @@ unsafe extern "C" fn nv_rs_pci_gp104_bootfb_owned(
         }
         let mut info = LinuxScreen {
             base: 0xc1000000,
+            bar1: 0xb0000000,
             resource_start: 0xc1000000,
             resource_bytes: FRAME as u64,
             video_type: 0x23,
@@ -364,6 +367,7 @@ unsafe extern "C" fn nv_rs_pci_gp104_bootfb_owned(
         };
         match d.fault {
             "pitch" => info.pitch = 7676,
+            "bar1" => info.bar1 = info.base,
             "efi" => info.video_type = 0x70,
             "high_base" | "late_base" => {
                 info.base |= 1 << 32;
@@ -374,6 +378,41 @@ unsafe extern "C" fn nv_rs_pci_gp104_bootfb_owned(
             _ => {}
         }
         unsafe { screen.write(info) };
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_pci_gp104_image(
+    _: *mut core::ffi::c_void,
+    bar3: u64,
+    generation: u64,
+    pixels: *const u8,
+    size: u64,
+    op: u32,
+) -> i32 {
+    assert_eq!((bar3, generation, size), (0xc0000000, 1, FRAME as u64));
+    let bytes = unsafe { std::slice::from_raw_parts(pixels, FRAME) };
+    ALIAS.with_borrow_mut(|d| {
+        assert!(!d.mapped);
+        assert_eq!(op, d.ops.len() as u32);
+        d.ops.push(op);
+        if op == 0 {
+            if d.fault == "seal" {
+                return -116;
+            }
+            d.backup = Some(bytes.to_vec());
+        } else {
+            if d.fault == "snapshot" {
+                d.backup.as_mut().unwrap()[FRAME - 1] ^= 1;
+            }
+            if d.backup.as_deref() != Some(bytes) || (op == 2 && d.fault == "final_release") {
+                return -116;
+            }
+            if op == 2 {
+                d.backup = None;
+            }
+        }
         0
     })
 }
@@ -426,6 +465,13 @@ extern "C" fn nv_rs_pci_bar2_write32(_: *mut core::ffi::c_void, addr: u64, v: u3
 fn retained_pixels_need_two_views_an_owned_irq_and_synchronous_close() {
     for case in [
         "pixels",
+        "seal",
+        "bar1",
+        "snapshot",
+        "final_release",
+        "close_failed",
+        "undrained",
+        "mask_missing",
         "edp_down",
         "edp_late_loss",
         "edp_nack",
@@ -456,6 +502,13 @@ fn exercise(case: &'static str) {
     let pixels = matches!(
         case,
         "pixels"
+            | "seal"
+            | "bar1"
+            | "snapshot"
+            | "final_release"
+            | "close_failed"
+            | "undrained"
+            | "mask_missing"
             | "edp_down"
             | "edp_late_loss"
             | "edp_nack"
@@ -557,11 +610,15 @@ fn exercise(case: &'static str) {
         guard.borrow_mut().io.pixels = Some(surface.clone());
         let bad_screen = matches!(
             case,
-            "pitch" | "efi" | "high_base" | "child_start" | "child_size"
+            "bar1" | "pitch" | "efi" | "high_base" | "child_start" | "child_size"
         );
         ALIAS.set(Display {
             pixels: surface,
-            fault: if bad_screen { case } else { "" },
+            fault: if bad_screen || case == "seal" {
+                case
+            } else {
+                ""
+            },
             ..Display::default()
         });
         let shadow = crate::edp_mock::shadow();
@@ -585,16 +642,22 @@ fn exercise(case: &'static str) {
                 &mut current,
             )
         };
-        if case == "flat" || bad_screen {
-            assert!(guard.borrow().io.aux.as_ref().unwrap().trace.is_empty());
+        if case == "flat" || case == "seal" || bad_screen {
+            if case != "seal" {
+                assert!(guard.borrow().io.aux.as_ref().unwrap().trace.is_empty());
+            }
             assert!(rc.is_err());
             assert!(ALIAS.with_borrow(|d| !d.mapped && d.stores.is_empty()));
-            video.cancel(&mut guard.borrow_mut()).unwrap();
+            assert_eq!(video.cancel(&mut guard.borrow_mut()), Err(-16));
+            assert_eq!(guard.borrow().slot.occupied(), Some(span));
+            assert!(guard.borrow().slot.display_return_pending());
             queue.release().unwrap();
             reply.release().unwrap();
             return;
         }
         rc.unwrap();
+        assert_eq!(video.cancel(&mut guard.borrow_mut()), Err(-16));
+        assert!(ALIAS.with_borrow(|d| d.backup.is_some() && d.ops == [0]));
     }
     let irq = std::pin::pin!(owner);
     let ctx = std::ptr::from_ref(irq.as_ref().get_ref()).cast_mut().cast();
@@ -729,12 +792,14 @@ fn exercise(case: &'static str) {
     let events = TRACE.take().unwrap();
     if pixels {
         assert_eq!(acks(&events), [1, 2, 4]);
-        assert!(irq.image_pending());
+        assert!(!trace
+            .iter()
+            .chain(&events)
+            .any(|e| e.0 == "platform" || (e.0 == "event" && e.1 == 0x0e00_e664)));
+        assert!(irq.image_pending(), "{case} {:?}", irq.outcome());
         assert_eq!(irq.outcome(), Ok(Outcome::Waiting));
         assert!(guard.borrow().slot.display_held());
-        assert!(unsafe { irq.restore_image(&mut guard.borrow_mut(), &video) }.is_err());
         assert_eq!(top(0), NONE);
-        assert_eq!(unsafe { (ops.mask)(ctx) }, 0);
         ALIAS.with_borrow_mut(|d| {
             assert!(d.stores.is_empty() && !d.mapped);
             d.pixels.borrow_mut()[0] = 8;
@@ -769,7 +834,41 @@ fn exercise(case: &'static str) {
             aux.status_samples = 0;
             aux.fault = case;
         }
-        let result = unsafe { irq.restore_image(&mut guard.borrow_mut(), &video) };
+        let mut drained = false;
+        let result = unsafe {
+            irq.close_and_restore_with(
+                &video,
+                || {
+                    if case == "mask_missing" {
+                        return Ok(());
+                    }
+                    guard.borrow_mut().io.drop_disp_mask = case == "close_failed";
+                    let rc = (ops.mask)(ctx);
+                    if rc != 0 {
+                        return Err(rc);
+                    }
+                    assert_eq!(top(0), NONE);
+                    assert!(ALIAS.with_borrow(|d| d.ops == [0]));
+                    Ok(())
+                },
+                |capture| {
+                    assert_eq!(capture, key);
+                    assert!(guard.try_borrow_mut().is_ok());
+                    assert!(ALIAS.with_borrow(|d| d.ops == [0]));
+                    drained = true;
+                    if case == "undrained" {
+                        return Err(Failure::Interrupted);
+                    }
+                    Ok(())
+                },
+            )
+        };
+        assert_eq!(drained, !matches!(case, "close_failed" | "mask_missing"));
+        if matches!(case, "close_failed" | "mask_missing" | "undrained") {
+            assert!(ALIAS.with_borrow(|d| d.ops == [0]));
+            guard.borrow_mut().io.drop_disp_mask = false;
+            assert_eq!(unsafe { (ops.mask)(ctx) }, 0);
+        }
         if case == "late_base" {
             let g = guard.borrow();
             let aux = g.io.aux.as_ref().unwrap();
@@ -786,10 +885,22 @@ fn exercise(case: &'static str) {
             assert!(result.is_err(), "{case}");
             assert_eq!(irq.outcome(), Err(Failure::Interrupted));
         }
-        assert!(unsafe { irq.restore_image(&mut guard.borrow_mut(), &video) }.is_err());
+        assert_eq!(
+            unsafe { irq.close_and_restore_with(&video, || unreachable!(), |_| unreachable!()) },
+            Err(Failure::Sequence)
+        );
         ALIAS.with_borrow(|d| {
             assert!(!d.mapped);
-            if matches!(case, "pixels" | "write" | "late" | "edp_late_loss") {
+            assert_eq!(d.backup.is_some(), case != "pixels", "{case}");
+            if matches!(case, "pixels" | "final_release") {
+                assert_eq!(d.ops, [0, 1, 2]);
+            } else {
+                assert!(!d.ops.contains(&2));
+            }
+            if matches!(
+                case,
+                "pixels" | "final_release" | "write" | "late" | "edp_late_loss"
+            ) {
                 assert_eq!(d.stores, [0, LAST]);
             } else {
                 assert!(d.stores.is_empty());

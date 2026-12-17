@@ -2476,6 +2476,8 @@ pub struct GpuFacts {
     /// BAR0 0x1373a0 and 0x21c04 as the attach-time fuse query of the display engines read
     /// them; `None` while the driver has not read them from the GPU.
     pub display_fuse: Option<DisplayFuse>,
+    /// Logical client state only. The physical display has its own owner.
+    pub console: super::console::ClientConsole,
     /// Whether the missing-engine sweep of PreInit has been applied to the class database.
     pub swept: bool,
     /// The copy-engine topology (`providers::kernel_ce`).
@@ -2731,6 +2733,7 @@ impl GpuFacts {
             pci_revision: revision as u32,
             pci_class: 0,
             display_fuse: None,
+            console: super::console::ClientConsole::new(0),
             swept: false,
             ce: CeState::NotLoaded,
             video: None,
@@ -7360,6 +7363,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             return status::NOT_SUPPORTED;
         }
         match method.id {
+            ctrl_ext10::CMD_CLS_0076_0101 => {
+                if object.class != 0x76 {
+                    return status::INVALID_OBJECT;
+                }
+                if !params.is_empty() {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                // No RM BAR1 console mapping is installed by this software device.
+                gpu.console.disabled(0, &mut None)
+            }
             // One GPU per device: this driver builds no multi-GPU devices.
             CMD_NUM_SUBDEVICES => {
                 put(params, 0, 1);

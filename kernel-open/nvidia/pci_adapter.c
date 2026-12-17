@@ -20,6 +20,7 @@
 #include <linux/aperture.h>
 #endif
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/kref.h>
@@ -64,6 +65,10 @@ struct nv_rs_pci {
     bool gp104_probe_claim;
     bool gp104_console_owner;
     struct nv_rs_gp104_screen gp104_screen;
+    /* Private host memory. Never mapped for DMA or exposed to clients. */
+    void *gp104_backup;
+    u64 gp104_generation;
+    enum { IMAGE_EMPTY, IMAGE_SAVED, IMAGE_RETURNING, IMAGE_DONE, IMAGE_FAILED } gp104_state;
     struct mutex access;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
@@ -101,6 +106,10 @@ static void nv_rs_pci_release(struct kref *ref)
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
+    if (p->gp104_backup) {
+        memzero_explicit(p->gp104_backup, p->gp104_screen.resource_bytes);
+        vfree(p->gp104_backup);
+    }
     if (p->gp104_fb_size[1])
         release_mem_region(p->gp104_fb_start[1], p->gp104_fb_size[1]);
     if (p->gp104_fb_size[0])
@@ -569,10 +578,20 @@ int nv_rs_pci_gp104_handoff(struct nv_rs_pci *p)
 {
 #if defined(NV_RS_HAVE_LINUX_APERTURE_H) && IS_ENABLED(CONFIG_APERTURE_HELPERS)
     struct nv_rs_gp104_screen screen = {0};
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    resource_size_t start, size, bar3;
+#else
     u32 primary;
+#endif
     int error;
-    if (!nv_rs_pci_gp104_handoff_allowed(p->pdev) || p->gp104_probe_claim)
+    if (!p || !nv_rs_pci_gp104_handoff_allowed(p->pdev) || p->gp104_probe_claim)
         return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->pdev->driver ||
+        strcmp(p->pdev->driver->name, "nvidia_rs"))
+        return -ENODEV;
+    if (p->bar1 || p->bar1_wc || p->bar2 || p->gp104_console_owner ||
+        p->gp104_fb_size[0] || p->gp104_fb_size[1] || p->gp104_backup)
+        return -EBUSY;
     gp104_boot_screen(&screen);
 #ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
     /* The GX501VIK boot surface is the VESA view at IMEM BAR + 16 MiB.
@@ -587,17 +606,54 @@ int nv_rs_pci_gp104_handoff(struct nv_rs_pci *p)
         device_for_each_child(&p->pdev->dev, &screen, gp104_boot_child) ||
         !screen.resource_bytes)
         return -ESTALE;
+
+    /* BOOTFB lies wholly in BAR3. Check BAR1 and reserve recovery RAM
+     * while Linux can still keep the console on any early failure. */
+    start = pci_resource_start(p->pdev, 1);
+    size = pci_resource_len(p->pdev, 1);
+    bar3 = pci_resource_start(p->pdev, 3);
+    if (start >= bar3 || size > bar3 - start)
+        return -ESTALE;
+    if (!request_mem_region_exclusive(start, size, "nvidia_rs_gp104_fb"))
+        return -EBUSY;
+    p->gp104_fb_start[0] = start;
+    p->gp104_fb_size[0] = size;
+    p->gp104_backup = vzalloc(screen.resource_bytes);
+    if (!p->gp104_backup) {
+        release_mem_region(start, size);
+        p->gp104_fb_size[0] = 0;
+        return -ENOMEM;
+    }
+    screen.bar1 = start;
+    p->gp104_screen = screen;
 #endif
     error = aperture_remove_conflicting_pci_devices(p->pdev, "nvidia_rs");
     dev_info(&p->pdev->dev, "gp104 handoff rc=%d\n", error);
     if (error)
         return error;
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    /* After removal even partial ownership is pinned until final put.
+     * Never retry a failed transfer on the same lease. */
+    if (nv_rs_pci_is_removed(p) || !p->pdev->driver ||
+        strcmp(p->pdev->driver->name, "nvidia_rs") ||
+        !nv_rs_pci_gp104_handoff_allowed(p->pdev) ||
+        pci_resource_start(p->pdev, 1) != start || pci_resource_len(p->pdev, 1) != size ||
+        pci_resource_start(p->pdev, 3) != bar3 || pci_resource_len(p->pdev, 3) != (32ULL << 20))
+        return -ESTALE;
+    if (!request_mem_region_exclusive(bar3, 32ULL << 20, "nvidia_rs_gp104_fb"))
+        return -EBUSY;
+    p->gp104_fb_start[1] = bar3;
+    p->gp104_fb_size[1] = 32ULL << 20;
+    p->gp104_probe_claim = true;
+    return 0;
+#else
     error = nv_rs_pci_gp104_claim_framebuffer(p, &primary);
     if (!error) {
         p->gp104_screen = screen;
         p->gp104_probe_claim = true;
     }
     return error;
+#endif
 #else
     return -EOPNOTSUPP;
 #endif
@@ -679,17 +735,14 @@ out:
 /* No new claim. Only a successfully consumed primary-display handoff
  * qualifies. The caller serializes the whole transfer under the device
  * operation lock and holds power through unmap. */
-int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *p, u64 bar3,
-                                struct nv_rs_gp104_screen *screen)
+static int gp104_owned_locked(struct nv_rs_pci *p, u64 bar3,
+                              struct nv_rs_gp104_screen *screen)
 {
     struct nv_rs_gp104_screen now = {0};
     struct pci_dev *pdev;
     int i, error = -ESTALE;
 
-    if (!p || !screen)
-        return -EINVAL;
     *screen = now;
-    mutex_lock(&p->access);
     pdev = p->pdev;
     if (nv_rs_pci_is_removed(p) || !pdev->driver ||
         strcmp(pdev->driver->name, "nvidia_rs") || !p->gp104_console_owner ||
@@ -717,6 +770,63 @@ int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *p, u64 bar3,
         goto out;
     *screen = p->gp104_screen;
     error = 0;
+out:
+    return error;
+}
+
+int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *p, u64 bar3,
+                                struct nv_rs_gp104_screen *screen)
+{
+    int error;
+    if (!p || !screen)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    error = gp104_owned_locked(p, bar3, screen);
+    mutex_unlock(&p->access);
+    return error;
+}
+
+/* Process context, same powered lease, after BAR3 unmap. The caller
+ * supplies a private kernel slice valid for the duration of this call.
+ * No comparison, timeout or finish error authorizes a second restore. */
+int nv_rs_pci_gp104_image(struct nv_rs_pci *p, u64 bar3, u64 generation,
+                          const void *pixels, u64 size, u32 op)
+{
+    struct nv_rs_gp104_screen screen;
+    int error;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    error = gp104_owned_locked(p, bar3, &screen);
+    if (error)
+        goto fail;
+    error = -ESTALE;
+    if (!p->gp104_backup || !generation || !pixels || !size ||
+        size != screen.resource_bytes)
+        goto fail;
+    if (op == NV_RS_IMAGE_SAVE && p->gp104_state == IMAGE_EMPTY) {
+        memcpy(p->gp104_backup, pixels, size);
+        p->gp104_generation = generation;
+        p->gp104_state = IMAGE_SAVED;
+    } else {
+        if (generation != p->gp104_generation ||
+            !((op == NV_RS_IMAGE_BEGIN && p->gp104_state == IMAGE_SAVED) ||
+              (op == NV_RS_IMAGE_FINISH && p->gp104_state == IMAGE_RETURNING)) ||
+            memcmp(p->gp104_backup, pixels, size))
+            goto fail;
+        if (op == NV_RS_IMAGE_BEGIN) {
+            p->gp104_state = IMAGE_RETURNING;
+        } else {
+            memzero_explicit(p->gp104_backup, size);
+            p->gp104_state = IMAGE_DONE;
+        }
+    }
+    error = 0;
+    goto out;
+fail:
+    if (p->gp104_state != IMAGE_DONE)
+        p->gp104_state = IMAGE_FAILED;
 out:
     mutex_unlock(&p->access);
     return error;

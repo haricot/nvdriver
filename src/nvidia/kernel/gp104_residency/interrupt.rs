@@ -195,7 +195,9 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
             return Err(Failure::Foreign);
         }
         *self.phase.get_mut() = FAILED;
-        let image = unsafe { Image::save(&self.gpu, io, boot, saved, current) }?;
+        let image = slot.capture_pixels_with(&session.ticket, table.claim(), || unsafe {
+            Image::save(&self.gpu, io, boot, session.id.generation, saved, current)
+        })?;
         self.image = Some(UnsafeCell::new(image));
         session.pixels = true;
         *self.phase.get_mut() = NEW;
@@ -328,38 +330,46 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
     }
 
     /// # Safety
-    /// Complete synchronous Linux IRQ close and drain all queued work
-    /// outside the device lock. Retain the same power, console, physical
-    /// grants and lock as save_image. The powered display transmitter and
-    /// VGA mode must already be back. Authorize the internal receiver D0
-    /// request here only. No AUX transfer or bulk copy occurs in the IRQ.
-    pub(crate) unsafe fn restore_image(
+    /// Process context with no GPU lock held. Retain all save_image grants.
+    /// The registration owner must synchronously close this exact vector
+    /// and drain work for this capture before any AUX request or transfer.
+    /// A failed close still owns the callback and its backing allocations.
+    pub(crate) unsafe fn close_and_restore_with(
         &self,
-        guard: &mut LockedGpuRegisters,
         table: &Instance<Video<'_>>,
+        close: impl FnOnce() -> Result<(), i32>,
+        drain: impl FnOnce(CaptureId) -> Result<(), Failure>,
     ) -> Result<Outcome, Failure> {
         let image = self.image.as_ref().ok_or(Failure::Sequence)?;
-        if !guard.matches_gpu(&self.gpu)
-            || self.enabled.load(Ordering::Acquire)
-            || self.pending.load(Ordering::Acquire)
-            || self
-                .phase
-                .compare_exchange(PIXELS, BUSY, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
-            return Err(Failure::Sequence);
-        }
-        // BUSY serializes mutable access to both cells. Never reset PIXELS.
-        let session = unsafe { &mut **self.session.get() };
+        self.phase
+            .compare_exchange(PIXELS, BUSY, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Failure::Sequence)?;
+        // Neither the mask callback nor synchronize_irq may wait behind
+        // our own operation lock. BUSY excludes concurrent dispatch.
         let result = (|| {
-            session.validate(guard)?;
-            if !session.services.may_sleep() {
-                return Err(Failure::Sequence);
+            close().map_err(|_| Failure::Interrupted)?;
+            if self.enabled.load(Ordering::Acquire) || self.pending.load(Ordering::Acquire) {
+                return Err(Failure::Interrupted);
             }
-            let link = session.connection.ok_or(Failure::Foreign)?;
-            let (slot, io) = guard.gp104_residency_io();
-            slot.finish_pixels(&session.ticket, table.claim(), io, |io| unsafe {
-                (&mut *image.get()).restore(&self.gpu, io, link)
+            drain(self.id)?;
+            self.source.locked(&self.gpu, |guard| {
+                if !guard.matches_gpu(&self.gpu) {
+                    return Err(Failure::Foreign);
+                }
+                let session = unsafe { &mut **self.session.get() };
+                session.validate(guard)?;
+                if !session.services.may_sleep() {
+                    return Err(Failure::Sequence);
+                }
+                let link = session.connection.ok_or(Failure::Foreign)?;
+                let (slot, io) = guard.gp104_residency_io();
+                slot.finish_pixels(
+                    &session.ticket,
+                    table.claim(),
+                    io,
+                    |io| unsafe { (&mut *image.get()).restore(&self.gpu, io, link) },
+                    || unsafe { (&*image.get()).finish(&self.gpu) },
+                )
             })
         })();
         self.phase.store(
@@ -488,16 +498,16 @@ impl<'a, S: Services + Timing, L: Source> ReturnIrq<'a, S, L> {
 }
 
 #[cfg(not(test))]
-impl<S: Services + Timing> ReturnIrq<'_, S, LinuxSource> {
+impl<'a, S: Services + Timing> ReturnIrq<'a, S, LinuxSource> {
     /// # Safety
     /// In addition to new's invariants, the caller retains this pinned
     /// context and PCI power through a successful close. No live shared
     /// vector, INTx fallback, concurrent registration or generic GV100 HAL.
     /// Drop the device operation guard before all Linux IRQ transitions.
-    pub(crate) unsafe fn prepare(
-        self: core::pin::Pin<&Self>,
+    pub(crate) unsafe fn prepare<'irq>(
+        self: core::pin::Pin<&'irq Self>,
         pci: &crate::pci::LinuxPci,
-    ) -> Result<crate::irq::LinuxIrq, i32> {
+    ) -> Result<Registration<'irq, 'a, S>, i32> {
         if self.image.is_none() || self.phase.load(Ordering::Acquire) != NEW {
             return Err(-22);
         }
@@ -505,6 +515,44 @@ impl<S: Services + Timing> ReturnIrq<'_, S, LinuxSource> {
             return Err(-19);
         }
         let ctx = core::ptr::NonNull::from(self.get_ref()).cast();
-        unsafe { crate::irq::LinuxIrq::prepare(pci, crate::irq::MSI, 1, &Self::OPS, ctx) }
+        let irq =
+            unsafe { crate::irq::LinuxIrq::prepare(pci, crate::irq::MSI, 1, &Self::OPS, ctx) }?;
+        Ok(Registration { owner: self, irq })
+    }
+}
+
+/// Keep the callback address and Linux registration paired. The unsafe
+/// prepare contract extends through a failed close, including failed Drop.
+#[cfg(not(test))]
+#[must_use]
+pub(crate) struct Registration<'irq, 'a, S> {
+    owner: core::pin::Pin<&'irq ReturnIrq<'a, S, LinuxSource>>,
+    irq: crate::irq::LinuxIrq,
+}
+
+#[cfg(not(test))]
+impl<S: Services + Timing> Registration<'_, '_, S> {
+    pub(crate) fn arm(&mut self) -> Result<(), i32> {
+        self.irq.arm()
+    }
+
+    /// Abort or retry Linux teardown only. Never clears a display claim.
+    pub(crate) fn close(&mut self) -> Result<(), i32> {
+        self.irq.close()
+    }
+
+    /// # Safety
+    /// Keep save_image's physical permissions, power and frozen writers.
+    /// Run unlocked in process context. Drain all queued OS work for this
+    /// capture. The retained transmitter and VGA mode must already be back.
+    pub(crate) unsafe fn close_and_restore(
+        &mut self,
+        table: &Instance<Video<'_>>,
+        drain: impl FnOnce(CaptureId) -> Result<(), Failure>,
+    ) -> Result<Outcome, Failure> {
+        unsafe {
+            self.owner
+                .close_and_restore_with(table, || self.irq.close(), drain)
+        }
     }
 }

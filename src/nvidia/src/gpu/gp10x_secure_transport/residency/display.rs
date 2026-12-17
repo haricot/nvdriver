@@ -23,6 +23,10 @@ pub trait Console: RegisterIo {
     fn route_head(&mut self, index: u32) -> Result<(), Failure>;
     /// Complete _nv057598rm and confirm independent console restoration.
     fn post_and_verify(&mut self) -> Result<(), NvStatus>;
+    /// Client-managed BOOTFB skips the legacy VT PRE/VBE/POST chain.
+    fn verify_retained(&mut self) -> Result<(), Failure> {
+        Err(Failure::Foreign)
+    }
     /// An owner with a captured surface finishes in process context after
     /// IRQ close. Keep the same ticket and exclusion across that boundary.
     fn pixels_pending(&self) -> bool {
@@ -83,6 +87,7 @@ pub(super) struct Pending {
     id: u64,
     saved: [(u32, u32); 4],
     phase: Phase,
+    has_image: bool,
 }
 
 fn read(io: &mut impl RegisterIo, offset: u32) -> Result<u32, Failure> {
@@ -198,7 +203,7 @@ impl Residency {
             || !self
                 .display
                 .as_ref()
-                .is_some_and(|p| p.id == key.0 && p.phase == Phase::Captured)
+                .is_some_and(|p| p.id == key.0 && p.phase == Phase::Captured && !p.has_image)
         {
             return Err(Error::Foreign);
         }
@@ -219,13 +224,35 @@ impl Residency {
         Ok(())
     }
 
+    /// Freeze the video claim before any read of the previous image.
+    /// Even a failed AUX transaction can leave hardware state uncertain.
+    pub fn capture_pixels_with<T>(
+        &mut self,
+        ticket: &Ticket,
+        video: &VideoClaim,
+        capture: impl FnOnce() -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        if !self.matches_video(ticket, Some(video)) {
+            return Err(Failure::Foreign);
+        }
+        let p = self.display.as_mut().ok_or(Failure::Sequence)?;
+        if p.id != ticket.0 || p.phase != Phase::Captured || p.has_image || self.active.is_some() {
+            return Err(Failure::Sequence);
+        }
+        p.phase = Phase::Interrupted;
+        let image = capture()?;
+        p.has_image = true;
+        p.phase = Phase::Captured;
+        Ok(image)
+    }
+
     pub fn pixels_pending(&self, ticket: &Ticket) -> bool {
         self.display
             .as_ref()
             .is_some_and(|p| p.id == ticket.0 && p.phase == Phase::Pixels)
     }
 
-    /// One attempt, after POST and synchronous IRQ drain. A changed head,
+    /// One attempt after synchronous IRQ drain. A changed head,
     /// partial transfer or stale claim cannot be retried on this ticket.
     pub fn finish_pixels<I: RegisterIo>(
         &mut self,
@@ -233,6 +260,7 @@ impl Residency {
         video: &VideoClaim,
         io: &mut I,
         restore: impl FnOnce(&mut I) -> Result<(), Failure>,
+        finish: impl FnOnce() -> Result<(), Failure>,
     ) -> Result<Outcome, Failure> {
         if !self.matches_video(ticket, Some(video)) || !self.pixels_pending(ticket) {
             return Err(Failure::Foreign);
@@ -242,6 +270,7 @@ impl Residency {
         pending.verify_heads(io)?;
         restore(io)?;
         pending.verify_heads(io)?;
+        finish()?;
         self.display = None;
         Ok(Outcome::Returned)
     }
@@ -311,6 +340,7 @@ impl Residency {
             id,
             saved,
             phase: Phase::Captured,
+            has_image: false,
         });
         Ok(Ticket(id))
     }
@@ -343,9 +373,14 @@ impl Residency {
             return Err(Failure::Sequence);
         }
         p.phase = Phase::Interrupted;
-        io.switch_vga(true)?;
-        for mask in [0x800, 4, 16, 0x8000] {
-            field(io, 0x619498, mask, mask & 0x8000, true)?;
+        if p.has_image != io.pixels_pending() {
+            return Err(Failure::Foreign);
+        }
+        if !p.has_image {
+            io.switch_vga(true)?;
+            for mask in [0x800, 4, 16, 0x8000] {
+                field(io, 0x619498, mask, mask & 0x8000, true)?;
+            }
         }
         handoff(io)?;
         p.phase = Phase::Saved;
@@ -403,6 +438,9 @@ impl Residency {
             return Err(Failure::Resident);
         }
         pending.phase = Phase::Interrupted;
+        if pending.has_image != io.pixels_pending() {
+            return Err(Failure::Foreign);
+        }
         let status = dispatch(io)?;
         pending.phase = Phase::Waiting;
         if status.wait_status != 0 {
@@ -419,14 +457,19 @@ impl Residency {
             return Ok(Outcome::Waiting);
         }
         pending.phase = Phase::Interrupted;
-        pending.restore(io)?;
-        if io.pixels_pending() {
+        if pending.has_image {
+            // _nv022255rm and _nv000839rm skip legacy console calls when
+            // the client owns the screen. Supervisor event 2 independently
+            // moves +8 into +12. Check its result without rewriting it.
+            pending.verify_heads(io)?;
+            io.verify_retained()?;
             if !self.video.is_some_and(|(id, _)| id == ticket.0) {
                 return Err(Failure::Foreign);
             }
             pending.phase = Phase::Pixels;
             return Ok(Outcome::Waiting);
         }
+        pending.restore(io)?;
         self.display = None;
         Ok(Outcome::Returned)
     }

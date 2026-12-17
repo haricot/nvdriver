@@ -212,9 +212,6 @@ int main(void)
     p.resource[3].flags |= IORESOURCE_UNSET;
     CHECK(nv_rs_pci_gp104_handoff(lease) == -EINVAL && !handoffs);
     p.resource[3].flags &= ~IORESOURCE_UNSET;
-    handoff_error = -EIO;
-    CHECK(nv_rs_pci_gp104_handoff(lease) == -EIO && handoffs == 1 && !requests);
-    handoff_error = 0;
     busy_bar = 1;
     CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY);
     CHECK(primary == 1 && requests == 1 && !acquired);
@@ -224,9 +221,39 @@ int main(void)
     busy_bar = 0;
     lease->bar1 = mmio;
     CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY && requests == 3);
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EBUSY && !handoffs);
     lease->bar1 = NULL;
-    CHECK(!nv_rs_pci_gp104_handoff(lease) && requests == 5 && acquired == 10);
-    CHECK(nv_rs_pci_gp104_handoff(lease) == -EINVAL && handoffs == 2);
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    busy_bar = 1;
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EBUSY && !handoffs && !acquired);
+    busy_bar = 0;
+    backup_oom = true;
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -ENOMEM && !handoffs && !acquired);
+    backup_oom = false;
+#endif
+    handoff_error = -EIO;
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EIO && handoffs == 1);
+    handoff_error = 0;
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    CHECK(acquired == 2 && backups == 1 && mock_children == 1);
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EBUSY && handoffs == 1);
+    nv_rs_pci_put(lease);
+    CHECK(!acquired && !backups && !nv_rs_pci_open(&p, &lease));
+    busy_bar = 3;
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EBUSY && handoffs == 2);
+    CHECK(acquired == 2 && !mock_children && backups == 1);
+    CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY);
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EBUSY && handoffs == 2);
+    CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
+    nv_rs_pci_put(lease);
+    CHECK(!acquired && !backups && !nv_rs_pci_open(&p, &lease));
+    busy_bar = 0;
+    mock_children = 1;
+#endif
+    unsigned int expected_requests = requests + 2;
+    int expected_handoffs = handoffs + 1;
+    CHECK(!nv_rs_pci_gp104_handoff(lease) && requests == expected_requests && acquired == 10);
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EINVAL && handoffs == expected_handoffs);
     CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
     CHECK(!nv_rs_pci_gp104_claim_framebuffer(lease, &primary) && primary == 1);
     CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, NULL) == -EINVAL);
@@ -257,7 +284,7 @@ int main(void)
     lease->bar2 = mmio;
     CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
     lease->bar2 = NULL;
-    CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY && requests == 5);
+    CHECK(nv_rs_pci_gp104_claim_framebuffer(lease, &primary) == -EBUSY && requests == expected_requests);
     CHECK(nv_rs_pci_get(lease));
     nv_rs_pci_put(lease);
     CHECK(acquired == 10);
@@ -275,6 +302,46 @@ int main(void)
     nv_rs_pci_put(lease);
     CHECK(!acquired);
 #ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    unsigned char *image = calloc(1, fb.len);
+    CHECK(image != NULL);
+    image[0] = 15;
+    image[fb.len - 1] = 31;
+    for (int fault = 0; fault <= 6; ++fault) {
+        mock_children = 1;
+        CHECK(!nv_rs_pci_open(&p, &lease) && !nv_rs_pci_gp104_handoff(lease));
+        CHECK(!nv_rs_pci_gp104_claim_framebuffer(lease, &primary));
+        CHECK(!nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot));
+        CHECK(boot.bar1 == 0xb0000000 && backups == 1);
+        CHECK(!nv_rs_pci_gp104_image(lease, 0xc0000000, 7, image, fb.len, NV_RS_IMAGE_SAVE));
+        unsigned char *copy = lease->gp104_backup;
+        CHECK(copy[0] == 15 && copy[fb.len - 1] == 31);
+        if (fault == 1) image[fb.len - 1]++;
+        if (fault == 2) si->lfb_width--;
+        int rc = nv_rs_pci_gp104_image(lease, 0xc0000000, fault == 3 ? 8 : 7,
+                                       image, fb.len - (fault == 4),
+                                       fault == 5 ? NV_RS_IMAGE_FINISH : NV_RS_IMAGE_BEGIN);
+        if (fault == 1) image[fb.len - 1]--;
+        if (fault == 2) si->lfb_width++;
+        if (!fault || fault == 6) {
+            CHECK(rc == 0 && lease->gp104_state == IMAGE_RETURNING);
+            if (fault == 6) image[0]++;
+            rc = nv_rs_pci_gp104_image(lease, 0xc0000000, 7, image, fb.len, NV_RS_IMAGE_FINISH);
+            if (fault == 6) image[0]--;
+        }
+        if (fault) {
+            CHECK(rc == -ESTALE && lease->gp104_state == IMAGE_FAILED);
+            CHECK(copy[0] == 15 && copy[fb.len - 1] == 31);
+        } else {
+            CHECK(!rc && lease->gp104_state == IMAGE_DONE);
+            CHECK(!copy[0] && !copy[fb.len - 1]);
+        }
+        CHECK(nv_rs_pci_gp104_image(lease, 0xc0000000, 7, image, fb.len, NV_RS_IMAGE_BEGIN) == -ESTALE);
+        CHECK(nv_rs_pci_gp104_image(lease, 0xc0000000, 7, image, fb.len, NV_RS_IMAGE_SAVE) == -ESTALE);
+        CHECK(acquired == 10 && backups == 1);
+        nv_rs_pci_put(lease);
+        CHECK(!acquired && !backups);
+    }
+    free(image);
     /* Refuse before evicting the console or claiming either BAR. */
     int old_handoffs = handoffs;
     unsigned int old_requests = requests;

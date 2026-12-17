@@ -206,6 +206,9 @@ impl<S: Services> Console for Backend<'_, S> {
         }
         Ok(())
     }
+    fn verify_retained(&mut self) -> Result<(), Failure> {
+        self.connection.ok_or(Failure::Foreign)?.retained(self.io)
+    }
     fn pixels_pending(&self) -> bool {
         self.pixels
     }
@@ -215,15 +218,6 @@ impl<S: Services> Console for Backend<'_, S> {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         self.services.post_and_verify(self.io, self.connection)?;
-        // A retained scanout can be repaired while our instance remains
-        // installed. Keep the display ticket until the independent copy
-        // and both readbacks. Table retirement still requires the old base.
-        if self.pixels {
-            let c = self.connection.ok_or(NvStatus::INVALID_LOCK_STATE)?;
-            return c
-                .retained(self.io)
-                .map_err(|_| NvStatus::INVALID_LOCK_STATE);
-        }
         if let Some(c) = self.connection {
             c.returned(self.io)
                 .map_err(|_| NvStatus::INVALID_LOCK_STATE)?;

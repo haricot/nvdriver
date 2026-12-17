@@ -38,11 +38,16 @@ bool nv_rs_pci_gp104_handoff_allowed(struct pci_dev *pdev);
 int nv_rs_pci_gp104_handoff(struct nv_rs_pci *pci);
 /* Snapshot of Linux's boot screen. No GPU addresses or ownership grant. */
 struct nv_rs_gp104_screen {
-    u64 base, resource_start, resource_bytes;
+    u64 base, resource_start, resource_bytes, bar1;
     u32 type, width, height, depth, pitch;
 };
 int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *pci, u64 bar3,
                                 struct nv_rs_gp104_screen *screen);
+enum nv_rs_gp104_image_op {
+    NV_RS_IMAGE_SAVE, NV_RS_IMAGE_BEGIN, NV_RS_IMAGE_FINISH
+};
+int nv_rs_pci_gp104_image(struct nv_rs_pci *pci, u64 bar3, u64 generation,
+                          const void *pixels, u64 size, u32 op);
 /* GP104 Max-Q lab only: claim CPU apertures, report primary-display status.
  * Does not establish ownership of physical VRAM or stop scanout. */
 int nv_rs_pci_gp104_claim_framebuffer(struct nv_rs_pci *pci, u32 *primary);

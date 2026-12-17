@@ -636,9 +636,9 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         | CMD_CLS_C637_01AA | CMD_CLS_C638_0101 | CMD_CLS_C763_0103 | CMD_CLS_CBCB_0101 => {
             status::NOT_SUPPORTED
         }
-        CMD_CLS_000F_0101 | CMD_CLS_000F_0102 | CMD_CLS_0076_0101 | CMD_CLS_00E0_0103
-        | CMD_CLS_00F1_0001 | CMD_CLS_00F1_0003 | CMD_CLS_00F9_0101 | CMD_CLS_00FD_0101
-        | CMD_CLS_90CD_0104 | CMD_CLS_CBCA_0102 => status::OK,
+        CMD_CLS_000F_0101 | CMD_CLS_000F_0102 | CMD_CLS_00E0_0103 | CMD_CLS_00F1_0001
+        | CMD_CLS_00F1_0003 | CMD_CLS_00F9_0101 | CMD_CLS_00FD_0101 | CMD_CLS_90CD_0104
+        | CMD_CLS_CBCA_0102 => status::OK,
         _ => return None,
     };
     Some(st)

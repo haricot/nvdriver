@@ -608,6 +608,7 @@ mod gp104_video {
         &GpuLease,
         &mut GpuRegisters,
         &Boot,
+        core::num::NonZeroU64,
         &'static mut [u8],
         &'static mut [u8],
     ) -> Result<Image<'static>, Failure> = Image::save;
