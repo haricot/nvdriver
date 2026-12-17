@@ -8,6 +8,10 @@ license = "MIT"
 rust-version = "1.100"
 version = "0.1.0"
 
+# The freestanding EDU build sets this flag in tools/vm/build_guest_test.sh.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nv_rs_edu_guest)'] }
+
 # Edition 2024 makes clippy suggest let chains for every nested `if`; keep the migration behavior-neutral.
 [workspace.lints.clippy]
 collapsible_if = "allow"

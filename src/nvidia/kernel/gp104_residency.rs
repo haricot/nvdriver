@@ -4,6 +4,8 @@
 pub(crate) mod channel;
 #[path = "gp104_residency/console.rs"]
 pub(crate) mod console;
+// The QEMU EDU device has no PCI display adapter or fbcon services.
+#[cfg(not(nv_rs_edu_guest))]
 #[path = "gp104_residency/retained.rs"]
 pub(crate) mod retained;
 #[path = "gp104_residency/supervisor.rs"]
