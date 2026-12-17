@@ -280,6 +280,35 @@ def verify_panel(rom):
               f"BANKS={len(pages)} TRAINING={training}")
 
 
+def verify_switch(rom):
+    # _nv022255rm and _nv000839rm run in the x86-64 oracle. At the
+    # _nv046894rm boundary run real-mode INT 10h on a separate CPU.
+    # Only the register pair crosses the boundary. The OS, controls,
+    # primary flags, PCI command and BDA remain synthetic.
+    from emulate_vga import f, vt_switch
+
+    def service(ax, bx):
+        steps.append((ax, bx))
+        if ax == 0x4f03:
+            result = execute(rom, ax, old=0x4d)
+        else:
+            assert (ax, bx) == (0x4f02, 0x14d)
+            result = execute(rom, ax, bx, control=0x800, transition=4, sink=sink)
+            assert result[4] == list(range(127))
+        # execute checks AX=004f at IRET. No status on a timeout.
+        assert result[-1]
+        return 0x4f, result[1]
+
+    for fault in (None, "lanes"):
+        steps = []
+        sink = Sink(fault)
+        f.cpu.ctl_flush_tb()
+        vt_switch(service)
+        assert steps == [(0x4f03, 0), (0x4f02, 0x14d)]
+        assert len(sink.transactions) == (116 if fault else 27)
+        print(f"VT_580_ROM={fault or 'normal'} GET=014d SET=014d BANKS=127 POST_FLAG=1")
+
+
 def verify(rom):
     for bar in (0xc0000000, 0xa000000c):
         for index, depth in enumerate((8, 16, 32)):
@@ -306,6 +335,7 @@ def verify(rom):
               f"CLEARED={len(pages)*65536:#x} STOP_PC={hits[-1]:04x}")
     compare_crtc()
     verify_panel(rom)
+    verify_switch(rom)
     print("ROM_CPU_ONLY=PASS PHYSICAL_OUTPUT=UNTESTED")
 
 

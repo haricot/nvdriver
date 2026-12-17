@@ -185,11 +185,13 @@ def save():
     print(f"PRE_UNIX_CONSOLE_580=PASS CAS={count} PCI=SIMULE RESTAURATION=NON_TESTEE")
 
 
-def vt_switch():
+def vt_switch(rom_service=None):
     """_nv022255rm and _nv000839rm with single-device synthetic services.
 
     The control transport, VBE implementation and locks are deliberately
     intercepted. Check pairs of calls, including the saved fallback mode.
+    With a ROM service run the primary, I/O-enabled PRE and POST pair
+    with a synthetic current mode 014d. The VBE replies come from INT 10h.
     """
     pre, post = 0x20800a76, 0x20800a77
     services = ("os_pci_read_word", "os_disable_console_access", "os_enable_console_access")
@@ -224,6 +226,11 @@ def vt_switch():
         def bios(gpu, ax, bx, *_):
             require(gpu == f.GPU, "Objet BIOS")
             log.append(("vbe", f.d(ax), f.d(bx)))
+            if rom_service is not None:
+                status, result = rom_service(f.d(ax), f.d(bx))
+                f.wd(ax, status)
+                f.wd(bx, result)
+                return 0
             if f.d(ax) == 0x4f03:
                 f.wd(bx, 0xc123)
             f.wd(ax, 0x4f if vbe else 0x14f)
@@ -240,12 +247,12 @@ def vt_switch():
         d.hook(f.by_name["_nv054117rm"], lambda *_: log.append("unlock") or 0)
         d.hook(f.externals[services[1]], lambda *_: log.append("off") or 0)
         d.hook(f.externals[services[2]], lambda *_: log.append("on") or 0)
-        for case in range(32):
+        for case in (range(32) if rom_service is None else (7,)):
             primary, command, vbe = case & 1, 2 | ((case >> 1) & 1), (case >> 2) & 1
             early, locked_out = (case >> 3) & 1, (case >> 4) & 1
             f.wb(nv+0x28b, primary)
             use = primary & command
-            for fault in (0, pre, post):
+            for fault in ((0, pre, post) if rom_service is None else (0,)):
                 mode = 0x555
                 f.wd(priv+0x40, mode)
                 for save_state in (1, 0):
@@ -261,7 +268,7 @@ def vt_switch():
                             if use:
                                 if save_state:
                                     expected.append(("vbe", 0x4f03, 0))
-                                    mode = 0x123 if vbe else 3
+                                    mode = (0x123 if rom_service is None else 0x14d) if vbe else 3
                                 else:
                                     expected.append(("vbe", 0x4f02, mode))
                             expected.append((post, save_state, use, (1-save_state) & use & vbe))
@@ -275,6 +282,9 @@ def vt_switch():
             rc = f.call("_nv022255rm", dev, d.out) & 0xffffffff
             require(rc == 0 and log == [("ref", 1)] and f.d(priv+0x40) == mode,
                     f"VT_SWITCH suspend {case} {log}")
+    if rom_service is not None:
+        require(count == 2, "Paire de retour VBE incomplète")
+        return
     print(f"VT_SWITCH_580=PASS APPELS={count} SUSPENSION=32 VBE=SIMULE RESTAURATION_PHYSIQUE=NON_ETABLIE")
 
 
