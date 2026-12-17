@@ -18,6 +18,7 @@ extern int nv_rs_gp104_fifo_observe(struct nv_rs_pci *lease, void *scratch);
 extern int nv_rs_gp104_scan_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
 extern int nv_rs_gp104_surface_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
 #include "gp104_dma_observe.h"
+#include "gp104_retained.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
                                u16 subvendor, u16 subdevice);
 extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
@@ -52,6 +53,9 @@ static bool gp104_pmu_observe;
 module_param(gp104_pmu_observe, bool, 0400);
 MODULE_PARM_DESC(gp104_pmu_observe, "Read GP104 Max-Q PMU state once during Laboratory handoff");
 
+static bool gp104_retained_console;
+module_param(gp104_retained_console, bool, 0400);
+MODULE_PARM_DESC(gp104_retained_console, "Laboratory only: test retained GP104 BOOTFB and register a fixed text console");
 static bool gp104_dma_observe;
 module_param(gp104_dma_observe, bool, 0400);
 MODULE_PARM_DESC(gp104_dma_observe, "Laboratory only: drain GP104 PCI DMA and sample FIFO without runtime ownership");
@@ -122,6 +126,9 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * userspace open. Validate policy before even considering ReBAR. */
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
         return -EINVAL;
+    if (gp104_retained_console && (!gp104_dma_observe || gp104_scan_observe ||
+                                   gp104_surface_observe || gp104_pmu_observe))
+        return -EINVAL;
     if ((gp104_dma_observe && gp104_pmu_observe) ||
         (gp104_scan_observe && !gp104_dma_observe) ||
         (gp104_surface_observe && !gp104_scan_observe))
@@ -155,6 +162,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (gp104_dma_observe) {
         u32 config, pass;
         void *scan = NULL;
+        struct nv_rs_retained *retained = NULL;
         /* Rust TopologyScratch, repr(C), 16 masks and 64 PTOP words. */
         void *scratch = devm_kcalloc(&pdev->dev, 80, sizeof(u32), GFP_KERNEL);
 
@@ -173,10 +181,28 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         if (error) goto fail_lease;
         error = devm_add_action_or_reset(&pdev->dev, nv_rs_gp104_release_private, lease);
         if (error) return error;
+        if (gp104_retained_console) {
+            error = retained_prepare(pdev, lease, &retained);
+            if (error) {
+                dev_info(&pdev->dev, "gp104 retained preflight rc=%d\n", error);
+                return error;
+            }
+        }
         error = nv_rs_pci_gp104_handoff(lease);
-        if (error) return error;
+        if (error) {
+            if (!retained)
+                return error;
+            dev_info(&pdev->dev, "gp104 retained handoff rc=%d\n", error);
+            return 0;
+        }
         error = nv_rs_dma_observe_once(pdev, lease, scratch);
         nv_rs_bringup_note(lease, 0x4c470405, error);
+        if (retained) {
+            if (!error)
+                error = retained_run(retained);
+            nv_rs_bringup_note(lease, 0x4c470cff, error);
+            return 0;
+        }
         for (pass = 0; scan && !error && pass < (gp104_surface_observe ? 4 : 2); pass++) {
             u32 base = 0x4c470500 + pass * 0x100;
             int end;

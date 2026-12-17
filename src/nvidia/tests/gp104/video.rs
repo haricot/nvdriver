@@ -1000,3 +1000,6 @@ fn cancel_before_msi_arming_preserves_the_original_console() {
     queue.release().unwrap();
     reply.release().unwrap();
 }
+
+#[path = "retained_console.rs"]
+mod retained_console;

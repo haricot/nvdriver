@@ -644,6 +644,9 @@ int nv_rs_pci_gp104_handoff(struct nv_rs_pci *p)
         return -EBUSY;
     p->gp104_fb_start[1] = bar3;
     p->gp104_fb_size[1] = 32ULL << 20;
+    /* Report both completed claims after removal, as in the older path. */
+    dev_info(&p->pdev->dev, "gp104 aperture BAR1 rc=0\n");
+    dev_info(&p->pdev->dev, "gp104 aperture BAR3 rc=0\n");
     p->gp104_probe_claim = true;
     return 0;
 #else

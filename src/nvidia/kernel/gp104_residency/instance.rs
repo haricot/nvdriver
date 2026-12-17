@@ -167,7 +167,7 @@ trait Words<I> {
 
 // Additional refusal conditions from the local Liens v2 and EVO captures.
 // These are passive checks, not a reconstruction of a BIOS modeset.
-fn panel(io: &mut impl RegisterIo, base: u32) -> Result<(), Failure> {
+pub(crate) fn panel(io: &mut impl RegisterIo, base: u32) -> Result<(), Failure> {
     expect(io, BASE, base)?;
     let first = read(io, RASTER)?;
     for (n, v) in [0x800, 0x800, 0x800, 0x732, 0x800, 0x800, 0x800]

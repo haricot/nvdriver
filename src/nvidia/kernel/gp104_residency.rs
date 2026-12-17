@@ -4,6 +4,8 @@
 pub(crate) mod channel;
 #[path = "gp104_residency/console.rs"]
 pub(crate) mod console;
+#[path = "gp104_residency/retained.rs"]
+pub(crate) mod retained;
 #[path = "gp104_residency/supervisor.rs"]
 pub(crate) mod supervisor;
 use crate::{
