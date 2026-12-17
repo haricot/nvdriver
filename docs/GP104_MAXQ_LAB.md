@@ -38,10 +38,30 @@ La dalle a continué à lire l’image après le retrait de `simpledrm`.
 Pour afficher sa propre image, Nouveau [réserve une page de réponse et
 crée le canal Core](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/dispnv50/disp.c#L2855-L2864).
 Il dispose déjà d’un gestionnaire de mémoire vidéo. Notre branche doit
-encore donner à la carte une table qui relie chaque identifiant de commande
-à la bonne page. Si la tentative échoue, rendre cette table et rétablir
-l’image sont deux opérations distinctes. Retirer le module ne réinstalle
+encore réserver sur la carte la table qui relie chaque identifiant de
+commande à la bonne page. Le pilote dispose maintenant du chemin en mémoire
+système. La configuration GP104 émulée sans réglage supplémentaire place
+cette table en mémoire vidéo. Rendre la mémoire et rétablir l’image sont
+deux opérations distinctes. Retirer le module ne réinstalle
 pas automatiquement la console de démarrage.
+
+### Comparaison avec le projet amont au matin du 17 décembre
+
+La [série de 14 commits](https://github.com/nvdriver/nvdriver/compare/9dae93834f3584ee1325aa02c347e6bc1233e898...297b1eeaac9d2ad39a59b4c6315a3a4c2221cfd9)
+inclut une [correction du propriétaire DRM](https://github.com/nvdriver/nvdriver/pull/1797)
+lors du remplacement d’un périphérique provisoire. La propriété du canal
+EVO de la dalle reste à établir séparément.
+
+Les propositions [d’affichage Maxwell](https://github.com/nvdriver/nvdriver/pull/1426)
+et [d’extinction et de réveil de la sortie](https://github.com/nvdriver/nvdriver/pull/1805)
+décrivent un essai sur GTX 980 Ti avec un écran DVI. Cette carte utilise
+EVO 0205 et la classe 957d. Le portable utilise EVO 0208 et la classe
+987d, avec la dalle interne sur le lien D de SOR1_B. Leurs hypothèses de
+placement en haut de la VRAM et de retour de la sortie demandent une
+vérification propre au portable. Le [travail sur les interruptions
+Pascal](https://github.com/nvdriver/nvdriver/pull/1611) concerne le moteur
+graphique et les files de commandes. Il reste à gérer les interruptions
+d’affichage pour la restitution.
 
 ### Ce qui a changé dans le pilote
 
@@ -59,6 +79,13 @@ pas automatiquement la console de démarrage.
   fermeture ne retire que la première des seize entrées de configuration
   du canal. Les quinze autres restent réservées. Une preuve indépendante
   de fin des transferts reste obligatoire pour libérer une page exposée.
+- La [table d’affichage](../src/nvidia/kernel/gp104_residency/instance.rs)
+  relie le canal à sa page de réponse. Dans les deux configurations en
+  mémoire système, le propriétaire PCI peut maintenant allouer le bloc
+  cohérent, programmer la base et la relire. Le code sait publier puis
+  retirer l’entrée. L’activation dépend d’une autorisation exclusive du
+  canal et d’un moyen de rétablir l’écran. Aucun paramètre de laboratoire
+  ne l’active.
 - **Mémoire du PMU.** Le [gestionnaire de réservations](../src/nvidia/kernel/gp104_residency.rs)
   arbitre désormais entre deux images. Celle de la première ouverture
   occupe 256 Kio en mémoire système pour FECS, GPCCS et SEC2. Le
@@ -131,8 +158,10 @@ l’allocateur 580, sa table et les commandes de la première synchronisation.
 Dans douze cas, il retrouve la page attendue, refuse cinq substitutions
 par cas et ne retrouve plus la page après le retrait. Le banc relie les
 deux programmes émulés par leurs identifiants. Il simule la réponse du GPU.
-La seule destruction de la table par `_nv037485rm` ne réécrit pas le
-réglage initial de l’affichage dans ces essais.
+Le démontage remonte à `_nv040172rm` et exécute la recherche du rappel,
+`_nv037485rm`, `_nv040083rm` et `_nv054282rm`. Les services du client
+et le rappel facultatif restent simulés. Le chemin observé ne réécrit
+pas l’ancienne base. Il ne prouve donc pas le retour à l’écran initial.
 
 Deux échecs injectés montrent pourquoi il faut relire les deux copies.
 
@@ -151,11 +180,55 @@ copies avant de commencer la restitution. Une fermeture incertaine, une
 entrée résiduelle ou un échec du contrôle de la dalle bloque toute
 réutilisation. La session ne redémarre jamais la machine.
 
-**Limite actuelle.** Seul le banc implémente `ContextOwner`. Il reste
-à attribuer et à installer la table sur le GPU avec le propriétaire PCI,
-à garantir la fin des transferts et à vérifier la restitution de l’image
-sur la dalle. Le module n’active pas ce chemin. Même une réponse reçue
-ne prouverait pas l’arrêt de la lecture des surfaces ou des autres moteurs.
+### Où placer la table sur GP104
+
+**[E, choix de la mémoire]** Le [test de placement](../tools/gp104/emulate_core_policy.py)
+exécute l’initialisation GP104 `_nv005825rm`, puis `_nv030827rm` et
+les deux méthodes HAL d’origine. Pour le registre de configuration vide
+du banc, le premier mot vaut `0x30033030`. Ses bits 15 et 14 valent
+zéro. Le code NVIDIA choisit la VRAM pour la table. Les pages de
+commandes et de réponse ont leur propre politique. Ce résultat ne
+détermine pas les réglages effectifs du portable.
+
+**[E, adresse de la table]** Le [banc de réservation](../tools/gp104/emulate_core_reservation.py)
+réutilise le [calcul Pascal déjà présent dans le projet](../src/nvidia/src/mmu/gp106.rs)
+et le [compare](../tools/gp104/emulate_core_reservation.rs) aux instructions
+580 avec le sélecteur GP104 `0x1f`. Les mots d’identification et la capacité
+de 8 Gio proviennent des relevés. Les régions, les paramètres de mémoire et
+la taille de la console sont synthétiques. Le banc transmet la base réservée
+et le décalage obtenus au gestionnaire EVO émulé. Il contrôle les 19 valeurs
+du calcul, les régions finales, la table de 32 Kio et le mot destiné à
+`0x610010`. Les 72 comparaisons concordent.
+
+| Zone soustraite au sommet de la VRAM dans le banc | Cas | Table dans le dernier Mio |
+| --- | ---: | ---: |
+| Aucune | 24 | 24 |
+| 1 Mio | 24 | 0 |
+| 2 Mio | 24 | 0 |
+
+Il faut transmettre les zones protégées au calcul **avant** de choisir
+la base. Le dernier Mio correspond à la [protection conservatrice du VBIOS](../src/nvidia/src/mmu/gp10x_reservations.rs).
+La localisation réelle du VBIOS, les surfaces en cours de lecture et les
+autres réservations ne se déduisent pas de cette comparaison. Aucune adresse
+du banc ne doit être utilisée telle quelle sur le portable.
+
+### Quand le retour de l’écran est-il reconnu ?
+
+La session vérifie l’ancienne base avant toute installation et la nouvelle
+base avant les commandes. À la fin, le service de plateforme doit avoir
+rétabli et vérifié la sortie. Le code contrôle encore l’ancienne base,
+les sept liens, les deux vues des sorties, l’alimentation de SOR1 et la
+progression du balayage de la tête 0. Une lecture normale après une
+erreur ne permet pas de libérer la mémoire d’une session interrompue.
+La fin des transferts DMA reste à confirmer indépendamment.
+
+Dans les essais, un acteur simulé remet la carte dans son état initial
+entre deux interruptions. **Le retour physique de l’image reste à réaliser.**
+Il faut encore raccorder le propriétaire du canal et des interruptions,
+obtenir la carte des zones vidéo réellement réservées et disposer d’un
+mécanisme de restauration de la dalle. Le code refuse les deux placements
+en VRAM tant que cette réservation manque. Le pilote ne démarre pas le PMU.
+Son état physique antérieur reste inconnu.
 
 ### Refaire la comparaison sans carte
 
@@ -170,6 +243,8 @@ répertoire voisin. Le banc contrôle son empreinte avant l’émulation.
 python3 -IB tests/offline/test_gp104_display_owner.py
 python3 -B tools/gp104/emulate_core_update.py
 python3 -B tools/gp104/emulate_core_instance.py
+python3 -B tools/gp104/emulate_core_policy.py
+python3 -B tools/gp104/emulate_core_reservation.py
 python3 -B tools/gp104/emulate_core_hash.py
 python3 -B tools/gp104/emulate_core_chain.py
 (
@@ -186,19 +261,23 @@ python3 -B tools/gp104/emulate_core_chain.py
 Ces tests n’ouvrent aucun périphérique et ne demandent aucun privilège.
 Le dernier compare la séquence de création et la première synchronisation.
 La suite ciblée étendue utilise aussi des archives de validation privées.
-Les 47 tests GP104 ciblés ont réussi sur l’hôte et dans QEMU. La
-validation du code du pilote à `51c7cfe5` a réussi les 35 contrôles hors
-ligne sur le noyau 7.3.9-1-MANJARO, avec 1 850 tests Rust réussis.
-Le contrôle sur le GPU reste à faire.
+Les 50 tests GP104 ciblés ont réussi sur l’hôte et dans QEMU.
+Sur un clone propre à `6ad216aa`, la validation hors ligne a réussi
+ses 35 contrôles sur le noyau 7.3.9-1-MANJARO. La suite Rust compte
+1 853 réussites et aucun échec. La pile maximale mesurée est de
+1 016 octets par fonction. Les ajouts ultérieurs aux bancs de comparaison
+et au test de mutation ont été vérifiés séparément. Le contrôle
+sur le GPU reste à faire.
 
-**[QEMU, Linux]** Le module de test EDU alloue les deux pages de 4 Kio.
-Dans une variante locale du test, le même propriétaire PCI a aussi
-obtenu le bloc de 92 Kio aligné sur 64 Kio. Le test a écrit puis relu
-les six mots du descripteur et les deux mots de l’entrée. Il a vérifié
-que retirer l’entrée préservait le descripteur. Ces essais passent
-avec et sans IOMMU. Aucune adresse de ces trois zones n’a été transmise
-au périphérique. La variante à trois zones reste distincte du module
-de production et des 35 contrôles.
+**[QEMU, Linux]** Deux pages de 4 Kio et un bloc de 92 Kio aligné sur
+64 Kio restent sous le même masque DMA de 32 bits. Le [périphérique EDU](../tests/vm/edu_adapter_test.c)
+lit l’entrée et le descripteur par DMA, puis relit l’entrée effacée.
+Un motif distinct voyage de la page de commandes à la page de réponse.
+Chaque copie utilise deux transferts et attend les interruptions.
+Le test exerce les deux placements système. Les quatre combinaisons
+MSI ou INTx, avec et sans IOMMU, passent chacune les 321 contrôles du
+banc complet. EDU déplace les octets sans interpréter les commandes
+NVIDIA. La carte ne participe pas à ces essais.
 
 ### Comprendre le passage de la console au pilote
 
