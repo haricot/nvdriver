@@ -129,7 +129,10 @@ def scenario(d, disp, placement, page, fault="", exercise=None):
             f.wq(vtable+0x10, f.STOP+0x538)
             f.wd(obj+8, variant-2)
         f.wq(api+0x20, f.STOP+0x540)
+        f.wq(api+0x18, f.STOP+0x548)
         f.wd(kd+0x308, 77)
+        f.wd(kd+0x30c, 0x120 if variant & 1 else 0)
+        f.wd(kd+0x310, 0x130 if variant & 2 else 0)
         f.wd(kd+0x314, 0x211)
         order = []
 
@@ -144,20 +147,20 @@ def scenario(d, disp, placement, page, fault="", exercise=None):
             order.append("client")
             return 0
 
-        def finish(owner, first, second, third, *_):
-            require((owner, first, second, third) == (api, kd+0x308, kd+0x30c, kd+0x310),
-                    "teardown fields")
-            order.append("finish")
+        def finish(owner, client, handle, *_):
+            require((owner, client) == (api, 77), "client teardown fields")
+            order.append(handle)
             return 0
 
         hooks.hook(f.STOP+0x538, callback)
         hooks.hook(f.STOP+0x540, release)
         hooks.hook(f.by_name["_nv054239rm"], lambda what, *_: api if what == 4 else 0)
-        hooks.hook(f.by_name["_nv054282rm"], finish)
+        hooks.hook(f.STOP+0x548, finish)
         f.cpu.ctl_flush_tb()
         try:
             f.call("_nv040172rm", gpu, kd)
-            require(order == (["callback"] if variant >= 2 else []) + ["client", "finish"]
+            handles = ([0x130] if variant & 2 else []) + ([0x120] if variant & 1 else [])
+            require(order == (["callback"] if variant >= 2 else []) + ["client"] + handles + [77]
                     and not f.q(kd+0x308) and not f.q(kd+0x310)
                     and f.q(groups+0x90) == (obj if variant == 3 else 0), "release order")
         finally:

@@ -379,11 +379,35 @@ pub(crate) unsafe fn check_edu(
     pci: *mut core::ffi::c_void,
     mut copy: impl FnMut(u64, u64, u32),
 ) -> Result<(), i32> {
-    let (mut queue, q, src) = unsafe { coherent(pci, PROBE_DMA_BITS, BYTES, BYTES, BYTES - 1) }?;
-    let result = (|| {
-        let (mut reply, r, dst) =
+    // Keep each retained Manager in its own bounded kernel frame.
+    #[inline(never)]
+    unsafe fn with_page(
+        pci: *mut core::ffi::c_void,
+        f: impl FnOnce(&mut Manager<LinuxDma, 1>, Handle, u64) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let (mut memory, handle, address) =
             unsafe { coherent(pci, PROBE_DMA_BITS, BYTES, BYTES, BYTES - 1) }?;
-        let verified = (|| {
+        let verified = f(&mut memory, handle, address);
+        cleanup(&mut memory)?;
+        verified
+    }
+
+    #[inline(never)]
+    unsafe fn with_table(
+        pci: *mut core::ffi::c_void,
+        src: u64,
+        dst: u64,
+        placement: u32,
+        verify: impl FnMut(u64, &[u32]) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let mut storage = unsafe { Storage::allocate(pci, src, dst, placement << 14) }?;
+        let verified = storage.echo(dst, placement, verify);
+        cleanup(&mut storage.memory)?;
+        verified
+    }
+
+    let run = |queue: &mut Manager<LinuxDma, 1>, q, src| {
+        let check = |reply: &mut Manager<LinuxDma, 1>, r, dst| {
             if src == dst {
                 return Err(-34);
             }
@@ -405,9 +429,8 @@ pub(crate) unsafe fn check_edu(
                 }
                 queue.sync_for_device(q, 0, BYTES).map_err(errno)?;
                 reply.sync_for_device(r, 0, BYTES).map_err(errno)?;
-                let mut storage = unsafe { Storage::allocate(pci, src, dst, placement << 14) }?;
-                let result = storage.echo(dst, placement, |address, expected| {
-                    copy(address, src + 8, (expected.len() * 4) as u32);
+                let verify = |address, expected: &[u32]| {
+                    copy(address, src + 8, core::mem::size_of_val(expected) as u32);
                     queue.sync_for_cpu(q, 8, 24).map_err(errno)?;
                     for (n, &word) in expected.iter().enumerate() {
                         let observed = unsafe {
@@ -421,9 +444,8 @@ pub(crate) unsafe fn check_edu(
                         }
                     }
                     queue.sync_for_device(q, 8, 24).map_err(errno)
-                });
-                cleanup(&mut storage.memory)?;
-                result?;
+                };
+                unsafe { with_table(pci, src, dst, placement, verify)? };
                 copy(src, dst, 4);
                 reply.sync_for_cpu(r, 0, 4).map_err(errno)?;
                 let seen = unsafe { reply.backend().read_shared_word(&ri.backing, &rm, 0) }
@@ -433,12 +455,10 @@ pub(crate) unsafe fn check_edu(
                 }
             }
             Ok(())
-        })();
-        cleanup(&mut reply)?;
-        verified
-    })();
-    cleanup(&mut queue)?;
-    result
+        };
+        unsafe { with_page(pci, check) }
+    };
+    unsafe { with_page(pci, run) }
 }
 
 impl Storage {
