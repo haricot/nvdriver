@@ -5,7 +5,7 @@ use nv_rs_core::{
         gp104::window::{Io, Storage},
         SCHEDULING_DISABLE,
     },
-    mmu::gp10x_probe::{self, VPR_INDEX, WPR_INDEX},
+    mmu::gp10x_probe::{self, INDEXED_VPR_SELECTOR_MASK, VPR_INDEX, WPR_INDEX},
 };
 
 unsafe extern "C" {
@@ -50,7 +50,8 @@ impl gp10x_probe::Io for Window {
         match reg {
             SCHEDULING_DISABLE if value <= 0x7f => (),
             WPR_INDEX if value <= 5 => (),
-            VPR_INDEX if value <= 2 => (),
+            // The window only uses 3 to restore a cursor saved at 3.
+            VPR_INDEX if value <= INDEXED_VPR_SELECTOR_MASK => (),
             _ => return Err(-22),
         }
         self.owned()?;

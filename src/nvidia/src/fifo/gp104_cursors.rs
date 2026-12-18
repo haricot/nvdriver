@@ -1,0 +1,157 @@
+//! Cursor checks for the private GP104 scheduling window.
+//!
+//! _nv044833rm selects VPR 0/1/2 explicitly. _nv045156rm checks a
+//! two-bit echo, including 3. _nv046005rm selects 0 once and reads
+//! four consecutive words. None of these readers promises that an
+//! unselected read leaves the next index unchanged.
+use super::{compare_word, expect, gp10x_probe, read, Io};
+use gp10x_probe::{INDEXED_VPR_SELECTOR_MASK, VPR_INDEX, WPR_INDEX};
+
+struct Cursor<const N: usize> {
+    words: [u32; N],
+    period: usize,
+}
+
+impl<const N: usize> Cursor<N> {
+    const MASK: u32 = N as u32 - 1;
+
+    // Local guard. Before any store, require two identical passes: a
+    // fixed word, or a full ordered cycle covering every known index.
+    // Bound discovery by the echo width. Passive echoes outside the WPR
+    // reader's six indices never become write targets or region data.
+    fn capture(
+        io: &mut impl Io,
+        reg: u32,
+        first: u32,
+        required: usize,
+        note: u32,
+    ) -> Result<Self, i32> {
+        let mut words = [0; N];
+        words[0] = first;
+        let start = first & Self::MASK;
+        for period in 1..=N {
+            let raw = read(io, reg)?;
+            let index = raw & Self::MASK;
+            io.note(note + period as u32 - 1, index);
+            let prev = words[period - 1] & Self::MASK;
+            let fixed = period == 1 && index == start;
+            let wraps = index == 0 && prev + 1 >= required as u32;
+            if !fixed && !wraps && index != prev + 1 {
+                return Err(-116);
+            }
+            if index == start {
+                if period != 1 && period < required {
+                    return Err(-116);
+                }
+                compare_word(io, reg, raw, first)?;
+                for &word in &words[1..period] {
+                    expect(io, reg, word)?;
+                }
+                return Ok(Self { words, period });
+            }
+            if period == N {
+                return Err(-116);
+            }
+            words[period] = raw;
+        }
+        Err(-116)
+    }
+
+    // A verification read can itself consume the saved index. Complete
+    // the same measured pass, checking the full words including payload.
+    fn verify(&self, io: &mut impl Io, reg: u32) -> Result<u32, i32> {
+        let first = expect(io, reg, self.words[0])?;
+        for &word in &self.words[1..self.period] {
+            expect(io, reg, word)?;
+        }
+        Ok(first)
+    }
+
+    fn check_data(&self, io: &mut impl Io, reg: u32, raw: u32) -> Result<u32, i32> {
+        for &word in &self.words[..self.period] {
+            if (word ^ raw) & Self::MASK == 0 {
+                return compare_word(io, reg, raw, word);
+            }
+        }
+        Ok(raw)
+    }
+}
+
+pub(super) struct Cursors {
+    wpr: Cursor<16>,
+    vpr: Cursor<{ INDEXED_VPR_SELECTOR_MASK as usize + 1 }>,
+}
+
+impl Cursors {
+    #[inline(never)]
+    pub(super) fn capture(io: &mut impl Io) -> Result<Self, i32> {
+        io.owned()?;
+        let wpr = read(io, WPR_INDEX)?;
+        let vpr = read(io, VPR_INDEX)?;
+        io.note(0x18, wpr);
+        io.note(0x19, vpr);
+        if wpr & 15 > 5 {
+            return Err(-95);
+        }
+        Ok(Self {
+            wpr: Cursor::capture(io, WPR_INDEX, wpr, 6, 0xb0)
+                .inspect_err(|_| io.note(0x64, WPR_INDEX))?,
+            vpr: Cursor::capture(io, VPR_INDEX, vpr, 4, 0xc0)
+                .inspect_err(|_| io.note(0x64, VPR_INDEX))?,
+        })
+    }
+
+    pub(super) fn verify(&self, io: &mut impl Io, note: Option<u32>) -> Result<(), i32> {
+        io.owned()?;
+        let wpr = self.wpr.verify(io, WPR_INDEX)?;
+        let vpr = self.vpr.verify(io, VPR_INDEX)?;
+        if let Some(base) = note {
+            io.note(base, wpr);
+            io.note(base + 1, vpr);
+        }
+        Ok(())
+    }
+
+    pub(super) fn transport<'a>(
+        &'a self,
+        io: &'a mut impl Io,
+    ) -> impl gp10x_probe::Io<Error = i32> + 'a {
+        Transport { saved: self, io }
+    }
+}
+
+struct Transport<'a, I> {
+    saved: &'a Cursors,
+    io: &'a mut I,
+}
+
+impl<I: Io> gp10x_probe::Io for Transport<'_, I> {
+    type Error = i32;
+
+    fn read_cursor(&mut self, offset: u32) -> Result<u32, i32> {
+        match offset {
+            WPR_INDEX => self.saved.wpr.verify(self.io, offset),
+            VPR_INDEX => self.saved.vpr.verify(self.io, offset),
+            _ => Err(-22),
+        }
+    }
+
+    fn read32(&mut self, offset: u32) -> Result<u32, i32> {
+        let raw = read(self.io, offset)?;
+        match offset {
+            WPR_INDEX => self.saved.wpr.check_data(self.io, offset, raw),
+            VPR_INDEX => self.saved.vpr.check_data(self.io, offset, raw),
+            _ => Ok(raw),
+        }
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        let saved_vpr = self.saved.vpr.words[0] & INDEXED_VPR_SELECTOR_MASK;
+        match offset {
+            WPR_INDEX if value <= 5 => (),
+            VPR_INDEX if value <= 2 || value == saved_vpr => (),
+            _ => return Err(-22),
+        }
+        self.io.write32(offset, value)
+    }
+}

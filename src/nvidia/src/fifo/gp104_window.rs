@@ -8,11 +8,15 @@ use crate::{
     mmu::{
         engine_cache::EngineCache,
         engine_discovery::{translate, Column, Selector, Topology},
-        gp10x_probe::{self, Probe, VPR_INDEX, WPR_INDEX},
+        gp10x_probe::{self, Probe},
         gp10x_reservations::Gp104ProtectionCandidates,
     },
 };
 use core::mem::MaybeUninit;
+
+#[path = "gp104_cursors.rs"]
+mod cursors;
+use cursors::Cursors;
 
 pub trait Io: gp10x_probe::Io<Error = i32> {
     /// Same private PCI lease, D0, BARs, DMA drain and registered console.
@@ -41,15 +45,19 @@ fn read(io: &mut impl Io, offset: u32) -> Result<u32, i32> {
     Ok(v)
 }
 
-fn expect(io: &mut impl Io, offset: u32, wanted: u32) -> Result<(), i32> {
-    let actual = read(io, offset)?;
+fn compare_word(io: &mut impl Io, offset: u32, actual: u32, wanted: u32) -> Result<u32, i32> {
     if actual != wanted {
         io.note(0x70, offset);
         io.note(0x71, actual);
         io.note(0x72, wanted);
         return Err(-116);
     }
-    Ok(())
+    Ok(actual)
+}
+
+fn expect(io: &mut impl Io, offset: u32, wanted: u32) -> Result<u32, i32> {
+    let actual = read(io, offset)?;
+    compare_word(io, offset, actual, wanted)
 }
 
 fn identity(io: &mut impl Io) -> Result<(), i32> {
@@ -167,36 +175,22 @@ fn empty(io: &mut impl Io, mask: u32, code: u32) -> Result<(), i32> {
     Ok(())
 }
 
-fn indices(io: &mut impl Io, save: bool) -> Result<[u32; 2], i32> {
-    let pair = [read(io, WPR_INDEX)?, read(io, VPR_INDEX)?];
-    if save {
-        io.note(0x18, pair[0]);
-        io.note(0x19, pair[1]);
-    }
-    // Do not write back a selector outside the observed reader's domain.
-    if pair[0] & 15 > 5 || pair[1] & 3 > 2 {
-        return Err(-95);
-    }
-    Ok(pair)
-}
-
 #[inline(never)]
 fn protections(
     io: &mut impl Io,
     probe: &mut Probe,
-    saved: [u32; 2],
+    saved: &Cursors,
     base: u32,
 ) -> Result<[u32; 11], i32> {
-    if indices(io, false)? != saved {
-        return Err(-116);
-    }
+    saved.verify(io, None)?;
     let (wpr, vpr) = probe
-        .model_gp104_protections(ChipId::Gp104, io)
+        .model_gp104_protections(ChipId::Gp104, &mut saved.transport(io))
         .map_err(|e| match e {
             gp10x_probe::Error::Restore { .. } | gp10x_probe::Error::RecoveryRequired => -16,
+            gp10x_probe::Error::Access(gp10x_probe::Fault::Io { error: -116, .. }) => -116,
             _ => -5,
         })?;
-    if probe.recovery_required() || indices(io, false)? != saved || wpr.capacity.raw() != 0x208 {
+    if probe.recovery_required() || wpr.capacity.raw() != 0x208 {
         return Err(-116);
     }
     let w = wpr.raw_reads;
@@ -206,6 +200,7 @@ fn protections(
     for (i, v) in words.iter().enumerate() {
         io.note(base + i as u32, *v);
     }
+    saved.verify(io, Some(base + 11))?;
     if w[2..4] != w[6..8] {
         return Err(-116);
     }
@@ -257,7 +252,8 @@ fn change(
     expect(io, SCHEDULING_DISABLE, current)?;
     before_write();
     io.write32(SCHEDULING_DISABLE, next)?;
-    expect(io, SCHEDULING_DISABLE, next)
+    expect(io, SCHEDULING_DISABLE, next)?;
+    Ok(())
 }
 
 fn restore(
@@ -362,7 +358,7 @@ impl Storage {
         if !preflight(initial, &baseline) || !matches(&sample(io, 0xa0, engines)?, &baseline) {
             return Err(-116);
         }
-        let saved = indices(io, true)?;
+        let saved = Cursors::capture(io)?;
         let probe = self.probe.write(Probe::new());
         let mut uncertain = false;
         let op = (|| {
@@ -379,9 +375,9 @@ impl Storage {
             parked(io, &mut self.scratch, &self.topology)?;
             io.note(0x17, 127);
             empty(io, 127, 0x1a)?;
-            let first = protections(io, probe, saved, 0x20)?;
+            let first = protections(io, probe, &saved, 0x20)?;
             parked(io, &mut self.scratch, &self.topology)?;
-            if !matches(&protections(io, probe, saved, 0x30)?, &first) {
+            if !matches(&protections(io, probe, &saved, 0x30)?, &first) {
                 return Err(-116);
             }
             if !matches(&sample(io, 0x40, engines)?, &baseline) {
@@ -400,9 +396,10 @@ impl Storage {
         op?;
         identity(io)?;
         fifo::check_enabled(&mut self.scratch, |r| read(io, r))?;
-        if !unchanged(&self.scratch, &self.topology) || indices(io, false)? != saved {
+        if !unchanged(&self.scratch, &self.topology) {
             return Err(-116);
         }
+        saved.verify(io, Some(0x5d))?;
         empty(io, 0, 0x5c)?;
         if !matches(&sample(io, 0x90, engines)?, &baseline) {
             return Err(-116);

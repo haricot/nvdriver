@@ -129,10 +129,21 @@ class Dma(unittest.TestCase):
         (self.root/"first-open.errno").write_text("0")
         check(fixture()+tail)
 
-    def test_window_rejects_partial_or_wrong_generation(self):
+    @staticmethod
+    def window_trace(saved=(1, 0x3a), periods=(1, 1)):
         from test_scan import fifo
         initial = [4096, 0, 0x77, 32, 0, 0, 0x400e0100, 0, 1, 0x20420100, 16, 7]
         words = [2, 3, 0, 1, 4, 5, 0, 1, 8, 9, 0x3a]
+        echoes = []
+        for raw, period, mask, offset, slots in (
+                (saved[0], periods[0], 15, 0xdb0, range(8)),
+                (saved[1], periods[1], 3, 0xdc0, range(8, 11))):
+            start = raw & mask
+            for i in slots:
+                if words[i] & mask == start:
+                    words[i] = raw
+            for j in range(period):
+                echoes.append((offset + j, start if period == 1 else (start+j+1) % period))
         masks = [1, 3, 7, 15, 31, 63, 127]
         table = dict(fifo())
         for tag, (kind, instance, bit) in enumerate([
@@ -145,12 +156,87 @@ class Dma(unittest.TestCase):
         notes = [(0xd00, 1), (0xd61, 0x6cd0c0),
                  *enumerate([*initial, 65536, 32768, 4096], 0xd01),
                  *enumerate(initial, 0xd80), *enumerate(initial, 0xda0),
-                 (0xd18, 1), (0xd19, 0x3a), *enumerate(masks, 0xd10),
-                 (0xd17, 127), (0xd1a, 4096), *enumerate(words, 0xd20),
-                 *enumerate(words, 0xd30), *enumerate(initial, 0xd40),
+                 *enumerate(saved, 0xd18), *echoes, *enumerate(masks, 0xd10),
+                 (0xd17, 127), (0xd1a, 4096), *enumerate([*words, *saved], 0xd20),
+                 *enumerate([*words, *saved], 0xd30), *enumerate(initial, 0xd40),
                  (0xd4d, 4096), (0xd4c, 127), *enumerate(masks[-2::-1], 0xd50),
-                 *enumerate([0]*5, 0xd56), (0xd5c, 4096), *enumerate(initial, 0xd90), (0xd5b, 1),
+                 *enumerate([0]*5, 0xd56), *enumerate(saved, 0xd5d),
+                 (0xd5c, 4096), *enumerate(initial, 0xd90), (0xd5b, 1),
                  (0xd60, 1), (0xdff, 0)]
+        return table, notes
+
+    def test_window_vpr_three_requires_all_cursor_proofs(self):
+        (self.root/"console").write_text("nvrs-gp104")
+
+        def verify(rows, expected=False):
+            self.decode(list(table.items()) + rows)
+            data, ok = report.verdict(self.root, "window-observe")
+            self.assertEqual(ok, expected)
+            self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+            self.assertEqual(data["WPR_VPR_CAPTURE"], "PASS" if expected else "NON_ATTEINT")
+            self.assertEqual(data.get("SELECTEURS_RESTITUES") == "PASS", expected)
+            return data
+
+        for periods in ((1, 1), (6, 4), (8, 1), (16, 4)):
+            table, notes = self.window_trace((0x08000000, 3), periods)
+            notes = [(k, 1 if k in (0xd8b, 0xdab, 0xd4b, 0xd9b) else v) for k, v in notes]
+            data = verify(notes, True)
+            self.assertEqual((data["WPR_PERIODE"], data["VPR_PERIODE"]), periods)
+            self.assertEqual((data["WPR_SELECTEUR_INITIAL"], data["VPR_SELECTEUR_INITIAL"]), (0, 3))
+            self.assertEqual(data["VPR_WORDS"], "00000008 00000009 0000003a")
+            self.assertEqual(len(data["LISTES_BRUT"].split()), len(notes))
+            for i, (k, v) in enumerate(notes):
+                if k in (0xd18, 0xd19, 0xd2b, 0xd2c, 0xd3b, 0xd3c, 0xd5d, 0xd5e) or 0xdb0 <= k < 0xdc4:
+                    verify(notes[:i] + notes[i+1:])
+                    verify(notes[:i] + [(k, v ^ 16)] + notes[i+1:])
+                    verify(notes[:i] + [(k, v ^ 1)] + notes[i+1:])
+        old = notes[:notes.index((0xd19, 3))+1] + [(0xdff, 0xffffffa1)]
+        self.assertEqual(verify(old)["LISTES_REFUS"], "AVANT_SUSPENSION_INDICE_VPR")
+        for k in (0xd61, 0xdab, 0xd19, 0xdff):
+            self.assertNotIn("LISTES_REFUS", verify([(i, v ^ int(i == k)) for i, v in old]))
+        for periods in ((2, 4), (5, 4), (6, 3)):
+            table, notes = self.window_trace((0, 0), periods)
+            verify(notes)
+        table, notes = self.window_trace((6, 3))
+        verify(notes)
+        table, notes = self.window_trace((5, 0x456789af), (6, 4))
+        verify(notes, True)
+
+    def test_window_reports_first_cursor_failure_even_after_recovery(self):
+        table, notes = self.window_trace((0x08000000, 3))
+        (self.root/"console").write_text("nvrs-gp104")
+
+        def failed(tail):
+            self.decode(list(table.items()) + tail)
+            data, ok = report.verdict(self.root, "window-observe")
+            self.assertFalse(ok)
+            self.assertNotIn("SELECTEURS_RESTITUES", data)
+            self.assertEqual(data["WPR_VPR_CAPTURE"], "NON_ATTEINT")
+            return data
+
+        refusal = [(0xdff, 2**32-116)]
+        for port, reg, key, saved in [("WPR", 0x100cd4, 0xdb0, 0x08000000),
+                                      ("VPR", 0x100cd0, 0xdc0, 3)]:
+            i = next(i for i, (k, _) in enumerate(notes) if k == key)
+            mark = [(0xd64, reg)]
+            why = "AVANT_SUSPENSION_LECTURE_" + port
+            self.assertEqual(failed(notes[:i] + mark + [(0xdff, 2**32-5)])["LISTES_REFUS"], why)
+            diff = [(0xd70, reg), (0xd71, saved ^ 16), (0xd72, saved)]
+            data = failed(notes[:i+1] + diff + mark + refusal)
+            self.assertEqual(data["LISTES_REFUS"], why)
+            self.assertEqual(data["LISTES_LU"], f"{saved ^ 16:08x}")
+            self.assertNotIn("LISTES_REFUS", failed(notes[:i+1] + diff[1:] + mark + refusal))
+            second = [(0xd70, 0x2630), (0xd71, 0xff), (0xd72, 0x7f)]
+            data = failed(notes[:notes.index((0xd1a, 4096))+1] + diff + second +
+                          [(0xd58, 2**32-16), (0xd59, 7), (0xd5a, 1)] + refusal)
+            self.assertEqual(data["LISTES_REGISTRE"], f"{reg:06x}")
+            self.assertEqual(data["LISTES_ATTENDU"], f"{saved:08x}")
+            self.assertEqual(data["RETOUR_SELECTEUR_RESTANT"], 1)
+            self.assertNotIn("LISTES_REFUS", data)
+
+    def test_window_rejects_partial_or_wrong_generation(self):
+        table, notes = self.window_trace()
+        initial = [v for k, v in notes if 0xd01 <= k <= 0xd0c]
 
         def check(rows, expected=False):
             self.decode(list(table.items()) + rows)

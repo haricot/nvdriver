@@ -832,6 +832,21 @@ def window_pmc_mask(table):
     return mask if mask.bit_count() == len(expected) else None
 
 
+def window_cursor(values, base, start, required, size):
+    """Validate the passive echoes up to and including the original index."""
+    keys = [k for k in range(base, base + size) if k in values]
+    period = len(keys)
+    if keys != list(range(base, base + period)):
+        return None
+    if period == 1:
+        return keys if values[base] == start else None
+    if period < required or start >= period:
+        return None
+    if any(values[k] != (start + i) % period for i, k in enumerate(keys, 1)):
+        return None
+    return keys
+
+
 def window_findings(notes, result, read):
     """Only a complete single transaction proves a temporary scheduling hold."""
     cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
@@ -845,13 +860,16 @@ def window_findings(notes, result, read):
         if code in values:
             v = values[code]
             result[key] = v - 2**32 if v >> 31 else v
-    if [k for k, _ in tail[-4:]] == [0x70, 0x71, 0x72, 0xff]:
-        result["LISTES_REGISTRE"] = f"{values[0x70]:06x}"
-        result["LISTES_LU"] = f"{values[0x71]:08x}"
-        result["LISTES_ATTENDU"] = f"{values[0x72]:08x}"
+    # Recovery can add a second mismatch. Keep the first complete triple
+    # together, even when the remaining scheduler writes succeed.
+    for (a, reg), (b, actual), (c, wanted) in zip(tail, tail[1:], tail[2:]):
+        if (a, b, c) == (0x70, 0x71, 0x72):
+            result.update(LISTES_REGISTRE=f"{reg:06x}", LISTES_LU=f"{actual:08x}",
+                          LISTES_ATTENDU=f"{wanted:08x}")
+            break
     if 0x63 in values:
         result["LISTES_PMC_MODIFIE"] = f"{values[0x63]:08x}"
-    result["LISTES_BRUT"] = " ".join(f"{k:02x}={v:08x}" for k, v in tail[:128])
+    result["LISTES_BRUT"] = " ".join(f"{k:02x}={v:08x}" for k, v in tail[:160])
     if not dma_findings(notes[:cut], result):
         return False
     if (read("console") != "nvrs-gp104" or
@@ -899,12 +917,10 @@ def window_findings(notes, result, read):
                           SEC2_DMACTL_INITIAL=f"{values[12]:08x}",
                           SEC2_DMACTL=f"{values[0x8b]:08x}")
         return False
-    order = [*prefix, *range(0xa0, 0xac),
-             0x18, 0x19, *range(0x10, 0x18), 0x1a,
-             *range(0x20, 0x2b), *range(0x30, 0x3b), *range(0x40, 0x4c),
-             0x4d, 0x4c, *range(0x50, 0x5b), 0x5c, *range(0x90, 0x9c), 0x5b, 0x60, 0xff]
-    if ([k for k, _ in tail] != order or
-            any(v == 0xffffffff or v >> 20 == 0xbad for _, v in tail)):
+    prefix += [*range(0xa0, 0xac), 0x18, 0x19]
+    keys = [k for k, _ in tail]
+    if (keys[:len(prefix)] != prefix or len(values) != len(keys) or
+            any(v == 0xffffffff or v >> 20 == 0xbad for _, v in tail[:len(prefix)])):
         return False
 
     def block(base, count):
@@ -914,10 +930,43 @@ def window_findings(notes, result, read):
     baseline = block(0x80, 12)
     if (values[0] != 1 or values[0x61] != mask or initial[0] != 4096 or
             initial[:11] != baseline[:11] or baseline[11] not in (initial[11], initial[11] & ~6) or
-            any(baseline != block(base, 12) for base in (0xa0, 0x40, 0x90)) or
+            baseline != block(0xa0, 12) or
             initial[1] & 1 or not initial[2] & 0x10 or initial[5] & 65535 or
-            initial[4] & 6 or not initial[10] & 16 or block(13, 3) != [65536, 32768, 4096] or
-            values[0x18] & 15 > 5 or values[0x19] & 3 > 2 or
+            initial[4] & 6 or not initial[10] & 16 or block(13, 3) != [65536, 32768, 4096]):
+        return False
+    wpr, vpr = values[0x18] & 15, values[0x19] & 3
+    result.update(WPR_SELECTEUR_INITIAL=wpr, VPR_SELECTEUR_INITIAL=vpr)
+    if keys == prefix + [0xff] and values[0xff] == 0xffffffa1:
+        if wpr > 5:
+            result["LISTES_REFUS"] = "AVANT_SUSPENSION_INDICE_WPR"
+        elif vpr == 3:
+            # Earlier probe confused the three requested words with the
+            # domain of the two-bit VPR cursor. This remains a refusal.
+            result["LISTES_REFUS"] = "AVANT_SUSPENSION_INDICE_VPR"
+        return False
+    wc = window_cursor(values, 0xb0, wpr, 6, 16)
+    vc = window_cursor(values, 0xc0, vpr, 4, 4)
+    if keys[-2:] == [0x64, 0xff] and values[0xff] >> 31 and wpr <= 5:
+        # A failed passive read can leave an incomplete echo sequence.
+        partial = keys[len(prefix):-2]
+        if partial[-3:] == [0x70, 0x71, 0x72] and values[0x70] == values[0x64]:
+            partial = partial[:-3]
+        if values[0x64] == 0x100cd4 and partial == list(range(0xb0, 0xc0)[:len(partial)]):
+            result["LISTES_REFUS"] = "AVANT_SUSPENSION_LECTURE_WPR"
+        elif values[0x64] == 0x100cd0 and wc and partial[:len(wc)] == wc:
+            rest = partial[len(wc):]
+            if rest == list(range(0xc0, 0xc4)[:len(rest)]):
+                result["LISTES_REFUS"] = "AVANT_SUSPENSION_LECTURE_VPR"
+        return False
+    if wpr > 5 or not wc or not vc:
+        return False
+    order = [*prefix, *wc, *vc, *range(0x10, 0x18), 0x1a,
+             *range(0x20, 0x2d), *range(0x30, 0x3d), *range(0x40, 0x4c),
+             0x4d, 0x4c, *range(0x50, 0x5b), 0x5d, 0x5e, 0x5c,
+             *range(0x90, 0x9c), 0x5b, 0x60, 0xff]
+    if (keys != order or any(v == 0xffffffff or v >> 20 == 0xbad for _, v in tail) or
+            any(baseline != block(base, 12) for base in (0x40, 0x90)) or
+            any(block(base, 2) != block(0x18, 2) for base in (0x2b, 0x3b, 0x5d)) or
             block(0x10, 8) != masks + [127] or values[0x1a] != 4096 or
             values[0x4d] != 4096 or values[0x4c] != 127 or
             block(0x50, 7) != masks[-2::-1] + [0] or any(block(0x57, 4)) or
@@ -941,6 +990,7 @@ def window_findings(notes, result, read):
                   CANAUX_VIDES="4096/4096", CONTROLES_CANAUX=4,
                   MOTEURS_INACTIFS_PENDANT_SUSPENSION="9/9",
                   WPR_VPR_CAPTURE="PASS", SELECTEURS_RESTITUES="PASS",
+                  WPR_PERIODE=len(wc), VPR_PERIODE=len(vc),
                   WPR_WORDS=" ".join(f"{word:08x}" for word in w),
                   VPR_WORDS=" ".join(f"{word:08x}" for word in v),
                   LISTES_MASQUE_PMC=f"{mask:08x}", LISTES_MOTEURS_DESACTIVES="9/9",

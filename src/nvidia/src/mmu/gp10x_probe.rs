@@ -13,12 +13,21 @@ use crate::gpu::{
 pub const WPR_INDEX: u32 = 0x100cd4;
 pub const VPR_INDEX: u32 = 0x100cd0;
 const SELECTOR_MASK: u32 = 0xf;
-const INDEXED_VPR_SELECTOR_MASK: u32 = 0x3;
+/// _nv045156rm checks two echo bits even though _nv044833rm only asks
+/// for indices 0, 1 and 2. A saved cursor can also be at index 3.
+pub const INDEXED_VPR_SELECTOR_MASK: u32 = 0x3;
 
 pub trait Io {
     type Error;
     fn read32(&mut self, offset: u32) -> Result<u32, Self::Error>;
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), Self::Error>;
+
+    /// Save or verify a cursor without advancing it. A transport with
+    /// advancing reads must complete and check the observed cycle here.
+    /// The indexed data reads themselves always use read32.
+    fn read_cursor(&mut self, offset: u32) -> Result<u32, Self::Error> {
+        self.read32(offset)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,8 +103,16 @@ fn read<I: Io>(io: &mut I, offset: u32) -> Result<u32, Fault<I::Error>> {
     })
 }
 
-fn checked_read<I: Io>(io: &mut I, offset: u32) -> Result<u32, Fault<I::Error>> {
-    let raw = read(io, offset)?;
+fn checked_cursor<I: Io>(io: &mut I, offset: u32) -> Result<u32, Fault<I::Error>> {
+    let raw = io.read_cursor(offset).map_err(|error| Fault::Io {
+        offset,
+        write: false,
+        error,
+    })?;
+    checked_word(offset, raw)
+}
+
+fn checked_word<E>(offset: u32, raw: u32) -> Result<u32, Fault<E>> {
     if raw == u32::MAX || raw >> 20 == 0xbad {
         return Err(Fault::InvalidWord { offset, raw });
     }
@@ -120,7 +137,11 @@ fn selected_masked<I: Io>(
     selector: u32,
     mask: u32,
 ) -> Result<u32, Fault<I::Error>> {
-    let raw = checked_read(io, offset)?;
+    let raw = checked_word(offset, read(io, offset)?)?;
+    check_echo(offset, raw, selector, mask)
+}
+
+fn check_echo<E>(offset: u32, raw: u32, selector: u32, mask: u32) -> Result<u32, Fault<E>> {
     // Refuse rather than retry indefinitely. The mask is a model policy,
     // not proof of hardware readback or restoration semantics.
     if raw & mask != selector {
@@ -146,7 +167,8 @@ impl Probe {
     pub fn recover<I: Io>(&mut self, io: &mut I) -> Result<(), Fault<I::Error>> {
         if let Some(p) = self.pending {
             select(io, p.offset, p.selector)?;
-            selected_masked(io, p.offset, p.selector, p.mask)?;
+            let raw = checked_cursor(io, p.offset)?;
+            check_echo(p.offset, raw, p.selector, p.mask)?;
             self.pending = None;
         }
         Ok(())
@@ -171,7 +193,7 @@ impl Probe {
         if self.recovery_required() {
             return Err(Error::RecoveryRequired);
         }
-        let saved = checked_read(io, offset).map_err(Error::Access)? & mask;
+        let saved = checked_cursor(io, offset).map_err(Error::Access)? & mask;
         // A failed write can have reached hardware; record recovery first.
         self.pending = Some(Pending {
             offset,
@@ -209,8 +231,8 @@ impl Probe {
     /// Diagnostic GP104 WPR1/WPR2 observations using the two confirmed
     /// original OBJACR bindings (HAL 0x1f). Reuse the same decoder as GV100,
     /// but retain the existing GP10x checked selector/restore transaction.
-    /// No runtime caller: original access precheck _nv031156rm and hardware
-    /// continuity must be qualified before connecting to real register IO.
+    /// The private GP104 window performs separate ownership and continuity
+    /// checks. It does not certify the full RM access precheck _nv031156rm.
     /// No inference of region enable/absence, VPR extent or memory readiness.
     pub fn observe_gp104_wpr<I: Io>(
         &mut self,
@@ -251,8 +273,8 @@ impl Probe {
 
     /// GP104 indexed VPR diagnostic MODEL, using the original 0/1/2
     /// acquisition order and two-bit readback check (_nv044833rm).
-    /// The synthetic backend must model two-bit selector save/restore.
-    /// This is NOT a qualified physical restore protocol; no live caller.
+    /// The transport must handle two-bit cursor save and restoration,
+    /// including any side effects of reading the port.
     /// A zero flag or reversed bounds are not evidence of absence.
     /// The original retry loop is replaced by bounded fail-closed refusal.
     pub fn model_gp104_vpr_indexed<I: Io>(

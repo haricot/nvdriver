@@ -1,5 +1,6 @@
 extern crate std;
 use super::*;
+use gp10x_probe::{VPR_INDEX, WPR_INDEX};
 use std::vec::Vec;
 
 #[derive(Default)]
@@ -7,6 +8,11 @@ struct Model {
     scheduler: u32,
     wpr: u32,
     vpr: u32,
+    wpr_period: u32,
+    vpr_period: u32,
+    vpr_three: u32,
+    drift: Option<(usize, u32)>,
+    reads: Vec<(usize, u32, u32)>,
     fault: usize,
     after: bool,
     ignore: usize,
@@ -128,8 +134,33 @@ impl gp10x_probe::Io for Model {
             0x10a10c => self.pmu_dma,
             0x10a3c0 | 0x10a04c | 0x10ac08 => 0,
             SCHEDULING_DISABLE => self.scheduler,
-            WPR_INDEX => 0x1000 + self.wpr,
-            VPR_INDEX => 0x38 + self.vpr,
+            WPR_INDEX | VPR_INDEX => {
+                let (index, period, mut raw) = if reg == WPR_INDEX {
+                    let raw = if self.wpr == 0 {
+                        0x0800_0000
+                    } else {
+                        0x1000 + self.wpr
+                    };
+                    (&mut self.wpr, self.wpr_period, raw)
+                } else {
+                    let raw = if self.vpr == 3 {
+                        self.vpr_three | 3
+                    } else {
+                        0x38 + self.vpr
+                    };
+                    (&mut self.vpr, self.vpr_period, raw)
+                };
+                if period != 0 {
+                    *index = (*index + 1) % period;
+                }
+                if let Some((at, delta)) = self.drift {
+                    if self.reads.len() == at {
+                        raw ^= delta;
+                    }
+                }
+                self.reads.push((self.calls, reg, raw));
+                raw
+            }
             _ => panic!("read {reg:x}"),
         })
     }
@@ -149,7 +180,7 @@ impl gp10x_probe::Io for Model {
                 self.scheduler = if self.foreign { v | 0x80 } else { v };
             }
             WPR_INDEX if v <= 5 && self.scheduler == 127 => self.wpr = v,
-            VPR_INDEX if v <= 2 && self.scheduler == 127 => self.vpr = v,
+            VPR_INDEX if v <= 3 && self.scheduler == 127 => self.vpr = v,
             _ => panic!("write {reg:x}={v:x}"),
         }
         rc
@@ -231,12 +262,204 @@ fn reject_busy_or_foreign_without_blind_undo() {
     assert!(m.run().is_err());
     assert!(m.writes.is_empty());
     let mut m = Model {
-        vpr: 3,
+        wpr: 6,
         ..Model::new()
     };
     assert_eq!(m.run(), Err(-95));
     assert!(m.writes.is_empty());
-    assert!(m.notes.ends_with(&[(0x18, 0x1001), (0x19, 0x3b)]));
+    assert!(m.notes.ends_with(&[(0x18, 0x1006), (0x19, 0x3a)]));
+}
+
+#[test]
+fn vpr_three_is_only_a_saved_cursor() {
+    for wpr in 0..=5 {
+        for vpr in 0..=3 {
+            for (wpr_period, vpr_period) in [(0, 0), (6, 0), (0, 4), (6, 4), (8, 4), (16, 4)] {
+                let mut m = Model {
+                    wpr,
+                    vpr,
+                    wpr_period,
+                    vpr_period,
+                    sec2_dma: [7, 1, 1, 1, 1],
+                    ..Model::new()
+                };
+                m.run().unwrap();
+                assert_eq!((m.scheduler, m.wpr, m.vpr), (0, wpr, vpr));
+                let writes = |offset| {
+                    m.writes
+                        .iter()
+                        .filter_map(|&(_, r, v)| (r == offset).then_some(v))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(writes(WPR_INDEX), [2, 3, 0, 1, 4, 5, 0, 1, wpr].repeat(2));
+                assert_eq!(writes(VPR_INDEX), [0, 1, 2, vpr].repeat(2));
+                assert_eq!(m.writes.len(), 40);
+                let first = [m.reads[0].2, m.reads[1].2];
+                for code in [0x18, 0x2b, 0x3b, 0x5d] {
+                    assert!(m.notes.contains(&(code, first[0])));
+                    assert!(m.notes.contains(&(code + 1, first[1])));
+                }
+                if wpr == 0 && vpr == 3 {
+                    assert_eq!(first, [0x0800_0000, 3]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cursor_echo_must_repeat_before_suspension() {
+    for wpr in 6..16 {
+        let mut m = Model {
+            wpr,
+            ..Model::new()
+        };
+        assert_eq!(m.run(), Err(-95));
+        assert!(m.writes.is_empty());
+    }
+    for (wpr_period, vpr_period) in [(2, 4), (5, 4), (6, 2), (6, 3)] {
+        let mut m = Model {
+            wpr: 0,
+            vpr: 0,
+            wpr_period,
+            vpr_period,
+            ..Model::new()
+        };
+        assert_eq!(m.run(), Err(-116));
+        assert!(m.writes.is_empty());
+    }
+    for at in 0..20 {
+        for delta in [1, 16, 1 << 31] {
+            let mut m = Model {
+                wpr: 0,
+                vpr: 3,
+                wpr_period: 6,
+                vpr_period: 4,
+                drift: Some((at, delta)),
+                ..Model::new()
+            };
+            assert!(m.run().is_err(), "read {at} delta {delta}");
+            assert!(m.writes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn full_cursor_recovery_must_finish_before_clearing_pending() {
+    let make = || Model {
+        wpr: 0,
+        vpr: 3,
+        wpr_period: 6,
+        vpr_period: 4,
+        vpr_three: 0x1234_567c,
+        ..Model::new()
+    };
+    let mut m = make();
+    m.run().unwrap();
+    for &(call, reg, _) in m.writes.iter().filter(|w| w.1 == VPR_INDEX && w.2 == 3) {
+        let start = m.reads.iter().position(|&(c, _, _)| c > call).unwrap();
+        assert_eq!(m.reads[start].2, 0x1234_567f);
+        assert!(m.reads.len() >= start + 4);
+        for (i, &(_, port, _)) in m.reads.iter().enumerate().skip(start).take(4) {
+            assert_eq!(port, reg);
+            for delta in [1, 4, 16, 1 << 31] {
+                let mut corrupt = Model {
+                    drift: Some((i, delta)),
+                    ..make()
+                };
+                assert_eq!(corrupt.run(), Err(-16));
+                assert!(corrupt.notes.windows(3).any(|w| w
+                    == [
+                        (0x70, port),
+                        (0x71, m.reads[i].2 ^ delta),
+                        (0x72, m.reads[i].2)
+                    ]));
+                assert!(corrupt.notes.contains(&(0x5a, 1)));
+                assert_eq!(corrupt.scheduler, 0);
+                assert!(!corrupt.notes.contains(&(0x5b, 1)));
+            }
+        }
+    }
+}
+
+#[test]
+fn cursor_read_faults_and_ignored_restores_never_report_success() {
+    for (wpr_period, vpr_period) in [(0, 0), (6, 4), (16, 4)] {
+        let make = || Model {
+            wpr: 0,
+            vpr: 3,
+            wpr_period,
+            vpr_period,
+            ..Model::new()
+        };
+        let mut good = make();
+        good.run().unwrap();
+        for (i, &(call, reg, _)) in good.reads.iter().enumerate() {
+            for mut failed in [
+                Model {
+                    fault: call,
+                    ..make()
+                },
+                Model {
+                    drift: Some((i, 1 << 31)),
+                    ..make()
+                },
+                Model {
+                    drift: Some((i, 1)),
+                    ..make()
+                },
+            ] {
+                assert!(failed.run().is_err(), "port {reg:x}, read {i}");
+                assert_eq!(failed.scheduler, 0);
+                assert!(!failed.notes.contains(&(0x5b, 1)));
+                if call < good.writes[0].0 {
+                    assert!(failed.writes.is_empty());
+                }
+            }
+        }
+        if vpr_period == 0 {
+            // The final indexed read leaves a fixed port at 2. A lost
+            // restore to 3 must leave recovery pending, even on pass two.
+            for &(call, _, _) in good.writes.iter().filter(|w| w.1 == VPR_INDEX && w.2 == 3) {
+                let mut failed = Model {
+                    ignore: call,
+                    ..make()
+                };
+                assert_eq!(failed.run(), Err(-16));
+                assert_eq!((failed.scheduler, failed.vpr), (0, 2));
+                assert!(failed.notes.contains(&(0x5a, 1)));
+                assert!(!failed.notes.contains(&(0x5b, 1)));
+            }
+        }
+    }
+}
+
+#[test]
+fn cursor_write_scope_and_first_mismatch() {
+    let mut m = Model::new();
+    let saved = Cursors::capture(&mut m).unwrap();
+    {
+        use gp10x_probe::Io;
+        let mut port = saved.transport(&mut m);
+        for (reg, value) in [(VPR_INDEX, 3), (VPR_INDEX, 4), (WPR_INDEX, 6), (0, 0)] {
+            assert_eq!(port.write32(reg, value), Err(-22));
+        }
+    }
+    assert!(m.writes.is_empty());
+    for (i, reg, expected) in [(2, WPR_INDEX, 0x1001), (3, VPR_INDEX, 0x3a)] {
+        let mut m = Model {
+            drift: Some((i, 16)),
+            ..Model::new()
+        };
+        assert_eq!(m.run(), Err(-116));
+        assert!(m.writes.is_empty());
+        assert!(m.notes.ends_with(&[
+            (0x70, reg),
+            (0x71, expected ^ 16),
+            (0x72, expected),
+            (0x64, reg)
+        ]));
+    }
 }
 
 #[test]
