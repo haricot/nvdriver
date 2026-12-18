@@ -144,7 +144,7 @@ class Dma(unittest.TestCase):
             table[i+2] = kind << 2 | 3
         notes = [(0xd00, 1), (0xd61, 0x6cd0c0),
                  *enumerate([*initial, 65536, 32768, 4096], 0xd01),
-                 *enumerate(initial, 0xd80),
+                 *enumerate(initial, 0xd80), *enumerate(initial, 0xda0),
                  (0xd18, 1), (0xd19, 0x3a), *enumerate(masks, 0xd10),
                  (0xd17, 127), (0xd1a, 4096), *enumerate(words, 0xd20),
                  *enumerate(words, 0xd30), *enumerate(initial, 0xd40),
@@ -170,6 +170,21 @@ class Dma(unittest.TestCase):
         self.assertEqual(result["SEC2_DMACTL"], "00000007")
         self.assertEqual(result["SEC2_SCRUB"], "NON_VALIDE")
         self.assertEqual(result["LISTES_MOTEURS_DESACTIVES"], "9/9")
+        self.assertEqual(result["LISTES_MASQUE_PMC"], "006cd0c0")
+        self.assertEqual(result["SEC2_RELEVES_COHERENTS"], "5/5")
+        settled = [(k, 1 if k in (0xd8b, 0xdab, 0xd4b, 0xd9b) else v) for k, v in notes]
+        ok = check(settled, True)
+        self.assertEqual(ok["SEC2_DMACTL_INITIAL"], "00000007")
+        self.assertEqual(ok["SEC2_DMACTL"], "00000001")
+        self.assertEqual(ok["SEC2_SCRUB"], "NON_VALIDE")
+        old = settled[:settled.index((0xda0, 4096))] + [(0xdff, 0xffffff8c)]
+        self.assertEqual(check(old)["LISTES_REFUS"], "AVANT_SUSPENSION_VARIATION_SEC2_DMACTL")
+        for code in (0xd8b, 0xdab, 0xd4b, 0xd9b):
+            check([(k, 7 if k == code else v) for k, v in settled])
+        for bad in (0, 3, 5, 9):
+            check([(k, bad if k in (0xd8b, 0xdab, 0xd4b, 0xd9b) else v) for k, v in notes])
+        check([(k, 1 if k == 0xd0c else v) for k, v in notes])
+        check([(k, v) for k, v in notes if not 0xda0 <= k < 0xdac])
         self.assertEqual(len(result["LISTES_BRUT"].split()), len(notes))
         legacy = check([*enumerate([1, *initial], 0xd00), (0xdff, 0xfffffff0)])
         self.assertEqual(legacy["LISTES_REFUS"], "AVANT_SUSPENSION_SEC2_DMACTL")
@@ -177,10 +192,10 @@ class Dma(unittest.TestCase):
             table[idx] ^= 1 << {0x408: 14, 0x44a: 9, 0x44b: 2}[idx]
             check(notes)
             table[idx] ^= 1 << {0x408: 14, 0x44a: 9, 0x44b: 2}[idx]
-        for offset in (0x61, 0x0c, 0x8b, 0x4b, 0x9b):
+        for offset in (0x61, 0x0c, 0x8b, 0xab, 0x4b, 0x9b):
             check([(k, v ^ int(k == 0xd00 + offset)) for k, v in notes])
         for column, value in ((10, 0x20), (4, 6)):
-            check([(k, value if k in [b+column for b in (0xd01, 0xd80, 0xd40, 0xd90)] else v)
+            check([(k, value if k in [b+column for b in (0xd01, 0xd80, 0xda0, 0xd40, 0xd90)] else v)
                    for k, v in notes])
         for i, (k, v) in enumerate(notes):
             check(notes[:i] + notes[i+1:])

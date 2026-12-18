@@ -137,7 +137,7 @@ fn sample(io: &mut impl Io, base: u32, mask: u32) -> Result<[u32; 12], i32> {
     disabled(io, mask)?;
     // _nv028467rm skips the disable sequence when PMC already gates
     // SEC2. _nv055400rm tests DMACTL[2:1] during reset, not here.
-    // Require HALTED (_nv028552rm) and stable raw words for this
+    // Require HALTED (_nv028552rm) and a gated PMC for this
     // observation only. No reset, scrub completion or firmware grant.
     if values[4] & 6 != 0 || values[5] & 0xffff != 0 || values[10] & 0x10 == 0 {
         return Err(-16);
@@ -167,8 +167,12 @@ fn empty(io: &mut impl Io, mask: u32, code: u32) -> Result<(), i32> {
     Ok(())
 }
 
-fn indices(io: &mut impl Io) -> Result<[u32; 2], i32> {
+fn indices(io: &mut impl Io, save: bool) -> Result<[u32; 2], i32> {
     let pair = [read(io, WPR_INDEX)?, read(io, VPR_INDEX)?];
+    if save {
+        io.note(0x18, pair[0]);
+        io.note(0x19, pair[1]);
+    }
     // Do not write back a selector outside the observed reader's domain.
     if pair[0] & 15 > 5 || pair[1] & 3 > 2 {
         return Err(-95);
@@ -183,7 +187,7 @@ fn protections(
     saved: [u32; 2],
     base: u32,
 ) -> Result<[u32; 11], i32> {
-    if indices(io)? != saved {
+    if indices(io, false)? != saved {
         return Err(-116);
     }
     let (wpr, vpr) = probe
@@ -192,7 +196,7 @@ fn protections(
             gp10x_probe::Error::Restore { .. } | gp10x_probe::Error::RecoveryRequired => -16,
             _ => -5,
         })?;
-    if probe.recovery_required() || indices(io)? != saved || wpr.capacity.raw() != 0x208 {
+    if probe.recovery_required() || indices(io, false)? != saved || wpr.capacity.raw() != 0x208 {
         return Err(-116);
     }
     let w = wpr.raw_reads;
@@ -213,6 +217,17 @@ fn protections(
 #[inline(never)]
 fn matches<const N: usize>(a: &[u32; N], b: &[u32; N]) -> bool {
     a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+// Only during the initial channel scan, allow the two SEC2 DMACTL
+// scrub flags to finish clearing together or from a partial state.
+// _nv028785rm passes the DMACTL & 6 == 0 predicate to _nv059506rm.
+// This is a local observation guard, never a successful reset.
+fn preflight(mut before: [u32; 12], after: &[u32; 12]) -> bool {
+    if after[11] & 6 == 0 {
+        before[11] &= !6;
+    }
+    matches(&before, after)
 }
 
 fn unchanged(scratch: &TopologyScratch, topo: &Topology) -> bool {
@@ -341,14 +356,13 @@ impl Storage {
         if !unchanged(&self.scratch, &self.topology) {
             return Err(-116);
         }
-        // Reconfirm the same Falcon state immediately before the first
-        // change, after scanning the full 4096 channel table.
-        if !matches(&sample(io, 0x80, engines)?, &initial) {
+        // Recheck the post-scan state before touching the scheduler.
+        // From here on all twelve words must match bit for bit.
+        let baseline = sample(io, 0x80, engines)?;
+        if !preflight(initial, &baseline) || !matches(&sample(io, 0xa0, engines)?, &baseline) {
             return Err(-116);
         }
-        let saved = indices(io)?;
-        io.note(0x18, saved[0]);
-        io.note(0x19, saved[1]);
+        let saved = indices(io, true)?;
         let probe = self.probe.write(Probe::new());
         let mut uncertain = false;
         let op = (|| {
@@ -370,7 +384,7 @@ impl Storage {
             if !matches(&protections(io, probe, saved, 0x30)?, &first) {
                 return Err(-116);
             }
-            if !matches(&sample(io, 0x40, engines)?, &initial) {
+            if !matches(&sample(io, 0x40, engines)?, &baseline) {
                 return Err(-116);
             }
             empty(io, 127, 0x4d)?;
@@ -386,11 +400,11 @@ impl Storage {
         op?;
         identity(io)?;
         fifo::check_enabled(&mut self.scratch, |r| read(io, r))?;
-        if !unchanged(&self.scratch, &self.topology) || indices(io)? != saved {
+        if !unchanged(&self.scratch, &self.topology) || indices(io, false)? != saved {
             return Err(-116);
         }
         empty(io, 0, 0x5c)?;
-        if !matches(&sample(io, 0x90, engines)?, &initial) {
+        if !matches(&sample(io, 0x90, engines)?, &baseline) {
             return Err(-116);
         }
         io.note(0x5b, 1);

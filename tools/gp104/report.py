@@ -889,7 +889,17 @@ def window_findings(notes, result, read):
             result["LISTES_REFUS"] = "AVANT_SUSPENSION_SEC2_DMACTL"
             result["SEC2_DMACTL"] = f"{values[12]:08x}"
         return False
-    order = [0, 0x61, *range(1, 16), *range(0x80, 0x8c),
+    prefix = [0, 0x61, *range(1, 16), *range(0x80, 0x8c)]
+    if [k for k, _ in tail] == prefix + [0xff] and values[0xff] == 0xffffff8c:
+        # The previous probe required raw equality even across the channel scan.
+        if (values[0] == 1 and values[0x61] == mask and values[0xf] == 4096 and
+                all(values[i+1] == values[0x80+i] for i in range(11)) and
+                values[12] & 6 and values[0x8b] == values[12] & ~6):
+            result.update(LISTES_REFUS="AVANT_SUSPENSION_VARIATION_SEC2_DMACTL",
+                          SEC2_DMACTL_INITIAL=f"{values[12]:08x}",
+                          SEC2_DMACTL=f"{values[0x8b]:08x}")
+        return False
+    order = [*prefix, *range(0xa0, 0xac),
              0x18, 0x19, *range(0x10, 0x18), 0x1a,
              *range(0x20, 0x2b), *range(0x30, 0x3b), *range(0x40, 0x4c),
              0x4d, 0x4c, *range(0x50, 0x5b), 0x5c, *range(0x90, 0x9c), 0x5b, 0x60, 0xff]
@@ -901,8 +911,10 @@ def window_findings(notes, result, read):
         return [values[k] for k in range(base, base + count)]
 
     initial = block(1, 12)
+    baseline = block(0x80, 12)
     if (values[0] != 1 or values[0x61] != mask or initial[0] != 4096 or
-            any(initial != block(base, 12) for base in (0x80, 0x40, 0x90)) or
+            initial[:11] != baseline[:11] or baseline[11] not in (initial[11], initial[11] & ~6) or
+            any(baseline != block(base, 12) for base in (0xa0, 0x40, 0x90)) or
             initial[1] & 1 or not initial[2] & 0x10 or initial[5] & 65535 or
             initial[4] & 6 or not initial[10] & 16 or block(13, 3) != [65536, 32768, 4096] or
             values[0x18] & 15 > 5 or values[0x19] & 3 > 2 or
@@ -916,8 +928,8 @@ def window_findings(notes, result, read):
             [i & 15 for i in w] != [2, 3, 0, 1, 4, 5, 0, 1] or
             [i & 3 for i in v] != [0, 1, 2]):
         return False
-    for saved, words, mask in ((values[0x18], w, 15), (values[0x19], v, 3)):
-        if any((word & mask) == (saved & mask) and word != saved for word in words):
+    for saved, words, selector in ((values[0x18], w, 15), (values[0x19], v, 3)):
+        if any((word & selector) == (saved & selector) and word != saved for word in words):
             return False
     for name, pair in [("WPR1", w[:2]), ("WPR2", w[4:6]), ("VPR", v[:2])]:
         start, high = [(x >> 4) << 12 for x in pair]
@@ -932,8 +944,9 @@ def window_findings(notes, result, read):
                   WPR_WORDS=" ".join(f"{word:08x}" for word in w),
                   VPR_WORDS=" ".join(f"{word:08x}" for word in v),
                   LISTES_MASQUE_PMC=f"{mask:08x}", LISTES_MOTEURS_DESACTIVES="9/9",
-                  SEC2_DMACTL=f"{initial[11]:08x}", SEC2_ETAT="DESACTIVE_ET_HALTED",
-                  SEC2_SCRUB="NON_VALIDE", SEC2_RELEVES_STABLES="4/4",
+                  SEC2_DMACTL_INITIAL=f"{initial[11]:08x}", SEC2_DMACTL=f"{baseline[11]:08x}",
+                  SEC2_ETAT="DESACTIVE_ET_HALTED",
+                  SEC2_SCRUB="NON_VALIDE", SEC2_RELEVES_COHERENTS="5/5",
                   PMU_CPUCTL=f"{initial[3]:08x}", SEC2_CPUCTL=f"{initial[10]:08x}",
                   PMU_HALT_BIT=int(bool(initial[3] & 16)),
                   SEC2_HALT_BIT=int(bool(initial[10] & 16)),

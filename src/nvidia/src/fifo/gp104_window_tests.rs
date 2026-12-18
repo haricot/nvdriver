@@ -13,8 +13,8 @@ struct Model {
     activity: bool,
     foreign: bool,
     sec2_cpu: u32,
-    sec2_dma: u32,
-    sec2_changed: bool,
+    sec2_dma: [u32; 5],
+    pass: usize,
     pmu_dma: u32,
     bit_delta: u32,
     pmc_extra: u32,
@@ -28,7 +28,7 @@ impl Model {
             wpr: 1,
             vpr: 2,
             sec2_cpu: 0x10,
-            sec2_dma: 7,
+            sec2_dma: [7; 5],
             ..Self::default()
         }
     }
@@ -121,7 +121,10 @@ impl gp10x_probe::Io for Model {
             0x87108 => 0x20420100,
             0x21644 => 1,
             0x87100 => self.sec2_cpu,
-            0x8710c => self.sec2_dma ^ u32::from(self.sec2_changed && self.scheduler == 127),
+            0x8710c => {
+                self.pass += 1;
+                self.sec2_dma[self.pass - 1]
+            }
             0x10a10c => self.pmu_dma,
             0x10a3c0 | 0x10a04c | 0x10ac08 => 0,
             SCHEDULING_DISABLE => self.scheduler,
@@ -231,20 +234,21 @@ fn reject_busy_or_foreign_without_blind_undo() {
         vpr: 3,
         ..Model::new()
     };
-    assert!(m.run().is_err());
+    assert_eq!(m.run(), Err(-95));
     assert!(m.writes.is_empty());
+    assert!(m.notes.ends_with(&[(0x18, 0x1001), (0x19, 0x3b)]));
 }
 
 #[test]
 fn disabled_sec2_does_not_grant_firmware_readiness() {
     for sec2_dma in [0, 1, 6, 7] {
         let mut m = Model {
-            sec2_dma,
+            sec2_dma: [sec2_dma; 5],
             ..Model::new()
         };
         m.run().unwrap();
         assert!(m.notes.contains(&(0x61, 0x6cd0c0)));
-        for base in [1, 0x80, 0x40, 0x90] {
+        for base in [1, 0x80, 0xa0, 0x40, 0x90] {
             assert!(m.notes.contains(&(base + 11, sec2_dma)));
         }
         assert_eq!(m.writes.len(), 40);
@@ -264,7 +268,7 @@ fn disabled_sec2_does_not_grant_firmware_readiness() {
         },
         Model {
             sec2_cpu: 0,
-            sec2_dma: 0,
+            sec2_dma: [0; 5],
             ..Model::new()
         },
         Model {
@@ -272,11 +276,11 @@ fn disabled_sec2_does_not_grant_firmware_readiness() {
             ..Model::new()
         },
         Model {
-            sec2_dma: 0xbad00000,
+            sec2_dma: [0xbad00000; 5],
             ..Model::new()
         },
         Model {
-            sec2_dma: u32::MAX,
+            sec2_dma: [u32::MAX; 5],
             ..Model::new()
         },
     ] {
@@ -284,10 +288,60 @@ fn disabled_sec2_does_not_grant_firmware_readiness() {
         assert!(m.writes.is_empty());
     }
     let mut m = Model {
-        sec2_changed: true,
+        sec2_dma: [7, 7, 7, 6, 7],
         ..Model::new()
     };
     assert_eq!(m.run(), Err(-116));
     assert_eq!(m.scheduler, 0);
     assert!(!m.notes.contains(&(0x5b, 1)));
+}
+
+#[test]
+fn only_complete_scrub_clear_during_channel_scan_can_change_the_baseline() {
+    for old in 0..8 {
+        for new in 0..8 {
+            let mut m = Model {
+                sec2_dma: [old, new, new, new, new],
+                ..Model::new()
+            };
+            if old == new || new == old & 1 {
+                m.run().unwrap();
+                assert_eq!(m.writes.len(), 40);
+                assert_eq!((m.scheduler, m.wpr, m.vpr), (0, 1, 2));
+                assert!(m.notes.contains(&(0x0c, old)));
+                for code in [0x8b, 0xab, 0x4b, 0x9b] {
+                    assert!(m.notes.contains(&(code, new)));
+                }
+            } else {
+                assert_eq!(m.run(), Err(-116));
+                assert!(m.writes.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn reject_drift_before_during_and_after_the_hold() {
+    let mut before = [0; 12];
+    before[11] = 7;
+    let mut after = before;
+    after[11] = 1;
+    for i in 0..12 {
+        for bit in 0..32 {
+            let mut drift = after;
+            drift[i] ^= 1 << bit;
+            assert!(!preflight(before, &drift));
+        }
+    }
+    for pass in 2..5 {
+        let mut m = Model {
+            sec2_dma: [7, 1, 1, 1, 1],
+            ..Model::new()
+        };
+        m.sec2_dma[pass] = 7;
+        assert_eq!(m.run(), Err(-116));
+        assert_eq!(m.writes.len(), if pass == 2 { 0 } else { 40 });
+        assert_eq!((m.scheduler, m.wpr, m.vpr), (0, 1, 2));
+        assert!(!m.notes.contains(&(0x5b, 1)));
+    }
 }
