@@ -8,6 +8,7 @@ use nv_rs_abi::NvStatus;
 pub const IMAGE_SELECTOR: u32 = 0x21644;
 pub const PMU_SELECTOR: u32 = 0x10ac08;
 pub const BUNDLE: u32 = 0x1146f18;
+pub(super) const IMAGE_TAGS: (u32, u32) = (0x23, 0x18);
 pub const IMAGE_BYTES: usize = 3584;
 pub const PATCH_LOCATION: u32 = 3328;
 pub const SIGNATURE_BYTES: u32 = 16;
@@ -46,6 +47,12 @@ fn word(sample: Sample, expected: u32) -> Result<u32, Error> {
     Ok(raw)
 }
 
+impl Sample {
+    pub(super) fn image_slot(self) -> Result<bool, Error> {
+        Ok(word(self, IMAGE_SELECTOR)? & 1 == 0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signature {
     Production,
@@ -69,12 +76,12 @@ impl Selection {
         if image.origin != pmu.origin {
             return Err(Error::MixedOrigin);
         }
-        let image_word = word(image, IMAGE_SELECTOR)?;
+        let image_slot = image.image_slot()?;
         let pmu_word = word(pmu, PMU_SELECTOR)?;
         Ok(Self {
             id: image.id,
             origin: image.origin,
-            image_slot: image_word & 1 == 0,
+            image_slot,
             signature: if pmu_word & (1 << 20) != 0 {
                 Signature::Debug
             } else {
@@ -94,7 +101,7 @@ impl Selection {
     /// The original exact bundle has neither preferred alternate tag.
     /// This describes the already-qualified bundle, not arbitrary packs.
     pub const fn exact_image_tags(self) -> (u32, u32) {
-        (0x23, 0x18)
+        IMAGE_TAGS
     }
 
     pub const fn origin(self) -> ownership::Origin {

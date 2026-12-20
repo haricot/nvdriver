@@ -5,6 +5,9 @@ use std::{
     boxed::Box, collections::BTreeMap, format, string::String, string::ToString, vec, vec::Vec,
 };
 
+#[path = "gp104_nvdec_replay_tests.rs"]
+mod gp104_replay;
+
 /// GPU+de0 in the oracle harness and on the traced V100 (written to 0x84084).
 const BOOT0: u32 = 0x1400_00a1;
 const CLOCK: ClockInputs = ClockInputs {
@@ -291,11 +294,11 @@ fn gp104_enabled_vpr_fuse_and_engine_diagnostics() {
         }
         for fuse in [0, 1, 2] {
             let mut io = model(
-                &[("fu", "1ff000")],
+                &[],
                 &[
                     (gp104::SIZE, &[0]),
                     (VPR_INDEX, &[0x001d_3000, 0x01ef_f001, 0x3a]),
-                    (0x1ff000, &[fuse]),
+                    (gp104::VPR_FUSE, &[fuse]),
                 ],
             );
             let memory = gp104::MemoryObjects {
@@ -316,8 +319,7 @@ fn gp104_enabled_vpr_fuse_and_engine_diagnostics() {
                     "r:100cd0:1eff001",
                     "w:100cd0:2",
                     "r:100cd0:3a",
-                    "fu:1ff000",
-                    &format!("r:1ff000:{fuse:x}"),
+                    &format!("r:2167c:{fuse:x}"),
                 ]
             );
         }
@@ -354,8 +356,12 @@ fn gp104_reversed_vpr_and_missing_sec2() {
     for (words, fuse) in [([0x400000, 1, 0x3a], true), ([0, 1, 0x2a], false)] {
         for skip in [true, false] {
             let mut io = model(
-                &[("fu", "1ff000")],
-                &[(gp104::SIZE, &[0]), (VPR_INDEX, &words), (0x1ff000, &[1])],
+                &[],
+                &[
+                    (gp104::SIZE, &[0]),
+                    (VPR_INDEX, &words),
+                    (gp104::VPR_FUSE, &[1]),
+                ],
             );
             let mut inputs = gp104_inputs();
             inputs.sec2_byte_50 = None;
@@ -366,7 +372,7 @@ fn gp104_reversed_vpr_and_missing_sec2() {
             } else {
                 assert_eq!(decision, Err(Error::MissingObject));
             }
-            assert_eq!(io.trace.len(), if !skip && fuse { 9 } else { 7 });
+            assert_eq!(io.trace.len(), if !skip && fuse { 8 } else { 7 });
         }
     }
 }
@@ -750,6 +756,21 @@ fn compare_original_nvdec_hs_run() {
     let firmware =
         std::fs::read(std::env::var_os("NV_RS_GV100_FIRMWARE").expect("extract the container"))
             .unwrap();
+    let counts = compare_vectors(&oracle, &firmware);
+    assert!(counts["P"] > 100 && counts["S"] > 400 && counts["F"] > 80 && counts["V"] > 40);
+}
+
+#[test]
+#[ignore = "requires private HAL 0x1f Unicorn vectors and an ephemeral GP104 bundle"]
+fn compare_original_gp104_nvdec() {
+    let dir = std::path::PathBuf::from(std::env::var_os("NV_RS_GP104_NVDEC_REPLAY").unwrap());
+    let traces = std::fs::read_to_string(dir.join("traces")).unwrap();
+    let firmware = std::fs::read(dir.join("pack.bin")).unwrap();
+    let counts = compare_vectors(&traces, &firmware);
+    assert!(counts["G"] >= 57 && counts["R"] >= 8);
+}
+
+fn compare_vectors(oracle: &str, firmware: &[u8]) -> BTreeMap<String, u32> {
     let mut variants: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut workspace = Box::new(Workspace::new());
     let mut scratch = vec![0u8; 0x2000];
@@ -813,7 +834,7 @@ fn compare_original_nvdec_hs_run() {
                 let name = io.inputs["bundle"].clone();
                 let bytes = variants
                     .entry(name.clone())
-                    .or_insert_with(|| variant(&firmware, &name));
+                    .or_insert_with(|| variant(firmware, &name));
                 let pack = Pack::parse(bytes).unwrap();
                 let mut state = falcon(&io);
                 let mut memory = MemorySystem {
@@ -834,6 +855,50 @@ fn compare_original_nvdec_hs_run() {
                 map.insert("8cc5".to_string(), u64::from(memory.byte_8cc5));
                 (status.0, map)
             }
+            "G" | "R" => {
+                let pack = Pack::parse(firmware).unwrap();
+                let mut state = falcon(&io);
+                state.word_55c = gp104_replay::BOOT0;
+                let memory = MemorySystem {
+                    byte_8cc5: io.n("m8cc5") != 0,
+                };
+                let inputs = run_inputs(&io);
+                let expected = gp104_replay::completion(trace, NvStatus(expected_status));
+                let result = if kind == "R" {
+                    let request = gp104_replay::request(inputs, memory);
+                    let scrub = gp104::replay_scrub(
+                        &mut io,
+                        &pack,
+                        &mut workspace,
+                        &mut scratch,
+                        &mut state,
+                        request,
+                    )
+                    .unwrap_or_else(|error| panic!("line {line}: {error:?}"));
+                    assert!(scrub.decision.initial.unwrap().flag);
+                    assert_eq!(
+                        scrub.observed_clear(),
+                        expected.post_halt.is_some_and(|info| !info.flag),
+                        "line {line}"
+                    );
+                    scrub.completion.unwrap()
+                } else {
+                    gp104::replay(
+                        &mut io,
+                        &pack,
+                        &mut workspace,
+                        &mut scratch,
+                        &mut state,
+                        memory,
+                        inputs,
+                    )
+                    .unwrap_or_else(|error| panic!("line {line}: {error:?}"))
+                };
+                assert_eq!(result, expected, "line {line}");
+                let mut map = falcon_state(&state);
+                map.insert("8cc5".to_string(), u64::from(memory.byte_8cc5));
+                (result.status.0, map)
+            }
             "V" => {
                 let wide = |key: &str| u64::from_str_radix(&io.inputs[key], 16).unwrap();
                 let allocation = (io.n("alloc") != 0).then(|| VprAllocation {
@@ -850,7 +915,7 @@ fn compare_original_nvdec_hs_run() {
         // NVDEC+444 and +498 are not state of this module; the oracle shows
         // +444 clear after every run.
         let mut expected_state = expected_state;
-        if kind == "F" {
+        if matches!(kind, "F" | "G" | "R") {
             assert_eq!(expected_state.remove("444"), Some(0), "line {line}");
             expected_state.remove("498");
         }
@@ -869,8 +934,8 @@ fn compare_original_nvdec_hs_run() {
         }
         *counts.entry(kind.to_string()).or_insert(0u32) += 1;
     }
-    assert!(counts["P"] > 100 && counts["S"] > 400 && counts["F"] > 80 && counts["V"] > 40);
     std::println!("compared {counts:?}");
+    counts
 }
 
 #[test]

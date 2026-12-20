@@ -389,6 +389,10 @@ fn validate_candidate_words(
     Ok(())
 }
 
+pub(crate) fn validate_vpr_words(words: &[u32; 3]) -> Result<(), CandidateError> {
+    validate_candidate_words(words, &[0, 1, 2], 0x3, false)
+}
+
 fn classify_candidate(capacity: Gp10xCapacity, range: Range) -> ProtectionCandidate {
     if range.end > capacity.addressable_bytes() {
         ProtectionCandidate::OutsideCapacity(range)
@@ -427,7 +431,7 @@ impl Gp104ProtectionCandidates {
 
         validate_candidate_words(&wpr_words, &[2, 3, 0, 1, 4, 5, 0, 1], 0xf, true)?;
 
-        validate_candidate_words(&vpr_words, &[0, 1, 2], 0x3, false)?;
+        validate_vpr_words(&vpr_words)?;
 
         let wpr_bounds = [
             project_rm_wpr(capacity, wpr_words[0], wpr_words[1]),

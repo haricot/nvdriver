@@ -21,8 +21,8 @@
 //! Falcon+1e0 (_nv028457rm), the start at Falcon+1c8 (_nv028764rm), and the
 //! wait MemorySystem+c80 (_nv046026rm with _nv028782rm).
 //!
-//! The separate GP104 module covers only the Pascal predicate. The loader
-//! implements the GV100 path. The following original
+//! The GP104 module supplies its own predicate, image selection and offline
+//! replay. The direct loader and halt protocol are shared. The following original
 //! branches return `Error::Unsupported` instead of being guessed:
 //! - NVDEC+423 set together with a true result of the GPU+20c8 function at
 //!   +270: the original then uses the bundle at NVDEC+268 and Falcon+230
@@ -51,6 +51,7 @@ use super::{
     firmware_unpack::{self, Limits, Role, Workspace},
     registers::RegisterIo,
 };
+use crate::mmu::gp10x_probe::vpr_decode;
 use nv_rs_abi::NvStatus;
 
 #[path = "gp104_nvdec_scrub.rs"]
@@ -231,6 +232,15 @@ impl Falcon {
     /// The NVDEC Falcon of a GV100 as _nv021629rm and _nv046468rm leave it,
     /// for the fields this module reads. `gpu_de0` is the dword at GPU+de0.
     pub const fn gv100_nvdec(gpu_de0: u32) -> Self {
+        Self::nvdec(gpu_de0)
+    }
+
+    /// GP104 HAL 0x1f binds the same configuration for NVDEC instance zero.
+    pub const fn gp104_nvdec(gpu_de0: u32) -> Self {
+        Self::nvdec(gpu_de0)
+    }
+
+    const fn nvdec(gpu_de0: u32) -> Self {
         Self {
             base: NVDEC_BASE,
             base2: NVDEC_BASE2,
@@ -299,35 +309,46 @@ pub(super) fn wr<S: Io>(
 }
 
 /// _nv045156rm(gpu, index): writes the index until the register's low two
-/// bits read back equal to it.
-fn vpr_index<S: Io>(io: &mut S, gpu: GpuFlags, index: u32, bound: u32) -> Result<u32, Error> {
-    if !gpu.byte_915 || gpu.byte_918 {
-        return Ok(0);
-    }
+/// bits read back equal to it. Keep the entire matching read for diagnostics.
+fn vpr_index<S: Io>(io: &mut S, index: u32, bound: u32) -> Result<u32, Error> {
     for _ in 0..bound {
         io.write32(VPR_INDEX, index)?;
         let value = io.read32(VPR_INDEX)?;
         if value & 3 == index {
-            return Ok(if index.wrapping_sub(2) >= 2 {
-                value >> 4
-            } else {
-                value & !0xf
-            });
+            return Ok(value);
         }
     }
     Err(Error::VprIndex)
 }
 
+fn read_vpr<S: Io>(
+    io: &mut S,
+    gpu: GpuFlags,
+    bound: u32,
+) -> Result<Option<vpr_decode::Indexed>, Error> {
+    if !gpu.byte_915 || gpu.byte_918 {
+        return Ok(None);
+    }
+    Ok(Some(vpr_decode::indexed([
+        vpr_index(io, 0, bound)?,
+        vpr_index(io, 1, bound)?,
+        vpr_index(io, 2, bound)?,
+    ])))
+}
+
 /// _nv044833rm, the MemorySystem function at +ca0.
 pub fn vpr_info<S: Io>(io: &mut S, gpu: GpuFlags, bound: u32) -> Result<VprInfo, Error> {
-    let start = u64::from(vpr_index(io, gpu, 0, bound)?) << 12;
-    let end = u64::from(vpr_index(io, gpu, 1, bound)?) << 12 | 0xf_ffff;
-    let enabled = vpr_index(io, gpu, 2, bound)? >> 4 & 1 != 0;
-    Ok(VprInfo {
-        enabled,
-        start,
-        end,
-    })
+    Ok(decode_vpr(read_vpr(io, gpu, bound)?))
+}
+
+fn decode_vpr(read: Option<vpr_decode::Indexed>) -> VprInfo {
+    // The disabled register helper contributes zero for each field.
+    let info = read.unwrap_or_else(|| vpr_decode::indexed([0; 3]));
+    VprInfo {
+        enabled: info.flag,
+        start: info.start,
+        end: info.last_inclusive,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1059,19 +1080,42 @@ pub fn run<S: Io>(
     }
     direct_load(io, falcon, &inputs, prepared.layout, prepared.image)?;
     falcon.byte_3a2 = true;
-    // MemorySystem+c80, _nv046026rm, with NVDEC+444 set.
+    Ok(wait_vpr(io, falcon, &inputs)?.status)
+}
+
+/// Keep the result of +c78 before +c68 discards it. A zero status can
+/// also mean that the post-halt read was suppressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Completion {
+    pub status: NvStatus,
+    pub post_halt: Option<vpr_decode::Indexed>,
+    pub mailbox: Option<u32>,
+}
+
+impl Completion {
+    fn unchecked(status: NvStatus) -> Self {
+        Self {
+            status,
+            post_halt: None,
+            mailbox: None,
+        }
+    }
+}
+
+/// MemorySystem+c80, _nv046026rm, with NVDEC+444 set.
+fn wait_vpr<S: Io>(io: &mut S, falcon: &Falcon, inputs: &Inputs) -> Result<Completion, Error> {
     io.timeout_reset()?;
-    let mut status = wait_halt(io, falcon)?;
-    if status == NvStatus::OK
-        && inputs.load_flags & LOAD_FLAG_SKIP_VPR_CHECK == 0
-        && vpr_info(io, inputs.gpu, inputs.max_vpr_index_writes)?.enabled
-    {
-        // The NVDEC function at +238 (_nv046979rm) reads the value logged.
-        rd(io, falcon, MAILBOX0)?;
-        status = VPR_STILL_ENABLED;
+    let mut result = Completion::unchecked(wait_halt(io, falcon)?);
+    if result.status == NvStatus::OK && inputs.load_flags & LOAD_FLAG_SKIP_VPR_CHECK == 0 {
+        result.post_halt = read_vpr(io, inputs.gpu, inputs.max_vpr_index_writes)?;
+        if result.post_halt.is_some_and(|info| info.flag) {
+            // NVDEC+238 (_nv046979rm) supplies the value logged on failure.
+            result.mailbox = Some(rd(io, falcon, MAILBOX0)?);
+            result.status = VPR_STILL_ENABLED;
+        }
     }
     io.timeout_reset()?;
-    Ok(status)
+    Ok(result)
 }
 
 /// The allocation at MemorySystem+4070 as _nv044383rm reads it.
