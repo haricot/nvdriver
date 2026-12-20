@@ -188,11 +188,10 @@ fn suppression_and_timeout_never_validate_clear() {
         assert!(!scrub.observed_clear());
         assert_eq!(
             scrub.completion,
-            Some(Completion::unchecked(if skip {
-                NvStatus::OK
-            } else {
-                TIMEOUT
-            }))
+            Some(Completion {
+                after_start: Some(NvStatus::OK),
+                ..Completion::unchecked(if skip { NvStatus::OK } else { TIMEOUT })
+            })
         );
         assert_eq!(io.reads[&VPR_INDEX], [LOW, HIGH, 0x2a]);
         assert_eq!(io.trace.last().unwrap(), "tr");
@@ -298,3 +297,6 @@ fn cold_linux_mode_keeps_the_opaque_word_and_has_no_sequential_read() {
         Err(TIMEOUT)
     );
 }
+
+#[path = "gp104_nvdec_session_tests.rs"]
+mod session_tests;

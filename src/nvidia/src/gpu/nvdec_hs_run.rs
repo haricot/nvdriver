@@ -179,7 +179,8 @@ pub trait Io: clock_gating::Services {
     /// _nv028467rm and _nv028785rm.
     fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus>;
     /// _nv043190rm(gpu, GPU+2310 object, Falcon+608): whether bit Falcon+608
-    /// of that object's word at +198 is set.
+    /// of that object's word at +198 is set. Despite the historical name,
+    /// true means disabled in the LS manager.
     fn lsfm_manages_falcon(&mut self) -> Result<bool, NvStatus>;
     /// The function at +270 of the GPU+20c8 object.
     fn vbios_slot_270(&mut self) -> Result<bool, NvStatus>;
@@ -541,6 +542,16 @@ pub(super) fn scrub_wait<S: Io>(io: &mut S, falcon: &Falcon, gpu: GpuFlags) -> R
         return Ok(());
     }
     io.gpu_section(true)?;
+    // Transport failures have no RM return path. Balance the section
+    // even on those exits, retaining the first error if both calls fail.
+    let result = poll_scrub(io, falcon);
+    let leave = io.gpu_section(false);
+    result?;
+    leave?;
+    Ok(())
+}
+
+fn poll_scrub<S: Io>(io: &mut S, falcon: &Falcon) -> Result<(), Error> {
     let mailbox = rd(io, falcon, MAILBOX0)?;
     wr(io, falcon, MAILBOX0, mailbox)?;
     let mut timeout = io.timeout_start(0, 0)?;
@@ -553,7 +564,6 @@ pub(super) fn scrub_wait<S: Io>(io: &mut S, falcon: &Falcon, gpu: GpuFlags) -> R
             break;
         }
     }
-    io.gpu_section(false)?;
     Ok(())
 }
 
@@ -564,6 +574,14 @@ fn reset_phase<S: Io>(
     hold: bool,
 ) -> Result<(), Error> {
     reset_phase_with(io, falcon, inputs, hold, &mut NvdecEngine)
+}
+
+/// _nv028467rm+2a1. Common to the managed and direct disable branches.
+fn finish_disable<S: Io>(io: &mut S, falcon: &mut Falcon) -> Result<(), Error> {
+    io.gpu_section(true)?;
+    falcon.word_582 = 0;
+    io.gpu_section(false)?;
+    Ok(())
 }
 
 /// _nv028467rm(gpu, falcon, hold) on its OBJMC branch.
@@ -593,10 +611,7 @@ pub(super) fn reset_phase_with<S: Io, E: Engine<S>>(
             engine.slot_c8(io, falcon, inputs)?;
             io.read32(PMC_ENABLE)?;
         }
-        io.gpu_section(true)?;
-        falcon.word_582 = 0;
-        io.gpu_section(false)?;
-        return Ok(());
+        return finish_disable(io, falcon);
     }
     engine.slot_c8(io, falcon, inputs)?;
     mc_reset(io, listed, true)?;
@@ -715,6 +730,18 @@ pub fn direct_load<S: Io>(
     layout: Layout,
     image: &[u8],
 ) -> Result<NvStatus, Error> {
+    load_with_status(io, falcon, inputs, layout, image).map(|(dmem, _)| dmem)
+}
+
+// _nv028570rm ignores the post-start +220 result. Preserve it for
+// diagnostics without changing the loader's result or call order.
+fn load_with_status<S: Io>(
+    io: &mut S,
+    falcon: &mut Falcon,
+    inputs: &Inputs,
+    layout: Layout,
+    image: &[u8],
+) -> Result<(NvStatus, NvStatus), Error> {
     let [code, code_bytes, data, data_bytes, _, secure, secure_bytes, ..] = layout.0;
     // The original does not test the layout against the image. Every range
     // and the caller's IMEM bound are checked here before the engine is reset.
@@ -771,8 +798,8 @@ pub fn direct_load<S: Io>(
     } else {
         wr(io, falcon, CPUCTL, CPUCTL_STARTCPU)?;
     }
-    falcon_slot_220(io, falcon, inputs, true)?;
-    Ok(status)
+    let after_start = falcon_slot_220(io, falcon, inputs, true)?;
+    Ok((status, after_start))
 }
 
 /// _nv028782rm(gpu, falcon, microseconds, flags). A status of _nv059505rm
@@ -1088,6 +1115,8 @@ pub fn run<S: Io>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Completion {
     pub status: NvStatus,
+    /// GP104 Falcon+220 after CPU start. Separate from MemorySystem+c80.
+    pub after_start: Option<NvStatus>,
     pub post_halt: Option<vpr_decode::Indexed>,
     pub mailbox: Option<u32>,
 }
@@ -1096,6 +1125,7 @@ impl Completion {
     fn unchecked(status: NvStatus) -> Self {
         Self {
             status,
+            after_start: None,
             post_halt: None,
             mailbox: None,
         }
@@ -1105,6 +1135,14 @@ impl Completion {
 /// MemorySystem+c80, _nv046026rm, with NVDEC+444 set.
 fn wait_vpr<S: Io>(io: &mut S, falcon: &Falcon, inputs: &Inputs) -> Result<Completion, Error> {
     io.timeout_reset()?;
+    let result = check_vpr(io, falcon, inputs);
+    let finish = io.timeout_reset();
+    let result = result?;
+    finish?;
+    Ok(result)
+}
+
+fn check_vpr<S: Io>(io: &mut S, falcon: &Falcon, inputs: &Inputs) -> Result<Completion, Error> {
     let mut result = Completion::unchecked(wait_halt(io, falcon)?);
     if result.status == NvStatus::OK && inputs.load_flags & LOAD_FLAG_SKIP_VPR_CHECK == 0 {
         result.post_halt = read_vpr(io, inputs.gpu, inputs.max_vpr_index_writes)?;
@@ -1114,7 +1152,6 @@ fn wait_vpr<S: Io>(io: &mut S, falcon: &Falcon, inputs: &Inputs) -> Result<Compl
             result.status = VPR_STILL_ENABLED;
         }
     }
-    io.timeout_reset()?;
     Ok(result)
 }
 

@@ -200,9 +200,39 @@ int main(void)
     p.resource[1].start = 0xb0000000;
     p.resource[3].start = 0xc0000000;
     CHECK(!nv_rs_pci_gp104_handoff_allowed(&p));
+    CHECK(nv_rs_pci_open_gp104_exclusive(&p, &lease) == -EINVAL && !lease);
     enable_resizable_bar = false;
     rebar_vga_default = &p;
+    /* A failed exclusive request must never fall back to pci_request_region.
+     * Fail after claiming, too, to check reverse-order cleanup. */
+    for (fail_at = 4; fail_at <= 6; fail_at++) {
+        int rc = nv_rs_pci_open_gp104_exclusive(&p, &lease);
+        CHECK(rc == (fail_at == 6 ? -EBUSY : fail_at == 4 ? -ENOMEM : -EIO));
+        CHECK(!lease && !p.region && !p.enables && !p.mappings && p.references == 1);
+    }
+    fail_at = 0;
+    for (int fault = 0; fault < 3; fault++) {
+        u32 value;
+        unsigned int reads = mmio_reads, writes = mmio_writes;
+
+        CHECK(!nv_rs_pci_open_gp104_exclusive(&p, &lease));
+        CHECK(p.region == 2 && lease->gp104_exclusive_bar0 == p.start);
+        if (fault == 0) p.start++;
+        if (fault == 1) p.length--;
+        if (fault == 2) p.flags |= IORESOURCE_UNSET;
+        CHECK(nv_rs_pci_read32(lease, 0, &value) == -ESTALE);
+        if (fault == 0) p.start--;
+        if (fault == 1) p.length++;
+        if (fault == 2) p.flags &= ~IORESOURCE_UNSET;
+        CHECK(nv_rs_pci_write32(lease, 0, 0) == -ESTALE);
+        CHECK(nv_rs_pci_read32(lease, 0, &value) == -ESTALE);
+        CHECK(nv_rs_pci_gp104_handoff(lease) == -ESTALE && !handoffs);
+        CHECK(mmio_reads == reads && mmio_writes == writes);
+        nv_rs_pci_put(lease);
+        CHECK(!p.region && !p.enables && !p.mappings && p.references == 1);
+    }
     CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(p.region == 1 && !lease->gp104_exclusive_bar0);
     p.is_virtfn = true;
     CHECK(nv_rs_pci_gp104_handoff(lease) == -EINVAL);
     p.is_virtfn = false;
@@ -246,7 +276,7 @@ int main(void)
     CHECK(nv_rs_pci_gp104_handoff(lease) == -EBUSY && handoffs == 2);
     CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &boot) == -ESTALE);
     nv_rs_pci_put(lease);
-    CHECK(!acquired && !backups && !nv_rs_pci_open(&p, &lease));
+    CHECK(!acquired && !backups && !nv_rs_pci_open_gp104_exclusive(&p, &lease));
     busy_bar = 0;
     mock_children = 1;
 #endif

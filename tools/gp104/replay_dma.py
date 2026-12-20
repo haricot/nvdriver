@@ -22,7 +22,7 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def parse(text, receipt, boot, *, scan=None, surface=False, window=False):
+def parse(text, receipt, boot, *, scan=None, surface=False, window=False, nvdec=False, capacity=False, qualify=False):
     head, kernel, digest = receipt.split()
     require(re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{64}", digest),
             "Reçu incorrect")
@@ -43,6 +43,12 @@ def parse(text, receipt, boot, *, scan=None, surface=False, window=False):
                     LAB_EXIT="0 PHASE=after")
     for field in [*report.FIELDS[3:], "PMU_RESET", "PMU_START", "FIRMWARE_AUTH", "DISPLAY_ENGINE_STOP"]:
         expected[field] = "NON_ATTEINT"
+    require(not qualify or capacity, "Qualification sans capacités")
+    require(not capacity or nvdec, "Capacité sans collecte NVDEC")
+    if nvdec:
+        require(window, "Collecte NVDEC sans suspension des listes")
+        expected.update(NVDEC_START="NON_ATTEINT", NVDEC_CAPACITE="VERIFIEE" if capacity else "NON_LUE",
+                        NVDEC_OWNERSHIP="NON_ETABLIE", NVDEC_RELEVES="2/2")
     if window:
         require(scan is None and not surface, "Modes de collecte incompatibles")
         expected.update(WPR_VPR_CAPTURE="PASS", VRAM_REUSE="REFUSEE")
@@ -80,11 +86,13 @@ def parse(text, receipt, boot, *, scan=None, surface=False, window=False):
     findings = {}
     if window:
         items = get("LISTES_BRUT").split()
-        require(0 < len(items) <= 160 and all(re.fullmatch("[0-9a-f]{2}=[0-9a-f]{8}", s)
-                                              for s in items), "Notes des listes invalides")
+        require(0 < len(items) <= (210 if qualify else 198 if capacity else 182 if nvdec else 160) and
+                all(re.fullmatch("[0-9a-f]{2}=[0-9a-f]{8}", s) for s in items),
+                "Notes des listes invalides")
         tail = [(0xd00 + int(s[:2], 16), int(s[3:], 16)) for s in items]
         require(report.window_findings(notes + tail, findings,
-                                       lambda name: get(name.upper() + "_FB")),
+                                       lambda name: get("NVDEC_LSFM_ETAT" if name == "lsfm" else name.upper() + "_FB"),
+                                       nvdec=nvdec, capacity=capacity, qualify=qualify),
                 "Suspension, protections ou restitution incohérentes")
     else:
         require(report.dma_findings(notes, findings), "Vidange ou relevé incohérent")
@@ -115,6 +123,9 @@ def parse(text, receipt, boot, *, scan=None, surface=False, window=False):
         require(not any(s.startswith(("SURFACE_", "EVO_", "FB_APERTURE=", "FB_GEOMETRY=",
                                       "VGA_", "ROUTES_", "SOR1_", "FB_BOOT_", "FB_MODELE_",
                                       "DISPLAY_STOP_DECISION=")) for s in rows), "Surfaces inattendues")
+    require(all(line.partition("=")[0] in findings or line.partition("=")[0] in expected
+                for line in rows if line.startswith(("NVDEC_", "WPR_NVDEC_", "WPR_DEBUG_"))),
+            "Champ NVDEC inattendu")
     for key, value in findings.items():
         require(get(key) == str(value), f"Divergence {key}")
     return notes[4:-3], routes
@@ -153,10 +164,20 @@ def saved():
     gates.offline(state, digest)
     launch = (path / "launch.log").read_text().splitlines()
     surface = "MODE=surface-observe" in launch
-    window = "MODE=window-observe" in launch
+    qualify = "MODE=nvdec-qualification" in launch
+    capacity = qualify or "MODE=nvdec-capacity" in launch
+    nvdec = capacity or "MODE=nvdec-observe" in launch
+    window = nvdec or "MODE=window-observe" in launch
     scan = {} if surface or "MODE=scan-observe" in launch else None
     if window:
-        mode, token = "window-observe", "LISTES"
+        mode, token = ("nvdec-observe", "NVDEC") if nvdec else ("window-observe", "LISTES")
+        if capacity:
+            mode, token = "nvdec-capacity", "CAPACITE"
+        if qualify:
+            mode, token = "nvdec-qualification", "QUALIFICATION"
+        require([line for line in launch if line.startswith("CONFIRMATION_") and
+                 line.endswith("=ACCEPTEE")] == [f"CONFIRMATION_{token}=ACCEPTEE"],
+                "Confirmation locale ambiguë")
         require(launch[-4:] == ["ETAT_FINAL=PROGRAMMATION_RETABLIE", "RELECTURE_SIGNAL_FIN=OUI",
                                "LAB_EXIT=0 PHASE=after", "LAUNCH_EXIT=0"],
                 "Fin de collecte des listes incomplète")
@@ -170,7 +191,8 @@ def saved():
         require(launch.count(line) == 1, "Confirmation locale ou reçu absent")
     text = (path / "result.log").read_text()
     notes, routes = parse(text, receipt,
-                          (path / "boot").read_text().strip(), scan=scan, surface=surface, window=window)
+                          (path / "boot").read_text().strip(), scan=scan, surface=surface,
+                          window=window, nvdec=nvdec, capacity=capacity, qualify=qualify)
     require(not subprocess.check_output(["git", "status", "--porcelain"]), "Sources locales modifiées")
     subprocess.run(["git", "merge-base", "--is-ancestor", head, "HEAD"], check=True)
     subprocess.run(["git", "diff", "--quiet", head, "HEAD", "--", ".", ":(exclude)tools/gp104/",
@@ -183,6 +205,13 @@ def saved():
     replay(notes, routes)
     if window:
         print("RELECTURE_LISTES=PASS SOURCE=RAPPORT SUSPENDUES=7/7 RESTITUEES=7/7 VRAM_REUSE=REFUSEE")
+    if nvdec:
+        print("RELECTURE_NVDEC=PASS SOURCE=RAPPORT RELEVES=2/2 NVDEC_START=NON_ATTEINT")
+    if capacity:
+        print("RELECTURE_CAPACITE=PASS SOURCE=RAPPORT PMC_RETOUR=CONFIRME")
+    if qualify:
+        print("RELECTURE_QUALIFICATION=PASS SOURCE=RAPPORT RETOUR=SANS_DEMARRAGE "
+              "NVDEC_FALCON_AUTH=NON_ATTEINTE NVDEC_AUTORISATION_START=REFUSEE")
     if scan is not None:
         from replay_engine_cache import rust_check
         require(not scan["missing"], "Canaux non imprimés, rejeu intégral impossible")

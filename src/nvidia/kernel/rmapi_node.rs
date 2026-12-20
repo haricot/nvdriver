@@ -2069,7 +2069,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
 ///
 /// # Safety
 /// Caller holds continuous power and the physical grant and keeps the
-/// reservation until runtime teardown. Caller has serialized RM publication
+/// reservation until runtime teardown. Transfer exclusive VPR selector
+/// access to the published LiveEngine for this entire interval. No other
+/// selector users, reset or power transition may overlap the publication.
+/// Caller has serialized RM publication
 /// and verified FECS context sizing. Lock ordering must be established before
 /// wiring a caller; neither this routine nor its callees may reacquire the
 /// supplied GPU operation guard.

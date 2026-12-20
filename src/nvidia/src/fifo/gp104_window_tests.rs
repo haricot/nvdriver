@@ -5,6 +5,9 @@ use std::vec::Vec;
 
 #[derive(Default)]
 struct Model {
+    fifo: Option<Owner>,
+    swap_fifo: Option<u32>,
+    wpr1_needs_acr: bool,
     scheduler: u32,
     wpr: u32,
     vpr: u32,
@@ -27,6 +30,24 @@ struct Model {
     calls: usize,
     writes: Vec<(usize, u32, u32)>,
     notes: Vec<(u32, u32)>,
+    observe: bool,
+    capacity: bool,
+    qualify: bool,
+    records: Vec<u8>,
+    policy_reads: Vec<(usize, u32)>,
+    changed_policy: Option<usize>,
+    selector: u32,
+    stop: [u32; 4],
+    stop_reads: Vec<(usize, u32)>,
+    config: [u32; 4],
+    caps: Vec<(usize, u32)>,
+    foreign_pmc: bool,
+    dropped_at: usize,
+    minimal: bool,
+    extra: Vec<(usize, u32)>,
+    override_word: Option<(usize, u32)>,
+    loss: usize,
+    last_owned: usize,
 }
 impl Model {
     fn new() -> Self {
@@ -38,6 +59,35 @@ impl Model {
             ..Self::default()
         }
     }
+    fn capacity() -> Self {
+        Self {
+            capacity: true,
+            observe: true,
+            config: [0x3064, 0x3064, 0x20d, 0x20d],
+            sec2_dma: [1; 5],
+            vpr: 3,
+            vpr_period: 4,
+            wpr: 0,
+            wpr_period: 16,
+            ..Self::new()
+        }
+    }
+    fn qualification() -> Self {
+        let mut records = std::vec![0; 5 * 192];
+        for (i, id) in [2, 3, 4, 0, 7].into_iter().enumerate() {
+            records[i * 192] = 1;
+            records[i * 192 + 32] = 1;
+            records[i * 192 + 72] = id;
+        }
+        Self {
+            records,
+            qualify: true,
+            config: [0x996b1136, 0x996b1136, 0x2040c028, 0x2040c028],
+            // Synthetic CPUCTL and DMACTL. The capacity trace has neither.
+            stop: [0x10, 1, 0x10, 1],
+            ..Self::capacity()
+        }
+    }
     fn check(&mut self) -> Result<(), i32> {
         self.calls += 1;
         if self.calls == self.fault {
@@ -46,8 +96,8 @@ impl Model {
             Ok(())
         }
     }
-    fn run(&mut self) -> Result<(), i32> {
-        let mut slot = Storage {
+    fn storage() -> Storage {
+        Storage {
             cache: EngineCache::new(GpuId(0x100)).unwrap(),
             topology: Topology::EMPTY,
             scratch: TopologyScratch {
@@ -57,8 +107,15 @@ impl Model {
             probe: MaybeUninit::uninit(),
             used: 0,
             attempted: 0,
-        };
+            power: power::Power::default(),
+            provider: lsfm::Slot::Empty,
+            complete: false,
+        }
+    }
+    fn run(&mut self) -> Result<(), i32> {
+        let mut slot = Self::storage();
         let result = slot.run(self);
+        assert_eq!(slot.provider_retained(), self.qualify && result.is_ok());
         let calls = self.calls;
         assert_eq!(slot.run(self), Err(-16));
         assert_eq!(self.calls, calls);
@@ -66,18 +123,72 @@ impl Model {
     }
 }
 impl Io for Model {
+    fn nvdec_observe(&self) -> bool {
+        self.observe
+    }
+    fn nvdec_capacity(&self) -> bool {
+        self.capacity
+    }
+    fn lsfm_records(&self) -> Option<&[u8]> {
+        (!self.records.is_empty()).then_some(&self.records)
+    }
+    fn nvdec_qualify(&self) -> bool {
+        self.qualify
+    }
+    fn bind_fifo(&mut self, owner: Owner) -> Result<(), i32> {
+        assert!(self.qualify && self.fifo.is_none());
+        self.fifo = Some(owner);
+        Ok(())
+    }
+    fn fifo_owner(&self) -> Option<Owner> {
+        self.fifo
+    }
+    fn switch_nvdec(&mut self, enable: bool) -> Result<(), i32> {
+        assert!(self.capacity && self.observe);
+        assert_eq!(self.scheduler, 127);
+        self.owned()?;
+        let (before, after) = if enable {
+            (PMC_OFF, PMC_ON)
+        } else {
+            (PMC_ON, PMC_OFF)
+        };
+        assert_eq!(gp10x_probe::Io::read32(self, 0x200)?, before);
+        self.owned()?;
+        gp10x_probe::Io::write32(self, 0x200, after)
+    }
     fn owned(&mut self) -> Result<(), i32> {
-        self.check()
+        self.check()?;
+        if self.loss != 0 && self.calls >= self.loss {
+            return Err(-116);
+        }
+        self.last_owned = self.calls;
+        Ok(())
     }
     fn note(&mut self, n: u32, v: u32) {
         self.notes.push((n, v));
+        if self.swap_fifo == Some(n) {
+            let other = EngineCache::<10>::new(GpuId(0x100)).unwrap().owner();
+            assert_ne!(self.fifo, Some(other));
+            self.fifo = Some(other);
+        }
     }
 }
 impl gp10x_probe::Io for Model {
     type Error = i32;
     fn read32(&mut self, reg: u32) -> Result<u32, i32> {
         self.check()?;
-        Ok(match reg {
+        let policy = self.qualify
+            && matches!(
+                reg,
+                0x1373a0 | 0x21434 | 0x10e5f8 | 0x21c04 | 0x627100 | 0x10ac08 | 0x21644
+            )
+            && matches!(self.notes.last(), Some((0x4c, 127) | (0x8c, 1)));
+        if policy {
+            assert_eq!(self.scheduler, 127);
+            assert_eq!(self.last_owned + 1, self.calls);
+            self.policy_reads.push((self.calls, reg));
+        }
+        let value = match reg {
             0 => 0x134000a1,
             0x200 => 0x40002121 | self.pmc_extra,
             0xa00 => 0x134a1000,
@@ -128,15 +239,97 @@ impl gp10x_probe::Io for Model {
             0x21644 => 1,
             0x87100 => self.sec2_cpu,
             0x8710c => {
+                if self.capacity {
+                    return Ok(self.sec2_dma[0]);
+                }
                 self.pass += 1;
                 self.sec2_dma[self.pass - 1]
             }
             0x10a10c => self.pmu_dma,
-            0x10a3c0 | 0x10a04c | 0x10ac08 => 0,
+            0x10a3c0 | 0x10a04c => 0,
+            0x10ac08 => self.selector,
+            0x84100 | 0x8410c => {
+                assert!(self.qualify && self.capacity);
+                assert_eq!(self.last_owned + 1, self.calls);
+                assert_eq!((self.scheduler, self.pmc_extra), (127, 1 << 15));
+                let i = self.stop_reads.len();
+                self.stop_reads.push((self.calls, reg));
+                self.stop[i]
+            }
+            0x84108 | 0x8412c => {
+                assert!(self.capacity);
+                assert_eq!(self.last_owned + 1, self.calls);
+                assert_eq!(self.scheduler, 127);
+                assert_eq!(self.pmc_extra, 1 << 15);
+                self.caps.push((self.calls, reg));
+                if self.foreign_pmc {
+                    self.pmc_extra |= 1 << 18;
+                }
+                if self.dropped_at == self.caps.len() {
+                    self.pmc_extra = 0;
+                }
+                self.config[self.caps.len() - 1]
+            }
+            0x1373a0 | 0x21434 | 0x10e5f8 | 0x21c04 | 0x627100 | 0x10e5f4 | 0x10e5fc | 0x2167c => {
+                assert!(self.observe);
+                assert_eq!(self.scheduler, 127);
+                assert_eq!(self.last_owned + 1, self.calls);
+                let n = self.extra.len();
+                self.extra.push((self.calls, reg));
+                if let Some((at, word)) = self.override_word {
+                    if n == at {
+                        return Ok(word);
+                    }
+                }
+                if self.capacity {
+                    match reg {
+                        0x1373a0 => 10,
+                        0x21434 | 0x2167c => 1,
+                        0x627100 => 16,
+                        0x10e5f4 => 0x1e00,
+                        0x10e5fc => 0x206001d3,
+                        _ => 0,
+                    }
+                } else {
+                    match reg {
+                        0x1373a0 => 10,
+                        0x21434 => u32::from(!self.minimal),
+                        0x10e5f8 => {
+                            if self.minimal {
+                                1 << 19
+                            } else {
+                                1 << 23
+                            }
+                        }
+                        0x21c04 => u32::from(self.minimal),
+                        0x627100 => {
+                            if n % 10 == 5 {
+                                0x40
+                            } else {
+                                0x10
+                            }
+                        }
+                        0x10e5f4 => {
+                            if self.minimal {
+                                1 << 16
+                            } else {
+                                0x80000007
+                            }
+                        }
+                        0x10e5fc => 0x10000000,
+                        0x2167c => 0,
+                        _ => unreachable!(),
+                    }
+                }
+            }
             SCHEDULING_DISABLE => self.scheduler,
             WPR_INDEX | VPR_INDEX => {
                 let (index, period, mut raw) = if reg == WPR_INDEX {
-                    let raw = if self.wpr == 0 {
+                    let raw = if self.qualify && self.wpr == 2 {
+                        0x1fff_fe02
+                    } else if self.qualify && self.wpr == 3 && !self.wpr1_needs_acr {
+                        3
+                    } else if self.wpr == 0 {
                         0x0800_0000
                     } else {
                         0x1000 + self.wpr
@@ -146,7 +339,7 @@ impl gp10x_probe::Io for Model {
                     let raw = if self.vpr == 3 {
                         self.vpr_three | 3
                     } else {
-                        0x38 + self.vpr
+                        (if self.minimal { 0x28 } else { 0x38 }) + self.vpr
                     };
                     (&mut self.vpr, self.vpr_period, raw)
                 };
@@ -162,7 +355,14 @@ impl gp10x_probe::Io for Model {
                 raw
             }
             _ => panic!("read {reg:x}"),
-        })
+        };
+        Ok(
+            if policy && self.changed_policy == Some(self.policy_reads.len() - 1) {
+                value ^ (1 << 19)
+            } else {
+                value
+            },
+        )
     }
     fn write32(&mut self, reg: u32, v: u32) -> Result<(), i32> {
         let rc = self.check();
@@ -174,6 +374,11 @@ impl gp10x_probe::Io for Model {
             return Ok(());
         }
         match reg {
+            0x200 if self.capacity => {
+                assert_eq!(self.scheduler, 127);
+                assert!(matches!(v, PMC_ON | PMC_OFF));
+                self.pmc_extra = v ^ PMC_OFF;
+            }
             SCHEDULING_DISABLE => {
                 assert_eq!((v ^ self.scheduler).count_ones(), 1);
                 assert!(v < 128);
@@ -567,4 +772,455 @@ fn reject_drift_before_during_and_after_the_hold() {
         assert_eq!((m.scheduler, m.wpr, m.vpr), (0, 1, 2));
         assert!(!m.notes.contains(&(0x5b, 1)));
     }
+}
+
+#[test]
+fn nvdec_reads_only_in_the_explicit_window() {
+    let mut previous = Model::new();
+    previous.run().unwrap();
+    assert!(previous.extra.is_empty());
+    let writes = |m: &Model| {
+        m.writes
+            .iter()
+            .map(|&(_, reg, v)| (reg, v))
+            .collect::<Vec<_>>()
+    };
+    for minimal in [false, true] {
+        let mut m = Model {
+            observe: true,
+            minimal,
+            ..Model::new()
+        };
+        m.run().unwrap();
+        let registers: &[u32] = if minimal {
+            &[0x1373a0, 0x21434, 0x10e5f8, 0x1373a0, 0x21c04, 0x10e5f4]
+        } else {
+            &[
+                0x1373a0, 0x21434, 0x10e5f8, 0x1373a0, 0x21c04, 0x627100, 0x627100, 0x10e5f4,
+                0x10e5fc, 0x2167c,
+            ]
+        };
+        assert_eq!(
+            m.extra.iter().map(|r| r.1).collect::<Vec<_>>(),
+            registers.repeat(2)
+        );
+        assert_eq!(writes(&m), writes(&previous));
+        assert_eq!((m.scheduler, m.wpr, m.vpr), (0, 1, 2));
+        assert!(m
+            .notes
+            .ends_with(&[(0xf1, if minimal { 0 } else { 127 }), (0x5b, 1)]));
+        if !minimal {
+            let strip = m
+                .notes
+                .iter()
+                .copied()
+                .filter(|n| n.0 < 0xd0)
+                .collect::<Vec<_>>();
+            assert_eq!(strip, previous.notes);
+        }
+    }
+}
+
+#[test]
+fn nvdec_read_errors_recover_only_while_owned() {
+    let mut success = Model {
+        observe: true,
+        ..Model::new()
+    };
+    success.run().unwrap();
+    assert_eq!(success.extra.len(), 20);
+    for (n, &(call, reg)) in success.extra.iter().enumerate() {
+        for (fault, override_word) in [
+            (call, None),
+            (call - 1, None),
+            (0, Some((n, u32::MAX))),
+            (0, Some((n, 0xbad01234))),
+        ] {
+            let mut failed = Model {
+                observe: true,
+                fault,
+                override_word,
+                ..Model::new()
+            };
+            assert_eq!(failed.run(), Err(-5));
+            assert_eq!((failed.scheduler, failed.wpr, failed.vpr), (0, 1, 2));
+            assert!(failed.notes.contains(&(0x57, 0)));
+            assert!(!failed.notes.iter().any(|e| matches!(e.0, 0xf1 | 0x5b)));
+            if fault != call - 1 {
+                assert!(failed.notes.contains(&(0xf2, reg)));
+            }
+        }
+        let mut lost = Model {
+            observe: true,
+            loss: call - 1,
+            ..Model::new()
+        };
+        assert_eq!(lost.run(), Err(-116));
+        assert!(lost.writes.iter().all(|w| w.0 < call));
+        assert_eq!(lost.extra.len(), n);
+        assert!(lost.notes.contains(&(0x59, 7)));
+    }
+}
+
+#[test]
+fn nvdec_compares_raw_words_and_refuses_unconfirmed_recovery() {
+    let mut success = Model {
+        observe: true,
+        ..Model::new()
+    };
+    success.run().unwrap();
+    for slot in 0..10 {
+        let &(_, word) = success
+            .notes
+            .iter()
+            .find(|e| e.0 == 0xd0 + slot as u32)
+            .unwrap();
+        let mut m = Model {
+            observe: true,
+            override_word: Some((10 + slot, word ^ (1 << 24))),
+            ..Model::new()
+        };
+        assert_eq!(m.run(), Err(-116));
+        assert_eq!(m.extra.len(), 11 + slot);
+        assert_eq!((m.scheduler, m.wpr, m.vpr), (0, 1, 2));
+        assert!(!m.notes.iter().any(|e| e.0 == 0xf1));
+        assert!(m.notes.contains(&(0x70, success.extra[slot].1)));
+    }
+    let mut changed = Model {
+        observe: true,
+        override_word: Some((3, 11)),
+        ..Model::new()
+    };
+    assert_eq!(changed.run(), Err(-116));
+    assert_eq!(changed.extra.len(), 4);
+    for &fault in &[success.writes.last().unwrap().0, success.calls] {
+        let mut m = Model {
+            observe: true,
+            fault,
+            ..Model::new()
+        };
+        assert!(m.run().is_err());
+        assert!(!m.notes.iter().any(|e| e.0 == 0xf1));
+    }
+}
+
+#[test]
+fn capacity_interval_is_bounded_and_restored_before_lists() {
+    let mut m = Model::capacity();
+    let rc = m.run();
+    assert_eq!(rc, Ok(()), "{:?}", m.notes);
+    assert_eq!(
+        m.caps.iter().map(|x| x.1).collect::<Vec<_>>(),
+        [0x8412c, 0x8412c, 0x84108, 0x84108]
+    );
+    assert_eq!(m.writes.len(), 42);
+    assert_eq!(
+        &m.writes[33..35]
+            .iter()
+            .map(|&(_, r, v)| (r, v))
+            .collect::<Vec<_>>(),
+        &[(0x200, PMC_ON), (0x200, PMC_OFF)]
+    );
+    assert!(m
+        .caps
+        .iter()
+        .all(|&(i, _)| i > m.writes[33].0 && i < m.writes[34].0));
+    assert!(m.notes.contains(&(0x75, 0x1000d)));
+    assert_eq!((m.scheduler, m.pmc_extra, m.vpr, m.wpr), (0, 0, 3, 0));
+    for n in 0..4 {
+        for value in [u32::MAX, 0xbad00001, 0] {
+            let mut bad = Model::capacity();
+            bad.config[n] = value;
+            assert!(bad.run().is_err());
+            assert_eq!((bad.scheduler, bad.pmc_extra), (0, 0));
+            assert!(!bad
+                .notes
+                .iter()
+                .any(|&(code, _)| code == 0x75 || code == 0x5b));
+        }
+    }
+    for value in [0x20c, 13] {
+        let mut bad = Model::capacity();
+        bad.config[2..].fill(value);
+        assert_eq!(bad.run(), Err(-71));
+        assert_eq!((bad.scheduler, bad.pmc_extra), (0, 0));
+    }
+}
+
+#[test]
+fn capacity_handles_uncertain_stores_and_never_uses_a_lost_owner() {
+    let mut ok = Model::capacity();
+    ok.run().unwrap();
+    for (index, enable) in [(33, true), (34, false)] {
+        for after in [true, false] {
+            let mut m = Model::capacity();
+            m.fault = ok.writes[index].0;
+            m.after = after;
+            assert!(m.run().is_err());
+            assert_eq!(m.pmc_extra, if !enable && !after { 1 << 15 } else { 0 });
+            assert_eq!(m.scheduler, if !enable && !after { 127 } else { 0 });
+            if enable {
+                assert!(m.caps.is_empty());
+            }
+            assert!(!m.notes.iter().any(|&(code, _)| code == 0x5b));
+        }
+        let mut ignored = Model::capacity();
+        ignored.ignore = ok.writes[index].0;
+        assert!(ignored.run().is_err());
+        assert_eq!(ignored.scheduler, if enable { 0 } else { 127 });
+    }
+    for &(i, _) in &ok.caps {
+        let mut m = Model::capacity();
+        m.fault = i;
+        assert!(m.run().is_err());
+        assert_eq!((m.scheduler, m.pmc_extra), (0, 0));
+        assert_eq!(m.writes.len(), 42);
+    }
+    for loss in ok.writes[33].0 + 1..ok.writes[34].0 {
+        let mut m = Model::capacity();
+        m.loss = loss;
+        assert!(m.run().is_err());
+        assert_eq!(m.scheduler, 127);
+        assert!(!m.writes.iter().any(|&(i, _, _)| i >= loss));
+        assert!(!m.caps.iter().any(|&(i, _)| i > loss));
+    }
+    for dropped_at in 1..=4 {
+        let mut m = Model::capacity();
+        m.dropped_at = dropped_at;
+        assert_eq!(m.run(), Err(-116));
+        assert_eq!(
+            (m.writes.len(), m.scheduler, m.caps.len()),
+            (34, 127, dropped_at)
+        );
+        assert!(m.notes.contains(&(0x76, 3)));
+    }
+    let mut m = Model::capacity();
+    m.foreign_pmc = true;
+    assert!(m.run().is_err());
+    assert_eq!(m.writes.len(), 34);
+    assert_eq!(m.scheduler, 127);
+    assert_eq!(m.caps.len(), 1);
+    assert!(m.notes.contains(&(0x76, 3)));
+}
+
+#[test]
+fn qualification_checks_production_before_any_store() {
+    for mut bad in [
+        Model {
+            capacity: false,
+            ..Model::qualification()
+        },
+        Model {
+            observe: false,
+            ..Model::qualification()
+        },
+        Model {
+            selector: 1 << 20,
+            ..Model::qualification()
+        },
+        Model {
+            wpr_period: 6,
+            ..Model::qualification()
+        },
+        Model {
+            vpr_period: 0,
+            ..Model::qualification()
+        },
+    ] {
+        assert!(bad.run().is_err());
+        assert!(bad.writes.is_empty());
+    }
+}
+
+#[test]
+fn qualification_refuses_a_replaced_fifo_even_on_the_same_pci_device() {
+    for (point, writes) in [
+        (0x7f, 0),
+        (0x10, 1),
+        (0x17, 7),
+        (0x4c, 33),
+        (0x8c, 33),
+        (0x8e, 33),
+        (0x66, 34),
+        (0x78, 34),
+        (0x6c, 35),
+        (0x7c, 35),
+        (0x50, 36),
+        (0xf1, 42),
+    ] {
+        let mut io = Model {
+            swap_fifo: Some(point),
+            ..Model::qualification()
+        };
+        assert!(io.run().is_err(), "{point:x}");
+        assert_eq!(io.writes.len(), writes, "{point:x}");
+        assert!(!io.notes.contains(&(0x8d, 1)));
+    }
+}
+
+#[test]
+fn qualification_cannot_prepare_an_acr_image_under_the_pci_owner() {
+    let mut io = Model {
+        wpr1_needs_acr: true,
+        ..Model::qualification()
+    };
+    assert_eq!(io.run(), Err(-95));
+    assert_eq!(io.scheduler, 0);
+    assert_eq!(io.pmc_extra, 0);
+    assert!(!io.writes.iter().any(|&(_, reg, _)| reg == 0x200));
+    assert!(!io.notes.contains(&(0x8c, 1)));
+}
+
+#[test]
+fn qualification_requires_two_stable_stops_then_both_protection_cycles() {
+    let mut m = Model::qualification();
+    m.run().unwrap();
+    let on = m.writes[33].0;
+    let off = m.writes[34].0;
+    let resume = m.writes[35].0;
+    assert_eq!(
+        m.stop_reads.iter().map(|x| x.1).collect::<Vec<_>>(),
+        [0x84100, 0x8410c, 0x84100, 0x8410c]
+    );
+    assert!(m.stop_reads.iter().all(|&(i, _)| on < i && i < off));
+    assert_eq!(m.writes.len(), 42);
+    assert_eq!((m.scheduler, m.pmc_extra, m.wpr, m.vpr), (0, 0, 0, 3));
+    assert!(m.notes.contains(&(0x7c, PMC_OFF)));
+    for code in [0x7f, 0x8c, 0x8d] {
+        assert!(m.notes.contains(&(code, 1)));
+    }
+    let mut checked = 0;
+    for (i, &(call, reg, raw)) in m.reads.iter().enumerate() {
+        if off < call && call < resume {
+            checked += 1;
+            let mut bad = Model::qualification();
+            bad.drift = Some((
+                i,
+                if reg == VPR_INDEX && raw & 3 == 2 {
+                    16
+                } else {
+                    1 << 20
+                },
+            ));
+            assert_eq!(bad.run(), Err(-116));
+            assert_eq!((bad.scheduler, bad.pmc_extra), (127, 0));
+            assert!(!bad.notes.contains(&(0x7c, PMC_OFF)));
+        }
+    }
+    assert_eq!(checked, 40);
+    for &(call, _) in &m.stop_reads {
+        for mut bad in [
+            Model {
+                fault: call,
+                ..Model::qualification()
+            },
+            Model {
+                loss: call - 1,
+                ..Model::qualification()
+            },
+        ] {
+            assert!(bad.run().is_err());
+            assert!(bad.writes.iter().all(|w| w.0 < call));
+            assert_eq!((bad.scheduler, bad.pmc_extra), (127, 1 << 15));
+        }
+    }
+}
+
+#[test]
+fn qualification_cannot_infer_stop_from_capacity_or_a_single_sample() {
+    for (i, word) in [
+        (0, 0),
+        (0, u32::MAX),
+        (1, 2),
+        (1, 4),
+        (2, 0x50),
+        (2, 0),
+        (3, 0),
+        (3, 0xbad00000),
+        (3, 7),
+    ] {
+        let mut bad = Model::qualification();
+        bad.stop[i] = word;
+        assert!(bad.run().is_err());
+        assert_eq!((bad.scheduler, bad.pmc_extra), (127, 1 << 15));
+        assert_eq!(bad.writes.len(), 34);
+        assert!(bad.notes.contains(&(0x76, 3)));
+        assert!(!bad
+            .notes
+            .iter()
+            .any(|&(code, _)| matches!(code, 0x5b | 0x75 | 0x7c)));
+    }
+}
+
+#[test]
+fn qualification_requires_five_regular_ls_records_in_registration_order() {
+    for size in [0, 959, 961] {
+        let mut io = Model::qualification();
+        io.records.resize(size, 0);
+        assert!(io.run().is_err());
+        assert_eq!((io.scheduler, io.pmc_extra), (0, 0));
+        assert!(io.caps.is_empty());
+    }
+    for i in 0..5 {
+        for (offset, xor) in [(0, 1), (32, 1), (72, 1), (84, 12)] {
+            let mut io = Model::qualification();
+            io.records[192 * i + offset] ^= xor;
+            assert!(io.run().is_err());
+            assert!(!io.notes.contains(&(0x8e, 0x9d)));
+            assert!(!io.writes.iter().any(|&(_, reg, _)| reg == 0x200));
+            assert_eq!((io.scheduler, io.pmc_extra), (0, 0));
+        }
+    }
+}
+
+#[test]
+fn qualification_checks_every_real_policy_read_before_enable() {
+    let mut nominal = Model::qualification();
+    nominal.run().unwrap();
+    // Original GP104 constructors and the InitLocked lookups. WPR1
+    // uses the captured region and must not add selector writes.
+    let mut order = std::vec![
+        0x1373a0, 0x21434, 0x1373a0, 0x21434, 0x1373a0, 0x21434, 0x10e5f8, 0x1373a0, 0x21c04,
+        0x627100, 0x627100, 0x10ac08, 0x10ac08, 0x21644,
+    ];
+    order.extend([0x10ac08; 28]);
+    assert_eq!(
+        nominal.policy_reads.iter().map(|e| e.1).collect::<Vec<_>>(),
+        order
+    );
+    assert!(nominal.notes.contains(&(0x8e, 0x9d)));
+    for (i, &(call, _)) in nominal.policy_reads.iter().enumerate() {
+        for mut io in [
+            Model {
+                fault: call,
+                ..Model::qualification()
+            },
+            Model {
+                changed_policy: Some(i),
+                ..Model::qualification()
+            },
+        ] {
+            assert!(io.run().is_err(), "{i}");
+            assert_eq!((io.scheduler, io.pmc_extra), (0, 0));
+            assert!(!io.writes.iter().any(|&(_, reg, _)| reg == 0x200));
+            assert!(!io.notes.contains(&(0x8e, 0x9d)));
+        }
+    }
+}
+
+#[test]
+fn retained_provider_requires_the_same_published_cache_after_return() {
+    let mut slot = Model::storage();
+    assert!(!slot.provider_retained());
+    let mut io = Model::qualification();
+    slot.run(&mut io).unwrap();
+    drop(io);
+    assert!(slot.provider_retained());
+    let mut other = EngineCache::<10>::new(GpuId(0x100)).unwrap();
+    other
+        .construct_gp104(other.owner(), &slot.topology)
+        .unwrap();
+    assert_ne!(other.owner(), slot.cache.owner());
+    slot.cache = other;
+    assert!(!slot.provider_retained());
 }

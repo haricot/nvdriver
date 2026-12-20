@@ -85,6 +85,43 @@ class Laboratory(unittest.TestCase):
                 for marker in ("claims", "console", "detached"):
                     self.assertFalse((self.directory/marker).exists())
 
+    def test_qualification_requires_one_unchanged_exclusive_bar0(self):
+        boot = " c1000000-c17e8fff : BOOTFB\n"
+        window = " a0000000-a0ffffff : 0000:01:00.0\n"
+        claim = "  a0000000-a0ffffff : nvidia_rs_gp104_nvdec\n"
+        fb_claims = (self.directory / "after.iomem").read_text()
+        bars = (self.directory / "before.resource").read_text().replace(
+            "0 0 0\n", "0xa0000000 0xa0ffffff 0x200\n", 1)
+        self.write("after.fb", "/sys/class/graphics/fb0 nvrs-gp104 "
+                   "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0")
+        for phase in ("before", "after"):
+            self.write(phase + ".resource", bars)
+        self.write("before.iomem", window + boot)
+
+        def verify(phase):
+            with contextlib.redirect_stdout(io.StringIO()):
+                resources.check(self.directory, phase, retained=True, qualify=True)
+
+        verify("before")
+        for wrong in ("", claim * 2, claim.replace("gp104_nvdec", "gp104_fb"),
+                      claim.replace("a0ffffff", "a0fffffe"), claim + claim.replace("nvdec", "other")):
+            self.write("after.iomem", window + claim + fb_claims)
+            verify("after")
+            self.assertEqual((self.directory / "claims").read_text(), "0 1 3")
+            self.write("after.iomem", window + wrong + fb_claims)
+            with self.assertRaises(ValueError):
+                verify("after")
+            self.assertFalse((self.directory / "claims").exists())
+        self.write("after.iomem", window + claim + fb_claims)
+        for bad in (bars.replace("0x200\n", "0x20000200\n"),
+                    bars.replace("0xa0", "0xae"), bars.replace("0xa0", "0xb0")):
+            self.write("after.resource", bad)
+            with self.assertRaises(ValueError):
+                verify("after")
+        self.write("before.iomem", window + claim + boot)
+        with self.assertRaises(ValueError):
+            verify("before")
+
     def test_pmu_observation_is_separate_from_handoff_and_recovery(self):
         self.check_resources()
         line = ("gp104 pmu observe reset=00000000 allowed=00000010 cpuctl=00000032 "

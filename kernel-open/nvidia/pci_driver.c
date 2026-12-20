@@ -2,7 +2,12 @@
 /* Opt-in ownership path. A bound PCI device is not a CUDA-ready GPU. */
 #include <linux/pci.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
+#if IS_REACHABLE(CONFIG_CRYPTO_LIB_SHA256)
+#include <crypto/sha2.h>
+#endif
 #include <linux/pm.h>
+#include <linux/pm_runtime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -60,10 +65,178 @@ static bool gp104_schedule_window;
 module_param(gp104_schedule_window, bool, 0400);
 MODULE_PARM_DESC(gp104_schedule_window,
     "Laboratory only: temporarily suspend GP104 scheduling and read indexed protections with fbcon retained");
+static bool gp104_nvdec_observe;
+module_param(gp104_nvdec_observe, bool, 0400);
+MODULE_PARM_DESC(gp104_nvdec_observe,
+    "Laboratory only: sample GP104 NVDEC prerequisites only, unless the separate capacity option is set");
+
+static bool gp104_nvdec_capacity;
+module_param(gp104_nvdec_capacity, bool, 0400);
+MODULE_PARM_DESC(gp104_nvdec_capacity,
+    "Laboratory only: temporarily enable NVDEC for HWCFG readback, without firmware or VRAM access");
+
+static bool gp104_nvdec_qualify;
+module_param(gp104_nvdec_qualify, bool, 0400);
+MODULE_PARM_DESC(gp104_nvdec_qualify,
+    "Laboratory only: retain GP104 LSFM/ACR host objects and active power after stopped NVDEC checks, no upload or start");
+
+/* The exact 580.178.04 GP104 +450 image after _nv016965rm, production
+ * signature, including the entire data segment. No hash supplied by the
+ * file or by userspace. This never attests to Falcon execution. */
+struct gp104_images {
+    const struct firmware *hs;
+    const struct firmware *ls;
+};
+
+static int gp104_nvdec_image(const struct gp104_images *images)
+{
+#if IS_REACHABLE(CONFIG_CRYPTO_LIB_SHA256) && defined(NV_RS_RETAINED_AVAILABLE) && !defined(NV_RS_PCI_TEST_EDU)
+    static const u8 production[SHA256_DIGEST_SIZE] = {
+        0x70, 0x6a, 0x20, 0x51, 0xb6, 0xfa, 0x0b, 0xde,
+        0x34, 0x54, 0x9b, 0xfd, 0x07, 0x12, 0x83, 0xae,
+        0x33, 0xec, 0x42, 0x32, 0x2b, 0x10, 0x30, 0xea,
+        0x8d, 0xce, 0x9e, 0xb3, 0xf6, 0xb0, 0x55, 0xe3,
+    };
+    /* Five 192-byte LS records, in GPU registration order. */
+    static const u8 records[SHA256_DIGEST_SIZE] = {
+        0x97, 0x9b, 0xcb, 0xd7, 0x10, 0xba, 0xb9, 0x2a,
+        0x85, 0xc2, 0x45, 0xd5, 0x73, 0x1f, 0x60, 0xa6,
+        0x3f, 0xfe, 0x1f, 0x8c, 0xc1, 0x3b, 0x09, 0x5e,
+        0xc9, 0x26, 0x5b, 0xae, 0x6c, 0x90, 0xa7, 0xef,
+    };
+    const struct firmware *fw = images->hs, *ls = images->ls;
+    u8 digest[SHA256_DIGEST_SIZE];
+
+    if (!fw || !fw->data || fw->size != 3584 ||
+        !ls || !ls->data || ls->size != 960)
+        return -EBADMSG;
+    sha256(fw->data, fw->size, digest);
+    if (memcmp(digest, production, sizeof(digest)))
+        return -EKEYREJECTED;
+    sha256(ls->data, ls->size, digest);
+    return memcmp(digest, records, sizeof(digest)) ? -EKEYREJECTED : 0;
+#else
+    return -EOPNOTSUPP;
+#endif
+}
 
 #if defined(NV_RS_RETAINED_AVAILABLE) && !defined(NV_RS_PCI_TEST_EDU)
 extern int nv_rs_gp104_window(void *lease, void *owner, void *memory,
-                              int (*check)(void *, void *));
+                              int (*check)(void *, void *), unsigned int nvdec_mode,
+                              const u8 *records);
+extern int nv_rs_gp104_provider_valid(void *lease, void *owner, const void *memory,
+                                      const u8 *records);
+
+/* This devres never occupies PCI drvdata, which belongs to nv_rs_gpu_owner.
+ * Install it after the framebuffer action and before the read-only attribute.
+ * Removal drains readers before releasing the files, PM pin, fb and BARs. */
+enum gp104_provider_state { GP104_PENDING, GP104_RETAINED, GP104_REVOKED };
+struct gp104_provider {
+    struct nv_rs_retained *console;
+    void *memory;
+    struct gp104_images images;
+    atomic_t state;
+};
+
+static void gp104_provider_release(struct device *dev, void *data)
+{
+    struct gp104_provider *provider = data;
+
+    atomic_set(&provider->state, GP104_REVOKED);
+    if (provider->images.hs) {
+        release_firmware(provider->images.ls);
+        release_firmware(provider->images.hs);
+        pm_runtime_put_noidle(dev);
+    }
+}
+
+/* Called during serialized PCI lifecycle callbacks, or by the younger
+ * managed sysfs attribute. No pointer escapes either lifetime. */
+static struct gp104_provider *gp104_provider_find(struct device *dev)
+{
+    return devres_find(dev, gp104_provider_release, NULL, NULL);
+}
+
+static void gp104_provider_revoke(struct pci_dev *pdev)
+{
+    struct gp104_provider *provider;
+
+    if (!gp104_nvdec_qualify)
+        return;
+    provider = gp104_provider_find(&pdev->dev);
+    if (provider)
+        atomic_set(&provider->state, GP104_REVOKED);
+}
+
+/* No PCI configuration or MMIO read, power transition, command or retry.
+ * This reports retained software objects only. A future hardware user
+ * would need fresh exclusion, PCI drain and hardware authentication. */
+static ssize_t gp104_lsfm_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct gp104_provider *provider = gp104_provider_find(dev);
+    struct pci_dev *pdev = to_pci_dev(dev);
+    struct nv_rs_gp104_screen screen;
+    struct nv_rs_retained *p;
+
+    if (!provider || atomic_read_acquire(&provider->state) != GP104_RETAINED)
+        return sysfs_emit(buf, "unavailable\n");
+    p = provider->console;
+    if (p->pdev != pdev || !p->registered || !p->fb->screen_base ||
+        pci_get_drvdata(pdev) || pci_channel_offline(pdev) ||
+        READ_ONCE(pdev->current_state) != PCI_D0 || !pm_runtime_active(dev) ||
+        nv_rs_pci_gp104_bootfb_owned(p->lease, 0xc0000000, &screen) ||
+        gp104_nvdec_image(&provider->images) ||
+        nv_rs_gp104_provider_valid(p->lease, p, provider->memory, provider->images.ls->data) ||
+        atomic_read_acquire(&p->console_opens) <= 0 || READ_ONCE(p->console_released))
+        atomic_set(&provider->state, GP104_REVOKED);
+    return sysfs_emit(buf, "%s\n", atomic_read_acquire(&provider->state) == GP104_RETAINED ?
+                      "host-retained" : "unavailable");
+}
+static DEVICE_ATTR_RO(gp104_lsfm);
+static struct attribute *gp104_provider_attrs[] = { &dev_attr_gp104_lsfm.attr, NULL };
+static const struct attribute_group gp104_provider_group = { .attrs = gp104_provider_attrs };
+
+static int gp104_provider_prepare(struct nv_rs_retained *p, void *memory)
+{
+    struct device *dev = &p->pdev->dev;
+    struct gp104_provider *provider;
+
+    if (!memory || gp104_provider_find(dev))
+        return -EBUSY;
+    provider = devres_alloc(gp104_provider_release, sizeof(*provider), GFP_KERNEL);
+    if (!provider)
+        return -ENOMEM;
+    provider->console = p;
+    provider->memory = memory;
+    provider->images.hs = NULL;
+    provider->images.ls = NULL;
+    atomic_set(&provider->state, GP104_PENDING);
+    devres_add(dev, provider);
+    return devm_device_add_group(dev, &gp104_provider_group);
+}
+
+/* Move, never reacquire, the two firmware references and PM pin. All
+ * fallible work precedes publication under the PCI configuration lock. */
+static int gp104_provider_commit(struct nv_rs_retained *p, void *memory,
+                                 struct gp104_images *images)
+{
+    struct gp104_provider *provider = gp104_provider_find(&p->pdev->dev);
+
+    if (!provider || provider->console != p || provider->memory != memory ||
+        atomic_read(&provider->state) != GP104_PENDING ||
+        nv_rs_gp104_provider_valid(p->lease, p, memory, images->ls->data) ||
+        READ_ONCE(p->console_released))
+        return -ESTALE;
+    provider->images = *images;
+    if (atomic_cmpxchg(&provider->state, GP104_PENDING, GP104_RETAINED) != GP104_PENDING) {
+        provider->images.hs = NULL;
+        provider->images.ls = NULL;
+        return -ESTALE;
+    }
+    images->hs = NULL;
+    images->ls = NULL;
+    return 0;
+}
 
 /* Private probe under the PCI device lock. fbcon can use the fixed CPU
  * mapping, but no RM owner, interrupt, DMA producer or user BAR mapping
@@ -72,18 +245,24 @@ static int window_owned(void *lease, void *owner)
 {
     struct nv_rs_retained *p = owner;
     struct nv_rs_gp104_screen screen;
+    int rc;
 
     if (!gp104_schedule_window || !p || p->lease != lease ||
-        !p->registered || !atomic_read(&p->console_opens) ||
+        !p->registered || atomic_read_acquire(&p->console_opens) <= 0 ||
         !p->fb->screen_base || pci_get_drvdata(p->pdev) ||
         pci_channel_offline(p->pdev))
         return -ESTALE;
-    return retained_owned(p, &screen);
+    rc = retained_owned(p, &screen);
+    if (gp104_nvdec_qualify &&
+        (READ_ONCE(p->console_released) || !pm_runtime_active(&p->pdev->dev)))
+        return -ESTALE;
+    return rc;
 }
 
-static int window_run(struct nv_rs_retained *p, void *memory)
+static int window_run(struct nv_rs_retained *p, void *memory, struct gp104_images *fw)
 {
     struct nv_rs_gp104_screen screen;
+    const bool qualify = fw != NULL;
     u32 primary;
     int rc = nv_rs_pci_gp104_claim_framebuffer(p->lease, &primary);
 
@@ -104,19 +283,51 @@ static int window_run(struct nv_rs_retained *p, void *memory)
     rc = nv_rs_gp104_signal(p->lease);
     if (rc)
         return rc;
+    if (qualify) {
+        rc = gp104_nvdec_image(fw);
+        if (rc)
+            return rc;
+        /* Probe owns the device lock and the unpublished exclusive BAR0.
+         * Exclude userspace PCI config changes across suspension, sampling
+         * and recovery. No waiting on another config owner or retry. */
+        if (!pci_cfg_access_trylock(p->pdev))
+            return -EBUSY;
+        rc = window_owned(p->lease, p);
+        if (rc)
+            goto out;
+        nv_rs_bringup_note(p->lease, 0x4c470d7d, 1);
+        nv_rs_bringup_note(p->lease, 0x4c470d77, fw->hs->size);
+    }
     nv_rs_bringup_note(p->lease, 0x4c470d00, 1);
-    rc = nv_rs_gp104_window(p->lease, p, memory, window_owned);
-    if (rc)
-        return rc;
-    rc = window_owned(p->lease, p);
+    rc = nv_rs_gp104_window(p->lease, p, memory, window_owned,
+                            qualify ? 3 :
+                            gp104_nvdec_capacity ? 2 : gp104_nvdec_observe,
+                            qualify ? fw->ls->data : NULL);
+    if (!rc)
+        rc = window_owned(p->lease, p);
+    if (!rc && qualify)
+        rc = gp104_nvdec_image(fw);
     if (!rc)
         rc = nv_rs_gp104_signal(p->lease);
+    if (!rc && qualify) {
+        rc = window_owned(p->lease, p);
+        if (!rc)
+            rc = gp104_provider_commit(p, memory, fw);
+        if (!rc)
+            nv_rs_bringup_note(p->lease, 0x4c470d7e, 1);
+    }
+out:
+    if (qualify)
+        pci_cfg_access_unlock(p->pdev);
     if (!rc)
         nv_rs_bringup_note(p->lease, 0x4c470d60, 1);
     return rc;
 }
 #else
-static int window_run(struct nv_rs_retained *p, void *memory) { return -EOPNOTSUPP; }
+static void gp104_provider_revoke(struct pci_dev *pdev) {}
+static int gp104_provider_prepare(struct nv_rs_retained *p, void *memory) { return -EOPNOTSUPP; }
+static int window_run(struct nv_rs_retained *p, void *memory,
+                      struct gp104_images *fw) { return -EOPNOTSUPP; }
 #endif
 
 static bool gp104_dma_observe;
@@ -167,11 +378,11 @@ static void nv_rs_gp104_release_private(void *lease)
     nv_rs_pci_put(lease);
 }
 
+static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw);
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
-    struct nv_rs_gpu_owner *owner;
-    struct nv_rs_pci *lease;
-    struct nv_rs_probe_info info;
+    struct gp104_images fw = {0};
     int error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
@@ -188,6 +399,12 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     /* Never evict a console via wildcard binding, normal startup or a
      * userspace open. Validate policy before even considering ReBAR. */
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
+        return -EINVAL;
+    if (gp104_nvdec_qualify && !gp104_nvdec_capacity)
+        return -EINVAL;
+    if (gp104_nvdec_capacity && !gp104_nvdec_observe)
+        return -EINVAL;
+    if (gp104_nvdec_observe && !gp104_schedule_window)
         return -EINVAL;
     if (gp104_schedule_window && !gp104_retained_console)
         return -EINVAL;
@@ -206,7 +423,51 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
          nv_rs_hardware_inventory() || nv_rs_bringup_level() ||
          !nv_rs_pci_gp104_handoff_allowed(pdev)))
         return -EINVAL;
-    error = nv_rs_pci_open(pdev, &lease);
+    if (!gp104_nvdec_qualify)
+        return nv_rs_probe_selected(pdev, NULL);
+    /* No userspace fallback, no firmware I/O under a parked scheduler.
+     * Keep both files through recovery and transfer them only on success. */
+    error = request_firmware_direct(&fw.hs, "nvidia-rs/580.178.04/gp104-nvdec-prod.bin",
+                                    &pdev->dev);
+    if (error)
+        return error;
+    error = request_firmware_direct(&fw.ls, "nvidia-rs/580.178.04/gp104-lsfm.bin",
+                                    &pdev->dev);
+    if (error) {
+        release_firmware(fw.hs);
+        return error;
+    }
+    error = gp104_nvdec_image(&fw);
+    if (!error) {
+        /* Pin the already active device across the private lease, FIFO
+         * construction, PMC return and final checks. Never request resume
+         * or schedule autosuspend from this diagnostic. */
+        pm_runtime_get_noresume(&pdev->dev);
+        if (READ_ONCE(pdev->current_state) != PCI_D0 ||
+            !pm_runtime_active(&pdev->dev) || pci_channel_offline(pdev))
+            error = -ESTALE;
+        else
+            error = nv_rs_probe_selected(pdev, &fw);
+        if (!fw.hs)
+            return error; /* provider owns both files and the power pin */
+        pm_runtime_put_noidle(&pdev->dev);
+    }
+    release_firmware(fw.ls);
+    release_firmware(fw.hs);
+    return error;
+}
+
+static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
+{
+    struct nv_rs_gpu_owner *owner;
+    struct nv_rs_pci *lease;
+    struct nv_rs_probe_info info;
+    int error;
+
+    if (gp104_nvdec_qualify != !!fw)
+        return -EINVAL;
+    error = fw ? nv_rs_pci_open_gp104_exclusive(pdev, &lease) :
+                 nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     error = nv_rs_pci_read32(lease, 0, &info.boot0);
     if (error) goto fail_lease;
@@ -259,6 +520,11 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                 dev_info(&pdev->dev, "gp104 retained preflight rc=%d\n", error);
                 return error;
             }
+            if (fw) {
+                error = gp104_provider_prepare(retained, window);
+                if (error)
+                    return error;
+            }
         }
         error = nv_rs_pci_gp104_handoff(lease);
         if (error) {
@@ -271,7 +537,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         nv_rs_bringup_note(lease, 0x4c470405, error);
         if (retained) {
             if (!error)
-                error = window ? window_run(retained, window) : retained_run(retained);
+                error = window ? window_run(retained, window, fw) : retained_run(retained);
             nv_rs_bringup_note(lease, window ? 0x4c470dff : 0x4c470cff, error);
             return 0;
         }
@@ -354,6 +620,7 @@ fail_lease:
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    gp104_provider_revoke(pdev);
     if (!owner) return;
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
@@ -377,6 +644,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     int decision;
     bool lost;
 
+    gp104_provider_revoke(pdev);
     if (!owner)
         return 0;
     gpu = nv_rs_gpu_owner_state(owner);
@@ -418,6 +686,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     u32 gpu_id = 0;
     int decision, error;
 
+    gp104_provider_revoke(pdev);
     if (!owner)
         return 0;
     gpu = nv_rs_gpu_owner_state(owner);
@@ -497,13 +766,13 @@ static int nv_rs_pmops_freeze(struct device *dev)
 
 static int nv_rs_pmops_thaw(struct device *dev)
 {
-    (void)dev;
+    gp104_provider_revoke(to_pci_dev(dev));
     return 0;
 }
 
 static int nv_rs_pmops_poweroff(struct device *dev)
 {
-    (void)dev;
+    gp104_provider_revoke(to_pci_dev(dev));
     return 0;
 }
 
@@ -518,6 +787,7 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     int decision;
 
+    gp104_provider_revoke(pdev);
     if (!owner)
         return 0;
     decision = nv_rs_gpu_pm_runtime_suspend(nv_rs_gpu_owner_state(owner),
@@ -543,6 +813,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     u32 flags = 0;
     int decision, error;
 
+    gp104_provider_revoke(pdev);
     if (!owner)
         return 0;
     gpu = nv_rs_gpu_owner_state(owner);
@@ -593,6 +864,7 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    gp104_provider_revoke(pdev);
     if (owner)
         (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     pci_clear_master(pdev);
@@ -604,6 +876,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     bool worker_stopped = true;
+    gp104_provider_revoke(pdev);
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
     /* Contain DMA immediately before waiting on the runtime worker, bound the
      * wait so PCIe AER receives the recovery decision promptly, and reassert
@@ -629,6 +902,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
+    gp104_provider_revoke(pdev);
     if (gp104_dma_observe)
         return PCI_ERS_RESULT_DISCONNECT;
     if (pci_enable_device_mem(pdev))
@@ -640,6 +914,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 static void nv_rs_aer_resume(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    gp104_provider_revoke(pdev);
     if (owner) {
         /* Reclaim any runtime worker whose stop timed out during error_detected
          * and retired while the PCIe slot was being reset. */

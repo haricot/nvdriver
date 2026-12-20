@@ -541,6 +541,19 @@ fn signature<'a>(pack: &Pack<'a>, descriptor: u32, falcon_id: u32) -> Result<Sig
     Ok(signature)
 }
 
+/// Stored LS records in registration order. Both GP104 NVDEC images use
+/// the same LS signature descriptor. No WPR allocation or image upload.
+pub(super) fn gp104_signatures<'a>(pack: &Pack<'a>) -> Result<[Signature<'a>; 5], Error> {
+    let r = &GP104_RECORDS;
+    Ok([
+        signature(pack, r.fecs.signature, FALCON_FECS)?,
+        signature(pack, r.gpccs.signature, FALCON_GPCCS)?,
+        signature(pack, r.nvdec.signature, FALCON_NVDEC)?,
+        signature(pack, r.pmu.signature, FALCON_PMU)?,
+        signature(pack, r.sec2.signature, FALCON_SEC2)?,
+    ])
+}
+
 /// A descriptor record decoded to the start of the scratch buffer.
 #[inline(never)]
 fn small<'s>(

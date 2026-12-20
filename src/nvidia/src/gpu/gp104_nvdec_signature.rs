@@ -59,6 +59,17 @@ pub enum Signature {
     Debug,
 }
 
+impl Signature {
+    /// _nv016965rm. Callers must validate the transport word first.
+    pub(crate) fn from_pmu(word: u32) -> Self {
+        if word & (1 << 20) != 0 {
+            Self::Debug
+        } else {
+            Self::Production
+        }
+    }
+}
+
 /// Selection evidence, not an execution token. No implicit default on refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -82,11 +93,7 @@ impl Selection {
             id: image.id,
             origin: image.origin,
             image_slot,
-            signature: if pmu_word & (1 << 20) != 0 {
-                Signature::Debug
-            } else {
-                Signature::Production
-            },
+            signature: Signature::from_pmu(pmu_word),
         })
     }
 

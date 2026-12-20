@@ -121,6 +121,36 @@ class Session(unittest.TestCase):
             self.shell(cmd + "window-observe")
         window.write_text("Y")
         self.shell(cmd + "window-observe")
+        nvdec = self.root / "gp104_nvdec_observe"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "nvdec-observe")
+        nvdec.write_text("Y")
+        self.shell(cmd + "nvdec-observe")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "window-observe")
+        for flag in (nvdec, window, retained, self.root / "gp104_dma_observe"):
+            flag.write_text("N")
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.shell(cmd + "nvdec-observe")
+            flag.write_text("Y")
+        capacity = self.root / "gp104_nvdec_capacity"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "nvdec-capacity")
+        capacity.write_text("Y")
+        self.shell(cmd + "nvdec-capacity")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "nvdec-observe")
+        qualify = self.root / "gp104_nvdec_qualify"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "nvdec-qualification")
+        qualify.write_text("Y")
+        self.shell(cmd + "nvdec-qualification")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "nvdec-capacity")
+        qualify.write_text("N")
+        capacity.write_text("N")
+        nvdec.write_text("N")
+        self.shell(cmd + "window-observe")
         with self.assertRaises(subprocess.CalledProcessError):
             self.shell(cmd + "mire-observe")
         window.write_text("N")
@@ -168,18 +198,33 @@ class Session(unittest.TestCase):
         for mode, word in (("local", "OUI"), ("pmu-observe", "OUI PMU"),
                            ("dma-observe", "OUI DMA"), ("scan-observe", "OUI ECRAN"),
                            ("surface-observe", "OUI EVO"), ("mire-observe", "OUI MIRE"),
-                           ("window-observe", "OUI LISTES")):
+                           ("window-observe", "OUI LISTES"), ("nvdec-observe", "OUI NVDEC"),
+                           ("nvdec-capacity", "OUI CAPACITE"), ("nvdec-qualification", "OUI QUALIFICATION")):
             command = f'mode={mode}; fail() {{ exit 1; }}; confirm_local'
             self.shell(command + f' <<< "{word}"')
             for other in ("", "OUI", "OUI PMU", "OUI PMU ", "OUI DMA", "OUI DMA ",
                           "OUI ECRAN", "OUI ECRAN ", "OUI SURFACES", "OUI VGA", "OUI CRTC",
                           "OUI ROUTES", "OUI SOR1", "OUI EVO", "OUI EVO ", "OUI MIRE", "OUI MIRE ",
-                          "OUI LISTES", "OUI LISTES "):
+                          "OUI LISTES", "OUI LISTES ", "OUI NVDEC", "OUI NVDEC ", "OUI CAPACITE", "OUI CAPACITE ",
+                          "OUI QUALIFICATION", "OUI QUALIFICATION "):
                 if other != word:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.shell(command + f' <<< "{other}"')
             with self.assertRaises(subprocess.CalledProcessError):
                 self.shell(command + ' < /dev/null')
+
+    def test_confirmed_nvdec_preserves_last_across_modes(self):
+        last = self.root / "last"
+        last.mkdir()
+        for token in ("NVDEC", "CAPACITE", "QUALIFICATION"):
+            (last / "launch.log").write_text(f"CONFIRMATION_{token}=ACCEPTEE\n")
+            for mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "window-observe", "local", "live", "mire-observe"):
+                command = ('state=.; fail() { exit 17; }; read_receipt() { exit 18; }; '
+                           f'mode={mode}; start_user')
+                with self.assertRaises(subprocess.CalledProcessError) as failed:
+                    self.shell(command)
+                self.assertEqual(failed.exception.returncode, 17)
+                self.assertEqual(list(self.root.glob("run-*")), [])
 
     def test_pmu_old_module_preserves_last(self):
         last = self.root / "last"
@@ -220,7 +265,9 @@ class Session(unittest.TestCase):
                 ("EVO", 1, "OUI EVO", False), ("EVO", 0, "", False),
                 ("EVO", 0, "OUI SOR1", False), ("EVO", 0, "OUI EVO", True),
                 ("MIRE", 1, "OUI MIRE", False), ("MIRE", 0, "", False),
-                ("MIRE", 0, "OUI EVO", False), ("MIRE", 0, "OUI MIRE", True)):
+                ("MIRE", 0, "OUI EVO", False), ("MIRE", 0, "OUI MIRE", True),
+                ("NVDEC", 1, "OUI NVDEC", False), ("NVDEC", 0, "", False),
+                ("NVDEC", 0, "OUI LISTES", False), ("NVDEC", 0, "OUI NVDEC", True)):
             master, slave = pty.openpty()
             try:
                 os.write(master, (word + "\n").encode())
@@ -275,7 +322,8 @@ class Session(unittest.TestCase):
             signal_rc=$1
             finish
         """
-        for mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe", "window-observe"):
+        for mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe",
+                     "window-observe", "nvdec-observe"):
             for status, value in ((0, "OUI"), (1, "NON_CONFIRMEE")):
                 p = subprocess.run(["bash", "-euc", script, "mock", str(status), mode],
                                    text=True, capture_output=True, cwd=self.root, timeout=4)

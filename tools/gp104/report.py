@@ -847,7 +847,73 @@ def window_cursor(values, base, start, required, size):
     return keys
 
 
-def window_findings(notes, result, read):
+def nvdec_window(values):
+    """Reconstruct conditional reads independently from the first raw sample."""
+    try:
+        if values[0xf0] != 1 or values[0xd0] != values[0xd3]:
+            return None
+        display = not values[0xd4] & 1
+        size = values[0xd7] & 0xffff
+        active = bool(values[0x2a] & 0x10)
+        if active and (values[0x28] >> 4) << 12 > ((values[0x29] >> 4) << 12 | 0xfffff):
+            return None
+        before = [0, 1, 2, 3, 4] + ([5, 6] if display else []) + ([7, 8] if size else [7])
+        after = [9] if active else []
+        if any(values[0xd0+i] != values[0xe0+i] for i in before + after):
+            return None
+        order = [0xf0]
+        for sample, ports in ((0xd0, 0x20), (0xe0, 0x30)):
+            order.extend(sample + i for i in before)
+            order.extend(range(ports, ports + 13))
+            order.extend(sample + i for i in after)
+        # _nv016737rm only ever sets +384. A clear condition leaves it unchanged.
+        set_384 = display and bool(values[0xd5] & 64 or not values[0xd6] & 16)
+        ls = values[0xd1] & 1
+        acr = bool(values[0xd2] & 0xf00000)
+        diagnostic = active and not values[0xd9] & 1
+        flags = (ls | acr << 1 | display << 2 | set_384 << 3 |
+                 bool(size) << 4 | active << 5 | diagnostic << 6)
+        if values[0xf1] != flags:
+            return None
+        region = "BASE_NON_LUE"
+        if size:
+            start = (values[0xd8] & 0xfffff) << 20
+            region = f"[0x{start:x},0x{start + (size << 20):x})"
+        fields = dict(NVDEC_RELEVES="2/2", NVDEC_PMC_BIT15=0,
+                      NVDEC_JTAG_BIT3=values[0xd0] >> 3 & 1,
+                      NVDEC_LS_FUSE_BIT0=ls, NVDEC_ACR_383=int(acr),
+                      NVDEC_AFFICHAGE_PRESENT=int(display),
+                      NVDEC_ACR_384="MISE_A_UN" if set_384 else "INCHANGE",
+                      NVDEC_TAILLE_MIO=size, NVDEC_PLAGE_CA8=region,
+                      NVDEC_VPR_ACTIF=int(active), NVDEC_DIAGNOSTIC_4C0=int(diagnostic),
+                      NVDEC_FUSE_VPR_BIT0=values[0xd9] & 1 if active else "NON_LU",
+                      WPR_NVDEC_VARIANT=values[9] & 1, WPR_DEBUG_MODE=values[8] >> 20 & 1)
+        return order, fields
+    except KeyError:
+        return None
+
+
+def nvdec_capacity(values, baseline):
+    """Validate all four configuration reads and both post-disable readbacks."""
+    order = [*range(0x65, 0x70), 0x74, 0x75]
+    if any(key not in values for key in order):
+        return None
+    off, on = 0x40002121, 0x4000a121
+    if ([values[i] for i in (0x65, 0x66, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x74)] !=
+            [off, on, on, off, off, 0, 0, 4096] or baseline[11] & 6 or values[0xf1] != 0x35):
+        return None
+    cfg1, cfg = values[0x67], values[0x69]
+    imem, dmem = cfg & 511, (cfg >> 9) & 511
+    if (cfg1 != values[0x68] or cfg != values[0x6a] or imem < 13 or dmem < 1 or
+            values[0x75] != imem | (dmem << 16)):
+        return None
+    return order, dict(NVDEC_PMC_RETOUR="CONFIRME", NVDEC_CAPACITE="VERIFIEE",
+                       NVDEC_EXCLUSIVITE_HOTE="FENETRE_PRIVEE", NVDEC_PMC_ACTIF=f"{on:08x}",
+                       NVDEC_HWCFG=f"{cfg:08x}", NVDEC_HWCFG1=f"{cfg1:08x}",
+                       NVDEC_IMEM_OCTETS=imem * 256, NVDEC_DMEM_OCTETS=dmem * 256)
+
+
+def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify=False):
     """Only a complete single transaction proves a temporary scheduling hold."""
     cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
     tail = [(k - 0xd00, v) for k, v in notes[cut:]]
@@ -869,7 +935,23 @@ def window_findings(notes, result, read):
             break
     if 0x63 in values:
         result["LISTES_PMC_MODIFIE"] = f"{values[0x63]:08x}"
-    result["LISTES_BRUT"] = " ".join(f"{k:02x}={v:08x}" for k, v in tail[:160])
+    if nvdec and 0xf2 in values:
+        result["NVDEC_ECHEC_LECTURE"] = f"{values[0xf2]:06x}"
+    if capacity:
+        if not nvdec:
+            return False
+        result["NVDEC_PMC_RETOUR"] = "NON_CONFIRME"
+        if 0x73 in values:
+            result["NVDEC_ECHEC_LECTURE"] = f"{values[0x73]:06x}"
+        if 0x76 in values:
+            result["NVDEC_PMC_INCERTAIN"] = values[0x76] & 1
+            result["NVDEC_CONTROLE_PERDU"] = values[0x76] >> 1 & 1
+        for code, name in [(0x6e, "NVDEC_MESURE_RC"), (0x6f, "NVDEC_RETOUR_RC")]:
+            if code in values:
+                rc = values[code]
+                result[name] = rc - 2**32 if rc >> 31 else rc
+    limit = 210 if qualify else 198 if capacity else 182 if nvdec else 160
+    result["LISTES_BRUT"] = " ".join(f"{k:02x}={v:08x}" for k, v in tail[:limit])
     if not dma_findings(notes[:cut], result):
         return False
     if (read("console") != "nvrs-gp104" or
@@ -907,7 +989,11 @@ def window_findings(notes, result, read):
             result["LISTES_REFUS"] = "AVANT_SUSPENSION_SEC2_DMACTL"
             result["SEC2_DMACTL"] = f"{values[12]:08x}"
         return False
-    prefix = [0, 0x61, *range(1, 16), *range(0x80, 0x8c)]
+    if qualify and (not nvdec or not capacity or values.get(0x77) != 3584
+                    or any(values.get(k) != 1 for k in (0x7d, 0x7e, 0x7f, 0x8c, 0x8d))):
+        return False
+    prefix = [*([0x7d, 0x77] if qualify else []), 0, 0x61, *([0x7f] if qualify else []),
+              *range(1, 16), *range(0x80, 0x8c)]
     if [k for k, _ in tail] == prefix + [0xff] and values[0xff] == 0xffffff8c:
         # The previous probe required raw equality even across the channel scan.
         if (values[0] == 1 and values[0x61] == mask and values[0xf] == 4096 and
@@ -960,10 +1046,57 @@ def window_findings(notes, result, read):
         return False
     if wpr > 5 or not wc or not vc:
         return False
-    order = [*prefix, *wc, *vc, *range(0x10, 0x18), 0x1a,
-             *range(0x20, 0x2d), *range(0x30, 0x3d), *range(0x40, 0x4c),
-             0x4d, 0x4c, *range(0x50, 0x5b), 0x5d, 0x5e, 0x5c,
-             *range(0x90, 0x9c), 0x5b, 0x60, 0xff]
+    ports = [*range(0x20, 0x2d), *range(0x30, 0x3d)]
+    extra = {}
+    if nvdec:
+        observation = nvdec_window(values)
+        if observation is None:
+            return False
+        ports, extra = observation
+    power = []
+    if capacity:
+        measured = nvdec_capacity(values, baseline)
+        if measured is None:
+            return False
+        power, fields = measured
+        extra.update(fields)
+    if qualify:
+        if (len(wc) != 16 or len(vc) != 4 or baseline[7] & (1 << 20)
+                or any(k not in values for k in range(0x78, 0x7d))):
+            return False
+        # _nv016925rm uses the decoded end of WPR1. It is zero only
+        # for a reversed pair whose upper word has no data bits.
+        for base in (0x20, 0x30):
+            if values.get(base, 0) >> 4 == 0 or values.get(base + 1) != 3:
+                return False
+        # A complete registration and a fresh post-probe read are both
+        # required. A probe-tail note cannot prove continued retention.
+        if (values.get(0x8e) != 0x9d or read("lsfm") != "host-retained"
+                or not values.get(0xd0, 0) & 8):
+            return False
+        power[:0] = [0x8c, 0x8e]
+        cpu, dma_ctl = block(0x78, 2)
+        if (not cpu & 16 or dma_ctl & 6 or block(0x7a, 2) != [cpu, dma_ctl]
+                or values[0x7c] != 0x40002121):
+            return False
+        power[power.index(0x6c):power.index(0x6c)] = range(0x78, 0x7c)
+        power.insert(power.index(0x75), 0x7c)
+        # A continuous host bracket cannot attest to a Falcon boot. The
+        # 580.178.04 pre-start trace is identical for all three outcomes.
+        extra.update(NVDEC_IMAGE_HOTE="PRODUCTION_VERIFIEE", NVDEC_ARRET="CONFIRME_2_SUR_2",
+                     NVDEC_BAR0="RESERVATION_EXCLUSIVE", NVDEC_CONFIG_PCI="VERROUILLEE_PENDANT_FENETRE",
+                     NVDEC_CONSOLE="SANS_FERMETURE", NVDEC_AUTORISATION_START="REFUSEE",
+                     NVDEC_ALIMENTATION="D0_REFERENCE_CONSERVEE",
+                     NVDEC_CACHE_FIFO="MEME_INSTANCE",
+                     NVDEC_ACR_WPR1="FIN_NULLE", NVDEC_LSFM_ACR="OBJETS_HOTE_CONSERVES",
+                     NVDEC_LSFM_ETAT="host-retained", NVDEC_LSFM_CLIENTS="0000009d",
+                     NVDEC_CPUCTL=f"{cpu:08x}", NVDEC_DMACTL=f"{dma_ctl:08x}",
+                     NVDEC_RETOUR="SANS_DEMARRAGE", NVDEC_PROTECTIONS="INCHANGEES",
+                     NVDEC_FALCON_AUTH="NON_ATTEINTE")
+    order = [*prefix, *wc, *vc, *range(0x10, 0x18), 0x1a, *ports, *range(0x40, 0x4c),
+             0x4d, 0x4c, *power, *range(0x50, 0x5b), 0x5d, 0x5e, 0x5c,
+             *range(0x90, 0x9c), *([0xf1] if nvdec else []), *([0x8d] if qualify else []), 0x5b,
+             *([0x7e] if qualify else []), 0x60, 0xff]
     if (keys != order or any(v == 0xffffffff or v >> 20 == 0xbad for _, v in tail) or
             any(baseline != block(base, 12) for base in (0x40, 0x90)) or
             any(block(base, 2) != block(0x18, 2) for base in (0x2b, 0x3b, 0x5d)) or
@@ -986,8 +1119,9 @@ def window_findings(notes, result, read):
         result[name + "_CANDIDAT"] = ("BORNES_INVERSEES" if high < start else
                                         "HORS_CAPACITE" if end > 8 << 30 else
                                         f"[0x{start:x},0x{end:x})")
+    result.update(extra)
     result.update(LISTES_SUSPENDUES="7/7", LISTES_RESTITUEES="7/7",
-                  CANAUX_VIDES="4096/4096", CONTROLES_CANAUX=4,
+                  CANAUX_VIDES="4096/4096", CONTROLES_CANAUX=5 if capacity else 4,
                   MOTEURS_INACTIFS_PENDANT_SUSPENSION="9/9",
                   WPR_VPR_CAPTURE="PASS", SELECTEURS_RESTITUES="PASS",
                   WPR_PERIODE=len(wc), VPR_PERIODE=len(vc),
@@ -1030,10 +1164,14 @@ def verdict(directory, mode):
         result["HOST_APERTURES"] = "FAIL"
     pmu = mode == "pmu-observe"
     claimed = (display and (probe[:3] if pmu else probe) == PROBE
-               and read("claims") == "1 3")
+               and read("claims") == ("0 1 3" if mode == "nvdec-qualification" else "1 3"))
     if claimed:
         result["HOST_APERTURES"] = "PASS"
-    if mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe", "window-observe"):
+    if mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe", "window-observe", "nvdec-observe", "nvdec-capacity", "nvdec-qualification"):
+        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification"):
+            result.update(NVDEC_RELEVES="INCOMPLETS", NVDEC_START="NON_ATTEINT",
+                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification") else "NON_LUE",
+                          NVDEC_OWNERSHIP="NON_ETABLIE")
         if mode == "mire-observe":
             result.update(MIRE_VISIBLE="NON_CONFIRMEE", IMAGE_RESTORED="NON_CONFIRMEE",
                           CONSOLE_FB="NON_CONFIRMEE", LINK_RETRAIN="NON_TENTE")
@@ -1052,8 +1190,10 @@ def verdict(directory, mode):
         if (not claimed or (directory / "first-open.errno").exists() or
                 any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
             return result, False
-        if mode == "window-observe":
-            ok = window_findings(notes, result, read)
+        if mode in ("window-observe", "nvdec-observe", "nvdec-capacity", "nvdec-qualification"):
+            ok = window_findings(notes, result, read, nvdec=mode != "window-observe",
+                                 capacity=mode in ("nvdec-capacity", "nvdec-qualification"),
+                                 qualify=mode == "nvdec-qualification")
         elif mode == "mire-observe":
             ok = retained_findings(notes, result, read)
         elif mode == "surface-observe":

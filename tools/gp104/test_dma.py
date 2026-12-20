@@ -165,6 +165,213 @@ class Dma(unittest.TestCase):
                  (0xd60, 1), (0xdff, 0)]
         return table, notes
 
+    def nvdec_trace(self, minimal=False):
+        (self.root/"console").write_text("nvrs-gp104")
+        table, tail = self.window_trace((0x08000000, 3), (16, 4))
+        rows = list(table.items())
+        for k, v in tail:
+            if k in (0xd20, 0xd30):
+                base = 0xdd0 if k == 0xd20 else 0xde0
+                if k == 0xd20:
+                    rows.append((0xdf0, 1))
+                if minimal:
+                    rows.extend(enumerate([0, 0, 1 << 19, 0, 1], base))
+                    rows.append((base + 7, 0x10000))
+                else:
+                    rows.extend(enumerate([10, 1, 1 << 23, 10, 0, 64, 16, 0x80000007, 0xf0000123], base))
+            if k == 0xd5b:
+                rows.append((0xdf1, 0 if minimal else 127))
+            rows.append((k, 0x2a if minimal and k in (0xd2a, 0xd3a) else v))
+            if not minimal and k in (0xd2c, 0xd3c):
+                rows.append((base + 9, 0))
+        return rows
+
+    def test_capacity_needs_separate_confirmation_and_restored_pmc(self):
+        rows = self.nvdec_trace()
+        overrides = {0xdf1: 0x35, 0xd8b: 1, 0xdab: 1, 0xd4b: 1, 0xd9b: 1}
+        for base in (0xdd0, 0xde0):
+            overrides.update({base + 2: 0, base + 5: 16, base + 9: 1})
+        rows = [(k, overrides.get(k, v)) for k, v in rows]
+        i = rows.index((0xd4c, 127)) + 1
+        off, on = 0x40002121, 0x4000a121
+        power = [*enumerate([off, on, 0x3064, 0x3064, 0x20d, 0x20d,
+                             on, off, off, 0, 0], 0xd65), (0xd74, 4096), (0xd75, 0x1000d)]
+        def decode(sequence):
+            self.decode(rows[:i] + sequence + rows[i:])
+            return report.verdict(self.root, "nvdec-capacity")
+        data, passed = decode(power)
+        self.assertTrue(passed, data)
+        self.assertEqual(data["NVDEC_IMEM_OCTETS"], 3328)
+        self.assertEqual(data["NVDEC_DMEM_OCTETS"], 256)
+        self.assertEqual(data["NVDEC_PMC_RETOUR"], "CONFIRME")
+        self.assertEqual(data["NVDEC_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+        self.assertFalse(report.verdict(self.root, "nvdec-observe")[1])
+        boot = "01234567-aaaa-bbbb-cccc-123456789abc"
+        head, kernel, digest = "2" * 40, "7.3.8-test", "1" * 64
+        receipt = f"{head} {kernel} {digest}"
+        log = "\n".join([f"REPORT=/var/log/nvdriver-gp104/{boot}/handoff-abcdef",
+                         "LIVE=PASS VALIDATION=36/36", f"DMA_BUILD={head}", f"DMA_KERNEL={kernel}",
+                         f"DMA_MODULE_SHA256={digest}", *(f"{k}={v}" for k, v in data.items()),
+                         "LAB_EXIT=0 PHASE=after"])
+        replay_dma.parse(log, receipt, boot, window=True, nvdec=True, capacity=True)
+        with self.assertRaises(ValueError):
+            replay_dma.parse(log, receipt, boot, window=True, nvdec=True)
+        for key in ("NVDEC_PMC_RETOUR", "NVDEC_IMEM_OCTETS", "NVDEC_DMEM_OCTETS", "NVDEC_HWCFG1"):
+            with self.assertRaises(ValueError):
+                replay_dma.parse(log.replace(f"{key}=", f"{key}=X"), receipt, boot,
+                                 window=True, nvdec=True, capacity=True)
+        for j, (key, value) in enumerate(power):
+            for replacement in [[], [(key, value ^ 1)], [(key, value)] * 2]:
+                self.assertFalse(decode(power[:j] + replacement + power[j+1:])[1])
+        self.assertFalse(decode([])[1])
+        for raw in (0x20c, 13, 0xbad0020d, 0xffffffff):
+            wrong = power[:]
+            wrong[4:6] = [(0xd69, raw), (0xd6a, raw)]
+            wrong[-1] = (0xd75, (raw & 511) | ((raw >> 9) & 511) << 16)
+            self.assertFalse(decode(wrong)[1])
+        failed, ok = decode(power[:2] + [(0xd73, 0x84108), (0xd76, 3)])
+        self.assertFalse(ok)
+        self.assertEqual(failed["NVDEC_CONTROLE_PERDU"], 1)
+        self.assertEqual(failed["NVDEC_PMC_INCERTAIN"], 1)
+        self.assertEqual(failed["NVDEC_ECHEC_LECTURE"], "084108")
+
+    def test_nvdec_qualification_is_only_a_stopped_engine_observation(self):
+        rows = self.nvdec_trace()
+        replace = {0xdf1: 0x35, 0xd8b: 1, 0xdab: 1, 0xd4b: 1, 0xd9b: 1}
+        replace.update({0xd20: 0x1ffffe02, 0xd30: 0x1ffffe02})
+        for base in (0xdd0, 0xde0):
+            replace.update({base + 2: 0, base + 5: 16, base + 9: 1})
+        rows = [(k, replace.get(k, v)) for k, v in rows]
+        rows.insert(rows.index((0xd00, 1)), (0xd77, 3584))
+        rows.insert(rows.index((0xd77, 3584)), (0xd7d, 1))
+        rows.insert(rows.index((0xd60, 1)), (0xd7e, 1))
+        rows.insert(rows.index((0xd61, 0x6cd0c0)) + 1, (0xd7f, 1))
+        rows.insert(rows.index((0xd5b, 1)), (0xd8d, 1))
+        i = rows.index((0xd4c, 127)) + 1
+        off, on = 0x40002121, 0x4000a121
+        rows[i:i] = [(0xd8c, 1), (0xd8e, 0x9d), *enumerate([off, on, 0x996b1136, 0x996b1136, 0x2040c028,
+                                 0x2040c028, on], 0xd65),
+                     *enumerate([16, 1, 16, 1], 0xd78),
+                     *enumerate([off, off, 0, 0], 0xd6c),
+                     (0xd74, 4096), (0xd7c, off), (0xd75, 0x600028)]
+        def decode(sequence):
+            self.decode(sequence)
+            return report.verdict(self.root, "nvdec-qualification")
+        self.assertFalse(decode(rows)[1])
+        (self.root / "claims").write_text("0 1 3")
+        self.assertFalse(decode(rows)[1])
+        for status in ("unavailable", "host-retained\nhost-retained", "1"):
+            (self.root / "lsfm").write_text(status)
+            bad, ok = decode(rows)
+            self.assertFalse(ok)
+            self.assertNotIn("NVDEC_LSFM_ACR", bad)
+        (self.root / "lsfm").write_text("host-retained\n")
+        data, passed = decode(rows)
+        self.assertTrue(passed, data)
+        self.assertFalse(report.verdict(self.root, "nvdec-capacity")[1])
+        self.assertEqual(data["NVDEC_RETOUR"], "SANS_DEMARRAGE")
+        self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_ATTEINTE")
+        self.assertEqual(data["NVDEC_AUTORISATION_START"], "REFUSEE")
+        self.assertEqual(data["NVDEC_BAR0"], "RESERVATION_EXCLUSIVE")
+        self.assertEqual(data["NVDEC_CONFIG_PCI"], "VERROUILLEE_PENDANT_FENETRE")
+        self.assertEqual(data["NVDEC_CONSOLE"], "SANS_FERMETURE")
+        self.assertEqual(data["NVDEC_CACHE_FIFO"], "MEME_INSTANCE")
+        self.assertEqual(data["NVDEC_ALIMENTATION"], "D0_REFERENCE_CONSERVEE")
+        self.assertEqual(data["NVDEC_ACR_WPR1"], "FIN_NULLE")
+        self.assertEqual(data["NVDEC_LSFM_ACR"], "OBJETS_HOTE_CONSERVES")
+        self.assertEqual(data["NVDEC_LSFM_CLIENTS"], "0000009d")
+        self.assertEqual(data["FIRMWARE_AUTH"], "NON_ATTEINT")
+        self.assertEqual(data["NVDEC_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+        for j, (key, value) in enumerate(rows):
+            if 0xd77 <= key <= 0xd7f or key in (0xd8c, 0xd8d, 0xd8e):
+                for bad in [[], [(key, value ^ 1)], [(key, value)] * 2]:
+                    result, passed = decode(rows[:j] + bad + rows[j+1:])
+                    self.assertFalse(passed)
+                    self.assertNotIn("NVDEC_RETOUR", result)
+                    self.assertNotIn("NVDEC_BAR0", result)
+        # Neither an old transcript nor markers moved inside the operation
+        # can attest to the scope of the private PCI lock.
+        self.assertFalse(decode([(k, v) for k, v in rows if k not in (0xd7d, 0xd7e)])[1])
+        for marker, other in [(0xd7d, 0xd00), (0xd7e, 0xd5b), (0xd7f, 0xd8c), (0xd8c, 0xd8d)]:
+            changed = rows.copy()
+            i, j = changed.index((marker, 1)), changed.index((other, 1))
+            changed[i], changed[j] = changed[j], changed[i]
+            self.assertFalse(decode(changed)[1])
+        for lo, hi in [(2, 3), (0x22, 0x43), (0x32, 0x13)]:
+            other = {0xd20: lo, 0xd30: lo, 0xd21: hi, 0xd31: hi}
+            result, ok = decode([(k, other.get(k, v)) for k, v in rows])
+            self.assertFalse(ok)
+            self.assertNotIn("NVDEC_ACR_WPR1", result)
+        for regs, bit in [((0xd78, 0xd7a), 16), ((0xd79, 0xd7b), 2),
+                          ((0xd08, 0xd87, 0xda7, 0xd47, 0xd97), 1 << 20)]:
+            self.assertFalse(decode([(k, v ^ bit if k in regs else v) for k, v in rows])[1])
+
+    def test_nvdec_conditional_reads_and_replay(self):
+        boot = "01234567-aaaa-bbbb-cccc-123456789abc"
+        head, kernel, digest = "2" * 40, "7.3.8-test", "1" * 64
+        receipt = f"{head} {kernel} {digest}"
+        for minimal in (False, True):
+            rows = self.nvdec_trace(minimal)
+            self.decode(rows)
+            self.assertFalse(report.verdict(self.root, "window-observe")[1])
+            data, ok = report.verdict(self.root, "nvdec-observe")
+            self.assertTrue(ok)
+            self.assertEqual(data["NVDEC_RELEVES"], "2/2")
+            self.assertEqual(data["NVDEC_START"], "NON_ATTEINT")
+            self.assertEqual(data["NVDEC_CAPACITE"], "NON_LUE")
+            self.assertEqual(data["NVDEC_OWNERSHIP"], "NON_ETABLIE")
+            self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+            self.assertEqual(data["NVDEC_ACR_384"], "INCHANGE" if minimal else "MISE_A_UN")
+            self.assertEqual(data["NVDEC_FUSE_VPR_BIT0"], "NON_LU" if minimal else 0)
+            self.assertEqual(data["NVDEC_PLAGE_CA8"], "BASE_NON_LUE" if minimal else "[0x12300000,0x12a00000)")
+            for name in ("ACR_383", "DIAGNOSTIC_4C0", "VPR_ACTIF", "LS_FUSE_BIT0", "JTAG_BIT3"):
+                self.assertEqual(data["NVDEC_" + name], int(not minimal))
+            lines = [f"REPORT=/var/log/nvdriver-gp104/{boot}/handoff-abcdef",
+                     "LIVE=PASS VALIDATION=36/36", f"DMA_BUILD={head}", f"DMA_KERNEL={kernel}",
+                     f"DMA_MODULE_SHA256={digest}", *(f"{k}={v}" for k, v in data.items()),
+                     "LAB_EXIT=0 PHASE=after"]
+            log = "\n".join(lines)
+            replay_dma.parse(log, receipt, boot, window=True, nvdec=True)
+            for opts in ({}, {"window": True}, {"nvdec": True}):
+                with self.assertRaises(ValueError):
+                    replay_dma.parse(log, receipt, boot, **opts)
+            for key, value in data.items():
+                if key.startswith(("NVDEC_", "WPR_NVDEC_", "WPR_DEBUG_")):
+                    with self.assertRaises(ValueError):
+                        replay_dma.parse(log.replace(f"{key}={value}", f"{key}=X"), receipt,
+                                         boot, window=True, nvdec=True)
+
+    def test_nvdec_refuses_mixed_incomplete_or_unrestored_samples(self):
+        def reject(rows):
+            self.decode(rows)
+            data, ok = report.verdict(self.root, "nvdec-observe")
+            self.assertFalse(ok)
+            self.assertEqual(data["NVDEC_RELEVES"], "INCOMPLETS")
+            self.assertNotIn("NVDEC_VPR_ACTIF", data)
+            self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+            self.assertEqual(data["WPR_VPR_CAPTURE"], "NON_ATTEINT")
+            return data
+
+        rows = self.nvdec_trace()
+        reject([(k, v) for k, v in rows if not 0xdd0 <= k <= 0xdf1])
+        for i, (k, v) in enumerate(rows):
+            if 0xdd0 <= k <= 0xdf1 or k in (0xd57, 0xd59, 0xd5b, 0xd5e, 0xd60, 0xdff):
+                reject(rows[:i] + rows[i+1:])
+                reject(rows[:i] + rows[i:i+1] + rows[i:])
+                reject(rows[:i] + [(k, v ^ 0x1000000)] + rows[i+1:])
+        for changes in ({0xde3: 11, 0xdd3: 11}, {0xde7: 0xffffffff, 0xdd7: 0xffffffff},
+                        {0xdd1: 0xbad00001, 0xde1: 0xbad00001}, {0xd28: 0x2008, 0xd38: 0x2008}):
+            reject([(k, changes.get(k, v)) for k, v in rows])
+        cut = rows.index((0xdd5, 64))
+        failure = reject(rows[:cut] + [(0xdf2, 0x627100), (0xdff, 0xfffffffb)])
+        self.assertEqual(failure["NVDEC_ECHEC_LECTURE"], "627100")
+        reject(rows[:cut] + [rows[cut+1], rows[cut]] + rows[cut+2:])
+        rows = self.nvdec_trace(True)
+        i = rows.index((0xdd7, 0x10000)) + 1
+        reject(rows[:i] + [(0xdd8, 0)] + rows[i:])
+
     def test_window_vpr_three_requires_all_cursor_proofs(self):
         (self.root/"console").write_text("nvrs-gp104")
 

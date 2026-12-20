@@ -13,6 +13,34 @@ pub const NVDEC_BASE: u32 = 0x84000;
 pub const IMEM_REQUIRED: u16 = 13;
 pub const DMEM_REQUIRED: u16 = 1;
 
+/// Local lease check shared by the private PCI window and the instruction
+/// replay. Only valid after PTOP and FIFO have identified tag 1, PBDMA 2.
+pub(crate) fn parked_route<E>(
+    expected: u32,
+    mut read: impl FnMut(u32) -> Result<u32, E>,
+) -> Result<bool, E> {
+    use crate::fifo::{
+        load::{ENGINE_STATUS, PBDMA_STATUS, SCHEDULING_DISABLE},
+        preempt::PREEMPT,
+    };
+    Ok(read(nvdec_hs_run::PMC_ENABLE)? == expected
+        && read(SCHEDULING_DISABLE)? == 127
+        && read(PREEMPT)? == 0
+        && read(ENGINE_STATUS + 8)? & 0x8000_e000 == 0
+        && read(PBDMA_STATUS + 8)? & 0x8000 == 0
+        && read(PREEMPT)? == 0
+        && read(SCHEDULING_DISABLE)? == 127
+        && read(nvdec_hs_run::PMC_ENABLE)? == expected)
+}
+
+/// _nv028782rm and _nv055400rm. Neither predicate authenticates a start.
+pub(crate) fn stopped<E>(mut read: impl FnMut(u32) -> Result<u32, E>) -> Result<bool, E> {
+    Ok(
+        read(NVDEC_BASE + nvdec_hs_run::CPUCTL)? & nvdec_hs_run::CPUCTL_HALTED != 0
+            && read(NVDEC_BASE + nvdec_hs_run::DMACTL)? & 6 == 0,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidWord,
@@ -369,8 +397,9 @@ impl FifoProjection {
     }
 }
 
-/// Reference decoding of HWCFG +108 (256-byte blocks); +12c is kept raw.
-/// DMEM encoding and physical access are not exact-chip RM-qualified here.
+/// GP104 Falcon diagnostics _nv028423rm (IMEM) and _nv028421rm (DMEM)
+/// read +108 through _nv028672rm. Both counts are in 256-byte blocks.
+/// +12c is a separate capability word, never a substitute for +108.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capacity {
     hwcfg: u32,
@@ -380,6 +409,8 @@ pub struct Capacity {
 }
 
 impl Capacity {
+    pub const HWCFG: u32 = NVDEC_BASE + 0x108;
+
     pub fn decode(hwcfg: u32, hwcfg1: u32) -> Result<Self, Error> {
         valid(hwcfg)?;
         valid(hwcfg1)?;

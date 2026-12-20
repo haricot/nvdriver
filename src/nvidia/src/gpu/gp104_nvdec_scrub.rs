@@ -10,6 +10,13 @@ use crate::{
 };
 use nv_rs_abi::NvStatus;
 
+#[path = "gp104_nvdec_init.rs"]
+pub mod init;
+#[path = "gp104_nvdec_policy.rs"]
+pub mod policy;
+#[path = "gp104_nvdec_session.rs"]
+pub mod session;
+
 pub const SIZE: u32 = 0x10_e5f4;
 pub const BASE: u32 = 0x10_e5fc;
 /// OBJFUSE+168 (_nv029047rm) returns 0x21000 + (offset & 0xfff).
@@ -201,6 +208,19 @@ pub struct ScrubInputs {
     pub max_imem_words: u32,
 }
 
+impl ScrubInputs {
+    fn engine(self) -> Inputs {
+        Inputs {
+            nvdec: self.predicate.nvdec,
+            gpu: self.predicate.gpu,
+            clock: self.clock,
+            load_flags: self.load_flags,
+            max_imem_words: self.max_imem_words,
+            max_vpr_index_writes: self.predicate.max_vpr_index_writes,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scrub {
     pub decision: Decision,
@@ -241,14 +261,7 @@ pub fn replay_scrub(
     let id = io.capture_id();
     let decision = scrub_predicate(io, inputs.predicate, inputs.objects)?;
     let completion = if decision.run {
-        let run = Inputs {
-            nvdec: inputs.predicate.nvdec,
-            gpu: inputs.predicate.gpu,
-            clock: inputs.clock,
-            load_flags: inputs.load_flags,
-            max_imem_words: inputs.max_imem_words,
-            max_vpr_index_writes: inputs.predicate.max_vpr_index_writes,
-        };
+        let run = inputs.engine();
         Some(replay(
             io,
             pack,
@@ -330,7 +343,7 @@ pub(super) fn replay(
     }
     // +228 is called with wait=0. Its own status is zero even when it
     // logs a DMEM error. The exact GP104 layout has 256 aligned DMEM bytes.
-    super::direct_load(
+    let (_, after_start) = super::load_with_status(
         io,
         falcon,
         &inputs,
@@ -338,5 +351,7 @@ pub(super) fn replay(
         &image[..signature::IMAGE_BYTES],
     )?;
     falcon.byte_3a2 = true;
-    Ok(super::wait_vpr(io, falcon, &inputs)?)
+    let mut result = super::wait_vpr(io, falcon, &inputs)?;
+    result.after_start = Some(after_start);
+    Ok(result)
 }

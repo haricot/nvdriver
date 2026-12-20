@@ -27,6 +27,14 @@ struct Model {
     checks: Vec<u32>,
     inputs: BTreeMap<String, String>,
     trace: Vec<String>,
+    // A GP104 indexed port advances after a read. Use the original
+    // scripted register replies for the instruction comparison tests.
+    indexed: Option<([u32; 4], usize)>,
+    fail_at: Option<usize>,
+    mode_after_halt: Option<u32>,
+    binding: Option<gp104::policy::Binding>,
+    revoke_domain: Option<gp104::policy::Domain>,
+    acr_input: Option<gp104::policy::AcrInput>,
 }
 
 impl Model {
@@ -37,7 +45,13 @@ impl Model {
 
 impl RegisterIo for Model {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        let value = if let Some((script, position)) = &mut self.script {
+        let value = if offset == VPR_INDEX
+            && let Some((words, cursor)) = &mut self.indexed
+        {
+            let value = words[*cursor];
+            *cursor = (*cursor + 1) & 3;
+            value
+        } else if let Some((script, position)) = &mut self.script {
             let (write, expected, value) = script[*position];
             assert!(
                 !write && expected == offset,
@@ -57,6 +71,20 @@ impl RegisterIo for Model {
             }
         };
         self.trace.push(format!("r:{offset:x}:{value:x}"));
+        if self.fail_at == Some(self.trace.len()) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if offset == NVDEC_BASE + CPUCTL
+            && value & CPUCTL_HALTED != 0
+            && let Some((words, _)) = &mut self.indexed
+            && self
+                .trace
+                .iter()
+                .any(|e| matches!(e.as_str(), "w:84100:2" | "w:84130:2"))
+            && let Some(after) = self.mode_after_halt.take()
+        {
+            words[2] = after;
+        }
         Ok(value)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
@@ -69,6 +97,25 @@ impl RegisterIo for Model {
             *position += 1;
         }
         self.trace.push(format!("w:{offset:x}:{value:x}"));
+        if self.inputs.contains_key("fail-start") && offset == NVDEC_BASE + CPUCTL {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if self.inputs.contains_key("shutdown") && offset == PMC_ENABLE && value & 0x8000 == 0 {
+            if !self.inputs.contains_key("stuck") {
+                self.reads.insert(offset, vec![value]);
+            }
+            if self.inputs.contains_key("drift") {
+                self.indexed.as_mut().unwrap().0[2] ^= 16;
+            }
+        }
+        if offset == VPR_INDEX
+            && let Some((_, cursor)) = &mut self.indexed
+        {
+            *cursor = value as usize;
+        }
+        if self.fail_at == Some(self.trace.len()) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         Ok(())
     }
 }
@@ -863,7 +910,15 @@ fn compare_vectors(oracle: &str, firmware: &[u8]) -> BTreeMap<String, u32> {
                     byte_8cc5: io.n("m8cc5") != 0,
                 };
                 let inputs = run_inputs(&io);
-                let expected = gp104_replay::completion(trace, NvStatus(expected_status));
+                let mut expected = gp104_replay::completion(trace, NvStatus(expected_status));
+                if expected_state["3a2"] != 0 {
+                    // _nv028574rm leaves +3a5 set on its 0x56 exit.
+                    expected.after_start = Some(if expected_state["3a5"] != 0 {
+                        NvStatus::NOT_SUPPORTED
+                    } else {
+                        NvStatus::OK
+                    });
+                }
                 let result = if kind == "R" {
                     let request = gp104_replay::request(inputs, memory);
                     let scrub = gp104::replay_scrub(

@@ -30,6 +30,7 @@ struct nv_rs_retained {
     u32 palette[16];
     atomic_t console_opens;
     bool registered;
+    bool console_released;
 };
 
 /* fbcon only. Never provide framebuffer mmap, direct user writes or
@@ -48,8 +49,12 @@ static int retained_close(struct fb_info *fb, int user)
 {
     struct nv_rs_retained *p = fb->par;
 
-    if (!user)
+    if (!user) {
+        /* Reopening fbcon cannot revive an earlier qualification window. */
+        WRITE_ONCE(p->console_released, true);
+        smp_mb__before_atomic();
         atomic_dec(&p->console_opens);
+    }
     return 0;
 }
 
@@ -139,6 +144,7 @@ static int retained_prepare(struct pci_dev *pdev, struct nv_rs_pci *lease,
     p->pdev = pdev;
     p->fb = fb;
     atomic_set(&p->console_opens, 0);
+    p->console_released = false;
     fb->fbops = &retained_ops;
     fb->flags = FBINFO_HWACCEL_DISABLED | FBINFO_HIDE_SMEM_START;
     fb->fix = (struct fb_fix_screeninfo){

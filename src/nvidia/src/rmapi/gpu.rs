@@ -7363,6 +7363,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             return status::NOT_SUPPORTED;
         }
         match method.id {
+            ctrl_ext2::CMD_GPU_0160 | ctrl_ext5::CMD_GPU_016B if gpu.boot0 >> 20 == 0x134 => {
+                super::gp104_vpr::control(method.id, params, |method| {
+                    self.engine.gp104_vpr(entry.gpu_id, method)
+                })
+            }
             ctrl_ext10::CMD_CLS_0076_0101 => {
                 if object.class != 0x76 {
                     return status::INVALID_OBJECT;

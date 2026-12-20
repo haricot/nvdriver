@@ -6,7 +6,7 @@ use crate::{
     fifo::{load::SCHEDULING_DISABLE, preempt::PREEMPT},
     gpu::timeout::GpuId,
     mmu::{
-        engine_cache::EngineCache,
+        engine_cache::{EngineCache, Owner},
         engine_discovery::{translate, Column, Selector, Topology},
         gp10x_probe::{self, Probe},
         gp10x_reservations::Gp104ProtectionCandidates,
@@ -17,8 +17,46 @@ use core::mem::MaybeUninit;
 #[path = "gp104_cursors.rs"]
 mod cursors;
 use cursors::Cursors;
+#[path = "gp104_nvdec_binding.rs"]
+mod binding;
+#[path = "gp104_lsfm.rs"]
+mod lsfm;
+#[path = "gp104_nvdec_observe.rs"]
+mod nvdec;
+#[path = "gp104_nvdec_power.rs"]
+mod power;
+pub use power::{OFF as PMC_OFF, ON as PMC_ON};
 
 pub trait Io: gp10x_probe::Io<Error = i32> {
+    /// Observation alone never permits a PMC write.
+    fn nvdec_observe(&self) -> bool {
+        false
+    }
+    fn nvdec_capacity(&self) -> bool {
+        false
+    }
+    /// Private provider with the exact production image pinned on the host.
+    /// This mode has no interface for reporting successful HS authentication.
+    fn nvdec_qualify(&self) -> bool {
+        false
+    }
+    /// Only the private powered PCI provider may retain the FIFO cache
+    /// identity. A fresh cache for the same BDF is a different owner.
+    fn bind_fifo(&mut self, _owner: Owner) -> Result<(), i32> {
+        Err(-95)
+    }
+    fn fifo_owner(&self) -> Option<Owner> {
+        None
+    }
+    /// Pinned 580.178.04 GP104 LS records, in GPU registration order.
+    fn lsfm_records(&self) -> Option<&[u8]> {
+        None
+    }
+    /// Perform only the checked NVDEC RMW and its two-microsecond delay.
+    /// No implicit retry, even if the store failed after taking effect.
+    fn switch_nvdec(&mut self, _enable: bool) -> Result<(), i32> {
+        Err(-95)
+    }
     /// Same private PCI lease, D0, BARs, DMA drain and registered console.
     fn owned(&mut self) -> Result<(), i32>;
     fn note(&mut self, index: u32, value: u32);
@@ -35,6 +73,9 @@ pub struct Storage {
     probe: MaybeUninit<Probe>,
     used: u32,
     attempted: u32,
+    power: power::Power,
+    provider: lsfm::Slot,
+    complete: bool,
 }
 
 fn read(io: &mut impl Io, offset: u32) -> Result<u32, i32> {
@@ -326,9 +367,35 @@ impl Storage {
             return Err(-71);
         }
         let engines = disabled_mask(cache.records())?;
+        if io.nvdec_capacity() {
+            if !io.nvdec_observe() {
+                return Err(-22);
+            }
+            use crate::gpu::gp104_nvdec_ownership::{FifoProjection, Topology as Nvdec};
+            let engine =
+                Nvdec::decode(0x134000a1, 4, &self.scratch.masks[..4], &self.scratch.words)
+                    .map_err(|_| -71)?;
+            let fifo = FifoProjection::correlate(engine, cache.records()).map_err(|_| -71)?;
+            if fifo.mc_index() != 0x41 || engine.enum_reset_mask() != PMC_ON ^ PMC_OFF {
+                return Err(-71);
+            }
+        }
         disabled(io, engines)?;
         io.note(0x61, engines);
         Ok((masks, engines))
+    }
+
+    /// Host state only. The caller must independently own the PCI lease,
+    /// power reference, console and both files for the entire borrow.
+    pub fn provider_retained(&self) -> bool {
+        self.complete
+            && self.attempted == 0
+            && !self.power.pending
+            && !self.power.lost
+            && self
+                .cache
+                .published(self.cache.owner())
+                .is_ok_and(|cache| self.provider.matches(&cache))
     }
 
     /// Requires a fresh, exclusive, unpublished scheduler. Keep active
@@ -340,7 +407,13 @@ impl Storage {
             return Err(-16);
         }
         self.used = 1;
+        let qualify = io.nvdec_qualify();
+        if qualify && (!io.nvdec_capacity() || !io.nvdec_observe()) {
+            return Err(-22);
+        }
         let (masks, engines) = self.prepare(io)?;
+        let cache = self.cache.published(self.cache.owner()).map_err(|_| -116)?;
+        let io = &mut binding::Bound::new(io, &cache, qualify)?;
         let initial = sample(io, 1, engines)?;
         let capacity = init::capacity(initial[0], None).map_err(|_| -22)?;
         for (code, gr) in [(0xd, true), (0xe, false)] {
@@ -358,8 +431,18 @@ impl Storage {
         if !preflight(initial, &baseline) || !matches(&sample(io, 0xa0, engines)?, &baseline) {
             return Err(-116);
         }
+        if io.nvdec_qualify() {
+            use crate::gpu::gp104_nvdec_signature::Signature;
+            if Signature::from_pmu(baseline[7]) != Signature::Production {
+                return Err(-129);
+            }
+        }
         let saved = Cursors::capture(io)?;
+        if io.nvdec_qualify() && !saved.full_cycles() {
+            return Err(-116);
+        }
         let probe = self.probe.write(Probe::new());
+        let mut nvdec = io.nvdec_observe().then(nvdec::Inputs::default);
         let mut uncertain = false;
         let op = (|| {
             let mut current = 0;
@@ -375,10 +458,23 @@ impl Storage {
             parked(io, &mut self.scratch, &self.topology)?;
             io.note(0x17, 127);
             empty(io, 127, 0x1a)?;
+            if let Some(inputs) = &mut nvdec {
+                io.note(0xf0, 1);
+                inputs.before(io, false)?;
+            }
             let first = protections(io, probe, &saved, 0x20)?;
+            if let Some(inputs) = &mut nvdec {
+                inputs.after(io, false, &first)?;
+            }
             parked(io, &mut self.scratch, &self.topology)?;
+            if let Some(inputs) = &mut nvdec {
+                inputs.before(io, true)?;
+            }
             if !matches(&protections(io, probe, &saved, 0x30)?, &first) {
                 return Err(-116);
+            }
+            if let Some(inputs) = &mut nvdec {
+                inputs.after(io, true, &first)?;
             }
             if !matches(&sample(io, 0x40, engines)?, &baseline) {
                 return Err(-116);
@@ -386,9 +482,42 @@ impl Storage {
             empty(io, 127, 0x4d)?;
             parked(io, &mut self.scratch, &self.topology)?;
             io.note(0x4c, 127);
+            if io.nvdec_capacity() {
+                // Both observations and the entire suspend window belong
+                // to this device. No externally supplied ownership flags.
+                // LS fuse, display present, nonzero CA8 size, active VPR.
+                // ACR+383/+384 changes and the 4c0 diagnostic are excluded.
+                const OBSERVED_FLAGS: u32 = 1 | (1 << 2) | (1 << 4) | (1 << 5);
+                if nvdec.as_ref().map(nvdec::Inputs::flags) != Some(OBSERVED_FLAGS)
+                    || baseline[11] & 6 != 0
+                    || probe.recovery_required()
+                {
+                    return Err(-16);
+                }
+                if qualify {
+                    self.provider.construct(
+                        io,
+                        nvdec.as_ref().ok_or(-22)?,
+                        &baseline,
+                        &first,
+                        &cache,
+                    )?;
+                }
+                self.power
+                    .run(io, &baseline, &mut self.scratch, &self.topology, &saved)?;
+            }
             Ok(())
         })();
-        let restored = restore(io, &masks, &mut self.attempted, uncertain);
+        let restored = if self.power.pending || self.power.lost {
+            // Preserve all seven suspension bits after uncertain recovery.
+            io.note(
+                0x76,
+                u32::from(self.power.pending) | u32::from(self.power.lost) << 1,
+            );
+            Err(-116)
+        } else {
+            restore(io, &masks, &mut self.attempted, uncertain)
+        };
         io.note(0x58, op.as_ref().err().copied().unwrap_or(0) as u32);
         io.note(0x59, self.attempted);
         io.note(0x5a, probe.recovery_required() as u32);
@@ -403,6 +532,19 @@ impl Storage {
         empty(io, 0, 0x5c)?;
         if !matches(&sample(io, 0x90, engines)?, &baseline) {
             return Err(-116);
+        }
+        if let Some(inputs) = nvdec {
+            io.owned()?;
+            io.note(0xf1, inputs.flags());
+        }
+        if qualify {
+            io.owned()?;
+            if !self.provider.matches(&cache) {
+                return Err(-116);
+            }
+            io.note(0x8d, 1);
+            io.owned()?;
+            self.complete = true;
         }
         io.note(0x5b, 1);
         Ok(())

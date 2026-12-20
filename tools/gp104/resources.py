@@ -5,6 +5,7 @@ from pathlib import Path
 
 BDF = "0000:01:00.0"
 CLAIM = "nvidia_rs_gp104_fb"
+NVDEC_CLAIM = "nvidia_rs_gp104_nvdec"
 RESOURCE = re.compile(r"\s*([0-9a-f]+)-([0-9a-f]+) : (.+)")
 FRAMEBUFFER = re.compile(
     r"/sys/class/graphics/fb\d+ simpledrmdrmfb "
@@ -12,16 +13,16 @@ FRAMEBUFFER = re.compile(
 )
 
 
-def snapshot(directory, phase):
+def snapshot(directory, phase, *, qualify=False):
     lines = (directory / f"{phase}.resource").read_text().splitlines()
     bars = {}
-    for bar in (1, 3):
+    for bar in ((0, 1, 3) if qualify else (1, 3)):
         start, end, flags = (int(x, 16) for x in lines[bar].split())
-        if not (0 < start <= end and flags & 0x200):
+        if not (0 < start <= end and flags & 0x200) or (qualify and flags & 0x20000000):
             raise ValueError(f"Unusable BAR{bar}")
+        if any(start <= hi and lo <= end for lo, hi in bars.values()):
+            raise ValueError(f"Overlapping BAR{bar}")
         bars[bar] = (start, end)
-    if max(bars[1][0], bars[3][0]) <= min(bars[1][1], bars[3][1]):
-        raise ValueError("Overlapping BAR1 and BAR3")
     owners = []
     for line in (directory / f"{phase}.iomem").read_text().splitlines():
         if match := RESOURCE.fullmatch(line):
@@ -41,7 +42,7 @@ def snapshot(directory, phase):
     return bars, owners
 
 
-def check(directory, phase, *, retained=False):
+def check(directory, phase, *, retained=False, qualify=False):
     if phase not in ("before", "after"):
         raise ValueError("Expected before or after")
     # A failed recheck must not leave the previous derived verdict in force.
@@ -49,7 +50,9 @@ def check(directory, phase, *, retained=False):
         (directory / marker).unlink(missing_ok=True)
     if phase == "before":
         (directory / "fb.aperture").unlink(missing_ok=True)
-    before, initial = snapshot(directory, "before")
+    before, initial = snapshot(directory, "before", qualify=qualify)
+    if qualify and (not retained or any(bar == 0 for bar, *_ in initial)):
+        raise ValueError("Qualification requires retained console and unclaimed BAR0")
     fb = (directory / "before.fb").read_text().splitlines()
     if len(fb) != 1 or not (match := FRAMEBUFFER.fullmatch(fb[0])):
         raise ValueError("Expected the target's simpledrm console only")
@@ -70,7 +73,7 @@ def check(directory, phase, *, retained=False):
             or not names <= {"BOOTFB", "simpledrm", "simple-framebuffer", match["name"]}):
         raise ValueError("Ambiguous firmware range or competing BAR owner")
     bar, lo, hi = ranges.pop()
-    if retained and (before != {1: (0xb0000000, 0xbfffffff), 3: (0xc0000000, 0xc1ffffff)}
+    if retained and ((before[1], before[3]) != ((0xb0000000, 0xbfffffff), (0xc0000000, 0xc1ffffff))
                      or (bar, lo, hi) != (3, 0xc1000000, 0xc17e8fff) or "BOOTFB" not in names):
         raise ValueError("Unexpected retained BOOTFB or BAR geometry")
     extent = f"{bar} {lo} {hi}\n"
@@ -80,7 +83,7 @@ def check(directory, phase, *, retained=False):
         return
     if aperture.exists() and aperture.read_text() != extent:
         raise ValueError("Inconsistent firmware extent")
-    after, owners = snapshot(directory, "after")
+    after, owners = snapshot(directory, "after", qualify=qualify)
     for bar, lo, hi, name in owners:
         print(f"AFTER_BAR{bar}={lo:#x}-{hi:#x} {name}")
     if before != after:
@@ -93,19 +96,22 @@ def check(directory, phase, *, retained=False):
             raise ValueError("Expected the retained PCI text console only")
     if (fb and not retained) or (directory / "after.platform").read_text().strip():
         raise ValueError("Linux framebuffer or platform device remains")
-    if any(name != CLAIM for _, _, _, name in owners):
+    if any(name != (NVDEC_CLAIM if bar == 0 else CLAIM) for bar, _, _, name in owners):
         raise ValueError("Residual framebuffer resource or competing BAR owner")
     (directory / "detached").write_text(BDF)
     claims = [(bar, lo, hi) for bar, lo, hi, _ in owners]
-    if sorted(claims) != [(bar, *after[bar]) for bar in (1, 3)]:
-        raise ValueError("Both complete exclusive resource claims required")
-    (directory / "claims").write_text("1 3")
+    if sorted(claims) != [(bar, *after[bar]) for bar in sorted(after)]:
+        raise ValueError("Complete exclusive resource claims required")
+    (directory / "claims").write_text("0 1 3" if qualify else "1 3")
     if retained:
         (directory / "console").write_text("nvrs-gp104")
 
 
 if __name__ == "__main__":
     try:
-        check(Path(sys.argv[1]), sys.argv[2], retained=sys.argv[3:] in (["mire-observe"], ["window-observe"]))
+        check(Path(sys.argv[1]), sys.argv[2],
+              retained=sys.argv[3:] in (["mire-observe"], ["window-observe"], ["nvdec-observe"],
+                                        ["nvdec-capacity"], ["nvdec-qualification"]),
+              qualify=sys.argv[3:] == ["nvdec-qualification"])
     except (OSError, ValueError, IndexError) as error:
         sys.exit(str(error))

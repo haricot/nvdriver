@@ -62,6 +62,8 @@ struct nv_rs_pci {
     /* CPU aperture claims, not ownership of GPU-local VRAM intervals. */
     resource_size_t gp104_fb_start[2];
     resource_size_t gp104_fb_size[2];
+    resource_size_t gp104_exclusive_bar0;
+    bool gp104_bar0_lost;
     bool gp104_probe_claim;
     bool gp104_console_owner;
     struct nv_rs_gp104_screen gp104_screen;
@@ -267,7 +269,23 @@ static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
     nv_rs_pci_put(old);
     return error ? error : -EAGAIN;
 }
-int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
+/* Called under access or during unpublished construction. Once the BAR
+ * changes, a later match must not revive the original mapping. */
+static bool gp104_bar0_current(struct nv_rs_pci *p)
+{
+    struct pci_dev *pdev = p->pdev;
+
+    if (!p->gp104_exclusive_bar0)
+        return true;
+    if (pci_resource_start(pdev, 0) != p->gp104_exclusive_bar0 ||
+        pci_resource_len(pdev, 0) != p->length ||
+        (pci_resource_flags(pdev, 0) & (IORESOURCE_MEM | IORESOURCE_UNSET)) != IORESOURCE_MEM)
+        p->gp104_bar0_lost = true;
+    return !p->gp104_bar0_lost;
+}
+
+static int nv_rs_pci_open_mode(struct pci_dev *pdev, struct nv_rs_pci **out,
+                               bool exclusive)
 {
     struct nv_rs_pci *p;
     int error;
@@ -371,9 +389,23 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     p->pdev = pci_dev_get(pdev);
     error = pci_enable_device_mem(pdev);
     if (error) goto fail_reference;
-    error = pci_request_region(pdev, 0, "nvidia_rs");
+    /* A single BAR, released by pci_release_region(..., 0) on every exit.
+     * Mark it exclusive before the first mapping, never upgrade in place. */
+    if (exclusive) {
+        p->gp104_exclusive_bar0 = pci_resource_start(pdev, 0);
+        p->length = pci_resource_len(pdev, 0);
+        if (!p->gp104_exclusive_bar0 || p->length < 0xa04) {
+            error = -ENXIO;
+            goto fail_enable;
+        }
+        error = pci_request_selected_regions_exclusive(pdev, 1, "nvidia_rs_gp104_nvdec");
+    } else {
+        error = pci_request_region(pdev, 0, "nvidia_rs");
+    }
     if (error) goto fail_enable;
-    p->length = pci_resource_len(pdev, 0);
+    if (!exclusive)
+        p->length = pci_resource_len(pdev, 0);
+    if (!gp104_bar0_current(p)) { error = -ESTALE; goto fail_region; }
     p->bar0 = pci_iomap(pdev, 0, 0);
     if (!p->bar0) { error = -ENOMEM; goto fail_region; }
     /* Matches original probe's conservative initial addressability. A chip/HAL
@@ -403,6 +435,11 @@ fail_reference:
     kfree(p);
     return error;
 }
+int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
+{
+    return nv_rs_pci_open_mode(pdev, out, false);
+}
+
 int nv_rs_pci_negotiate_dma(struct nv_rs_pci *p, unsigned int bits)
 {
     int error;
@@ -522,6 +559,17 @@ bool nv_rs_pci_gp104_handoff_allowed(struct pci_dev *pdev)
            gp104_valid_bar(pdev, 1) && gp104_valid_bar(pdev, 3);
 }
 
+int nv_rs_pci_open_gp104_exclusive(struct pci_dev *pdev, struct nv_rs_pci **out)
+{
+    if (!out)
+        return -EINVAL;
+    *out = NULL;
+    if (!pdev || !nv_rs_pci_gp104_handoff_allowed(pdev) ||
+        !gp104_valid_bar(pdev, 0))
+        return -EINVAL;
+    return nv_rs_pci_open_mode(pdev, out, true);
+}
+
 /* Same OS data source as nv_get_screen_info on kernels exporting
  * sysfb_primary_display. Capture before removing the conflicting driver.
  * Avoid traversing a live PCI child resource list during removal. Older
@@ -589,6 +637,8 @@ int nv_rs_pci_gp104_handoff(struct nv_rs_pci *p)
     if (nv_rs_pci_is_removed(p) || !p->pdev->driver ||
         strcmp(p->pdev->driver->name, "nvidia_rs"))
         return -ENODEV;
+    if (!gp104_bar0_current(p))
+        return -ESTALE;
     if (p->bar1 || p->bar1_wc || p->bar2 || p->gp104_console_owner ||
         p->gp104_fb_size[0] || p->gp104_fb_size[1] || p->gp104_backup)
         return -EBUSY;
@@ -692,6 +742,10 @@ int nv_rs_pci_gp104_claim_framebuffer(struct nv_rs_pci *p, u32 *primary)
         error = -EBUSY;
         goto out;
     }
+    if (!gp104_bar0_current(p)) {
+        error = -ESTALE;
+        goto out;
+    }
     for (i = 0; i < 2; i++) {
         int bar = gp104_bars[i];
         if (!gp104_valid_bar(pdev, bar)) {
@@ -749,7 +803,8 @@ static int gp104_owned_locked(struct nv_rs_pci *p, u64 bar3,
     pdev = p->pdev;
     if (nv_rs_pci_is_removed(p) || !pdev->driver ||
         strcmp(pdev->driver->name, "nvidia_rs") || !p->gp104_console_owner ||
-        !nv_rs_pci_gp104_handoff_allowed(pdev) || p->gp104_probe_claim ||
+        !nv_rs_pci_gp104_handoff_allowed(pdev) || !gp104_bar0_current(p) ||
+        p->gp104_probe_claim ||
         p->bar1 || p->bar1_wc || p->bar2 ||
         p->gp104_fb_start[1] != bar3 || p->gp104_fb_size[1] != (32ULL << 20))
         goto out;
@@ -941,6 +996,7 @@ static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool wr
     if (!p || !value || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    else if (!gp104_bar0_current(p)) error = -ESTALE;
     else if (p->length < 4 || offset > p->length - 4) error = -ERANGE;
     else if (write) writel(*value, p->bar0 + offset);
     else *value = readl(p->bar0 + offset);

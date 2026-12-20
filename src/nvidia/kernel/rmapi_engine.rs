@@ -31,7 +31,7 @@ use nv_rs_core::rmapi::channel::{
     ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
     RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
 };
-use nv_rs_core::rmapi::status;
+use nv_rs_core::rmapi::{gp104_vpr, status};
 use nv_rs_core::uvm::replayable_faults::{
     CoalescedFault, FaultPageMapper, ReplayType, ReplayableFaultRing, ServiceSummary,
 };
@@ -449,6 +449,7 @@ pub struct LiveEngine {
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
     pascal_userd_bar1: Option<PascalUserdBar1>,
+    gp104_vpr: Option<gp104_vpr::State>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -534,6 +535,7 @@ impl LiveEngine {
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
             pascal_userd_bar1: None,
+            gp104_vpr: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
@@ -1819,6 +1821,7 @@ impl LiveEngine {
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.gp104_vpr = None;
         self.arch_mode = EngineArchMode::VoltaGv100;
         let mut hw_pce_key = 0u64;
         for i in 0..9u64 {
@@ -2620,6 +2623,7 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn deactivate(&mut self) {
+        self.gp104_vpr = None;
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.restore_bar1_extended_pde1();
@@ -3378,6 +3382,22 @@ impl LiveEngine {
         } else {
             EngineArchMode::Pascal(profile.id)
         };
+        // Only the guarded GP104 runtime publication may reach this
+        // point. Cache +ca8 once, never at ioctl time or in the PCI probe.
+        self.gp104_vpr = None;
+        if profile.id == ChipId::Gp104 {
+            let capture = gp104_vpr::State::capture(|reg| {
+                self.read_pascal_register(reg).ok_or(status::INVALID_STATE)
+            });
+            match capture {
+                Ok(data) => self.gp104_vpr = Some(data),
+                Err(_) => {
+                    self.pci = core::ptr::null_mut();
+                    self.gpu_id = 0;
+                    return Err(-5);
+                }
+            }
+        }
         self.num_channels = profile.max_channels;
         self.vram_floor = layout.internal_floor();
         self.vram_cursor = layout.internal_cursor();
@@ -3922,7 +3942,42 @@ fn preempt_wait_loop(
     }
 }
 
+// Scoped to the active GP104 engine, under the RM node's exclusive
+// borrow. Runtime publication owns the selector until teardown. No
+// reacquisition of the GPU operation mutex under the node lock.
+struct Gp104Port<'a>(&'a LiveEngine);
+
+impl nv_rs_core::mmu::gp10x_probe::Io for Gp104Port<'_> {
+    type Error = NvStatus;
+
+    fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+        if reg != nv_rs_core::mmu::gp10x_probe::VPR_INDEX {
+            return Err(status::INVALID_STATE);
+        }
+        self.0.read_pascal_register(reg).ok_or(status::INVALID_STATE)
+    }
+
+    fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
+        if reg != nv_rs_core::mmu::gp10x_probe::VPR_INDEX || value > 3 {
+            return Err(status::INVALID_STATE);
+        }
+        self.0.write_pascal_register(u64::from(reg), value).map_err(|_| status::INVALID_STATE)
+    }
+}
+
 impl Engine for LiveEngine {
+    fn gp104_vpr(&mut self, gpu: u32, method: gp104_vpr::Query) -> Result<gp104_vpr::Range, NvStatus> {
+        if !self.present(gpu) || self.pci.is_null()
+            || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104))
+        {
+            return Err(status::INVALID_STATE);
+        }
+        let mut state = self.gp104_vpr.take().ok_or(status::INVALID_STATE)?;
+        let result = state.query(method, &mut Gp104Port(self));
+        self.gp104_vpr = Some(state);
+        result
+    }
+
     fn present(&self, gpu: u32) -> bool {
         self.active && self.gpu_id == gpu
     }
@@ -5688,6 +5743,10 @@ impl LiveEnginePool {
 }
 
 impl Engine for LiveEnginePool {
+    fn gp104_vpr(&mut self, gpu: u32, method: gp104_vpr::Query) -> Result<gp104_vpr::Range, NvStatus> {
+        self.by_gpu_mut(gpu).ok_or(status::INVALID_STATE)?.gp104_vpr(gpu, method)
+    }
+
     fn present(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some()
     }

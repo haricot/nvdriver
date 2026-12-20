@@ -31,6 +31,7 @@ pub mod ctrl_ext8;
 pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
+pub mod gp104_vpr;
 pub mod gp10x_bounds;
 pub mod gp10x_framebuffer;
 pub mod gp10x_layout;

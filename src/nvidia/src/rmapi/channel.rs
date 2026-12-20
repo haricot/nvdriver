@@ -243,6 +243,16 @@ pub struct ContextBuffer {
 ///
 /// Unless a method says otherwise a failure status is returned to the client as it is.
 pub trait Engine {
+    /// Per-GPU GP104 MemorySystem. An absent provider must not emulate
+    /// an empty reservation or touch another engine's selector.
+    fn gp104_vpr(
+        &mut self,
+        _gpu: u32,
+        _query: super::gp104_vpr::Query,
+    ) -> Result<super::gp104_vpr::Range, NvStatus> {
+        Err(status::INVALID_STATE)
+    }
+
     /// Whether the FIFO side of `gpu` exists at all. `false` makes every channel-class
     /// constructor answer NOT_SUPPORTED after its parameter checks, before any state is
     /// made. Precondition for `true`: level 6 (KernelFifo and OBJFIFO loaded: CHID

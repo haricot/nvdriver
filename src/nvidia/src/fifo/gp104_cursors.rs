@@ -83,6 +83,10 @@ pub(super) struct Cursors {
 }
 
 impl Cursors {
+    pub(super) fn full_cycles(&self) -> bool {
+        self.wpr.period == self.wpr.words.len() && self.vpr.period == self.vpr.words.len()
+    }
+
     #[inline(never)]
     pub(super) fn capture(io: &mut impl Io) -> Result<Self, i32> {
         io.owned()?;
