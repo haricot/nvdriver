@@ -31,6 +31,9 @@ struct Model {
     // scripted register replies for the instruction comparison tests.
     indexed: Option<([u32; 4], usize)>,
     fail_at: Option<usize>,
+    // Override one sample without modifying the backing indexed port.
+    sample_at: Option<(usize, u32)>,
+    pmc_after_disable: Option<u32>,
     mode_after_halt: Option<u32>,
     binding: Option<gp104::policy::Binding>,
     revoke_domain: Option<gp104::policy::Domain>,
@@ -70,6 +73,10 @@ impl RegisterIo for Model {
                 values[0]
             }
         };
+        let value = match self.sample_at {
+            Some((at, reply)) if at == self.trace.len() + 1 => reply,
+            _ => value,
+        };
         self.trace.push(format!("r:{offset:x}:{value:x}"));
         if self.fail_at == Some(self.trace.len()) {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -102,7 +109,8 @@ impl RegisterIo for Model {
         }
         if self.inputs.contains_key("shutdown") && offset == PMC_ENABLE && value & 0x8000 == 0 {
             if !self.inputs.contains_key("stuck") {
-                self.reads.insert(offset, vec![value]);
+                self.reads
+                    .insert(offset, vec![self.pmc_after_disable.unwrap_or(value)]);
             }
             if self.inputs.contains_key("drift") {
                 self.indexed.as_mut().unwrap().0[2] ^= 16;
@@ -176,6 +184,9 @@ impl Io for Model {
     }
     fn timeout_reset(&mut self) -> Result<(), NvStatus> {
         self.trace.push("tr".to_string());
+        if self.fail_at == Some(self.trace.len()) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
         Ok(())
     }
     fn timeout_start(&mut self, microseconds: u32, flags: u32) -> Result<(), NvStatus> {

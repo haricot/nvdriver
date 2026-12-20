@@ -44,7 +44,15 @@ pub enum Phase {
     DisablePending,
     /// First readback only. Topology, PMC and VPR still need verification.
     Disabled,
+    /// PMC restored with the same FIFO owner and all seven lists still parked.
     Returned,
+}
+
+/// Failure after an observed stop. Reconciliation never clears this status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticFailure {
+    Mailbox(NvStatus),
+    Wait(NvStatus),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -72,9 +80,10 @@ pub struct Progress {
     pub manager: Option<init::State>,
     pub lost: bool,
     pub authentication: Evidence,
+    pub diagnostic_failure: Option<DiagnosticFailure>,
     pub recovery_attempted: bool,
     pub shutdown_attempted: bool,
-    /// Retained for diagnosis after a late halt. Never promotes a timed-out run.
+    /// From explicit recovery only. Never promotes a failed or timed-out run.
     pub recovered_words: Option<[u32; 3]>,
     /// Set only after matching the driver's two reads against full cycles,
     /// independently confirming HALT and checking this attempt's verdict.
@@ -102,13 +111,23 @@ pub struct Session<'a, S: Control> {
     bus: Checked<'a, S>,
     consumed: bool,
     disable: Option<(hs::Falcon, hs::Inputs)>,
-    settled: Option<(u32, [u32; 4])>,
+    checkpoint: Option<Checkpoint>,
+}
+
+type Cycle = (u32, [u32; 4]);
+
+enum Checkpoint {
+    /// Restored once, still requires independent read-only reconciliation.
+    Diagnostic(Cycle),
+    Settled(Cycle),
 }
 
 struct Checked<'a, S> {
     inner: &'a mut S,
     binding: policy::Binding,
     saved: Option<[u32; 4]>,
+    post_halt: [Option<u32>; 3],
+    ptop: [u32; 64],
     ls_fuse: Option<u32>,
     image_selector: Option<u32>,
     records: &'a [EngineRecord],
@@ -132,11 +151,13 @@ impl<'a, S: Control> Session<'a, S> {
         Ok(Self {
             consumed: false,
             disable: None,
-            settled: None,
+            checkpoint: None,
             bus: Checked {
                 inner: io,
                 binding,
                 saved: None,
+                post_halt: [None; 3],
+                ptop: [0; 64],
                 ls_fuse: None,
                 image_selector: None,
                 records: cache.records(),
@@ -150,6 +171,7 @@ impl<'a, S: Control> Session<'a, S> {
                     manager: None,
                     lost: false,
                     authentication: Evidence::Unknown,
+                    diagnostic_failure: None,
                     recovery_attempted: false,
                     shutdown_attempted: false,
                     recovered_words: None,
@@ -260,21 +282,49 @@ impl<'a, S: Control> Session<'a, S> {
         }
         let index = io.progress.pending_cursor;
         let restored = io.restore();
-        let scrub = result.map_err(Error::Scrub)?;
+        let managed = falcon.byte_3a7 && !falcon.byte_3a5;
+        let scrub = result.map_err(|error| {
+            // _nv046026rm only requests MAILBOX0 after reading active
+            // VPR. Require the exact same active region throughout.
+            if managed
+                && let Some(DiagnosticFailure::Mailbox(_)) = io.progress.diagnostic_failure
+                && let (Some(index), Ok(Some(words))) = (index, restored)
+                && io.saved == Some(words)
+                && io.post_halt == [Some(words[0]), Some(words[1]), Some(words[2])]
+                && io.halted().is_ok()
+            {
+                self.checkpoint = Some(Checkpoint::Diagnostic((index, words)));
+            }
+            Error::Scrub(error)
+        })?;
         let words = restored.map_err(|_| Error::Cursor)?;
         if io.progress.phase == Phase::Halted {
             io.halted().map_err(|_| Error::Readback)?;
             let completion = scrub.completion.ok_or(Error::Readback)?;
             let before = scrub.decision.initial.ok_or(Error::Readback)?.raw;
-            let after = completion.post_halt.ok_or(Error::Readback)?.raw;
             if completion.after_start != Some(NvStatus::OK)
                 || io.saved.is_none_or(|cycle| cycle[..3] != before)
-                || words.is_none_or(|cycle| cycle[..3] != after || !io.coherent(cycle))
-                || validate_vpr_words(&after).is_err()
             {
                 return Err(Error::Readback);
             }
-            self.settled = index.zip(words);
+            let cycle = index.zip(words).ok_or(Error::Readback)?;
+            if !io.coherent(cycle.1) {
+                return Err(Error::Readback);
+            }
+            // _nv028782rm can return a nonzero timer status on HALT.
+            // _nv046026rm then skips the entire post-halt VPR read.
+            let Some(after) = completion.post_halt else {
+                if managed && completion.status != NvStatus::OK && io.post_halt == [None; 3] {
+                    io.progress.diagnostic_failure =
+                        Some(DiagnosticFailure::Wait(completion.status));
+                    self.checkpoint = Some(Checkpoint::Diagnostic(cycle));
+                }
+                return Err(Error::Readback);
+            };
+            if cycle.1[..3] != after.raw || validate_vpr_words(&after.raw).is_err() {
+                return Err(Error::Readback);
+            }
+            self.checkpoint = Some(Checkpoint::Settled(cycle));
             let auth = io.inner.authentication(io.binding);
             io.same().map_err(|_| Error::Foreign)?;
             let auth = auth.map_err(|_| Error::Authentication(Evidence::Unknown))?;
@@ -287,37 +337,55 @@ impl<'a, S: Control> Session<'a, S> {
         Ok(scrub)
     }
 
-    /// One explicit, bounded reconciliation of a possibly effective start.
+    /// One explicit, bounded reconciliation of a possibly effective start
+    /// or an already restored selector after a post-halt diagnostic failure.
     /// No new start, power change, list release or retry after loss. A late
     /// stop cannot retroactively turn a timeout into an authenticated run.
     pub fn recover(&mut self) -> Result<[u32; 3], Error> {
         let io = &mut self.bus;
-        if io.progress.phase != Phase::StartPending
-            || io.progress.pending_cursor.is_none()
-            || core::mem::replace(&mut io.progress.recovery_attempted, true)
+        if io.progress.shutdown_attempted
+            || io.progress.recovery_attempted
+            || io.progress.cursor_error.is_some()
+            || io.progress.lost
         {
             return Err(Error::Recovery);
         }
+        let candidate = match (
+            &self.checkpoint,
+            io.progress.phase,
+            io.progress.pending_cursor,
+        ) {
+            (Some(Checkpoint::Diagnostic(cycle)), Phase::Halted, None) => Some(*cycle),
+            (None, Phase::StartPending, Some(_)) => None,
+            _ => return Err(Error::Recovery),
+        };
+        io.progress.recovery_attempted = true;
         io.same().map_err(|_| Error::Foreign)?;
         io.halted().map_err(|_| Error::Recovery)?;
         io.halted().map_err(|_| Error::Recovery)?;
         io.progress.phase = Phase::Halted;
-        // The port advances on read. Require two complete cycles before
-        // the sole restoration write, then compare the entire final cycle.
-        let (_, words) = io.cursor().map_err(|_| Error::Readback)?;
-        if !io.coherent(words) {
-            return Err(Error::Readback);
-        }
-        io.halted().map_err(|_| Error::Recovery)?;
-        let index = io.progress.pending_cursor.ok_or(Error::Cursor)?;
-        if io.restore().map_err(|_| Error::Cursor)? != Some(words) {
-            return Err(Error::Readback);
-        }
+        let (index, words) = if let Some(cycle) = candidate {
+            // The diagnostic path has already restored the selector.
+            // Verify two full cycles without selecting it a second time.
+            io.verify_settled(cycle)?;
+            cycle
+        } else {
+            let (_, words) = io.cursor().map_err(|_| Error::Readback)?;
+            if !io.coherent(words) {
+                return Err(Error::Readback);
+            }
+            io.halted().map_err(|_| Error::Recovery)?;
+            let index = io.progress.pending_cursor.ok_or(Error::Cursor)?;
+            if io.restore().map_err(|_| Error::Cursor)? != Some(words) {
+                return Err(Error::Readback);
+            }
+            (index, words)
+        };
         io.halted().map_err(|_| Error::Recovery)?;
         let raw = [words[0], words[1], words[2]];
         validate_vpr_words(&raw).map_err(|_| Error::Readback)?;
         io.progress.recovered_words = Some(raw);
-        self.settled = Some((index, words));
+        self.checkpoint = Some(Checkpoint::Settled((index, words)));
         Ok(raw)
     }
 
@@ -344,7 +412,9 @@ impl<'a, S: Control> Session<'a, S> {
         {
             return Err(Error::Recovery);
         }
-        let settled = self.settled.ok_or(Error::Readback)?;
+        let Some(Checkpoint::Settled(settled)) = self.checkpoint.take() else {
+            return Err(Error::Readback);
+        };
         let (mut falcon, inputs) = self.disable.take().ok_or(Error::Recovery)?;
         io.same().map_err(|_| Error::Foreign)?;
         if falcon.byte_3a5 == falcon.byte_3a7 || falcon.byte_3a6 || falcon.byte_3b4 {
@@ -366,6 +436,7 @@ impl<'a, S: Control> Session<'a, S> {
             }
         }
         io.halted().map_err(|_| Error::Recovery)?;
+        io.recheck_parked(scratch, true)?;
         io.verify_settled(settled)?;
         io.halted().map_err(|_| Error::Recovery)?;
         io.progress.phase = Phase::Disabling;
@@ -378,6 +449,7 @@ impl<'a, S: Control> Session<'a, S> {
                 .and_then(|_| hs::finish_disable(io, &mut falcon))
                 .map_err(|e| Error::Scrub(ReplayError::Driver(e)))?;
             io.halted().map_err(|_| Error::Recovery)?;
+            io.recheck_parked(scratch, true)?;
             io.verify_settled(settled)?;
             io.halted().map_err(|_| Error::Recovery)?;
             io.progress.phase = Phase::PmcRetained;
@@ -389,12 +461,7 @@ impl<'a, S: Control> Session<'a, S> {
             return Err(Error::Recovery);
         }
         io.guard(false).map_err(|_| Error::Recovery)?;
-        let initial = io.pmc;
-        io.parked(scratch)?;
-        if io.pmc != initial {
-            io.progress.lost = true;
-            return Err(Error::Foreign);
-        }
+        io.recheck_parked(scratch, false)?;
         io.verify_settled(settled)?;
         io.guard(false).map_err(|_| Error::Recovery)?;
         io.progress.phase = Phase::Returned;
@@ -403,7 +470,7 @@ impl<'a, S: Control> Session<'a, S> {
 }
 
 impl<S: Control> Checked<'_, S> {
-    fn verify_settled(&mut self, expected: (u32, [u32; 4])) -> Result<(), Error> {
+    fn verify_settled(&mut self, expected: Cycle) -> Result<(), Error> {
         if self.cursor() != Ok(expected) {
             self.progress.cursor_error = Some(LOST);
             return Err(Error::Readback);
@@ -452,8 +519,13 @@ impl<S: Control> Checked<'_, S> {
 
     fn word(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.same()?;
-        let word = self.inner.read32(offset)?;
+        let result = self.inner.read32(offset);
         self.same()?;
+        let word = result.inspect_err(|&status| {
+            if status == LOST {
+                self.progress.lost = true;
+            }
+        })?;
         if word == u32::MAX || word >> 20 == 0xbad {
             self.progress.first_bad_word.get_or_insert((offset, word));
             return Err(LOST);
@@ -461,7 +533,7 @@ impl<S: Control> Checked<'_, S> {
         Ok(word)
     }
 
-    fn parked(&mut self, scratch: &mut TopologyScratch) -> Result<(), Error> {
+    fn parked_snapshot(&mut self, scratch: &mut TopologyScratch) -> Result<u32, Error> {
         let mut pmc = None;
         gp104_fifo_observe::check_parked(scratch, |reg| {
             let word = self.word(reg).map_err(|_| -5)?;
@@ -471,6 +543,11 @@ impl<S: Control> Checked<'_, S> {
             Ok(word)
         })
         .map_err(Error::Parked)?;
+        pmc.ok_or(Error::InvalidProfile)
+    }
+
+    fn parked(&mut self, scratch: &mut TopologyScratch) -> Result<(), Error> {
+        let pmc = self.parked_snapshot(scratch)?;
         // check_parked checked the exact BOOT0, four PBDMAs, routes and
         // all seven lists. Correlate that PTOP with the borrowed cache.
         let top = Topology::decode(BOOT, 4, &scratch.masks[..4], &scratch.words)
@@ -485,20 +562,47 @@ impl<S: Control> Checked<'_, S> {
         {
             return Err(Error::InvalidProfile);
         }
-        for row in 0..9 {
-            let bit = owner::lookup(self.records, 16, row, 6)
-                .map_err(|status| Error::Topology(owner::Error::Lookup(status)))?;
-            if bit >= 32
-                || (bit == 15 && self.records[row as usize].descriptor() != hs::NVDEC_ENGINE)
+        // check_parked established nine unique host ENUMs. Match every
+        // reset route to the published hardware records, including CE.
+        for &header in scratch.words.iter().filter(|&&raw| raw & 0x23 == 0x22) {
+            let tag = (header >> 26) & 15;
+            let column = |field| {
+                owner::lookup(&self.records[..9], 1, tag, field)
+                    .map_err(|status| Error::Topology(owner::Error::Lookup(status)))
+            };
+            let bit = column(6)?;
+            if bit != (header >> 9) & 31
+                || column(3)? != (header >> 21) & 15
+                || (bit == 15 && column(0)? != hs::NVDEC_ENGINE)
             {
                 return Err(Error::InvalidProfile);
             }
         }
-        self.pmc = pmc.ok_or(Error::InvalidProfile)?;
+        self.pmc = pmc;
         if self.pmc & mask != 0 {
             return Err(Error::InvalidProfile);
         }
         self.mask = mask;
+        self.ptop = scratch.words;
+        Ok(())
+    }
+
+    // The cache only projects the NVDEC route. Also reject stable changes
+    // to other engines (including a newly shared reset bit). check_parked
+    // already requires the exact BOOT0, configuration and four lane masks.
+    fn recheck_parked(
+        &mut self,
+        scratch: &mut TopologyScratch,
+        powered: bool,
+    ) -> Result<(), Error> {
+        let expected = self.pmc | if powered { self.mask } else { 0 };
+        let pmc = self
+            .parked_snapshot(scratch)
+            .inspect_err(|_| self.progress.lost = true)?;
+        if pmc != expected || scratch.words != self.ptop {
+            self.progress.lost = true;
+            return Err(Error::Foreign);
+        }
         Ok(())
     }
 
@@ -565,9 +669,11 @@ impl<S: Control> RegisterIo for Checked<'_, S> {
             }
             _ => (),
         }
-        let raw = self.word(offset).inspect_err(|_| {
+        let raw = self.word(offset).inspect_err(|&status| {
             if offset == hs::PMC_ENABLE {
                 self.progress.lost = true;
+            } else if phase == Phase::Halted && offset == hs::NVDEC_BASE + hs::MAILBOX0 {
+                self.progress.diagnostic_failure = Some(DiagnosticFailure::Mailbox(status));
             }
         })?;
         match offset {
@@ -591,6 +697,11 @@ impl<S: Control> RegisterIo for Checked<'_, S> {
             hs::VPR_INDEX if phase == Phase::Untouched => {
                 if self.saved.ok_or(LOST)?[(raw & 3) as usize] != raw {
                     return Err(LOST);
+                }
+            }
+            hs::VPR_INDEX if phase == Phase::Halted => {
+                if let Some(sample) = self.post_halt.get_mut((raw & 3) as usize) {
+                    *sample = Some(raw);
                 }
             }
             hs::PMC_ENABLE => {
@@ -769,7 +880,11 @@ impl<S: Control> Io for Checked<'_, S> {
     }
 
     fn timeout_reset(&mut self) -> Result<(), NvStatus> {
-        self.inner.timeout_reset()
+        // wait_vpr balances both exits even if the diagnostic read failed.
+        // Never reuse a session with an unfinished timeout service.
+        self.inner
+            .timeout_reset()
+            .inspect_err(|_| self.progress.lost = true)
     }
     fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
         if begin {

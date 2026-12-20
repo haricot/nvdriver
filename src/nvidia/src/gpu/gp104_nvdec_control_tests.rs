@@ -746,6 +746,198 @@ fn with_unload(io: Model) -> Model {
     io
 }
 
+// Keep the default synthetic "confirmed" reply armed. None of the
+// diagnostic failure paths may ask the authentication provider.
+fn diagnostic(t: &Topology) -> Model {
+    let mut io = with_unload(parked(t, 0x3a));
+    io.inputs.insert("recover".into(), "1".into());
+    io.reads.insert(NVDEC_BASE + MAILBOX0, vec![0, u32::MAX]);
+    io
+}
+
+#[test]
+fn post_halt_reconciliation_preserves_the_failure_and_never_restarts() {
+    use session::DiagnosticFailure::{Mailbox, Wait};
+    let t = topology();
+    for (ctl, start) in [(0x10, "w:84100:2"), (0x50, "w:84130:2")] {
+        for index in 0..4 {
+            let setup = || {
+                let mut io = diagnostic(&t);
+                io.indexed.as_mut().unwrap().1 = index;
+                io.reads.insert(NVDEC_BASE + CPUCTL, vec![ctl, 0, 0x10]);
+                io
+            };
+            let mut reference = setup();
+            reference.inputs.remove("recover");
+            let (_, blocked) = attempt(&mut reference, &t, normal());
+            assert_eq!(blocked.phase, Phase::Halted);
+            assert!(!reference.trace.iter().any(|e| e == "unload"));
+            let mailbox = reference
+                .trace
+                .iter()
+                .rposition(|e| e == "r:84040:ffffffff")
+                .unwrap();
+            for failure in [
+                Mailbox(NvStatus::INVALID_ARGUMENT),
+                Mailbox(NvStatus::INVALID_LOCK_STATE),
+                Wait(NvStatus(0x11)),
+            ] {
+                let mut io = setup();
+                match failure {
+                    Mailbox(NvStatus::INVALID_ARGUMENT) => io.fail_at = Some(mailbox + 1),
+                    Mailbox(_) => (),
+                    Wait(status) => io.checks = vec![0, status.0],
+                }
+                let (run, state) = attempt(&mut io, &t, normal());
+                match failure {
+                    Mailbox(status) => assert_eq!(
+                        run,
+                        Err(session::Error::Scrub(gp104::ReplayError::Driver(
+                            Error::Provider(status)
+                        )))
+                    ),
+                    Wait(_) => assert_eq!(run, Err(session::Error::Readback)),
+                }
+                assert_eq!(state.diagnostic_failure, Some(failure));
+                assert_eq!(state.phase, Phase::Returned);
+                assert_eq!(state.authentication, Evidence::Unknown);
+                assert_eq!(state.recovered_words, Some([LOW, HIGH, 0x3a]));
+                assert!(state.recovery_attempted && state.shutdown_attempted);
+                assert!(!state.transition_confirmed && !state.lost);
+                assert_eq!(state.pending_cursor, None);
+                assert_eq!(state.cursor_error, None);
+                assert_eq!(io.indexed.unwrap().1, index);
+                assert!(!io.trace.iter().any(|e| e == "authentication"));
+                assert_eq!(
+                    io.trace
+                        .iter()
+                        .filter(|e| matches!(e.as_str(), "w:84100:2" | "w:84130:2"))
+                        .count(),
+                    1
+                );
+                assert!(io.trace.iter().any(|e| e == start));
+                let exit = io.trace.iter().rposition(|e| e == "tr").unwrap();
+                let tail = &io.trace[exit + 1..];
+                let writes = tail
+                    .iter()
+                    .filter(|e| e.starts_with("w:"))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    writes,
+                    [
+                        format!("w:100cd0:{index}"),
+                        "w:84048:1".into(),
+                        "w:84014:ffffffff".into(),
+                        "w:200:40002121".into()
+                    ]
+                );
+                let off = tail.iter().position(|e| e == "w:200:40002121").unwrap();
+                assert!(!tail[off + 1..].iter().any(|e| e.starts_with("r:84")));
+            }
+        }
+    }
+}
+
+#[test]
+fn post_halt_recovery_requires_all_samples_and_the_same_owners() {
+    use policy::Domain::*;
+    let t = topology();
+    let mut reference = diagnostic(&t);
+    assert_eq!(
+        attempt(&mut reference, &t, normal()).1.phase,
+        Phase::Returned
+    );
+    let pos = |text: &str| reference.trace.iter().rposition(|e| e == text).unwrap();
+    let diag = pos("r:84040:ffffffff");
+    let unload = pos("unload");
+    for at in pos("tr")..unload {
+        let mut io = diagnostic(&t);
+        io.fail_at = Some(at + 1);
+        let (run, state) = attempt(&mut io, &t, normal());
+        assert!(run.is_err() && !state.transition_confirmed);
+        assert_eq!(state.recovered_words, None, "{at}");
+        assert!(!io
+            .trace
+            .iter()
+            .any(|e| e == "unload" || e == "authentication"));
+        assert!(!io.trace[at + 1..].iter().any(|e| e.starts_with("w:")));
+    }
+    let vpr = reference.trace[..diag]
+        .iter()
+        .rposition(|e| e == "r:100cd0:1d3000")
+        .unwrap();
+    // Neither a transient change before MAILBOX0 nor a faulty selector
+    // read may be repaired by later matching cycles.
+    for sample in [None, Some(LOW ^ 0x1000)] {
+        let mut io = diagnostic(&t);
+        if let Some(word) = sample {
+            io.sample_at = Some((vpr + 1, word));
+        } else {
+            io.fail_at = Some(vpr + 1);
+        }
+        let (_, state) = attempt(&mut io, &t, normal());
+        assert!(!state.recovery_attempted && !state.transition_confirmed);
+        assert_eq!(state.phase, Phase::Halted);
+        assert!(!io.trace.iter().any(|e| e == "unload"));
+    }
+    for domain in [Pci, Fifo, Power, Memory, Lsfm, Acr] {
+        for at in ["r:84040:ffffffff", "w:100cd0:3", "unload", "w:200:40002121"] {
+            let mut io = diagnostic(&t);
+            io.inputs.insert("revoke".into(), at.into());
+            io.revoke_domain = Some(domain);
+            let (_, state) = attempt(&mut io, &t, normal());
+            assert!(state.lost && !state.transition_confirmed);
+            assert_ne!(state.phase, Phase::Returned);
+            let cut = io.trace.iter().position(|e| e == at).unwrap();
+            assert!(io.trace[cut + 1..].iter().all(|e| e == "tr"));
+        }
+    }
+}
+
+#[test]
+fn post_halt_unload_requires_the_original_pmc_and_entire_parked_fifo() {
+    let t = topology();
+    for bad in [
+        PMC_ON,
+        PMC_OFF ^ 1,
+        PMC_OFF ^ (1 << 30),
+        u32::MAX,
+        0xbad00001,
+    ] {
+        let mut io = diagnostic(&t);
+        io.pmc_after_disable = Some(bad);
+        let (_, state) = attempt(&mut io, &t, normal());
+        assert!(state.lost && !state.transition_confirmed);
+        assert_eq!(state.phase, Phase::DisablePending);
+        assert_eq!(io.trace.last().unwrap(), &format!("r:200:{bad:x}"));
+    }
+    for (reg, bad) in [
+        (0x22700, t.device_words[0] | (15 << 9)), // another engine now shares the NVDEC reset
+        (0x22700, t.device_words[0] ^ (1 << 15)), // stable change to a foreign interrupt
+        (0x2390, 3),
+        (0x3080, 1 << 15),
+        (0x2640, 1 << 31),
+    ] {
+        for before in [true, false] {
+            let mut io = diagnostic(&t);
+            let good = io.reads[&reg][0];
+            let mut replies = vec![good; if before { 2 } else { 4 }];
+            replies.push(bad);
+            io.reads.insert(reg, replies);
+            let (_, state) = attempt(&mut io, &t, normal());
+            assert!(state.lost && !state.transition_confirmed, "{reg:x}");
+            assert_ne!(state.phase, Phase::Returned);
+            assert_eq!(io.trace.iter().any(|e| e == "w:200:40002121"), !before);
+        }
+    }
+    let mut io = diagnostic(&t);
+    io.reads
+        .insert(0x22700, vec![t.device_words[0] | (15 << 9)]);
+    let (_, state) = attempt(&mut io, &t, normal());
+    assert!(!state.engine_touched());
+}
+
 #[test]
 fn gp104_owner_unload_returns_pmc_separately_from_the_run_result() {
     let t = topology();
