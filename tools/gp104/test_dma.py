@@ -202,6 +202,40 @@ class Dma(unittest.TestCase):
         table, notes = self.window_trace((5, 0x456789af), (6, 4))
         verify(notes, True)
 
+    def test_window_replay_requires_both_passes_and_all_derived_fields(self):
+        boot = "01234567-aaaa-bbbb-cccc-123456789abc"
+        head, kernel, digest = "2" * 40, "7.3.8-test", "1" * 64
+        receipt = f"{head} {kernel} {digest}"
+        (self.root/"console").write_text("nvrs-gp104")
+        table, tail = self.window_trace((0x08000000, 3), (16, 4))
+        self.decode(list(table.items()) + tail)
+        data, ok = report.verdict(self.root, "window-observe")
+        self.assertTrue(ok)
+        lines = [f"REPORT=/var/log/nvdriver-gp104/{boot}/handoff-abcdef",
+                 "LIVE=PASS VALIDATION=36/36", f"DMA_BUILD={head}", f"DMA_KERNEL={kernel}",
+                 f"DMA_MODULE_SHA256={digest}", *(f"{k}={v}" for k, v in data.items()),
+                 "LAB_EXIT=0 PHASE=after"]
+        log = "\n".join(lines)
+        notes, routes = replay_dma.parse(log, receipt, boot, window=True)
+        self.assertEqual(notes, list(table.items())[4:-3])
+        self.assertEqual(len(routes), 9)
+        with self.assertRaises(ValueError):
+            replay_dma.parse(log, receipt, boot)
+        with self.assertRaises(ValueError):
+            replay_dma.parse(log, receipt, boot, window=True, scan={})
+        for field in ("LISTES_BRUT", "LISTES_RESTITUEES", "SELECTEURS_RESTITUES",
+                      "SEC2_DMACTL", "WPR_WORDS", "VPR_CANDIDAT", "VPR_WORDS", "CONSOLE_FB",
+                      "SCANOUT_AFTER", "VRAM_REUSE", "ETAT_FINAL"):
+            item = f"{field}={data[field]}"
+            for other in ("", item + "x", item + "\n" + item):
+                with self.assertRaises(ValueError, msg=field):
+                    replay_dma.parse(log.replace(item, other), receipt, boot, window=True)
+        for word in ("38=00000008", "3a=0000003a", "5e=00000003", "ff=00000000"):
+            self.assertIn(word, log)
+            for other in ("", word + " " + word, word[:-1] + "f"):
+                with self.assertRaises(ValueError, msg=word):
+                    replay_dma.parse(log.replace(word, other), receipt, boot, window=True)
+
     def test_window_reports_first_cursor_failure_even_after_recovery(self):
         table, notes = self.window_trace((0x08000000, 3))
         (self.root/"console").write_text("nvrs-gp104")

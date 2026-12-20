@@ -200,6 +200,177 @@ fn model(pairs: &[(&str, &str)], reads: &[(u32, &[u32])]) -> Model {
     }
 }
 
+fn gp104_inputs() -> PredicateInputs {
+    PredicateInputs {
+        nvdec: Some(Nvdec {
+            byte_50: false,
+            byte_423: false,
+        }),
+        sec2_byte_50: Some(false),
+        gpu: GpuFlags {
+            byte_915: true,
+            ..GpuFlags::default()
+        },
+        gpu_90e: false,
+        gpu_914: false,
+        gpu_91f: true,
+        gpu_4de4: 0,
+        max_vpr_index_writes: 1,
+    }
+}
+
+#[test]
+fn gp104_range_is_read_before_early_returns() {
+    for (size, base, expected) in [
+        (0x1234_0000, None, Range8be0::default()),
+        (
+            0xf000_ffff,
+            Some(0xaaaa_ffff),
+            Range8be0 {
+                valid: true,
+                start: 0xaffff << 20,
+                end: (0xbfffe << 20) - 1,
+            },
+        ),
+    ] {
+        let mut io = model(&[], &[(gp104::SIZE, &[size])]);
+        if let Some(value) = base {
+            io.reads.insert(gp104::BASE, vec![value]);
+        }
+        let mut inputs = gp104_inputs();
+        inputs.gpu_4de4 = 0x100;
+        let memory = gp104::MemoryObjects {
+            gpu_1f70_byte_190a: None,
+            memory_manager_828: None,
+        };
+        let decision = gp104::scrub_predicate(&mut io, inputs, memory).unwrap();
+        assert_eq!(decision.range, expected);
+        assert!(!decision.run);
+        assert_eq!(io.trace.len(), 1 + usize::from(base.is_some()));
+    }
+    let result = gp104::RangeRegisters::read(|reg| match reg {
+        gp104::SIZE => Ok(1),
+        gp104::BASE => Err(-5),
+        _ => unreachable!(),
+    });
+    assert_eq!(result, Err(-5));
+}
+
+#[test]
+fn gp104_inaccessible_bar_skips_range_and_vpr_io() {
+    for (enabled, blocked) in [(false, false), (true, true)] {
+        let mut inputs = gp104_inputs();
+        inputs.gpu.byte_915 = enabled;
+        inputs.gpu.byte_918 = blocked;
+        let mut io = model(&[], &[]);
+        let memory = gp104::MemoryObjects {
+            gpu_1f70_byte_190a: None,
+            memory_manager_828: None,
+        };
+        let decision = gp104::scrub_predicate(&mut io, inputs, memory).unwrap();
+        assert!(io.trace.is_empty());
+        assert!(!decision.run);
+        assert_eq!(
+            decision.range,
+            Range8be0 {
+                valid: true,
+                start: 0xfffff << 20,
+                end: (0x10fffe << 20) - 1,
+            }
+        );
+    }
+}
+
+#[test]
+fn gp104_enabled_vpr_fuse_and_engine_diagnostics() {
+    for present in [true, false] {
+        let mut inputs = gp104_inputs();
+        inputs.gpu_914 = true;
+        if !present {
+            inputs.nvdec = None;
+        }
+        for fuse in [0, 1, 2] {
+            let mut io = model(
+                &[("fu", "1ff000")],
+                &[
+                    (gp104::SIZE, &[0]),
+                    (VPR_INDEX, &[0x001d_3000, 0x01ef_f001, 0x3a]),
+                    (0x1ff000, &[fuse]),
+                ],
+            );
+            let memory = gp104::MemoryObjects {
+                gpu_1f70_byte_190a: Some(false),
+                memory_manager_828: None,
+            };
+            let decision = gp104::scrub_predicate(&mut io, inputs, memory).unwrap();
+            assert!(decision.run);
+            assert_eq!(decision.diagnostic_4c0, fuse & 1 == 0);
+            assert_eq!(decision.diagnostic_4cf, !present);
+            assert_eq!(
+                io.trace,
+                [
+                    "r:10e5f4:0",
+                    "w:100cd0:0",
+                    "r:100cd0:1d3000",
+                    "w:100cd0:1",
+                    "r:100cd0:1eff001",
+                    "w:100cd0:2",
+                    "r:100cd0:3a",
+                    "fu:1ff000",
+                    &format!("r:1ff000:{fuse:x}"),
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn gp104_clear_vpr_uses_pascal_memory_objects() {
+    for (field, size, expected) in [
+        (None, None, Ok(false)),
+        (Some(true), None, Ok(false)),
+        (Some(false), None, Err(Error::MissingObject)),
+        (Some(false), Some(0x9ff), Ok(true)),
+        (Some(false), Some(0xa00), Ok(false)),
+        (Some(false), Some(1 << 32), Ok(false)),
+    ] {
+        let memory = gp104::MemoryObjects {
+            gpu_1f70_byte_190a: field,
+            memory_manager_828: size,
+        };
+        let mut io = model(&[], &[(gp104::SIZE, &[0]), (VPR_INDEX, &[0, 1, 0x2a])]);
+        let result = gp104::scrub_predicate(&mut io, gp104_inputs(), memory);
+        assert_eq!(result.map(|d| d.run), expected);
+        assert_eq!(io.trace.len(), 7);
+    }
+}
+
+#[test]
+fn gp104_reversed_vpr_and_missing_sec2() {
+    let memory = gp104::MemoryObjects {
+        gpu_1f70_byte_190a: None,
+        memory_manager_828: None,
+    };
+    for (words, fuse) in [([0x400000, 1, 0x3a], true), ([0, 1, 0x2a], false)] {
+        for skip in [true, false] {
+            let mut io = model(
+                &[("fu", "1ff000")],
+                &[(gp104::SIZE, &[0]), (VPR_INDEX, &words), (0x1ff000, &[1])],
+            );
+            let mut inputs = gp104_inputs();
+            inputs.sec2_byte_50 = None;
+            inputs.gpu_914 = skip;
+            let decision = gp104::scrub_predicate(&mut io, inputs, memory);
+            if skip {
+                assert!(!decision.unwrap().run);
+            } else {
+                assert_eq!(decision, Err(Error::MissingObject));
+            }
+            assert_eq!(io.trace.len(), if !skip && fuse { 9 } else { 7 });
+        }
+    }
+}
+
 fn gpu_flags(model: &Model) -> GpuFlags {
     let flag = |key: &str| model.inputs.get(key).is_some_and(|value| value != "0");
     GpuFlags {

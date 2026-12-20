@@ -48,7 +48,7 @@ impl<'a> Published<'a> {
     pub fn owner(&self) -> Owner {
         self.owner
     }
-    pub fn records(&self) -> &[EngineRecord] {
+    pub fn records(&self) -> &'a [EngineRecord] {
         self.records
     }
     /// The records for the whole borrow of the cache.

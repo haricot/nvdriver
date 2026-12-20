@@ -673,3 +673,19 @@ mod gp104_video {
         &mut LockedGpuRegisters,
     ) -> Result<(), i32> = Table::cancel;
 }
+
+// Retain the joint Max-Q allocation without supplying a timer, scheduler
+// services or any path into a running PCI probe.
+#[unsafe(no_mangle)]
+pub static NV_RS_AUDIT_GP104_FIFO_RESERVE: unsafe fn(
+    &GpuLease,
+    &mut crate::gpu::LockedGpuRegisters,
+    nv_rs_core::mmu::gp10x_reservations::OwnershipReport,
+    nv_rs_core::mmu::gp10x_reservations::ReservationSnapshot<'_>,
+    nv_rs_core::mmu::gp10x_reservations::ProtectionEvidence<'_>,
+    nv_rs_core::mmu::gp10x_geometry::GeometryRequest,
+    &'static mut crate::gp104_residency::fifo::Storage,
+) -> Result<
+    crate::gp104_residency::fifo::Scheduler<'static>,
+    i32,
+> = crate::gp104_residency::fifo::Scheduler::acquire;

@@ -15,6 +15,9 @@ use crate::mmu::pramin;
 use crate::rmapi::gp10x_layout::Projection;
 use core::num::NonZeroU64;
 
+#[path = "pmu_fifo.rs"]
+pub mod fifo;
+
 #[must_use = "keep this claim until cancellation or verified retirement"]
 pub struct PmuClaim {
     id: u64,
@@ -28,6 +31,14 @@ impl PmuClaim {
     }
 }
 
+#[inline(always)]
+fn plan(heap: Projection) -> Result<(AllocationRequest, layout::Layout), Error> {
+    let request =
+        AllocationRequest::for_lsf(0xc6000, false, false, false).map_err(|_| Error::Geometry)?;
+    let layout = layout::plan(heap, request).map_err(|_| Error::Geometry)?;
+    Ok((request, layout))
+}
+
 impl Residency {
     /// As for reserve_capture, a complete physical grant is a prerequisite.
     /// The caller must retain exclusion for the entire tail, including PMU
@@ -38,9 +49,7 @@ impl Residency {
         generation: NonZeroU64,
     ) -> Result<PmuClaim, Error> {
         self.check_generation(generation)?;
-        let request = AllocationRequest::for_lsf(0xc6000, false, false, false)
-            .map_err(|_| Error::Geometry)?;
-        let layout = layout::plan(heap, request).map_err(|_| Error::Geometry)?;
+        let (request, layout) = plan(heap)?;
         let id = self.reserve_span(layout.excluded)?;
         self.last_generation = generation.get();
         Ok(PmuClaim {

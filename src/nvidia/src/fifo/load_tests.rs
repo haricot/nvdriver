@@ -878,8 +878,46 @@ fn traced_read_values_reproduce_the_physical_transcript() {
     }
 }
 
+fn gp104_test_heap(bytes: u64) -> crate::rmapi::gp10x_layout::Projection {
+    use crate::{
+        gpu::legacy_hal::chip::ChipId,
+        mmu::{
+            gp10x_geometry::{GeometryRequest, Gp10xGeometry, ReservationInventory},
+            gp10x_reservations::{maxq, VBIOS_GUARD_BYTES},
+            gp10x_vram::Gp10xCapacity,
+            vram::Range,
+        },
+        rmapi::gp10x_layout::Projection,
+    };
+    let geometry = Gp10xGeometry::plan(
+        Gp10xCapacity::from_register(ChipId::Gp104, 0x208).unwrap(),
+        ReservationInventory {
+            display: Some(&[maxq::SCREEN, maxq::WORK]),
+            firmware: Some(&[Range {
+                start: maxq::TOP - VBIOS_GUARD_BYTES,
+                end: maxq::TOP,
+            }]),
+            existing_allocations: Some(&[]),
+            other: Some(&[]),
+            vpr: Some(&[]),
+            wpr: Some(&[]),
+        },
+        GeometryRequest {
+            alignment: 4096,
+            internal_bytes: bytes,
+            min_user_bytes: 65536,
+        },
+    )
+    .unwrap();
+    Projection::new(geometry).unwrap()
+}
+
 #[test]
 fn gp104_stop_with_shared_list_and_late_faults() {
+    use crate::{
+        gpu::gp10x_secure_transport::residency::{Error as GrantError, Residency},
+        mmu::gp10x_reservations::CaptureId,
+    };
     use crate::{
         gpu::{gp104_nvdec_ownership::TopologyScratch, timeout::GpuId},
         mmu::{engine_cache::EngineCache, engine_discovery::Topology, placement::InternalHeap},
@@ -933,24 +971,98 @@ fn gp104_stop_with_shared_list_and_late_faults() {
     // Exactly 14 page-rounded grants. Abort atomically even if only
     // the final allocation fails, or a firmware exclusion is touched.
     let top = 0x1fd210000;
+    let mut spans = [[crate::mmu::vram::Range { start: 0, end: 0 }; 2]; 7];
     for (start, end) in [(top - 0xd0000, top), (0, 0x2110000), (0, 8 << 30)] {
         let mut heap = InternalHeap::<4>::new(start, end).unwrap();
         let before = heap;
         assert!(matches!(
-            Stop::reserve(&published, capacity, &mut heap),
+            Stop::reserve(&published, capacity, &mut heap, &mut spans),
             Err(Error::Memory)
         ));
         assert_eq!(heap, before);
     }
+    let mut heap = InternalHeap::<4>::new(top - 0xe0000, top).unwrap();
+    let stop = Stop::reserve(&published, capacity, &mut heap, &mut spans).unwrap();
+    assert!(heap.free_ranges().is_empty());
+    assert_eq!(stop.spans().len(), 14);
     let buffers: Vec<_> = (0..14).map(|i| 0x1fd200 - 16 * i).collect();
+    let expected = owners(records, &buffers, None);
+    for (pair, owner) in stop.spans().as_chunks::<2>().0.iter().zip(&expected) {
+        assert_eq!(
+            owner.unwrap().buffers.unwrap().address,
+            [pair[0].start, pair[1].start]
+        );
+    }
+    let id = CaptureId {
+        gpu_id: 1,
+        generation: 1.try_into().unwrap(),
+    };
+    let plan = gp104_test_heap(8 << 20);
+    let mut slot = Residency::new();
+    assert!(matches!(
+        slot.reserve_pmu_fifo_capture(
+            plan,
+            CaptureId { gpu_id: 2, ..id },
+            &published,
+            capacity,
+            &mut spans
+        ),
+        Err(GrantError::Foreign)
+    ));
+    assert_eq!(slot.occupied(), None);
+    // Find the final pair's lower bound, then refuse the last page
+    // without consuming the generation or publishing a partial claim.
+    let mut probe = slot
+        .reserve_pmu_fifo_capture(plan, id, &published, capacity, &mut spans)
+        .unwrap();
+    let needed = plan.internal().end - slot.occupied().unwrap().start;
+    assert!(probe.pmu().is_none());
+    slot.cancel_pmu_fifo(&mut probe).unwrap();
+    let mut short = Residency::new();
+    for bytes in [needed - 65536, needed] {
+        assert!(matches!(
+            short.reserve_pmu_fifo_capture(
+                gp104_test_heap(bytes),
+                id,
+                &published,
+                capacity,
+                &mut spans
+            ),
+            Err(GrantError::Geometry)
+        ));
+        assert_eq!(short.occupied(), None);
+    }
+    let mut exact = short
+        .reserve_pmu_fifo_capture(
+            gp104_test_heap(needed + 65536),
+            id,
+            &published,
+            capacity,
+            &mut spans,
+        )
+        .unwrap();
+    short.cancel_pmu_fifo(&mut exact).unwrap();
     for fault in [
         "ok", "owner", "overlap", "active", "timeout", "busy", "reopened",
     ] {
-        let mut heap = InternalHeap::<4>::new(top - 0xe0000, top).unwrap();
-        let mut stop = Stop::reserve(&published, capacity, &mut heap).unwrap();
-        assert!(heap.free_ranges().is_empty());
-        assert_eq!(stop.spans().len(), 14);
-        let mut owners = owners(records, &buffers, None);
+        let mut slot = Residency::new();
+        let mut bound = slot
+            .reserve_pmu_fifo_capture(plan, id, &published, capacity, &mut spans)
+            .unwrap();
+        let reserved = slot.occupied().unwrap();
+        assert!(bound.pmu().is_none());
+        let mut owners: Vec<_> = bound
+            .spans()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                Some(Owner {
+                    buffers: Some(Buffers::at_init([pair[0].start, pair[1].start])),
+                    scheduler_50: false,
+                })
+            })
+            .collect();
         match fault {
             "owner" => owners[6] = None,
             "overlap" => {
@@ -960,7 +1072,7 @@ fn gp104_stop_with_shared_list_and_late_faults() {
                     .buffers
                     .as_mut()
                     .unwrap()
-                    .address[1] = stop.spans()[4].start;
+                    .address[1] = bound.spans()[4].start;
             }
             "active" => {
                 owners[6]
@@ -1020,7 +1132,18 @@ fn gp104_stop_with_shared_list_and_late_faults() {
             masks: [0; 16],
             words: [0; 64],
         };
-        let result = stop.run(&mut io, &inputs, &mut state, &mut scratch);
+        assert_eq!(
+            bound.stop(
+                &Residency::new(),
+                &mut io,
+                &inputs,
+                &mut state,
+                &mut scratch
+            ),
+            Err(Error::Owner)
+        );
+        assert!(io.events.is_empty());
+        let result = bound.stop(&slot, &mut io, &inputs, &mut state, &mut scratch);
         let expected = match fault {
             "owner" | "overlap" | "active" => Err(Error::Owner),
             "timeout" => Err(Error::Engine {
@@ -1037,10 +1160,21 @@ fn gp104_stop_with_shared_list_and_late_faults() {
         assert_eq!(result, expected, "{fault}");
         let count = io.events.len();
         assert_eq!(
-            stop.run(&mut io, &inputs, &mut state, &mut scratch),
+            bound.stop(&slot, &mut io, &inputs, &mut state, &mut scratch),
             Err(Error::Consumed)
         );
         assert_eq!(io.events.len(), count);
+        assert_eq!(slot.cancel_pmu_fifo(&mut bound), Err(GrantError::Busy));
+        assert_eq!(slot.occupied(), Some(reserved));
+        assert_eq!(bound.pmu().is_some(), result.is_ok());
+        if let Some(pmu) = bound.pmu() {
+            assert_eq!(pmu.layout().graphics.internal().end, reserved.start);
+            assert_eq!(pmu.layout().excluded.end, reserved.end);
+            assert!(bound
+                .spans()
+                .iter()
+                .all(|b| b.end <= pmu.layout().excluded.start));
+        }
         if result == Err(Error::Owner) {
             assert!(io.events.is_empty());
             continue;

@@ -4,6 +4,8 @@
 pub(crate) mod channel;
 #[path = "gp104_residency/console.rs"]
 pub(crate) mod console;
+#[path = "gp104_residency/fifo.rs"]
+pub(crate) mod fifo;
 // The QEMU EDU device has no PCI display adapter or fbcon services.
 #[cfg(not(nv_rs_edu_guest))]
 #[path = "gp104_residency/retained.rs"]
@@ -94,7 +96,8 @@ fn check_maxq_engines(io: &mut GpuRegisters) -> Result<(), i32> {
 
 // Keep physical ownership, WPR/VPR coverage and all display interlocks
 // identical across both firmware profiles. No allocator choice by size.
-fn checked_heap(
+#[inline(never)]
+fn checked_inventory(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
     owner: OwnershipReport,
@@ -148,7 +151,22 @@ fn checked_heap(
         // or either workspace. Require explicit coverage in this inventory.
         let io = guard.gp104_residency_io().1;
         scanout::check_ranges(io, &snapshot)?;
-        check_maxq_engines(io)?;
+    }
+    Ok(heap)
+}
+
+// Standalone firmware callers already require an independently parked FIFO.
+fn checked_heap(
+    lease: &GpuLease,
+    guard: &mut LockedGpuRegisters,
+    owner: OwnershipReport,
+    snapshot: ReservationSnapshot<'_>,
+    protections: ProtectionEvidence<'_>,
+    request: GeometryRequest,
+) -> Result<Projection, i32> {
+    let heap = checked_inventory(lease, guard, owner, snapshot, protections, request)?;
+    if lease.device()? == 0x1be0 {
+        check_maxq_engines(guard.gp104_residency_io().1)?;
     }
     Ok(heap)
 }
@@ -261,6 +279,7 @@ impl PmuReservation {
 
 fn reservation_errno(e: Error) -> i32 {
     match e {
+        Error::Foreign => -19,
         Error::Busy => -16,
         Error::Exhausted => -75,
         Error::StaleCapture => -116,

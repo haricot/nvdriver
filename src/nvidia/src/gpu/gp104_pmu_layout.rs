@@ -55,6 +55,7 @@ fn take(cursor: &mut u64, bytes: u64) -> Result<Range, Error> {
 /// The inventory behind the projection must still account for every other
 /// firmware, display, protection and allocator exclusion. Even an aligned
 /// range inside the BAR apertures says nothing about such ownership.
+#[inline(always)]
 pub fn plan(full: Projection, request: AllocationRequest) -> Result<Layout, Error> {
     if full.capacity().chip() != ChipId::Gp104 {
         return Err(Error::Chip);

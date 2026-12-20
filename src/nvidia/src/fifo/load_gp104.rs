@@ -47,29 +47,32 @@ fn request(capacity: init::Capacity, graphics: bool) -> Result<Request, Error> {
 #[must_use]
 pub struct Stop<'a> {
     records: &'a [EngineRecord],
-    spans: [[Range; 2]; 7],
+    spans: &'a [[Range; 2]; 7],
     attempted: bool,
 }
 
 impl<'a> Stop<'a> {
     /// Reserve from a *previously granted* allocator, in first-engine order.
+    /// Only a successful return publishes the caller-owned scratch array.
     /// No partial allocation escapes on failure. The scheduler must initialize
     /// its own empty owners on these buffers before run can use them.
     pub fn reserve(
-        cache: &'a engine_cache::Published<'_>,
+        cache: &engine_cache::Published<'a>,
         capacity: init::Capacity,
         heap: &mut InternalHeap<4>,
+        spans: &'a mut [[Range; 2]; 7],
     ) -> Result<Self, Error> {
         let records = cache.records();
         validate_records(records)?;
         let mut next = *heap;
-        let mut spans = [[Range { start: 0, end: 0 }; 2]; 7];
+        let mut seen = 0u32;
         for i in 0..9 {
             let (list, _, _) = row(records, i).map_err(Error::Service)?;
-            let pair = &mut spans[list as usize];
-            if pair[0].end != 0 {
+            if seen & (1 << list) != 0 {
                 continue;
             }
+            seen |= 1 << list;
+            let pair = &mut spans[list as usize];
             let req = request(capacity, list == 0)?;
             for span in pair {
                 let allocation = next.allocate(req).map_err(|_| Error::Memory)?;
@@ -92,6 +95,14 @@ impl<'a> Stop<'a> {
     /// The allocator must include these ranges in its live inventory.
     pub fn spans(&self) -> &[Range] {
         self.spans.as_flattened()
+    }
+
+    pub(crate) fn records(&self) -> &'a [EngineRecord] {
+        self.records
+    }
+
+    pub(crate) fn attempted(&self) -> bool {
+        self.attempted
     }
 
     /// The caller retains the power, scheduler and register locks and the
@@ -121,7 +132,7 @@ impl<'a> Stop<'a> {
         }
         // _nv028181rm discovers missing owners *after* disabling scheduling.
         // Check all of them here before the first disable.
-        for (owner, pair) in state.owners.iter().zip(&self.spans) {
+        for (owner, pair) in state.owners.iter().zip(self.spans) {
             let init = Buffers::at_init(pair.map(|r| r.start));
             if !owner.is_some_and(|o| o.buffers == Some(init) && !o.scheduler_50) {
                 return Err(Error::Owner);

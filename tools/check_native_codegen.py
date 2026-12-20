@@ -12,7 +12,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = [
-    'GP104_DISP_SOURCE', 'GP104_IMAGE_SAVE', 'GP104_IMAGE_RESTORE',
+    'GP104_FIFO_RESERVE', 'GP104_DISP_SOURCE', 'GP104_IMAGE_SAVE', 'GP104_IMAGE_RESTORE',
     'GP104_VIDEO_RESERVE', 'GP104_VIDEO_INSTALL',
     'GP104_VIDEO_SLOT', 'GP104_VIDEO_DESCRIPTOR',
     'GP104_VIDEO_BIND', 'GP104_VIDEO_RETIRE',
@@ -106,7 +106,7 @@ def main(argv=None) -> None:
         'undefined_symbols': undefined_symbols,
         'scope': (
             'Compile-only retained production SmallVm prepare/freeze/close and native payload '
-            'composition/writers plus GP104 display source mask, EVO video reservation, installation, slot, descriptor, '
+            'composition/writers plus GP104 FIFO reservation, display source mask, EVO video reservation, installation, slot, descriptor, '
             'binding, retirement, drain and cancel, VRAM owner methods, firmware unpack/close and native WPR '
             'policy/gather and selected LSF image construction/headers/boot descriptors and '
             'concrete shared BAR2 prepare/close/freeze/bind/retire/reference/insert/remove and '

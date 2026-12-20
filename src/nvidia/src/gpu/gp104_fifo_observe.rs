@@ -25,7 +25,9 @@ pub fn check_parked(
     sample_fifo(scratch, read, |_, _| {}, Some(true))
 }
 
-pub(crate) fn check_enabled(
+/// Read-only precondition for an independently owned, enabled scheduler.
+/// The returned topology must be associated with that same device lock.
+pub fn check_enabled(
     scratch: &mut TopologyScratch,
     read: impl FnMut(u32) -> Result<u32, i32>,
 ) -> Result<(), i32> {

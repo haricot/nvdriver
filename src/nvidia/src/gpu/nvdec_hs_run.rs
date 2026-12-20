@@ -21,7 +21,8 @@
 //! Falcon+1e0 (_nv028457rm), the start at Falcon+1c8 (_nv028764rm), and the
 //! wait MemorySystem+c80 (_nv046026rm with _nv028782rm).
 //!
-//! Only the path a GV100 takes is implemented. The following original
+//! The separate GP104 module covers only the Pascal predicate. The loader
+//! implements the GV100 path. The following original
 //! branches return `Error::Unsupported` instead of being guessed:
 //! - NVDEC+423 set together with a true result of the GPU+20c8 function at
 //!   +270: the original then uses the bundle at NVDEC+268 and Falcon+230
@@ -51,6 +52,9 @@ use super::{
     registers::RegisterIo,
 };
 use nv_rs_abi::NvStatus;
+
+#[path = "gp104_nvdec_scrub.rs"]
+pub mod gp104;
 
 /// Falcon register bases the NVDEC function at +3c8 (_nv046934rm) reports.
 pub const NVDEC_BASE: u32 = 0x8_4000;

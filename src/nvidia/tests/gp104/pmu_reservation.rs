@@ -407,3 +407,176 @@ fn shadow_transfer_is_bounded_verified_and_never_grants_a_start() {
         assert!(guard.slot.occupied().is_none());
     }
 }
+
+use crate::gp104_residency::fifo::{Scheduler, Storage as SchedulerStorage};
+use nv_rs_core::gpu::nvdec_hs_run::gp104::{BASE, SIZE};
+
+fn scheduler_storage() -> Box<SchedulerStorage> {
+    // Match the driver's zeroed private per-device allocation. Storage
+    // permits zero even for the unpublished cache and topology fields.
+    unsafe { Box::new_zeroed().assume_init() }
+}
+
+fn enabled(loader: &mut Loader) -> ReservationFixture {
+    let mut f = posted_gp104(loader);
+    let regs = &mut f.guard.io.registers;
+    regs.extend([(0x2630, 0), (0x2008, 4096), (SIZE, 0), (BASE, u32::MAX)]);
+    // Distinct instances for the Max-Q NVENC and copy engines.
+    for (tag, instance) in [(4, 1), (5, 2), (6, 3), (8, 1)] {
+        regs.insert(0x22708 + tag * 12, 5 | instance << 26);
+    }
+    f
+}
+
+fn schedule<'a>(
+    f: &mut ReservationFixture,
+    cache: &'a mut SchedulerStorage,
+) -> Result<Scheduler<'a>, i32> {
+    let lease = f.guard.gpu;
+    unsafe {
+        Scheduler::acquire(
+            &lease,
+            &mut f.guard,
+            f.owner,
+            f.snapshot,
+            f.protections,
+            f.request,
+            cache,
+        )
+    }
+}
+
+#[test]
+fn fifo_generation_owns_all_buffers_and_the_pmu_tail() {
+    let mut origin = fixture();
+    let mut other = fixture();
+    let mut f = enabled(&mut origin);
+    let mut peer = enabled(&mut other);
+    let mut cache = scheduler_storage();
+    let before = f.guard.io.clone();
+    let mut held = schedule(&mut f, &mut cache).unwrap();
+    assert_eq!(f.guard.io, before);
+    let span = f.guard.slot.occupied().unwrap();
+    assert_eq!(span.end, (8 << 30) - VBIOS_GUARD_BYTES);
+    assert_eq!(held.records().len(), 10);
+    f.guard.io.registers.insert(0x2630, 0x7f);
+    assert!(matches!(held.pmu(&mut f.guard), Err(-16)));
+    assert!(matches!(held.pmu(&mut peer.guard), Err(-19)));
+    f.guard.io.registers.insert(0x2630, 0);
+    let buffers = held.spans();
+    assert_eq!(buffers.len(), 14);
+    for (i, b) in buffers.iter().enumerate() {
+        assert_eq!(b.end - b.start, 65536);
+        assert!(b.start >= span.start && b.end < 0x1ffe00000);
+        for prev in &buffers[..i] {
+            assert!(prev.end <= b.start || b.end <= prev.start);
+        }
+    }
+    assert_eq!(span.start, buffers.iter().map(|b| b.start).min().unwrap());
+    assert_eq!(held.cancel(&mut peer.guard), Err(Error::Foreign));
+    let mut fresh = scheduler_storage();
+    assert!(matches!(schedule(&mut f, &mut fresh), Err(-16)));
+    let gpu = f.guard.gpu;
+    assert!(matches!(
+        unsafe {
+            PmuReservation::acquire(
+                &gpu,
+                &mut f.guard,
+                f.owner,
+                f.snapshot,
+                f.protections,
+                f.request,
+            )
+        },
+        Err(-16)
+    ));
+    assert_eq!(f.guard.slot.occupied(), Some(span));
+    held.cancel(&mut f.guard).unwrap();
+    assert_eq!(held.cancel(&mut f.guard), Err(Error::Foreign));
+    assert_eq!(f.guard.slot.occupied(), None);
+    assert!(matches!(schedule(&mut f, &mut fresh), Err(-116)));
+    assert_eq!(f.guard.slot.occupied(), None);
+}
+
+#[test]
+fn fifo_reservation_requires_an_independent_inventory_and_a_live_lease() {
+    let mut origin = fixture();
+    let mut other = fixture();
+    let mut f = enabled(&mut origin);
+    let lease = enabled(&mut other).guard.gpu;
+    let mut cache = scheduler_storage();
+    assert!(matches!(
+        unsafe {
+            Scheduler::acquire(
+                &lease,
+                &mut f.guard,
+                f.owner,
+                f.snapshot,
+                f.protections,
+                f.request,
+                &mut cache,
+            )
+        },
+        Err(-19)
+    ));
+    for fault in 0..15 {
+        let mut f = enabled(&mut origin);
+        let mut cache = scheduler_storage();
+        let regs = &mut f.guard.io.registers;
+        match fault {
+            0 => f.owner.prior_engines_quiesced = Evidence::Unknown,
+            1 => f.protections.id.generation = 2.try_into().unwrap(),
+            2 => f.snapshot.id.gpu_id += 1,
+            3 => f.snapshot.inventory.display = Some(&[]),
+            4 => f.snapshot.wpr1 = Wpr1Observation::Unknown,
+            5 => f.snapshot.vpr_status = Some(0x3a),
+            6 => f.protections.additional_wpr = None,
+            7 => f.request.internal_bytes = 4 << 20,
+            8 => {
+                regs.insert(0x2630, 0x7f);
+            }
+            9 => {
+                regs.insert(0x2008, 4095);
+            }
+            10 => {
+                regs.insert(SIZE, 0xbad00001);
+            }
+            11 => {
+                regs.insert(SIZE, 1);
+            }
+            12 => {
+                regs.extend([(SIZE, 1), (BASE, 128)]);
+            }
+            13 => {
+                regs.insert(0x2638, 1);
+            }
+            _ => {
+                regs.insert(0x22700, 0);
+            }
+        }
+        let before = f.guard.io.clone();
+        assert!(schedule(&mut f, &mut cache).is_err(), "fault {fault}");
+        assert_eq!(f.guard.io, before);
+        assert_eq!(f.guard.slot.occupied(), None);
+    }
+}
+
+#[test]
+fn fifo_range_requires_coverage_of_the_inclusive_last_byte() {
+    let mut origin = fixture();
+    let mut f = enabled(&mut origin);
+    let mut cache = scheduler_storage();
+    f.guard.io.registers.extend([(SIZE, 1), (BASE, 128)]);
+    f.snapshot.inventory.other = Some(&[Range {
+        start: 128 << 20,
+        end: (129 << 20) - 1,
+    }]);
+    assert!(matches!(schedule(&mut f, &mut cache), Err(-16)));
+    f.snapshot.inventory.other = Some(&[Range {
+        start: 128 << 20,
+        end: 129 << 20,
+    }]);
+    let mut held = schedule(&mut f, &mut cache).unwrap();
+    assert!(held.spans().iter().all(|b| b.start >= 129 << 20));
+    held.cancel(&mut f.guard).unwrap();
+}

@@ -22,7 +22,7 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def parse(text, receipt, boot, *, scan=None, surface=False):
+def parse(text, receipt, boot, *, scan=None, surface=False, window=False):
     head, kernel, digest = receipt.split()
     require(re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{64}", digest),
             "Reçu incorrect")
@@ -43,6 +43,11 @@ def parse(text, receipt, boot, *, scan=None, surface=False):
                     LAB_EXIT="0 PHASE=after")
     for field in [*report.FIELDS[3:], "PMU_RESET", "PMU_START", "FIRMWARE_AUTH", "DISPLAY_ENGINE_STOP"]:
         expected[field] = "NON_ATTEINT"
+    if window:
+        require(scan is None and not surface, "Modes de collecte incompatibles")
+        expected.update(WPR_VPR_CAPTURE="PASS", VRAM_REUSE="REFUSEE")
+    else:
+        require(not any(s.startswith("LISTES_") for s in rows), "Suspension inattendue")
     for key, value in expected.items():
         require(get(key) == value, f"Rapport incompatible {key}")
 
@@ -73,7 +78,16 @@ def parse(text, receipt, boot, *, scan=None, surface=False):
         notes.extend((base + 32 + tag, raw) for tag, raw in zip(routes, engines))
     notes += [(0x482, cap), (0x481, 0), (0x404, pci("END")), (0x405, 0)]
     findings = {}
-    require(report.dma_findings(notes, findings), "Vidange ou relevé incohérent")
+    if window:
+        items = get("LISTES_BRUT").split()
+        require(0 < len(items) <= 160 and all(re.fullmatch("[0-9a-f]{2}=[0-9a-f]{8}", s)
+                                              for s in items), "Notes des listes invalides")
+        tail = [(0xd00 + int(s[:2], 16), int(s[3:], 16)) for s in items]
+        require(report.window_findings(notes + tail, findings,
+                                       lambda name: get(name.upper() + "_FB")),
+                "Suspension, protections ou restitution incohérentes")
+    else:
+        require(report.dma_findings(notes, findings), "Vidange ou relevé incohérent")
     if scan is not None:
         items = get("SCAN_RAW").split()
         require(0 < len(items) <= 300 and all(re.fullmatch("[56][0-9a-f]{2}=[0-9a-f]{8}", s)
@@ -139,8 +153,14 @@ def saved():
     gates.offline(state, digest)
     launch = (path / "launch.log").read_text().splitlines()
     surface = "MODE=surface-observe" in launch
+    window = "MODE=window-observe" in launch
     scan = {} if surface or "MODE=scan-observe" in launch else None
-    if surface:
+    if window:
+        mode, token = "window-observe", "LISTES"
+        require(launch[-4:] == ["ETAT_FINAL=PROGRAMMATION_RETABLIE", "RELECTURE_SIGNAL_FIN=OUI",
+                               "LAB_EXIT=0 PHASE=after", "LAUNCH_EXIT=0"],
+                "Fin de collecte des listes incomplète")
+    elif surface:
         mode, token = "surface-observe", "EVO"
     else:
         mode, token = ("scan-observe", "ECRAN") if scan is not None else ("dma-observe", "DMA")
@@ -150,7 +170,7 @@ def saved():
         require(launch.count(line) == 1, "Confirmation locale ou reçu absent")
     text = (path / "result.log").read_text()
     notes, routes = parse(text, receipt,
-                          (path / "boot").read_text().strip(), scan=scan, surface=surface)
+                          (path / "boot").read_text().strip(), scan=scan, surface=surface, window=window)
     require(not subprocess.check_output(["git", "status", "--porcelain"]), "Sources locales modifiées")
     subprocess.run(["git", "merge-base", "--is-ancestor", head, "HEAD"], check=True)
     subprocess.run(["git", "diff", "--quiet", head, "HEAD", "--", ".", ":(exclude)tools/gp104/",
@@ -161,6 +181,8 @@ def saved():
     print(f"REJEU_MODULE=PASS LECTURES={len(trace)} SORTIES_FIFO_580=PASS PAIRES={pairs}")
     from replay_engine_cache import replay
     replay(notes, routes)
+    if window:
+        print("RELECTURE_LISTES=PASS SOURCE=RAPPORT SUSPENDUES=7/7 RESTITUEES=7/7 VRAM_REUSE=REFUSEE")
     if scan is not None:
         from replay_engine_cache import rust_check
         require(not scan["missing"], "Canaux non imprimés, rejeu intégral impossible")
