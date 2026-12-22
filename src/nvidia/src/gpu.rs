@@ -110,6 +110,7 @@ pub mod gp10x_activation;
 pub mod gp10x_fecs;
 pub mod gp10x_firmware;
 pub mod gp10x_secure_transport;
+pub mod gp10x_vpr_scrub;
 pub mod gr_fecs_start;
 pub mod gr_global_buffers;
 pub mod gr_golden;
