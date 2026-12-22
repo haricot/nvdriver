@@ -569,7 +569,6 @@ pub struct Transport {
     /// Per-instance transport ID distinguishing distinct allocations and
     /// same-storage `Transport::default()` replacements.
     transport_id: u64,
-    command_heads: [u32; 2],
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
@@ -622,25 +621,15 @@ pub struct Transport {
     /// queue-rejected MSGQ frames throughout that call independently of the
     /// saturating diagnostic counters.
     execute_irregular: bool,
+    /// Selects Pascal's `0x10_a4a0` / `0x10_a4a4` command queue doorbells.
+    pascal_heads: bool,
     /// Private authoritative GV100 fan cooling record bound to this transport.
     fan_cooling: TransportFanCooling,
 }
 
 impl Default for Transport {
     fn default() -> Self {
-        Self::with_command_heads([HPQ_HEAD, LPQ_HEAD])
-    }
-}
-
-impl Transport {
-    /// NVIDIA's Pascal framebuffer queues use the `0x10_a4a0` / `0x10_a4a4` command doorbells.
-    pub fn for_pascal() -> Self {
-        Self::with_command_heads([PASCAL_HPQ_HEAD, PASCAL_LPQ_HEAD])
-    }
-
-    fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
-            command_heads,
             transport_id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
             memory: None,
             ready: false,
@@ -667,14 +656,27 @@ impl Transport {
             interrupt_entry: None,
             last_execute_published: false,
             execute_irregular: false,
+            pascal_heads: false,
             fan_cooling: TransportFanCooling::default(),
+        }
+    }
+}
+
+impl Transport {
+    /// NVIDIA's Pascal framebuffer queues use the `0x10_a4a0` / `0x10_a4a4` command doorbells.
+    pub fn for_pascal() -> Self {
+        Self {
+            pascal_heads: true,
+            ..Self::default()
         }
     }
 
     pub fn command_head(&self, queue: Queue) -> u32 {
-        match queue {
-            Queue::High => self.command_heads[0],
-            Queue::Low => self.command_heads[1],
+        match (self.pascal_heads, queue) {
+            (true, Queue::High) => PASCAL_HPQ_HEAD,
+            (true, Queue::Low) => PASCAL_LPQ_HEAD,
+            (false, Queue::High) => HPQ_HEAD,
+            (false, Queue::Low) => LPQ_HEAD,
         }
     }
 
