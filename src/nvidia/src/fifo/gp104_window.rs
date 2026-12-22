@@ -503,10 +503,11 @@ impl Storage {
                         &cache,
                     )?;
                 }
-                self.power
-                    .run(io, &baseline, &mut self.scratch, &self.topology, &saved)?;
+                return self
+                    .power
+                    .run(io, &baseline, &mut self.scratch, &self.topology, &saved);
             }
-            Ok(())
+            Ok(None)
         })();
         let restored = if self.power.pending || self.power.lost {
             // Preserve all seven suspension bits after uncertain recovery.
@@ -522,13 +523,18 @@ impl Storage {
         io.note(0x59, self.attempted);
         io.note(0x5a, probe.recovery_required() as u32);
         restored?;
-        op?;
+        let after_pmc = op?;
         identity(io)?;
         fifo::check_enabled(&mut self.scratch, |r| read(io, r))?;
         if !unchanged(&self.scratch, &self.topology) {
             return Err(-116);
         }
-        saved.verify(io, Some(0x5d))?;
+        let after_resume = if qualify {
+            Some(saved.readback(io, Some(0x5d))?)
+        } else {
+            saved.verify(io, Some(0x5d))?;
+            None
+        };
         empty(io, 0, 0x5c)?;
         if !matches(&sample(io, 0x90, engines)?, &baseline) {
             return Err(-116);
@@ -542,6 +548,14 @@ impl Storage {
             if !self.provider.matches(&cache) {
                 return Err(-116);
             }
+            // Report the two already verified samples only after the
+            // lists are back. No additional read or selector write.
+            let (Some(parked), Some(resumed)) = (after_pmc, after_resume) else {
+                return Err(-116);
+            };
+            io.note(0x8f, 10);
+            parked.report(io, 0xc4);
+            resumed.report(io, 0xf3);
             io.note(0x8d, 1);
             io.owned()?;
             self.complete = true;

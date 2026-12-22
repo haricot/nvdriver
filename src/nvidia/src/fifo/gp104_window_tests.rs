@@ -1072,6 +1072,62 @@ fn qualification_cannot_prepare_an_acr_image_under_the_pci_owner() {
 }
 
 #[test]
+fn qualification_reports_the_verified_cycles_in_selector_order() {
+    let mut baseline = Model::qualification();
+    baseline.run().unwrap();
+    for wpr in 0..6 {
+        for vpr in 0..4 {
+            let mut io = Model {
+                wpr,
+                vpr,
+                vpr_three: 0x1000,
+                ..Model::qualification()
+            };
+            io.run().unwrap();
+            assert_eq!(io.reads.len(), baseline.reads.len());
+            assert_eq!(io.writes.len(), 42);
+            assert_eq!((io.wpr, io.vpr), (wpr, vpr));
+            let words = [
+                0x0800_0000,
+                0x1001,
+                0x1fff_fe02,
+                3,
+                0x1004,
+                0x1005,
+                0x38,
+                0x39,
+                0x3a,
+                0x1003,
+            ];
+            let start = io.notes.iter().position(|v| *v == (0x8f, 10)).unwrap();
+            for (i, base) in [0xc4, 0xf3].into_iter().enumerate() {
+                for (j, raw) in words.iter().enumerate() {
+                    assert_eq!(io.notes[start + 1 + 10 * i + j], (base + j as u32, *raw));
+                }
+            }
+            assert_eq!(io.notes[start + 21], (0x8d, 1));
+        }
+    }
+    // A changed final word, including opaque VPR bits, must not
+    // publish a partial pair. The scheduler has already resumed.
+    for index in baseline.reads.len() - 20..baseline.reads.len() {
+        let mut io = Model {
+            drift: Some((index, 0x10)),
+            ..Model::qualification()
+        };
+        assert_eq!(io.run(), Err(-116));
+        assert_eq!(io.scheduler, 0);
+        assert!(!io
+            .notes
+            .iter()
+            .any(|&(code, _)| { matches!(code, 0x8d | 0x8f | 0xc4..=0xcd | 0xf3..=0xfc) }));
+    }
+    let mut io = Model::capacity();
+    io.run().unwrap();
+    assert!(!io.notes.iter().any(|&(code, _)| code == 0x8f));
+}
+
+#[test]
 fn qualification_requires_two_stable_stops_then_both_protection_cycles() {
     let mut m = Model::qualification();
     m.run().unwrap();

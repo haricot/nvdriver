@@ -176,6 +176,28 @@ fn clear_requires_a_second_indexed_read_after_halt() {
 }
 
 #[test]
+fn gp104_clear_tracks_the_same_valid_words() {
+    let mut io = transport(0x2a);
+    let clean = replay(&mut io).unwrap();
+    assert!(clean.observed_clear());
+    // _nv046026rm only tests bit 4. A changed window or any other
+    // payload change invalidates the stronger local comparison.
+    for (index, word) in [(3, LOW ^ 0x10), (4, HIGH ^ 0x10), (5, 0x6a)] {
+        let mut io = transport(0x2a);
+        io.reads.get_mut(&VPR_INDEX).unwrap()[index] = word;
+        let changed = replay(&mut io).unwrap();
+        assert_eq!(changed.completion.unwrap().status, NvStatus::OK);
+        assert!(!changed.observed_clear());
+    }
+    let mut reversed = transport(0x2a);
+    reversed.reads.insert(
+        VPR_INDEX,
+        vec![HIGH - 1, LOW + 1, 0x3a, HIGH - 1, LOW + 1, 0x2a],
+    );
+    assert!(!replay(&mut reversed).unwrap().observed_clear());
+}
+
+#[test]
 fn suppression_and_timeout_never_validate_clear() {
     for skip in [false, true] {
         let mut io = transport(0x2a);

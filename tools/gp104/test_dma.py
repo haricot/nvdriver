@@ -284,6 +284,35 @@ class Dma(unittest.TestCase):
         self.assertEqual(data["FIRMWARE_AUTH"], "NON_ATTEINT")
         self.assertEqual(data["NVDEC_OWNERSHIP"], "NON_ETABLIE")
         self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+        self.assertNotIn("NVDEC_TRANSITION_VPR", data)
+        self.assertNotIn("NVDEC_VPR_APRES_PMC", data)
+        self.assertNotIn("NVDEC_WPR_APRES_LISTES", data)
+        words = [0x08000000, 1, 0x1ffffe02, 3, 4, 5, 8, 9, 0x3a, 3]
+        captures = [(0xd8f, 10), *enumerate(words, 0xdc4), *enumerate(words, 0xdf3)]
+        at = rows.index((0xd8d, 1))
+
+        def recorded(samples):
+            return decode(rows[:at] + samples + rows[at:])
+
+        current, ok = recorded(captures)
+        self.assertTrue(ok, current)
+        self.assertEqual(current["NVDEC_TRANSITION_VPR"], "NON_OBSERVEE_SANS_DEMARRAGE")
+        self.assertEqual(current["NVDEC_FALCON_AUTH"], "NON_ATTEINTE")
+        self.assertEqual(current["VRAM_REUSE"], "REFUSEE")
+        for step in ("PMC", "LISTES"):
+            self.assertEqual(current[f"NVDEC_WPR_APRES_{step}"], " ".join(f"{x:08x}" for x in words[:6]))
+            self.assertEqual(current[f"NVDEC_VPR_APRES_{step}"], " ".join(f"{x:08x}" for x in words[6:]))
+        for j, (key, value) in enumerate(captures):
+            for bad in [[], [(key, value ^ 16)], [(key, value)] * 2]:
+                result, ok = recorded(captures[:j] + bad + captures[j+1:])
+                self.assertFalse(ok)
+                self.assertNotIn("NVDEC_TRANSITION_VPR", result)
+        # Matching changes at both later stages still diverge from
+        # the two earlier samples, including the inherited selector 3.
+        for i in range(10):
+            self.assertFalse(recorded([(k, v ^ 16 if k in (0xdc4+i, 0xdf3+i) else v)
+                                       for k, v in captures])[1])
+        self.assertFalse(recorded(captures[:1] + captures[11:] + captures[1:11])[1])
         for j, (key, value) in enumerate(rows):
             if 0xd77 <= key <= 0xd7f or key in (0xd8c, 0xd8d, 0xd8e):
                 for bad in [[], [(key, value ^ 1)], [(key, value)] * 2]:

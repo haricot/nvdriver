@@ -12,6 +12,8 @@ use nv_rs_abi::NvStatus;
 
 #[path = "gp104_nvdec_init.rs"]
 pub mod init;
+#[path = "gp104_nvdec_interrupt.rs"]
+pub mod interrupt;
 #[path = "gp104_nvdec_policy.rs"]
 pub mod policy;
 #[path = "gp104_nvdec_session.rs"]
@@ -230,20 +232,23 @@ pub struct Scrub {
 }
 
 impl Scrub {
-    /// Require both indexed reads, even though +c68 discards the inner
-    /// status. This simulated transition grants no ownership or free VRAM.
+    /// Local comparison, stronger than _nv046026rm's test of bit 4.
+    /// Require exactly that bit changing within one ordered window.
+    /// The +220 handoff result remains separate, checked by the session.
     pub fn observed_clear(&self) -> bool {
         let (Some(before), Some(result)) = (self.decision.initial, self.completion) else {
             return false;
         };
+        let mut cleared = before.raw;
+        cleared[2] &= !0x10;
         self.decision.run
-            && before.raw[2] & 0x10 != 0
+            && before == vpr_decode::indexed(before.raw)
+            && before.flag
+            && before.start <= before.last_inclusive
             && validate_vpr_words(&before.raw).is_ok()
             && result.status == NvStatus::OK
-            && result.post_halt.is_some_and(|after| {
-                validate_vpr_words(&after.raw).is_ok()
-                    && require_vpr_ready(Some(after.raw[2])).is_ok()
-            })
+            && result.post_halt == Some(vpr_decode::indexed(cleared))
+            && require_vpr_ready(Some(cleared[2])).is_ok()
     }
 }
 

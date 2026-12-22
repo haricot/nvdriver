@@ -1054,6 +1054,7 @@ def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify
             return False
         ports, extra = observation
     power = []
+    readbacks = []
     if capacity:
         measured = nvdec_capacity(values, baseline)
         if measured is None:
@@ -1081,6 +1082,12 @@ def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify
             return False
         power[power.index(0x6c):power.index(0x6c)] = range(0x78, 0x7c)
         power.insert(power.index(0x75), 0x7c)
+        # Older qualifications only logged the two pre-power queries
+        # and the restored cursor heads. Never synthesize later samples.
+        if 0x8f in values:
+            if values[0x8f] != 10:
+                return False
+            readbacks = [0x8f, *range(0xc4, 0xce), *range(0xf3, 0xfd)]
         # A continuous host bracket cannot attest to a Falcon boot. The
         # 580.178.04 pre-start trace is identical for all three outcomes.
         extra.update(NVDEC_IMAGE_HOTE="PRODUCTION_VERIFIEE", NVDEC_ARRET="CONFIRME_2_SUR_2",
@@ -1095,7 +1102,7 @@ def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify
                      NVDEC_FALCON_AUTH="NON_ATTEINTE")
     order = [*prefix, *wc, *vc, *range(0x10, 0x18), 0x1a, *ports, *range(0x40, 0x4c),
              0x4d, 0x4c, *power, *range(0x50, 0x5b), 0x5d, 0x5e, 0x5c,
-             *range(0x90, 0x9c), *([0xf1] if nvdec else []), *([0x8d] if qualify else []), 0x5b,
+             *range(0x90, 0x9c), *([0xf1] if nvdec else []), *readbacks, *([0x8d] if qualify else []), 0x5b,
              *([0x7e] if qualify else []), 0x60, 0xff]
     if (keys != order or any(v == 0xffffffff or v >> 20 == 0xbad for _, v in tail) or
             any(baseline != block(base, 12) for base in (0x40, 0x90)) or
@@ -1113,6 +1120,19 @@ def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify
     for saved, words, selector in ((values[0x18], w, 15), (values[0x19], v, 3)):
         if any((word & selector) == (saved & selector) and word != saved for word in words):
             return False
+    if readbacks:
+        # The two original WPR queries read 2,3,0,1 then 4,5,0,1.
+        # Later cycles are reported in selector order. Word 3 of VPR
+        # is opaque, and is also known before power if inherited at 3.
+        parked, resumed = block(0xc4, 10), block(0xf3, 10)
+        if (parked != resumed or parked[:6] != w[2:4] + w[:2] + w[4:6] or
+                parked[6:9] != v or parked[9] & 3 != 3 or
+                (vpr == 3 and parked[9] != values[0x19])):
+            return False
+        for stage, sample in (("PMC", parked), ("LISTES", resumed)):
+            extra[f"NVDEC_WPR_APRES_{stage}"] = " ".join(f"{word:08x}" for word in sample[:6])
+            extra[f"NVDEC_VPR_APRES_{stage}"] = " ".join(f"{word:08x}" for word in sample[6:])
+        extra["NVDEC_TRANSITION_VPR"] = "NON_OBSERVEE_SANS_DEMARRAGE"
     for name, pair in [("WPR1", w[:2]), ("WPR2", w[4:6]), ("VPR", v[:2])]:
         start, high = [(x >> 4) << 12 for x in pair]
         end = ((high | 0xfffff) + 1) if name == "VPR" else (high + 0x20000)

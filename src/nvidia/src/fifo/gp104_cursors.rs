@@ -60,11 +60,19 @@ impl<const N: usize> Cursor<N> {
     // A verification read can itself consume the saved index. Complete
     // the same measured pass, checking the full words including payload.
     fn verify(&self, io: &mut impl Io, reg: u32) -> Result<u32, i32> {
-        let first = expect(io, reg, self.words[0])?;
-        for &word in &self.words[1..self.period] {
-            expect(io, reg, word)?;
+        self.verify_into(io, reg, &mut [])
+    }
+
+    fn verify_into(&self, io: &mut impl Io, reg: u32, samples: &mut [u32]) -> Result<u32, i32> {
+        let mut first = None;
+        for &word in &self.words[..self.period] {
+            let actual = expect(io, reg, word)?;
+            first.get_or_insert(actual);
+            if let Some(slot) = samples.get_mut((actual & Self::MASK) as usize) {
+                *slot = actual;
+            }
         }
-        Ok(first)
+        first.ok_or(-116)
     }
 
     fn check_data(&self, io: &mut impl Io, reg: u32, raw: u32) -> Result<u32, i32> {
@@ -80,6 +88,18 @@ impl<const N: usize> Cursor<N> {
 pub(super) struct Cursors {
     wpr: Cursor<16>,
     vpr: Cursor<{ INDEXED_VPR_SELECTOR_MASK as usize + 1 }>,
+}
+
+/// Qualification only. Retain the six WPR data words and all four
+/// VPR words in selector order. Never fill these from the saved copy.
+pub(super) struct Readback([u32; 10]);
+
+impl Readback {
+    pub(super) fn report(&self, io: &mut impl Io, base: u32) {
+        for (i, &raw) in self.0.iter().enumerate() {
+            io.note(base + i as u32, raw);
+        }
+    }
 }
 
 impl Cursors {
@@ -106,9 +126,29 @@ impl Cursors {
     }
 
     pub(super) fn verify(&self, io: &mut impl Io, note: Option<u32>) -> Result<(), i32> {
+        self.verify_into(io, note, &mut [], &mut [])
+    }
+
+    pub(super) fn readback(&self, io: &mut impl Io, note: Option<u32>) -> Result<Readback, i32> {
+        if !self.full_cycles() {
+            return Err(-116);
+        }
+        let mut samples = Readback([0; 10]);
+        let (wpr, vpr) = samples.0.split_at_mut(6);
+        self.verify_into(io, note, wpr, vpr)?;
+        Ok(samples)
+    }
+
+    fn verify_into(
+        &self,
+        io: &mut impl Io,
+        note: Option<u32>,
+        wpr: &mut [u32],
+        vpr: &mut [u32],
+    ) -> Result<(), i32> {
         io.owned()?;
-        let wpr = self.wpr.verify(io, WPR_INDEX)?;
-        let vpr = self.vpr.verify(io, VPR_INDEX)?;
+        let wpr = self.wpr.verify_into(io, WPR_INDEX, wpr)?;
+        let vpr = self.vpr.verify_into(io, VPR_INDEX, vpr)?;
         if let Some(base) = note {
             io.note(base, wpr);
             io.note(base + 1, vpr);

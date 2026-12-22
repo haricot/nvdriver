@@ -3,8 +3,8 @@
 //! Only the OBJMC gate changes. No Falcon reset helper, memory transfer,
 //! mailbox, interrupt, CPUCTL or firmware write is allowed in this mode.
 use super::{
-    expect, fifo, read, unchanged, Cursors, Io, Topology, TopologyScratch, PREEMPT,
-    SCHEDULING_DISABLE,
+    cursors::Readback, expect, fifo, read, unchanged, Cursors, Io, Topology, TopologyScratch,
+    PREEMPT, SCHEDULING_DISABLE,
 };
 use crate::gpu::{
     gp104_nvdec_ownership::{self as owner, Capacity, NVDEC_BASE},
@@ -182,7 +182,7 @@ impl Power {
         scratch: &mut TopologyScratch,
         topology: &Topology,
         saved: &Cursors,
-    ) -> Result<(), i32> {
+    ) -> Result<Option<Readback>, i32> {
         if self.pending || self.lost || !io.nvdec_capacity() || !io.nvdec_observe() {
             return Err(-16);
         }
@@ -211,13 +211,13 @@ impl Power {
             return Err(-116);
         }
         super::empty(io, 127, 0x74)?;
+        let mut parked = None;
         if io.nvdec_qualify() {
             // Compare all 16 WPR and 4 VPR words twice while still parked.
             // No selector store, and no tolerance for a changed VPR flag:
             // this provider never uploaded or started the image.
-            for _ in 0..2 {
-                saved.verify(io, None)?;
-            }
+            saved.verify(io, None)?;
+            parked = Some(saved.readback(io, None)?);
             self.lost = false;
             if self.gate(io, baseline)? != OFF {
                 self.lost = true;
@@ -229,6 +229,6 @@ impl Power {
         restore?;
         let (imem, dmem) = result?.pages();
         io.note(0x75, u32::from(imem) | (u32::from(dmem) << 16));
-        Ok(())
+        Ok(parked)
     }
 }

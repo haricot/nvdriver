@@ -1,6 +1,6 @@
 //! GP104 policy at ConstructEngine and PreInitLocked. Single-GPU,
 //! non-VGX profile. No register-derived authorization to run HS.
-use super::{init, ReplayIo};
+use super::{init, interrupt, ReplayIo};
 use crate::{
     gpu::{
         clock_gating_providers::{Diagnostics, Registry},
@@ -43,6 +43,17 @@ pub struct Objects {
     pub vbios: Option<Vbios>,
     pub acr_384: bool,
     pub prepared: bool,
+}
+
+/// Passive object observations in the CPU model. MemorySystem Load
+/// precedes OBJBSP Load on GP104. The latter can install a class list
+/// (+600), set +584 and increment OBJBSP +448 without reporting any
+/// result from the HS image. No BAR offset corresponds to these fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadState {
+    pub objbsp_448: u32,
+    pub byte_584: bool,
+    pub allocation_600: bool,
 }
 
 /// Additional object state required for the GP104 Falcon+90 replay.
@@ -161,17 +172,100 @@ impl AcrInput {
     }
 }
 
+/// CPU replay only. The GP104 RM interrupt path (_nv028738rm) collects
+/// diagnostic data. Neither an IRQ nor a mailbox is a Falcon verdict.
+pub enum ReplayEvent {
+    Interrupt {
+        binding: Binding,
+        service: interrupt::Service,
+        end: Option<interrupt::Reread>,
+    },
+    Mailbox,
+    Nvdec0Verdict {
+        binding: Binding,
+        decision: Evidence,
+    },
+}
+
+/// One closed set of replies and its independently supplied image, including
+/// the signature. A matching image alone only identifies the replay input.
+pub struct ReplayBatch<'a> {
+    /// Last sequence number in the source at the time of collection.
+    pub sequence: u64,
+    pub events: &'a [ReplayEvent],
+    pub image: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServiceState {
+    Unloaded,
+    Pending,
+    Completed,
+}
+
+impl ReplayBatch<'_> {
+    /// Even a mixed or stale batch that cannot contribute evidence
+    /// may contain an outstanding operation on this engine.
+    pub(crate) fn service_state(&self) -> ServiceState {
+        let mut state = ServiceState::Unloaded;
+        for event in self.events {
+            if let ReplayEvent::Interrupt { service, end, .. } = event {
+                if !service.finished(*end) {
+                    return ServiceState::Pending;
+                }
+                if matches!(service, interrupt::Service::Loaded { .. }) {
+                    state = ServiceState::Completed;
+                }
+            }
+        }
+        state
+    }
+
+    pub(super) fn classify(
+        &self,
+        expected: Binding,
+        next_event: Option<u64>,
+        scratch: &[u8],
+    ) -> (Evidence, Option<interrupt::Diagnostic>) {
+        if next_event != Some(self.sequence)
+            || scratch.get(..super::signature::IMAGE_BYTES) != Some(self.image)
+        {
+            return (Evidence::Unknown, None);
+        }
+        match self.events {
+            [ReplayEvent::Nvdec0Verdict { binding, decision }] if *binding == expected => {
+                (*decision, None)
+            }
+            [ReplayEvent::Interrupt {
+                binding, service, ..
+            }] if *binding == expected => (Evidence::Unknown, Some(service.diagnostic())),
+            _ => (Evidence::Unknown, None),
+        }
+    }
+}
+
 /// Each provider permanently invalidates its binding on loss. Claim consumes
 /// the attempt even if the caller drops the session. No BAR provider implements
 /// this interface. An ACR service result cannot substitute for authentication.
 pub trait Control: ReplayIo + Registry + Diagnostics {
     fn binding(&self, domain: Domain) -> Result<Binding, NvStatus>;
+    /// Read only the original NVDEC0 object's state in this binding.
+    fn nvdec_load(&self, binding: Binding) -> Result<LoadState, NvStatus>;
     fn claim(&mut self, binding: Binding) -> Result<Objects, NvStatus>;
     fn acr_input(&mut self, binding: Binding) -> Result<AcrInput, NvStatus>;
     fn acr_prepare(&mut self, flags: DisplayFlags) -> Result<NvStatus, NvStatus>;
-    /// Independent, per-attempt simulation input. Neither +130 nor HALT
-    /// nor a clear VPR word supplies evidence of authentication.
-    fn authentication(&mut self, binding: Binding) -> Result<Evidence, NvStatus>;
+    /// Passive cursor in the simulated event stream. It advances once per
+    /// published event, including those lost before collection. Remains
+    /// readable through release, even after the batch has been consumed.
+    fn event_sequence(&self) -> u64;
+    /// Local recovery guard when no correlated reply was collected.
+    /// Snapshot the last fully serviced publication, without taking any
+    /// verdict. Return None if the unloaded profile is no longer known.
+    /// The live cursor must agree until the engine is returned.
+    fn recovery_sequence(&mut self) -> Option<u64>;
+    /// Consume once. The source must retain its original attempt identity
+    /// and bytes, even when the caller belongs to a newer session.
+    fn take_events(&mut self) -> Result<ReplayBatch<'_>, NvStatus>;
     /// Only the owner of the current simulation may supply this state.
     fn unload_state(&mut self, binding: Binding) -> Result<Unload, NvStatus>;
 }

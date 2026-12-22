@@ -209,9 +209,17 @@ fn topology() -> Topology {
 fn parked(t: &Topology, after: u32) -> Model {
     let mut io = transport(after);
     io.indexed = Some(([LOW, HIGH, 0x3a, 3], 3));
+    // Synthetic WPR1 matches the independent ACR response. WPR2
+    // overlaps VPR. Echoes 6..15 have no assumed region semantics.
+    let mut wpr = core::array::from_fn(|i| i as u32);
+    wpr[..6].copy_from_slice(&[0, 1, 0x22, 0x43, 0x001d_3004, 0x01ef_fe05]);
+    io.wpr = Some((wpr, 0));
     io.mode_after_halt = Some(after);
     io.inputs.insert("acr130".into(), "0".into());
     io.inputs.insert("auth".into(), "confirmed".into());
+    io.event_image = vec![0x51; signature::IMAGE_BYTES];
+    let patch = signature::PATCH_LOCATION as usize;
+    io.event_image[patch..patch + signature::SIGNATURE_BYTES as usize].fill(0x50);
     for (reg, value) in [
         (ls::JTAG_REGISTER, 0xa),
         (ls::FUSE_BLOCK + ls::FUSE_WORD, 1),
@@ -276,11 +284,13 @@ fn attempt_with(
     let owner = cache.owner();
     cache.construct_gp104(owner, t).unwrap();
     let view = cache.published(owner).unwrap();
-    io.binding = Some(policy::Binding {
+    let binding = policy::Binding {
         capture: gp104::ReplayIo::capture_id(io),
         fifo: owner,
         epoch: NonZeroU64::MIN,
-    });
+    };
+    io.binding = Some(binding);
+    control::script_events(io, binding);
     if manager.mask != 0 {
         io.inputs
             .insert(ls::KEY_DISABLE_MASK.into(), format!("{:x}", manager.mask));
@@ -349,6 +359,15 @@ fn checked_replay_binds_parked_fifo_and_restores_the_prior_cursor() {
             assert_eq!(state.capacity.unwrap().pages(), (13, 1));
             assert_eq!(state.pending_cursor, None);
             assert_eq!(state.cursor_error, None);
+            assert_eq!(state.wpr_error, None);
+            assert_eq!(
+                state.vpr,
+                Some(session::VprReadback {
+                    before: [LOW, HIGH, 0x3a, 3],
+                    after_halt: [LOW, HIGH, after, 3],
+                    after_return: None,
+                })
+            );
             assert!(state.manager.unwrap().registered());
             assert_eq!(io.indexed.unwrap().1, cursor);
             assert_eq!(
@@ -452,6 +471,7 @@ fn failures_at_each_access_retain_recovery_state_and_balance_sections() {
     let enable = position("w:200:");
     let start = position("w:84100:2");
     let halt = position("r:84100:10");
+    let reply = position("authentication");
     let mut cases = 0;
     for (index, event) in reference.trace.iter().enumerate() {
         if !event.starts_with("r:") && !event.starts_with("w:") {
@@ -467,7 +487,16 @@ fn failures_at_each_access_retain_recovery_state_and_balance_sections() {
         assert_eq!(count("tr") % 2, 0, "at {index}");
         assert_eq!(count("w:84100:2"), usize::from(index >= start));
         assert!(!st.transition_confirmed);
-        if st.lost && index < restore
+        if event.starts_with("r:100cd4:") {
+            assert!(st.lost && st.wpr_error.is_some());
+            assert_eq!(
+                st.pending_cursor,
+                (index > first && index < restore).then_some(3)
+            );
+            assert!(io.trace[index + 1..]
+                .iter()
+                .all(|e| !e.starts_with("w:") && !e.starts_with("r:")));
+        } else if st.lost && index < restore
             || index == enable
             || (enable - 8..enable).contains(&index)
             || (start - 8..start).contains(&index)
@@ -482,6 +511,16 @@ fn failures_at_each_access_retain_recovery_state_and_balance_sections() {
         } else if (restore..=restore + 8).contains(&index) {
             assert_eq!(st.pending_cursor, Some(3));
             assert!(st.cursor_error.is_some());
+        } else if index > reply && event.starts_with("r:100cd0:") {
+            // These are read-only checks after the single restoration.
+            // On the first failed read even the cursor is unknown.
+            let seen = reference.trace[reply..index]
+                .iter()
+                .any(|e| e.starts_with("r:100cd0:"));
+            assert_eq!(st.pending_cursor, seen.then_some(3));
+            assert!(st.cursor_error.is_some());
+            assert_eq!(count("w:100cd0:3"), 1);
+            assert_eq!(io.trace.len(), index + 1);
         } else if index == first {
             assert_eq!(st.pending_cursor, None);
             assert!(st.cursor_error.is_some());
@@ -554,6 +593,20 @@ fn original_parked_nvdec_sequence_including_timeout_and_both_vpr_outcomes() {
     let vectors = dir("NV_RS_GP104_NVDEC_REPLAY");
     let runtime = std::fs::read(dir("NV_RS_GP104_WPR_FIRMWARE")).unwrap();
     let bundle = std::fs::read(vectors.join("pack.bin")).unwrap();
+    // Build the expected production bytes separately from the replay buffer.
+    let mut reference = vec![0; signature::IMAGE_BYTES + SCRATCH_TAIL_BYTES];
+    let decoded = prepare(
+        &Pack::parse(&bundle).unwrap(),
+        signature::BUNDLE,
+        false,
+        &mut Box::new(Workspace::new()),
+        &mut reference,
+    )
+    .unwrap()
+    .unwrap();
+    let patch = signature::PATCH_LOCATION as usize;
+    let len = signature::SIGNATURE_BYTES as usize;
+    decoded.image[patch..patch + len].copy_from_slice(&decoded.production_signature[..len]);
     let raw = std::fs::read_to_string(dir("NV_RS_GP104_NVDEC_INIT").join("ptop.tsv")).unwrap();
     let words: Vec<_> = raw
         .split_whitespace()
@@ -585,6 +638,7 @@ fn original_parked_nvdec_sequence_including_timeout_and_both_vpr_outcomes() {
         let mut expected = completion(trace, status);
         expected.after_start = Some(NvStatus::OK);
         let mut io = parked(&t, expected.post_halt.map_or(0x3a, |v| v.raw[2]));
+        io.event_image = decoded.image.to_vec();
         let registers = parse_map(fields[2]);
         for reg in [
             NVDEC_BASE + CPUCTL,
@@ -642,6 +696,11 @@ fn original_parked_nvdec_sequence_including_timeout_and_both_vpr_outcomes() {
             assert_eq!(actual.next(), Some("r:84100:10"));
             assert_eq!(actual.next(), Some("r:8410c:1"));
         }
+        fn wpr<'a>(actual: &mut impl Iterator<Item = &'a str>) {
+            for _ in 0..32 {
+                assert!(actual.next().unwrap().starts_with("r:100cd4:"));
+            }
+        }
         let mut started = false;
         for (i, event) in trace.split_whitespace().enumerate() {
             if event.starts_with("fi:") {
@@ -649,9 +708,11 @@ fn original_parked_nvdec_sequence_including_timeout_and_both_vpr_outcomes() {
                 continue;
             }
             if event == "w:200:4000a121" {
+                wpr(&mut actual);
                 guard(&mut actual, false);
             }
             if event == "w:84100:2" {
+                wpr(&mut actual);
                 guard(&mut actual, true);
                 started = true;
             }
@@ -678,7 +739,14 @@ fn original_parked_nvdec_sequence_including_timeout_and_both_vpr_outcomes() {
                 assert!(actual.next().unwrap().starts_with("r:100cd0:"));
             }
             halted(&mut actual);
+            wpr(&mut actual);
             assert_eq!(actual.next(), Some("authentication"));
+            halted(&mut actual);
+            wpr(&mut actual);
+            for _ in 0..8 {
+                assert!(actual.next().unwrap().starts_with("r:100cd0:"));
+            }
+            halted(&mut actual);
         }
         assert!(actual.next().is_none());
     }

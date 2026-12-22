@@ -30,12 +30,19 @@ struct Model {
     // A GP104 indexed port advances after a read. Use the original
     // scripted register replies for the instruction comparison tests.
     indexed: Option<([u32; 4], usize)>,
+    wpr: Option<([u32; 16], usize)>,
     fail_at: Option<usize>,
     // Override one sample without modifying the backing indexed port.
     sample_at: Option<(usize, u32)>,
     pmc_after_disable: Option<u32>,
     mode_after_halt: Option<u32>,
     binding: Option<gp104::policy::Binding>,
+    events: Vec<gp104::policy::ReplayEvent>,
+    event_image: Vec<u8>,
+    events_taken: bool,
+    recovery_sampled: bool,
+    stream_change: Option<(usize, u64)>,
+    load_change: Option<(usize, Result<gp104::policy::LoadState, NvStatus>)>,
     revoke_domain: Option<gp104::policy::Domain>,
     acr_input: Option<gp104::policy::AcrInput>,
 }
@@ -53,6 +60,12 @@ impl RegisterIo for Model {
         {
             let value = words[*cursor];
             *cursor = (*cursor + 1) & 3;
+            value
+        } else if offset == crate::mmu::gp10x_probe::WPR_INDEX
+            && let Some((words, cursor)) = &mut self.wpr
+        {
+            let value = words[*cursor];
+            *cursor = (*cursor + 1) & 15;
             value
         } else if let Some((script, position)) = &mut self.script {
             let (write, expected, value) = script[*position];

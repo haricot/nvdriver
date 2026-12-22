@@ -4,7 +4,9 @@
 //! The extra reads, bounds and restoration below are local checks around
 //! the original replay. They must never be counted as original RM actions.
 use super::policy::{self, Control};
-use super::{init, replay_scrub, Pack, ReplayError, ReplayIo, Scrub, ScrubInputs, Workspace};
+use super::{
+    init, interrupt, replay_scrub, Pack, ReplayError, ReplayIo, Scrub, ScrubInputs, Workspace,
+};
 use crate::{
     gpu::{
         clock_gating,
@@ -19,6 +21,7 @@ use crate::{
     mmu::{
         engine_cache::Published,
         engine_discovery::EngineRecord,
+        gp10x_probe::WPR_INDEX,
         gp10x_reservations::{validate_vpr_words, CaptureId, Evidence},
     },
 };
@@ -37,6 +40,8 @@ pub enum Phase {
     CapacityChecked,
     StartPending,
     Halted,
+    /// An asynchronous service may still act on the earlier HALT.
+    ServicePending,
     Disabling,
     /// LSFM retained ownership. No OBJMC write is permitted.
     PmcRetained,
@@ -74,12 +79,30 @@ pub enum Error {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VprReadback {
+    /// Full cycles in selector order. Word 3 remains opaque.
+    pub before: [u32; 4],
+    pub after_halt: [u32; 4],
+    pub after_return: Option<[u32; 4]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
     pub phase: Phase,
     pub policy: Option<policy::State>,
     pub manager: Option<init::State>,
     pub lost: bool,
     pub authentication: Evidence,
+    /// A correlated IRQ contributes diagnostics only.
+    pub interrupt: Option<interrupt::Diagnostic>,
+    /// The batch ceased to be the latest before release.
+    pub events_changed: bool,
+    /// The normal NVDEC Load path intervened, or its state became unknown.
+    pub load_changed: bool,
+    /// Also retained when the independent reply is missing or negative.
+    pub vpr: Option<VprReadback>,
+    /// A failed or partial WPR cycle makes the inherited cursor uncertain.
+    pub wpr_error: Option<NvStatus>,
     pub diagnostic_failure: Option<DiagnosticFailure>,
     pub recovery_attempted: bool,
     pub shutdown_attempted: bool,
@@ -102,6 +125,26 @@ impl Progress {
     pub fn engine_touched(self) -> bool {
         self.phase != Phase::Untouched
     }
+
+    /// Final CPU replay result, after the parked FIFO, VPR and original
+    /// PMC state have all been rechecked. This never grants VRAM access.
+    pub fn recovered_transition(&self) -> bool {
+        self.phase == Phase::Returned
+            && self.shutdown_attempted
+            && !self.recovery_attempted
+            && !self.lost
+            && !self.events_changed
+            && !self.load_changed
+            && self.pending_cursor.is_none()
+            && self.cursor_error.is_none()
+            && self.wpr_error.is_none()
+            && self.diagnostic_failure.is_none()
+            && self.authentication == Evidence::Confirmed
+            && self.transition_confirmed
+            && self
+                .vpr
+                .is_some_and(|v| v.after_return == Some(v.after_halt))
+    }
 }
 
 /// A successful run only returns observations. Retain the session after
@@ -116,6 +159,14 @@ pub struct Session<'a, S: Control> {
 
 type Cycle = (u32, [u32; 4]);
 
+/// Passive echo period of the qualified Max-Q profile. Only selectors
+/// 0..=5 are used as protection data. The others must stay identical.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WprCycle {
+    first: u32,
+    words: [u32; 16],
+}
+
 enum Checkpoint {
     /// Restored once, still requires independent read-only reconciliation.
     Diagnostic(Cycle),
@@ -125,6 +176,10 @@ enum Checkpoint {
 struct Checked<'a, S> {
     inner: &'a mut S,
     binding: policy::Binding,
+    load_count: Option<u32>,
+    next_event: Option<u64>,
+    closed_sequence: Option<u64>,
+    wpr: Option<WprCycle>,
     saved: Option<[u32; 4]>,
     post_halt: [Option<u32>; 3],
     ptop: [u32; 64],
@@ -155,6 +210,10 @@ impl<'a, S: Control> Session<'a, S> {
             bus: Checked {
                 inner: io,
                 binding,
+                load_count: None,
+                next_event: None,
+                closed_sequence: None,
+                wpr: None,
                 saved: None,
                 post_halt: [None; 3],
                 ptop: [0; 64],
@@ -171,6 +230,11 @@ impl<'a, S: Control> Session<'a, S> {
                     manager: None,
                     lost: false,
                     authentication: Evidence::Unknown,
+                    interrupt: None,
+                    events_changed: false,
+                    load_changed: false,
+                    vpr: None,
+                    wpr_error: None,
                     diagnostic_failure: None,
                     recovery_attempted: false,
                     shutdown_attempted: false,
@@ -236,9 +300,9 @@ impl<'a, S: Control> Session<'a, S> {
         io.same().map_err(|_| Error::Foreign)?;
         let input = io.inner.acr_input(io.binding);
         io.same().map_err(|_| Error::Foreign)?;
-        let path = input
-            .and_then(policy::AcrInput::path)
-            .map_err(Error::Preparation)?;
+        let input = input.map_err(Error::Preparation)?;
+        let path = input.path().map_err(Error::Preparation)?;
+        io.capture_wpr(input)?;
         policy.path = Some(path);
         io.progress.policy = Some(policy);
         if path == policy::AcrPath::PrepareImage {
@@ -311,6 +375,7 @@ impl<'a, S: Control> Session<'a, S> {
             if !io.coherent(cycle.1) {
                 return Err(Error::Readback);
             }
+            io.verify_wpr().map_err(|_| Error::Readback)?;
             // _nv028782rm can return a nonzero timer status on HALT.
             // _nv046026rm then skips the entire post-halt VPR read.
             let Some(after) = completion.post_halt else {
@@ -324,14 +389,57 @@ impl<'a, S: Control> Session<'a, S> {
             if cycle.1[..3] != after.raw || validate_vpr_words(&after.raw).is_err() {
                 return Err(Error::Readback);
             }
+            io.progress.vpr = Some(VprReadback {
+                before: io.saved.ok_or(Error::Readback)?,
+                after_halt: cycle.1,
+                after_return: None,
+            });
             self.checkpoint = Some(Checkpoint::Settled(cycle));
-            let auth = io.inner.authentication(io.binding);
             io.same().map_err(|_| Error::Foreign)?;
-            let auth = auth.map_err(|_| Error::Authentication(Evidence::Unknown))?;
+            let reply = io.inner.take_events().map(|batch| {
+                let (auth, interrupt) = batch.classify(io.binding, io.next_event, buffers.1);
+                (batch.sequence, auth, interrupt, batch.service_state())
+            });
+            io.same().map_err(|_| Error::Foreign)?;
+            let (sequence, auth, interrupt, service_state) = reply.map_err(|err| {
+                if err == LOST {
+                    io.progress.lost = true;
+                    Error::Foreign
+                } else {
+                    Error::Authentication(Evidence::Unknown)
+                }
+            })?;
+            io.progress.interrupt = interrupt;
+            match service_state {
+                policy::ServiceState::Unloaded => (),
+                policy::ServiceState::Pending => {
+                    self.checkpoint = None;
+                    io.progress.phase = Phase::ServicePending;
+                    return Err(Error::Authentication(Evidence::Unknown));
+                }
+                policy::ServiceState::Completed => {
+                    // A cleared final IRQ does not undo the intervening
+                    // Load. The normal Load profile owns a class list.
+                    self.checkpoint = None;
+                    io.load_lost();
+                    return Err(Error::Foreign);
+                }
+            }
             io.progress.authentication = auth;
+            if auth != Evidence::Unknown || interrupt.is_some() {
+                io.closed_sequence = Some(sequence);
+                io.same().map_err(|_| Error::Foreign)?;
+            }
             if auth != Evidence::Confirmed {
                 return Err(Error::Authentication(auth));
             }
+            // A reply may be delayed. Recheck the stopped engine and two
+            // complete cycles before accepting the earlier observation.
+            self.checkpoint = None;
+            io.halted().map_err(|_| Error::Readback)?;
+            io.verify_settled(cycle)?;
+            io.halted().map_err(|_| Error::Readback)?;
+            self.checkpoint = Some(Checkpoint::Settled(cycle));
             io.progress.transition_confirmed = scrub.observed_clear();
         }
         Ok(scrub)
@@ -360,7 +468,7 @@ impl<'a, S: Control> Session<'a, S> {
             _ => return Err(Error::Recovery),
         };
         io.progress.recovery_attempted = true;
-        io.same().map_err(|_| Error::Foreign)?;
+        io.watch_recovery()?;
         io.halted().map_err(|_| Error::Recovery)?;
         io.halted().map_err(|_| Error::Recovery)?;
         io.progress.phase = Phase::Halted;
@@ -370,6 +478,7 @@ impl<'a, S: Control> Session<'a, S> {
             io.verify_settled(cycle)?;
             cycle
         } else {
+            io.verify_wpr().map_err(|_| Error::Readback)?;
             let (_, words) = io.cursor().map_err(|_| Error::Readback)?;
             if !io.coherent(words) {
                 return Err(Error::Readback);
@@ -406,6 +515,7 @@ impl<'a, S: Control> Session<'a, S> {
     fn finish(&mut self, scratch: &mut TopologyScratch, unload: bool) -> Result<(), Error> {
         let io = &mut self.bus;
         if io.progress.phase != Phase::Halted
+            || io.progress.lost
             || io.progress.pending_cursor.is_some()
             || io.progress.cursor_error.is_some()
             || core::mem::replace(&mut io.progress.shutdown_attempted, true)
@@ -416,7 +526,7 @@ impl<'a, S: Control> Session<'a, S> {
             return Err(Error::Readback);
         };
         let (mut falcon, inputs) = self.disable.take().ok_or(Error::Recovery)?;
-        io.same().map_err(|_| Error::Foreign)?;
+        io.watch_recovery()?;
         if falcon.byte_3a5 == falcon.byte_3a7 || falcon.byte_3a6 || falcon.byte_3b4 {
             return Err(Error::InvalidProfile);
         }
@@ -462,21 +572,89 @@ impl<'a, S: Control> Session<'a, S> {
         }
         io.guard(false).map_err(|_| Error::Recovery)?;
         io.recheck_parked(scratch, false)?;
-        io.verify_settled(settled)?;
+        let returned = io.verify_settled(settled)?;
         io.guard(false).map_err(|_| Error::Recovery)?;
+        if let Some(vpr) = &mut io.progress.vpr {
+            vpr.after_return = Some(returned);
+        }
         io.progress.phase = Phase::Returned;
         Ok(())
     }
 }
 
 impl<S: Control> Checked<'_, S> {
-    fn verify_settled(&mut self, expected: Cycle) -> Result<(), Error> {
-        if self.cursor() != Ok(expected) {
+    // Local guards only. Read two full cycles, preserve the inherited
+    // selector and never write WPR. Compare the first pass against the
+    // previously captured words as they arrive, before any further I/O.
+    fn wpr_cycle(&mut self) -> Result<WprCycle, NvStatus> {
+        let mut cycle = WprCycle {
+            first: 0,
+            words: [0; 16],
+        };
+        for i in 0..32 {
+            let raw = self.word(WPR_INDEX)?;
+            let index = raw & 15;
+            if i == 0 {
+                if index > 5 || self.wpr.is_some_and(|saved| saved.first != index) {
+                    return Err(LOST);
+                }
+                cycle.first = index;
+            }
+            if index != (cycle.first + i) & 15 {
+                return Err(LOST);
+            }
+            let slot = index as usize;
+            if i < 16 {
+                if self.wpr.is_some_and(|saved| saved.words[slot] != raw) {
+                    return Err(LOST);
+                }
+                cycle.words[slot] = raw;
+            } else if cycle.words[slot] != raw {
+                return Err(LOST);
+            }
+        }
+        Ok(cycle)
+    }
+
+    fn wpr_failure(&mut self, status: NvStatus) {
+        self.progress.wpr_error.get_or_insert(status);
+        self.progress.lost = true;
+    }
+
+    fn capture_wpr(&mut self, input: policy::AcrInput) -> Result<(), Error> {
+        let cycle = self.wpr_cycle().map_err(|status| {
+            self.wpr_failure(status);
+            Error::Readback
+        })?;
+        // _nv016745rm reads WPR1 indices 2, 3, 0, 1. A response
+        // describing a different region must not reach image preparation.
+        let w = &cycle.words;
+        if let policy::AcrInput::Wpr1(raw) = input
+            && raw != [w[2], w[3], w[0], w[1]]
+        {
+            self.wpr_failure(LOST);
+            return Err(Error::Readback);
+        }
+        self.wpr = Some(cycle);
+        Ok(())
+    }
+
+    fn verify_wpr(&mut self) -> Result<(), NvStatus> {
+        self.wpr.ok_or(LOST)?;
+        self.wpr_cycle()
+            .map(|_| ())
+            .inspect_err(|&e| self.wpr_failure(e))
+    }
+
+    fn verify_settled(&mut self, expected: Cycle) -> Result<[u32; 4], Error> {
+        self.verify_wpr().map_err(|_| Error::Readback)?;
+        let actual = self.cursor();
+        if actual != Ok(expected) {
             self.progress.cursor_error = Some(LOST);
             return Err(Error::Readback);
         }
         self.progress.pending_cursor = None;
-        Ok(())
+        actual.map(|cycle| cycle.1).map_err(|_| Error::Readback)
     }
 
     // A changed window or any other changed payload leaves the
@@ -489,8 +667,57 @@ impl<S: Control> Checked<'_, S> {
         })
     }
 
+    // A failed start store, a late HALT or a diagnostic error can
+    // bypass take_events entirely. A rejected or missing batch also
+    // leaves no trusted stream position. Do not recover from the last
+    // HALT alone, and never replace a previously established position.
+    fn watch_recovery(&mut self) -> Result<(), Error> {
+        self.same().map_err(|_| Error::Foreign)?;
+        if self.closed_sequence.is_none() {
+            let Some(sequence) = self.inner.recovery_sequence() else {
+                self.progress.phase = Phase::ServicePending;
+                return Err(Error::Recovery);
+            };
+            self.closed_sequence = Some(sequence);
+            self.same().map_err(|_| Error::Foreign)?;
+        }
+        Ok(())
+    }
+
+    fn load_lost(&mut self) {
+        self.progress.load_changed = true;
+        self.progress.authentication = Evidence::Unknown;
+        self.progress.transition_confirmed = false;
+        self.progress.lost = true;
+    }
+
     fn same(&mut self) -> Result<(), NvStatus> {
         if self.progress.lost || self.binding.check(self.inner).is_err() {
+            self.progress.lost = true;
+            return Err(LOST);
+        }
+        // _nv028572rm allocates the list before setting +584. Checking
+        // only that byte would miss both a partial Load and a Load
+        // followed by Unload between two observations.
+        let stable = self.inner.nvdec_load(self.binding).is_ok_and(|state| {
+            !state.byte_584
+                && !state.allocation_600
+                && *self.load_count.get_or_insert(state.objbsp_448) == state.objbsp_448
+        });
+        if !stable {
+            self.load_lost();
+            return Err(LOST);
+        }
+        // A second publication can be a conflicting verdict, even if
+        // the first batch was valid. Never consume a second batch or
+        // touch another register after detecting the discontinuity.
+        if self
+            .closed_sequence
+            .is_some_and(|seq| self.inner.event_sequence() != seq)
+        {
+            self.progress.events_changed = true;
+            self.progress.authentication = Evidence::Unknown;
+            self.progress.transition_confirmed = false;
             self.progress.lost = true;
             return Err(LOST);
         }
@@ -785,6 +1012,7 @@ impl<S: Control> RegisterIo for Checked<'_, S> {
                 if !initial.flag || initial.start > initial.last_inclusive {
                     return Err(LOST);
                 }
+                self.verify_wpr()?;
                 self.guard(false)?;
                 self.progress.phase = Phase::EnablePending;
             }
@@ -794,6 +1022,7 @@ impl<S: Control> RegisterIo for Checked<'_, S> {
                 if self.progress.phase != Phase::CapacityChecked || value != hs::CPUCTL_STARTCPU {
                     return Err(LOST);
                 }
+                self.verify_wpr()?;
                 self.guard(true)?;
                 self.progress.phase = Phase::StartPending;
             }
@@ -804,6 +1033,11 @@ impl<S: Control> RegisterIo for Checked<'_, S> {
         }
         self.inner.write32(offset, value)?;
         self.same()?;
+        if self.progress.phase == Phase::StartPending {
+            // Even a correctly tagged reply already queued at the end of
+            // the start store is ambiguous. Never wrap the stream cursor.
+            self.next_event = self.inner.event_sequence().checked_add(1);
+        }
         Ok(())
     }
 }

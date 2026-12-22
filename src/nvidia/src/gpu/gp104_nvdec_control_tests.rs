@@ -45,7 +45,74 @@ fn objects() -> policy::Objects {
     }
 }
 
+// Script the independent source before entering the session. The consumer
+// cannot supply a new identity for a previously queued reply.
+pub(super) fn script_events(io: &mut Model, mut binding: policy::Binding) {
+    use policy::ReplayEvent::*;
+    let verdict = |binding, decision| Nvdec0Verdict { binding, decision };
+    let Some(case) = io.inputs.get("auth").map(String::as_str) else {
+        return;
+    };
+    match case {
+        "epoch" => binding.epoch = NonZeroU64::new(2).unwrap(),
+        "capture" => binding.capture.generation = NonZeroU64::new(2).unwrap(),
+        "fifo" => binding.fifo = EngineCache::<10>::new(GpuId(1)).unwrap().owner(),
+        "confirmed" | "refused" | "duplicate" | "conflict" | "irq" | "mailbox" | "mixed"
+        | "reentry" | "mixed-reentry" | "loop" | "extended" | "open" | "no-reread" | "pending"
+        | "bad-reread" | "drained" => {}
+        _ => panic!("unknown authentication input"),
+    }
+    let positive = || verdict(binding, Evidence::Confirmed);
+    let irq = || {
+        use gp104::interrupt::{Reread, Service};
+        let code = match case {
+            "reentry" | "mixed-reentry" => 0x1800,
+            "loop" => 10,
+            "extended" => 9,
+            "open" => 0,
+            _ => 0x800,
+        };
+        Interrupt {
+            binding,
+            service: if matches!(case, "irq" | "mixed") {
+                Service::Unloaded
+            } else {
+                Service::Loaded {
+                    status: 0x40,
+                    mask: 0x40,
+                    mailbox: [code, 0],
+                }
+            },
+            end: matches!(case, "pending" | "bad-reread" | "drained").then_some(Reread {
+                status: if case == "bad-reread" { u32::MAX } else { 1 },
+                mask: 1,
+                destination: u32::from(case == "pending"),
+            }),
+        }
+    };
+    io.events = match case {
+        "irq" | "reentry" | "loop" | "extended" | "open" | "no-reread" | "pending"
+        | "bad-reread" | "drained" => vec![irq()],
+        "mixed" | "mixed-reentry" => vec![positive(), irq()],
+        "mailbox" => vec![Mailbox],
+        "refused" => vec![verdict(binding, Evidence::Refused)],
+        "duplicate" => vec![positive(), positive()],
+        "conflict" => vec![positive(), verdict(binding, Evidence::Refused)],
+        _ => vec![positive()],
+    };
+}
+
 impl policy::Control for Model {
+    fn nvdec_load(&self, binding: policy::Binding) -> Result<policy::LoadState, NvStatus> {
+        assert_eq!(self.binding, Some(binding));
+        if let Some((at, state)) = self.load_change
+            && self.trace.len() >= at
+        {
+            return state;
+        }
+        Ok(policy::LoadState::default())
+    }
+
     fn binding(&self, domain: policy::Domain) -> Result<policy::Binding, NvStatus> {
         let mut binding = self.binding.ok_or(NvStatus::INVALID_LOCK_STATE)?;
         if domain == self.revoke_domain.unwrap_or(policy::Domain::Pci)
@@ -91,13 +158,56 @@ impl policy::Control for Model {
         Ok(NvStatus(self.n("acr130")))
     }
 
-    fn authentication(&mut self, binding: policy::Binding) -> Result<Evidence, NvStatus> {
-        assert_eq!(self.binding, Some(binding));
+    fn event_sequence(&self) -> u64 {
+        if self.events_taken || self.recovery_sampled {
+            if let Some((at, value)) = self.stream_change
+                && self.trace.len() >= at
+            {
+                return value;
+            }
+            return 7 + self.events.len() as u64;
+        }
+        assert!(matches!(
+            self.trace.last().map(String::as_str),
+            Some("w:84100:2" | "w:84130:2")
+        ));
+        match self.inputs.get("stream").map(String::as_str) {
+            Some("early") => 8,
+            Some("wrap") => u64::MAX,
+            _ => 7,
+        }
+    }
+
+    fn recovery_sequence(&mut self) -> Option<u64> {
+        assert!(!core::mem::replace(&mut self.recovery_sampled, true));
+        let batch = policy::ReplayBatch {
+            sequence: 7 + self.events.len() as u64,
+            events: &self.events,
+            image: &self.event_image,
+        };
+        (batch.service_state() == policy::ServiceState::Unloaded).then_some(batch.sequence)
+    }
+
+    fn take_events(&mut self) -> Result<policy::ReplayBatch<'_>, NvStatus> {
+        if core::mem::replace(&mut self.events_taken, true) {
+            return Err(NvStatus::INVALID_LOCK_STATE);
+        }
         self.trace.push("authentication".into());
-        Ok(match self.inputs.get("auth").map(String::as_str) {
-            Some("confirmed") => Evidence::Confirmed,
-            Some("refused") => Evidence::Refused,
-            _ => Evidence::Unknown,
+        if self.inputs.contains_key("event-lost") {
+            return Err(NvStatus::INVALID_LOCK_STATE);
+        }
+        if self.inputs.contains_key("event-error") {
+            return Err(TIMEOUT);
+        }
+        Ok(policy::ReplayBatch {
+            sequence: match self.inputs.get("stream").map(String::as_str) {
+                Some("gap") => 9,
+                Some("wrap") => 0,
+                Some("older") => 6,
+                _ => 7 + self.events.len() as u64,
+            },
+            events: &self.events,
+            image: &self.event_image,
         })
     }
     fn unload_state(&mut self, binding: policy::Binding) -> Result<policy::Unload, NvStatus> {
@@ -197,6 +307,343 @@ fn no_authentication_can_be_inferred_from_halt_status_or_vpr() {
 }
 
 #[test]
+fn gp104_verdict_requires_one_reply_for_this_capture_fifo_epoch_and_image() {
+    let t = topology();
+    for fault in [
+        "epoch",
+        "capture",
+        "fifo",
+        "irq",
+        "mixed",
+        "mailbox",
+        "duplicate",
+        "conflict",
+        "early",
+        "older",
+        "gap",
+        "wrap",
+        "event-error",
+        "first",
+        "signature",
+        "last",
+        "short",
+        "long",
+        "empty",
+    ] {
+        let mut io = with_unload(parked(&t, 0x2a));
+        match fault {
+            "first" => io.event_image[0] ^= 1,
+            "signature" => io.event_image[signature::PATCH_LOCATION as usize] ^= 1,
+            "last" => io.event_image[signature::IMAGE_BYTES - 1] ^= 1,
+            "short" => io.event_image.truncate(signature::IMAGE_BYTES - 1),
+            "long" => io.event_image.push(0),
+            "empty" => io.event_image.clear(),
+            "early" | "older" | "gap" | "wrap" => {
+                io.inputs.insert("stream".into(), fault.into());
+            }
+            "event-error" => {
+                io.inputs.insert(fault.into(), "1".into());
+            }
+            _ => {
+                io.inputs.insert("auth".into(), fault.into());
+            }
+        }
+        let (run, state) = attempt(&mut io, &t, normal());
+        assert_eq!(
+            run,
+            Err(session::Error::Authentication(Evidence::Unknown)),
+            "{fault}"
+        );
+        assert!(io.events_taken && policy::Control::take_events(&mut io).is_err());
+        assert_eq!(
+            state.interrupt.map(|d| d.boundary),
+            (fault == "irq").then_some(gp104::interrupt::Boundary::Unloaded)
+        );
+        assert_eq!(state.phase, Phase::Returned, "{fault}");
+        assert!(!state.transition_confirmed && !state.recovered_transition());
+    }
+}
+
+#[test]
+fn gp104_pending_interrupt_precludes_recovery_and_another_start() {
+    use gp104::interrupt::Boundary::*;
+    let t = topology();
+    for (case, expected) in [
+        ("reentry", Some(Reentry)),
+        ("mixed-reentry", None),
+        ("loop", Some(NonReturning)),
+        ("open", Some(DeviceService)),
+        ("extended", Some(ExtendedDiagnostic)),
+        ("no-reread", Some(Returned)),
+        ("pending", Some(Returned)),
+        ("bad-reread", Some(Returned)),
+        ("drained", Some(Returned)),
+    ] {
+        let mut io = with_unload(parked(&t, 0x2a));
+        io.inputs.insert("auth".into(), case.into());
+        io.inputs.insert("recover".into(), "1".into());
+        let (run, state) = attempt(&mut io, &t, normal());
+        let failure = if case == "drained" {
+            session::Error::Foreign
+        } else {
+            session::Error::Authentication(Evidence::Unknown)
+        };
+        assert_eq!(run, Err(failure));
+        assert_eq!(state.interrupt.map(|d| d.boundary), expected);
+        assert!(!state.transition_confirmed && !state.recovered_transition());
+        assert_eq!(
+            io.trace
+                .iter()
+                .filter(|s| matches!(s.as_str(), "w:84100:2" | "w:84130:2"))
+                .count(),
+            1
+        );
+        if case == "drained" {
+            assert!(state.lost && state.load_changed);
+            assert_ne!(state.phase, Phase::Returned);
+        } else {
+            assert_eq!(state.phase, Phase::ServicePending, "{case}");
+        }
+        assert_eq!(io.trace.last().unwrap(), "authentication");
+        assert!(!state.shutdown_attempted && !state.recovery_attempted);
+    }
+}
+
+#[test]
+fn gp104_observes_nvdec_load_before_and_after_the_service_flag() {
+    let t = topology();
+    let mut baseline = with_unload(parked(&t, 0x2a));
+    assert!(attempt(&mut baseline, &t, normal())
+        .1
+        .recovered_transition());
+    let pos = |text| baseline.trace.iter().position(|v| v == text).unwrap() + 1;
+    for at in [
+        0,
+        pos("w:200:4000a121"),
+        pos("w:84100:2"),
+        pos("authentication"),
+        pos("unload"),
+        baseline.trace.len(),
+    ] {
+        let flags = |objbsp_448, byte_584, allocation_600| {
+            Ok(policy::LoadState {
+                objbsp_448,
+                byte_584,
+                allocation_600,
+            })
+        };
+        for state in [
+            flags(0, false, true),
+            flags(0, true, true),
+            flags(1, true, true),
+            flags(1, false, true),
+            flags(1, false, false),
+            Err(NvStatus::INVALID_LOCK_STATE),
+        ] {
+            // A stable count alone is not evidence of an intervening Load.
+            if at == 0 && state == flags(1, false, false) {
+                continue;
+            }
+            let mut io = with_unload(parked(&t, 0x2a));
+            io.load_change = Some((at, state));
+            let (_, p) = attempt(&mut io, &t, normal());
+            assert!(p.load_changed && p.lost, "{at} {state:?}");
+            assert_eq!(p.authentication, Evidence::Unknown);
+            assert!(!p.transition_confirmed && !p.recovered_transition());
+            assert_ne!(p.phase, Phase::Returned);
+            assert_eq!(io.trace, baseline.trace[..at]);
+        }
+    }
+}
+
+#[test]
+fn gp104_recovery_checks_pending_work_even_without_a_verdict_batch() {
+    let t = topology();
+    for changed in [false, true] {
+        let mut missing = with_unload(parked(&t, 0x2a));
+        missing.inputs.insert("event-error".into(), "1".into());
+        for mut io in [
+            with_unload(late(&t, 0x2a)),
+            with_unload(before_handoff(&t)),
+            diagnostic(&t),
+            missing,
+            with_unload(parked(&t, 0x2a)),
+        ] {
+            let case = if changed { "duplicate" } else { "reentry" };
+            io.inputs.insert("auth".into(), case.into());
+            io.stream_change = changed.then_some((1, 10));
+            let (_, state) = attempt(&mut io, &t, normal());
+            assert_ne!(state.phase, Phase::Returned);
+            assert_eq!(state.phase == Phase::ServicePending, !changed);
+            assert_eq!(state.events_changed, changed);
+            assert_eq!(state.authentication, Evidence::Unknown);
+            assert!(!state.recovered_transition());
+            assert_eq!(state.recovered_words, None);
+            assert!(!io.trace.iter().any(|v| v == "unload"));
+            assert_eq!(
+                io.trace.iter().filter(|v| v.starts_with("w:200:")).count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn gp104_wpr_remains_bound_across_start_verdict_and_release() {
+    let t = topology();
+    for first in 0..16 {
+        let mut io = with_unload(parked(&t, 0x2a));
+        io.wpr.as_mut().unwrap().1 = first;
+        let (run, state) = attempt(&mut io, &t, normal());
+        assert_eq!(run.is_ok(), first <= 5);
+        assert_eq!(state.recovered_transition(), first <= 5);
+        assert_eq!(state.wpr_error.is_some(), first > 5);
+        if first <= 5 {
+            assert_eq!(io.wpr.unwrap().1, first);
+        } else {
+            assert!(state.lost && !state.engine_touched());
+        }
+        assert!(!io.trace.iter().any(|e| e.starts_with("w:100cd4:")));
+    }
+    // Two consistent cycles can still disagree with the independent
+    // ACR observation. Reject each of its four mismatched data words.
+    for i in 0..4 {
+        let mut io = parked(&t, 0x2a);
+        io.wpr.as_mut().unwrap().0[i] ^= 0x10;
+        let (res, state) = attempt(&mut io, &t, normal());
+        assert_eq!(res, Err(session::Error::Readback));
+        assert!(state.lost && !state.engine_touched());
+        assert!(state.wpr_error.is_some());
+        assert!(!io
+            .trace
+            .iter()
+            .any(|s| s.starts_with("acr:") || s.starts_with("w:")));
+    }
+    let mut baseline = with_unload(parked(&t, 0x2a));
+    let (_, state) = attempt(&mut baseline, &t, normal());
+    assert!(state.recovered_transition());
+    let mut count = 0;
+    for (i, event) in baseline.trace.iter().enumerate() {
+        let Some(s) = event.strip_prefix("r:100cd4:") else {
+            continue;
+        };
+        let raw = u32::from_str_radix(s, 16).unwrap();
+        for sample in [raw ^ 1, raw ^ 0x10, u32::MAX, 0xbad0_0000 | (raw & 15)] {
+            let mut io = with_unload(parked(&t, 0x2a));
+            io.sample_at = Some((i + 1, sample));
+            let (_, state) = attempt(&mut io, &t, normal());
+            assert!(state.lost && state.wpr_error.is_some(), "{i} {event}");
+            assert_ne!(state.phase, Phase::Returned);
+            assert!(!state.recovered_transition());
+            assert!(!io.trace[i + 1..].iter().any(|s| s.starts_with("w:")));
+        }
+        count += 1;
+    }
+    assert_eq!(count, 7 * 32);
+}
+
+#[test]
+fn gp104_vpr_observations_do_not_imply_authentication_or_recovery() {
+    let t = topology();
+    for auth in ["irq", "refused", "confirmed"] {
+        for after in [0x2a, 0x3a] {
+            for returned in [false, true] {
+                let mut io = with_unload(parked(&t, after));
+                io.inputs.insert("auth".into(), auth.into());
+                if !returned {
+                    io.pmc_after_disable = Some(PMC_ON);
+                }
+                let (_, state) = attempt(&mut io, &t, normal());
+                let vpr = state.vpr.unwrap();
+                assert_eq!(vpr.before, [LOW, HIGH, 0x3a, 3]);
+                assert_eq!(vpr.after_halt, [LOW, HIGH, after, 3]);
+                assert_eq!(vpr.after_return, returned.then_some(vpr.after_halt));
+                assert_eq!(
+                    state.recovered_transition(),
+                    returned && auth == "confirmed" && after == 0x2a
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gp104_verdict_is_invalidated_by_late_publication_through_return() {
+    let t = topology();
+    let mut baseline = with_unload(parked(&t, 0x2a));
+    let (_, state) = attempt(&mut baseline, &t, normal());
+    assert!(state.recovered_transition());
+    let pos = |text| baseline.trace.iter().position(|v| v == text).unwrap() + 1;
+    let auth = pos("authentication");
+    let unload = pos("unload");
+    for (at, sequence) in [
+        (auth, 7),
+        (auth, 9),
+        (auth + 1, 0),
+        (unload - 1, 10),
+        (unload, 9),
+        (unload + 1, u64::MAX),
+        (baseline.trace.len(), 9),
+    ] {
+        let mut io = with_unload(parked(&t, 0x2a));
+        io.stream_change = Some((at, sequence));
+        let (_, state) = attempt(&mut io, &t, normal());
+        assert!(state.lost && state.events_changed);
+        assert_eq!(state.authentication, Evidence::Unknown);
+        assert!(!state.transition_confirmed && !state.recovered_transition());
+        assert_ne!(state.phase, Phase::Returned);
+        assert_eq!(io.trace, baseline.trace[..at]);
+    }
+    let mut io = with_unload(parked(&t, 0x2a));
+    io.inputs.insert("event-lost".into(), "1".into());
+    let (run, state) = attempt(&mut io, &t, normal());
+    assert_eq!(run, Err(session::Error::Foreign));
+    assert!(state.lost && !state.recovered_transition());
+    assert_eq!(io.trace.last().unwrap(), "authentication");
+}
+
+#[test]
+fn gp104_verdict_rechecks_halt_and_two_vpr_cycles_before_acceptance() {
+    let t = topology();
+    let mut baseline = parked(&t, 0x2a);
+    let (run, state) = attempt(&mut baseline, &t, normal());
+    assert!(run.is_ok() && state.transition_confirmed && !state.recovered_transition());
+    let first = baseline
+        .trace
+        .iter()
+        .position(|e| e == "authentication")
+        .unwrap()
+        + 1;
+    let checks = &baseline.trace[first..];
+    assert_eq!(
+        checks.iter().filter(|e| e.starts_with("r:100cd0:")).count(),
+        8
+    );
+    for (i, event) in checks.iter().enumerate() {
+        assert!(event.starts_with("r:"));
+        let value = u32::from_str_radix(event.rsplit(':').next().unwrap(), 16).unwrap();
+        for error in [false, true] {
+            let mut io = with_unload(parked(&t, 0x2a));
+            let at = first + i + 1;
+            if error {
+                io.fail_at = Some(at);
+            } else {
+                let bit = match event.split(':').nth(1).unwrap() {
+                    "2648" | "3088" => 0x8000,
+                    "8410c" => 2,
+                    _ => 0x10,
+                };
+                io.sample_at = Some((at, value ^ bit));
+            }
+            let (run, state) = attempt(&mut io, &t, normal());
+            assert!(run.is_err(), "{event} {i} {error}");
+            assert!(!state.transition_confirmed && !state.recovered_transition());
+            assert!(!io.trace.iter().any(|e| e == "unload"));
+        }
+    }
+}
+
+#[test]
 fn gp104_start_prefix_has_no_falcon_authentication_verdict() {
     // _nv028764rm selects CPUCTL or its alias. _nv028574rm's LSFM
     // handoff and the wait in _nv028782rm both follow this store.
@@ -253,6 +700,9 @@ fn gp104_acr_130_projects_the_original_wpr1_branch_without_an_authentication_gra
         io.inputs.remove("auth");
         io.inputs.remove("acr130");
         io.acr_input = Some(input);
+        if let Wpr1([lo, hi, a, b]) = input {
+            io.wpr.as_mut().unwrap().0[..4].copy_from_slice(&[a, b, lo, hi]);
+        }
         let (result, state) = attempt(&mut io, &t, normal());
         assert_eq!(
             result,
@@ -311,6 +761,7 @@ fn all_gp104_owners_are_rechecked_through_preparation_and_unload() {
             io.revoke_domain = Some(domain);
             let (_, state) = attempt(&mut io, &t, normal());
             assert!(state.lost, "{domain:?} {at}");
+            assert!(!state.recovered_transition());
             assert_ne!(state.phase, Phase::Returned);
             let pos = io.trace.iter().position(|event| event == at).unwrap();
             assert!(io.trace[pos + 1..]
@@ -604,6 +1055,7 @@ fn shutdown_respects_the_lsfm_handoff_in_both_gp104_disable_branches() {
             let (run, state) = attempt(&mut io, &t, normal());
             assert!(state.shutdown_attempted);
             assert_eq!(state.transition_confirmed, managed);
+            assert!(!state.recovered_transition());
             assert_eq!(
                 state.phase,
                 if managed {
@@ -954,6 +1406,10 @@ fn gp104_owner_unload_returns_pmc_separately_from_the_run_result() {
             }
             let (run, state) = attempt(&mut io, &t, normal());
             assert_eq!(state.phase, Phase::Returned);
+            assert_eq!(
+                state.recovered_transition(),
+                scenario == "normal" && after == 0x2a
+            );
             assert_eq!(
                 state.transition_confirmed,
                 scenario == "normal" && after == 0x2a
