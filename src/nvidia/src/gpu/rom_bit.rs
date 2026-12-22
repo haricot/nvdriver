@@ -1,4 +1,5 @@
 //! BIT discovery `_nv000892rm` and header checksum `_nv000890rm`.
+pub mod gp104_ram;
 use super::rom_validate::SafetyError;
 use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

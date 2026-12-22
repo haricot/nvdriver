@@ -93,6 +93,8 @@ pub const BUILD_FIELDS: [u32; 2] = [0x1_0624, 0x1_0634];
 pub const BUILD_FIELD_BYTES: usize = 0x10;
 pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
+const PASCAL_HPQ_HEAD: u32 = 0x10_a4a0;
+const PASCAL_LPQ_HEAD: u32 = 0x10_a4a4;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -567,6 +569,7 @@ pub struct Transport {
     /// Per-instance transport ID distinguishing distinct allocations and
     /// same-storage `Transport::default()` replacements.
     transport_id: u64,
+    command_heads: [u32; 2],
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
@@ -625,7 +628,19 @@ pub struct Transport {
 
 impl Default for Transport {
     fn default() -> Self {
+        Self::with_command_heads([HPQ_HEAD, LPQ_HEAD])
+    }
+}
+
+impl Transport {
+    /// NVIDIA's Pascal framebuffer queues use the `0x10_a4a0` / `0x10_a4a4` command doorbells.
+    pub fn for_pascal() -> Self {
+        Self::with_command_heads([PASCAL_HPQ_HEAD, PASCAL_LPQ_HEAD])
+    }
+
+    fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
+            command_heads,
             transport_id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
             memory: None,
             ready: false,
@@ -655,9 +670,14 @@ impl Default for Transport {
             fan_cooling: TransportFanCooling::default(),
         }
     }
-}
 
-impl Transport {
+    pub fn command_head(&self, queue: Queue) -> u32 {
+        match queue {
+            Queue::High => self.command_heads[0],
+            Queue::Low => self.command_heads[1],
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready
     }
@@ -765,6 +785,7 @@ impl Transport {
         self.cancelled_mask = 0;
         self.volt_rail_status_owner = None;
         self.memory = None;
+        self.region_sent = false;
         self.elements = [Elements::default(); 2];
         self.execute_irregular = false;
         self.fan_cooling.rollover_allowed = true;
@@ -983,7 +1004,7 @@ impl Transport {
             None => Ok(()),
         };
         self.elements[slot.queue as usize].in_use &= !Elements::bit(slot.index);
-        let head = io.read32(slot.queue.head())?;
+        let head = io.read32(self.command_head(slot.queue))?;
         self.elements[slot.queue as usize].advance(head);
         released
     }
@@ -1273,9 +1294,10 @@ impl Transport {
         timeout: &mut S::Timeout,
     ) -> Result<Option<Slot>, NvStatus> {
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
+        let head_reg = self.command_head(queue);
+        let index = io.read32(head_reg)?;
+        io.read32(head_reg)?;
+        io.read32(head_reg)?;
         if index >= ELEMENTS {
             return Err(INVALID_STATE);
         }
@@ -1297,7 +1319,7 @@ impl Transport {
                 .ok_or(INVALID_STATE)?;
         io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
         io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+        io.write32(head_reg, (index + 1) % ELEMENTS)?;
         Ok(Some(Slot {
             queue,
             index,
@@ -1381,6 +1403,24 @@ impl Transport {
         status
     }
 
+    /// `_nv016743rm` step 1: register the ACR WPR header region with the PMU
+    /// before issuing the first Falcon bootstrap request.
+    pub fn register_region<S: Io>(
+        &mut self,
+        io: &mut S,
+        region: (u32, u32),
+    ) -> Result<NvStatus, NvStatus> {
+        if !self.ready {
+            return Err(NOT_READY);
+        }
+        let mut request = region_request(region.0, region.1);
+        let status = self.execute(io, &mut request)?;
+        if status == NvStatus::OK {
+            self.region_sent = true;
+        }
+        Ok(status)
+    }
+
     fn falcon_request_body<S: Io>(
         &mut self,
         io: &mut S,
@@ -1400,15 +1440,8 @@ impl Transport {
         } else if falcon == FALCON_PMU {
             return Ok(NOT_SUPPORTED);
         }
-        if !self.region_sent {
-            if !self.ready {
-                return Err(NOT_READY);
-            }
-            let mut request = region_request(region.0, region.1);
-            if self.execute(io, &mut request)? != NvStatus::OK {
-                return Ok(GENERIC);
-            }
-            self.region_sent = true;
+        if !self.region_sent && self.register_region(io, region)? != NvStatus::OK {
+            return Ok(GENERIC);
         }
         let Some(skip_reset) = io.falcon_lookup(falcon)? else {
             return Ok(GENERIC);
