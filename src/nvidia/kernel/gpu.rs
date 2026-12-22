@@ -1324,7 +1324,7 @@ impl KernelGpu {
             // No fallible operation follows the first field write.
             // Raw field pointers do not create references to uninitialized Self.
             ptr::addr_of_mut!((*storage).lifetime)
-                .write(AtomicU32::new(1));
+                .write(AtomicU32::new(if cleanup.is_some() { MANAGED | 1 } else { 1 }));
 
             ptr::addr_of_mut!((*storage).pm)
                 .write(PmState::new());

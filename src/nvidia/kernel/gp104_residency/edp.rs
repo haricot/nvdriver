@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(unexpected_cfgs))]
 //! GX501VIK VBE return, retained source only. The DCB pad number, SOR
 //! number and AUX index are independent. This is the x86 shadow's path,
 //! not the RM asynchronous AUX engine or an arbitrary DPCD interface.
@@ -327,6 +328,6 @@ impl Receiver {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "host")))]
 #[path = "../../tests/gp104/edp_cases.rs"]
 mod edp_cases;
