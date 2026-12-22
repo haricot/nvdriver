@@ -248,6 +248,7 @@ class Session(unittest.TestCase):
             script=unused head=unused digest=unused
             fail() { echo "STOP $*"; exit 1; }
             verified_live() { return 0; }
+            lab_validation_total=36
             sleep() { :; }
             signal_keyboard() { echo "MOCK_SIGNAL=$1"; return "$signal_rc"; }
             flock() { :; }
@@ -362,3 +363,48 @@ class Session(unittest.TestCase):
         self.assertIn("Lancement interrompu", text)
         self.assertIn("Aucun rapport de sonde PMU", text)
         self.assertNotIn("LAB_EXIT=", text)
+
+    def test_v2_contract_accepts_optional_skips_and_rejects_violations(self):
+        self.assertEqual(len(gates.OFFLINE_V2), 80)
+        self.assertEqual(len(gates.OPTIONAL_V2), 8)
+        self.assertEqual(len(set(gates.OFFLINE_V2)), 80)
+        self.assertTrue(gates.OPTIONAL_V2.issubset(set(gates.OFFLINE_V2)))
+        lines_v2 = [
+            (f"SKIP {name} (optional)" if name in gates.OPTIONAL_V2 else f"PASS {name}")
+            for name in gates.OFFLINE_V2
+        ] + [
+            "SKIP live (--offline / NV_RS_SKIP_LIVE=1)",
+            f"{self.sha}  kernel-open/nvidia_rs.ko",
+        ]
+        self.validation.write_text("\n".join(lines_v2))
+        meta = gates.offline(self.root, self.sha)
+        self.assertEqual(meta, dict(version="v2", offline_total=80, validation_total=81, passed=72, skipped=8))
+        out = subprocess.check_output(
+            ["python3", "-IB", str(Path(__file__).with_name("gates.py")), "offline-meta", str(self.root), self.sha],
+            text=True,
+        ).strip()
+        self.assertEqual(out, "v2 80 81 72 8")
+
+        # All optional passing is also valid v2.
+        all_pass = [f"PASS {name}" for name in gates.OFFLINE_V2] + lines_v2[-2:]
+        self.validation.write_text("\n".join(all_pass))
+        self.assertEqual(gates.offline(self.root, self.sha)["skipped"], 0)
+
+        # Missing step, mandatory SKIP, optional FAIL, and reordered steps all fail closed.
+        mandatory_idx = gates.OFFLINE_V2.index("fmt")
+        bad_skip_mand = list(lines_v2)
+        bad_skip_mand[mandatory_idx] = "SKIP fmt (reason)"
+        bad_fail_opt = list(lines_v2)
+        bad_fail_opt[0] = "FAIL parity_ledger_strict (reason)"
+        bad_order = list(lines_v2)
+        bad_order[1], bad_order[2] = bad_order[2], bad_order[1]
+        for bad in (lines_v2[1:], bad_skip_mand, bad_fail_opt, bad_order, all_pass[:-2] + ["PASS live", all_pass[-1]]):
+            self.validation.write_text("\n".join(bad))
+            with self.assertRaises(ValueError):
+                gates.offline(self.root, self.sha)
+
+        # v1/v2 contract line expectations stay strictly separated.
+        self.assertEqual(gates.expected_lines("v1"), ("PASS VALIDATION=36/36", "35/35"))
+        self.assertEqual(gates.expected_lines("v2"), ("PASS VALIDATION=81/81", "80/80"))
+        with self.assertRaises(ValueError):
+            gates.expected_lines("v9")

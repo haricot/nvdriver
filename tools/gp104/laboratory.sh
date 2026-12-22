@@ -56,6 +56,8 @@ if [[ $mode == prepare ]]; then
         modinfo -F parm "$ko" | grep '^gp104_surface_observe:'
         modinfo -F parm "$ko" | grep '^gp104_schedule_window:'
         modinfo -F parm "$ko" | grep '^gp104_nvdec_observe:'
+        modinfo -F parm "$ko" | grep '^gp104_nvdec_capacity:'
+        modinfo -F parm "$ko" | grep '^gp104_nvdec_qualify:'
         modinfo -F parm "$ko" | grep '^gp104_retained_console:'
         read -r release _ <<< "$(modinfo -F vermagic "$ko")"
         [[ $release == "$(uname -r)" ]]
@@ -142,7 +144,7 @@ finish() {
     sync -f "$out" || rc=1
     {
         echo "REPORT=$out"
-        echo "LIVE=PASS VALIDATION=36/36"
+        echo "LIVE=PASS VALIDATION=${lab_validation_total:-36}/${lab_validation_total:-36}"
         if [[ $mode == pmu-observe ]]; then
             echo "PMU_BUILD=$head"
             echo "PMU_MODULE_SHA256=$digest"

@@ -25,7 +25,7 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def parse(text, receipt, boot):
+def parse(text, receipt, boot, *, contract="v1"):
     head, kernel, digest = receipt.split()
     require(re.fullmatch(r"[a-f0-9]{40}", head) and re.fullmatch(r"[a-f0-9]{64}", digest),
             "Reçu invalide")
@@ -40,7 +40,8 @@ def parse(text, receipt, boot):
         require(len(matches) == 1, f"Champ absent ou dupliqué {key}")
         return matches[0]
 
-    for key, value in dict(LIVE="PASS VALIDATION=36/36", PMU_BUILD=head, PMU_KERNEL=kernel,
+    live_expected, _ = gates.expected_lines(contract)
+    for key, value in dict(LIVE=live_expected, PMU_BUILD=head, PMU_KERNEL=kernel,
                            PMU_MODULE_SHA256=digest, DISPLAY_HANDOFF="PASS", HOST_APERTURES="PASS",
                            PMU_OBSERVATION="PASS", LAB_EXIT="0 PHASE=after", PMU_RESET="NON_ATTEINT",
                            PMU_START="NON_ATTEINT", WPR_VPR_CAPTURE="NON_ATTEINT").items():
@@ -67,8 +68,9 @@ def saved():
             "Répertoire du dernier essai incorrect")
     receipt = (state / "receipt").read_text()
     head, _, digest = receipt.split()
-    gates.offline(state, digest)
-    config = parse((path / "result.log").read_text(), receipt, (path / "boot").read_text().strip())
+    contract = gates.offline(state, digest)["version"]
+    config = parse((path / "result.log").read_text(), receipt, (path / "boot").read_text().strip(),
+                   contract=contract)
     require(not subprocess.check_output(["git", "status", "--porcelain"]), "Sources locales modifiées")
     subprocess.run(["git", "merge-base", "--is-ancestor", head, "HEAD"], check=True)
     subprocess.run(["git", "diff", "--quiet", head, "HEAD", "--", ".", ":(exclude)tools/gp104/",

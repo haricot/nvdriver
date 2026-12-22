@@ -22,7 +22,7 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def parse(text, receipt, boot, *, scan=None, surface=False, window=False, nvdec=False, capacity=False, qualify=False):
+def parse(text, receipt, boot, *, scan=None, surface=False, window=False, nvdec=False, capacity=False, qualify=False, contract="v1"):
     head, kernel, digest = receipt.split()
     require(re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{64}", digest),
             "Reçu incorrect")
@@ -37,7 +37,8 @@ def parse(text, receipt, boot, *, scan=None, surface=False, window=False, nvdec=
         require(len(matches) == 1, f"Champ absent ou dupliqué {key}")
         return matches[0]
 
-    expected = dict(LIVE="PASS VALIDATION=36/36", DMA_BUILD=head, DMA_KERNEL=kernel,
+    live_expected, _ = gates.expected_lines(contract)
+    expected = dict(LIVE=live_expected, DMA_BUILD=head, DMA_KERNEL=kernel,
                     DMA_MODULE_SHA256=digest, DISPLAY_HANDOFF="PASS", HOST_APERTURES="PASS",
                     RUNLIST_OWNERSHIP="NON_ETABLIE", VRAM_OWNERSHIP="NON_ETABLIE",
                     LAB_EXIT="0 PHASE=after")
@@ -161,7 +162,8 @@ def saved():
     require(path.parent == state and re.fullmatch("run-[a-zA-Z0-9]{8}", path.name), "Répertoire incorrect")
     receipt = (state / "receipt").read_text()
     head, _, digest = receipt.split()
-    gates.offline(state, digest)
+    contract = gates.offline(state, digest)["version"]
+    _, offline_ratio = gates.expected_lines(contract)
     launch = (path / "launch.log").read_text().splitlines()
     surface = "MODE=surface-observe" in launch
     qualify = "MODE=nvdec-qualification" in launch
@@ -187,12 +189,13 @@ def saved():
         mode, token = ("scan-observe", "ECRAN") if scan is not None else ("dma-observe", "DMA")
     require([line for line in launch if line.startswith("MODE=")] == [f"MODE={mode}"],
             "Mode ambigu")
-    for line in (f"CONFIRMATION_{token}=ACCEPTEE", f"HORS_LIGNE=35/35 BUILD={head}"):
+    for line in (f"CONFIRMATION_{token}=ACCEPTEE", f"HORS_LIGNE={offline_ratio} BUILD={head}"):
         require(launch.count(line) == 1, "Confirmation locale ou reçu absent")
     text = (path / "result.log").read_text()
     notes, routes = parse(text, receipt,
                           (path / "boot").read_text().strip(), scan=scan, surface=surface,
-                          window=window, nvdec=nvdec, capacity=capacity, qualify=qualify)
+                          window=window, nvdec=nvdec, capacity=capacity, qualify=qualify,
+                          contract=contract)
     require(not subprocess.check_output(["git", "status", "--porcelain"]), "Sources locales modifiées")
     subprocess.run(["git", "merge-base", "--is-ancestor", head, "HEAD"], check=True)
     subprocess.run(["git", "diff", "--quiet", head, "HEAD", "--", ".", ":(exclude)tools/gp104/",

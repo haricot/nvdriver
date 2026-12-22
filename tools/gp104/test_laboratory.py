@@ -218,6 +218,13 @@ class Laboratory(unittest.TestCase):
                     text + "LAB_EXIT=0 PHASE=after\n"):
             with self.assertRaises(ValueError):
                 replay_wpr.parse(bad, receipt, boot)
+        text_v2 = text.replace("VALIDATION=36/36", "VALIDATION=81/81")
+        self.assertEqual(replay_wpr.parse(text_v2, receipt, boot, contract="v2"),
+                         (0x134000a1, 0x134a1000, 0x400e0100, 0, 2, 0x20420100, 0x208))
+        with self.assertRaises(ValueError):
+            replay_wpr.parse(text, receipt, boot, contract="v2")
+        with self.assertRaises(ValueError):
+            replay_wpr.parse(text_v2, receipt, boot, contract="v1")
 
     def test_primary_handoff_does_not_certify_scanout_or_idle(self):
         self.check_resources()

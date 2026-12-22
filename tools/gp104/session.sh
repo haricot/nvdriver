@@ -92,7 +92,10 @@ read_receipt() {
     read -r head release digest < "$state/receipt"
     [[ $head =~ ^[0-9a-f]{40}$ && $release == "$(uname -r)" &&
        $digest =~ ^[0-9a-f]{64}$ ]] || fail "Stale receipt. Run prepare."
-    python3 -IB tools/gp104/gates.py offline "$state" "$digest"
+    read -r lab_contract lab_offline_total lab_validation_total lab_offline_passed lab_offline_skipped \
+        < <(python3 -IB tools/gp104/gates.py offline-meta "$state" "$digest")
+    [[ $lab_contract =~ ^v[12]$ && $lab_offline_total =~ ^(35|80)$ && $lab_validation_total =~ ^(36|81)$ ]] \
+        || fail "Invalid offline contract metadata"
 }
 
 # The laptop's keyboard light is independent of the GPU. Test it while
@@ -299,7 +302,7 @@ start_user() {
     git merge-base --is-ancestor "$head" HEAD || fail "Unknown build"
     git diff --quiet "$head" HEAD -- . ':(exclude)tools/gp104/' ':(exclude)docs/GP104_MAXQ_LAB.md' ||
         fail "Driver or validation inputs changed. Run prepare."
-    echo "HORS_LIGNE=35/35 BUILD=$head"
+    echo "HORS_LIGNE=${lab_offline_total}/${lab_offline_total} BUILD=$head"
     if [[ $mode == check ]]; then
         python3 -IB tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out "$state/compat32-check"
         return
@@ -359,7 +362,7 @@ start_control() {
         sync -f "$dir"
     fi
     verified_live || fail "Controle incomplet. Ne pas reessayer."
-    echo "LIVE=PASS VALIDATION=36/36"
+    echo "LIVE=PASS VALIDATION=${lab_validation_total}/${lab_validation_total}"
     [[ $mode != live ]] || return 0
     if [[ $mode == local || $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification) ]]; then
         if [[ $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification) ]]; then
