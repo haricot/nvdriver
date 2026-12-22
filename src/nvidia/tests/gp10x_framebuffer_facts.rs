@@ -437,13 +437,13 @@ fn independent_gpu_capacity_reports_and_existing_dispatch_unchanged() {
     // Wave 10: upstream now supplies largest-free statistics for both ABI
     // versions. The detected capacity and explicit heap must still flow
     // into the actual dispatch, not just the compatibility wrapper.
-    assert!(normalized.contains("CMD_FB_INFO_V1 | CMD_FB_INFO_V2 =>"));
-    assert!(normalized.contains("Ok((used, largest_free)) =>"));
+    assert!(normalized.contains("CMD_FB_INFO_V1 | CMD_FB_INFO_V2 => dispatch_fb_info("));
+    assert!(normalized.contains("Ok((used, heap_stats)) =>"));
     assert!(normalized.contains(
-        "fb_info_v2_with_stats( bars, usable_vram, explicit_heap, used, largest_free, params, )"
+        "fb_info_v1_with_stats( bars, fb_topology_for_gpu(gpu, gpu.fb_geo), Some(gpu.props.cache_only_mode), usable_vram, explicit_heap, used, heap_stats, bar1_stats, params, nested, )"
     ));
     assert!(normalized.contains(
-        "fb_info_v1_with_stats( bars, usable_vram, explicit_heap, used, largest_free, params, self.nested, )"
+        "fb_info_v2_for_gpu_with_explicit_heap_and_stats( gpu, bars, gpu.fb_geo, usable_vram, explicit_heap, used,"
     ));
     assert!(normalized.contains("v.last.saturating_add(1).saturating_add(0x2000_0000)"));
 }

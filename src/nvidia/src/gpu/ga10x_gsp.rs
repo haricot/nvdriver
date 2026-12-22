@@ -9085,9 +9085,17 @@ mod tests {
             "pm_runtime_mark_last_busy(",
             "pm_runtime_put_noidle(",
         ];
-        const ALLOWED: [(&str, &str, usize); 3] = [
+        const ALLOWED: [(&str, &str, usize); 4] = [
             (
                 "kernel-open/nvidia/pci_adapter.c",
+                "pm_runtime_put_noidle(",
+                2,
+            ),
+            (
+                // Max-Q GP104 diagnostic provider pin: both calls strictly balance
+                // pm_runtime_get_noresume(&pdev->dev) (release & error path), never
+                // triggering runtime suspend or idle.
+                "kernel-open/nvidia/pci_driver.c",
                 "pm_runtime_put_noidle(",
                 2,
             ),
@@ -9153,6 +9161,8 @@ mod tests {
         assert!(power.contains("pm_runtime_put_noidle(dev);"));
         let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
         assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
+        let pci_driver = include_str!("../../../../kernel-open/nvidia/pci_driver.c");
+        assert!(pci_driver.contains("pm_runtime_get_noresume(&pdev->dev);"));
         let modeset = include_str!("../../../../kernel-open/nvidia-modeset/nvidia_rs_modeset.c");
         let eld = glue_fn(modeset, "static u32 kms_set_eld_audio_caps_gsp(");
         assert!(eld.contains("pm_runtime_resume_and_get(&hda_pdev->dev)"));

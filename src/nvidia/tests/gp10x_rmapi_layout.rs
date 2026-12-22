@@ -399,7 +399,7 @@ fn gp104_rm_publication_cannot_use_unverified_geometry_or_legacy_pma() {
     assert!(writes.contains("last: layout.user_last()"));
     let (_, unbounded) = writes.split_once("if !gp104 {").unwrap();
     let block = unbounded.split_once("\n        }").unwrap().0;
-    assert!(block.contains("register_live_gv100("));
+    assert!(block.contains("register_live_legacy_gpu("));
     assert!(block.contains("register_live_gpu("));
     assert_eq!(node.matches(").activate_legacy(").count(), 1);
 }
