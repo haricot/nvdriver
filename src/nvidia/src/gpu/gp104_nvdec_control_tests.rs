@@ -57,9 +57,10 @@ pub(super) fn script_events(io: &mut Model, mut binding: policy::Binding) {
         "epoch" => binding.epoch = NonZeroU64::new(2).unwrap(),
         "capture" => binding.capture.generation = NonZeroU64::new(2).unwrap(),
         "fifo" => binding.fifo = EngineCache::<10>::new(GpuId(1)).unwrap().owner(),
-        "confirmed" | "refused" | "duplicate" | "conflict" | "irq" | "mailbox" | "mixed"
-        | "reentry" | "mixed-reentry" | "loop" | "extended" | "open" | "no-reread" | "pending"
-        | "bad-reread" | "drained" => {}
+        "confirmed" | "refused" | "unknown-verdict" | "duplicate" | "conflict" | "irq"
+        | "mailbox" | "mixed" | "reentry" | "mixed-reentry" | "loop" | "extended" | "open"
+        | "no-reread" | "pending" | "bad-reread" | "drained" | "unloaded-reread"
+        | "foreign-drained" | "poison-mailbox" | "residual-multibit" => {}
         _ => panic!("unknown authentication input"),
     }
     let positive = || verdict(binding, Evidence::Confirmed);
@@ -72,29 +73,70 @@ pub(super) fn script_events(io: &mut Model, mut binding: policy::Binding) {
             "open" => 0,
             _ => 0x800,
         };
-        Interrupt {
-            binding,
-            service: if matches!(case, "irq" | "mixed") {
-                Service::Unloaded
-            } else {
-                Service::Loaded {
-                    status: 0x40,
-                    mask: 0x40,
-                    mailbox: [code, 0],
-                }
-            },
-            end: matches!(case, "pending" | "bad-reread" | "drained").then_some(Reread {
+        let mut event_binding = binding;
+        if case == "foreign-drained" {
+            event_binding.epoch = NonZeroU64::new(2).unwrap();
+        }
+        let service = if matches!(case, "irq" | "mixed" | "unloaded-reread") {
+            Service::Unloaded
+        } else {
+            Service::Loaded {
+                status: if case == "residual-multibit" {
+                    0x60
+                } else {
+                    0x40
+                },
+                mask: if case == "residual-multibit" {
+                    0x60
+                } else {
+                    0x40
+                },
+                mailbox: [
+                    code,
+                    if case == "poison-mailbox" {
+                        0xbad0_0001
+                    } else {
+                        0
+                    },
+                ],
+            }
+        };
+        let end = match case {
+            "pending" | "bad-reread" | "drained" => Some(Reread {
                 status: if case == "bad-reread" { u32::MAX } else { 1 },
                 mask: 1,
                 destination: u32::from(case == "pending"),
             }),
+            "unloaded-reread" => Some(Reread {
+                status: 0,
+                mask: 0,
+                destination: 0,
+            }),
+            "foreign-drained" | "poison-mailbox" => Some(Reread {
+                status: 0,
+                mask: 0x40,
+                destination: 0x40,
+            }),
+            "residual-multibit" => Some(Reread {
+                status: 0x20,
+                mask: 0x60,
+                destination: 0x60,
+            }),
+            _ => None,
+        };
+        Interrupt {
+            binding: event_binding,
+            service,
+            end,
         }
     };
     io.events = match case {
         "irq" | "reentry" | "loop" | "extended" | "open" | "no-reread" | "pending"
-        | "bad-reread" | "drained" => vec![irq()],
+        | "bad-reread" | "drained" | "unloaded-reread" | "foreign-drained" | "poison-mailbox"
+        | "residual-multibit" => vec![irq()],
         "mixed" | "mixed-reentry" => vec![positive(), irq()],
         "mailbox" => vec![Mailbox],
+        "unknown-verdict" => vec![verdict(binding, Evidence::Unknown)],
         "refused" => vec![verdict(binding, Evidence::Refused)],
         "duplicate" => vec![positive(), positive()],
         "conflict" => vec![positive(), verdict(binding, Evidence::Refused)],
@@ -407,6 +449,76 @@ fn gp104_pending_interrupt_precludes_recovery_and_another_start() {
         assert_eq!(io.trace.last().unwrap(), "authentication");
         assert!(!state.shutdown_attempted && !state.recovery_attempted);
     }
+}
+
+#[test]
+fn gp104_verdict_and_interrupt_edge_cases_never_promote_or_release_unsafely() {
+    use gp104::interrupt::Boundary::*;
+    let t = topology();
+
+    let mut unknown = with_unload(parked(&t, 0x2a));
+    unknown
+        .inputs
+        .insert("auth".into(), "unknown-verdict".into());
+    let (run, state) = attempt(&mut unknown, &t, normal());
+    assert_eq!(run, Err(session::Error::Authentication(Evidence::Unknown)));
+    assert_eq!(state.authentication, Evidence::Unknown);
+    assert!(!state.transition_confirmed && !state.recovered_transition());
+    assert!(state.interrupt.is_none());
+    assert_eq!(state.phase, Phase::Returned);
+
+    for (case, expected_boundary) in [
+        ("unloaded-reread", Some(Unloaded)),
+        ("poison-mailbox", Some(Returned)),
+        ("residual-multibit", Some(Returned)),
+    ] {
+        let mut io = with_unload(parked(&t, 0x2a));
+        io.inputs.insert("auth".into(), case.into());
+        io.inputs.insert("recover".into(), "1".into());
+        let (run, state) = attempt(&mut io, &t, normal());
+        assert_eq!(
+            run,
+            Err(session::Error::Authentication(Evidence::Unknown)),
+            "{case}"
+        );
+        assert_eq!(state.phase, Phase::ServicePending, "{case}");
+        assert_eq!(
+            state.interrupt.map(|d| d.boundary),
+            expected_boundary,
+            "{case}"
+        );
+        assert!(
+            !state.transition_confirmed && !state.recovered_transition(),
+            "{case}"
+        );
+        assert!(
+            !state.shutdown_attempted && !state.recovery_attempted,
+            "{case}"
+        );
+        assert_eq!(
+            io.trace.last().map(String::as_str),
+            Some("authentication"),
+            "{case}"
+        );
+    }
+
+    let mut foreign = with_unload(parked(&t, 0x2a));
+    foreign
+        .inputs
+        .insert("auth".into(), "foreign-drained".into());
+    foreign.inputs.insert("recover".into(), "1".into());
+    let (run, state) = attempt(&mut foreign, &t, normal());
+    assert_eq!(run, Err(session::Error::Foreign));
+    assert!(state.lost && state.load_changed);
+    assert_eq!(state.authentication, Evidence::Unknown);
+    assert!(state.interrupt.is_none());
+    assert_ne!(state.phase, Phase::Returned);
+    assert!(!state.transition_confirmed && !state.recovered_transition());
+    assert!(!state.shutdown_attempted && !state.recovery_attempted);
+    assert_eq!(
+        foreign.trace.last().map(String::as_str),
+        Some("authentication")
+    );
 }
 
 #[test]

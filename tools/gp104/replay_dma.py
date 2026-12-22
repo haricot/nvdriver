@@ -86,7 +86,7 @@ def parse(text, receipt, boot, *, scan=None, surface=False, window=False, nvdec=
     findings = {}
     if window:
         items = get("LISTES_BRUT").split()
-        require(0 < len(items) <= (210 if qualify else 198 if capacity else 182 if nvdec else 160) and
+        require(0 < len(items) <= (220 if qualify else 198 if capacity else 182 if nvdec else 160) and
                 all(re.fullmatch("[0-9a-f]{2}=[0-9a-f]{8}", s) for s in items),
                 "Notes des listes invalides")
         tail = [(0xd00 + int(s[:2], 16), int(s[3:], 16)) for s in items]

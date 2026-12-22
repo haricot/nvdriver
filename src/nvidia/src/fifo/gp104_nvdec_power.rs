@@ -15,6 +15,19 @@ use crate::gpu::{
 pub const OFF: u32 = 0x4000_2121;
 pub const ON: u32 = OFF | (1 << 15);
 
+// Read-only NVDEC0 diagnostic registers sampled twice while powered and halted.
+const STATE_REGS: [(u32, u32); 9] = [
+    (NVDEC_BASE + 0x008, 0x9c), // IRQSTAT
+    (NVDEC_BASE + 0x018, 0x9d), // IRQMASK
+    (NVDEC_BASE + 0x01c, 0x9e), // IRQDEST
+    (NVDEC_BASE + 0x048, 0x9f), // ITFEN
+    (NVDEC_BASE + 0x040, 0xac), // MAILBOX0
+    (NVDEC_BASE + 0x044, 0xad), // MAILBOX1
+    (NVDEC_BASE + 0x240, 0xae), // SCTL
+    (NVDEC_BASE + 0x294, 0xaf), // READY_STATE (_nv028554rm)
+    (NVDEC_BASE + 0x624, 0xce), // BASE2_24 (_nv028445rm)
+];
+
 // A failed store may already have reached the device. Keep the debt in
 // devres until both posted readbacks and the final ownership check pass.
 // A lost lease must never be reacquired by this transaction.
@@ -115,6 +128,27 @@ impl Power {
     }
 
     #[inline(never)]
+    fn sample_state(&mut self, io: &mut impl Io, baseline: &[u32; 12]) -> Result<(), i32> {
+        for &(reg, note) in &STATE_REGS {
+            self.powered(io, baseline)
+                .inspect_err(|_| self.lost = true)?;
+            io.owned().inspect_err(|_| self.lost = true)?;
+            let first = read(io, reg).inspect_err(|_| io.note(0x73, reg))?;
+            self.powered(io, baseline)
+                .inspect_err(|_| self.lost = true)?;
+            io.owned().inspect_err(|_| self.lost = true)?;
+            let second = read(io, reg).inspect_err(|_| io.note(0x73, reg))?;
+            if second != first {
+                // Unstable diagnostic word must fail the sample without blocking restore().
+                io.note(0x73, reg);
+                return Err(-116);
+            }
+            io.note(note, first);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
     fn confirm_stop(&mut self, io: &mut impl Io, baseline: &[u32; 12]) -> Result<(), i32> {
         // The entire aperture becomes inaccessible once the PMC bit drops.
         // Qualify both full samples under the original lease before that
@@ -196,7 +230,13 @@ impl Power {
             .switch_nvdec(true)
             .and_then(|_| self.powered(io, baseline));
         let confirmed = activation.is_ok();
-        let result = activation.and_then(|_| self.measure(io, baseline));
+        let result = activation.and_then(|_| {
+            let cap = self.measure(io, baseline)?;
+            if io.nvdec_qualify() {
+                self.sample_state(io, baseline)?;
+            }
+            Ok(cap)
+        });
         let restore = self.restore(io, baseline, confirmed);
         io.note(0x6e, result.as_ref().err().copied().unwrap_or(0) as u32);
         io.note(0x6f, restore.as_ref().err().copied().unwrap_or(0) as u32);

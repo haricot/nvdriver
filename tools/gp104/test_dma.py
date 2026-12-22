@@ -337,6 +337,184 @@ class Dma(unittest.TestCase):
                           ((0xd08, 0xd87, 0xda7, 0xd47, 0xd97), 1 << 20)]:
             self.assertFalse(decode([(k, v ^ bit if k in regs else v) for k, v in rows])[1])
 
+    def test_nvdec_qualification_replay_parse_accepts_both_formats_and_rejects_forgery(self):
+        rows = self.nvdec_trace()
+        replace = {0xdf1: 0x35, 0xd8b: 1, 0xdab: 1, 0xd4b: 1, 0xd9b: 1}
+        replace.update({0xd20: 0x1ffffe02, 0xd30: 0x1ffffe02})
+        for base in (0xdd0, 0xde0):
+            replace.update({base + 2: 0, base + 5: 16, base + 9: 1})
+        rows = [(k, replace.get(k, v)) for k, v in rows]
+        rows.insert(rows.index((0xd00, 1)), (0xd77, 3584))
+        rows.insert(rows.index((0xd77, 3584)), (0xd7d, 1))
+        rows.insert(rows.index((0xd60, 1)), (0xd7e, 1))
+        rows.insert(rows.index((0xd61, 0x6cd0c0)) + 1, (0xd7f, 1))
+        rows.insert(rows.index((0xd5b, 1)), (0xd8d, 1))
+        i = rows.index((0xd4c, 127)) + 1
+        off, on = 0x40002121, 0x4000a121
+        rows[i:i] = [(0xd8c, 1), (0xd8e, 0x9d), *enumerate([off, on, 0x996b1136, 0x996b1136, 0x2040c028,
+                                 0x2040c028, on], 0xd65),
+                     *enumerate([16, 1, 16, 1], 0xd78),
+                     *enumerate([off, off, 0, 0], 0xd6c),
+                     (0xd74, 4096), (0xd7c, off), (0xd75, 0x600028)]
+        (self.root / "claims").write_text("0 1 3")
+        (self.root / "lsfm").write_text("host-retained\n")
+
+        boot = "01234567-aaaa-bbbb-cccc-123456789abc"
+        head, kernel, digest = "2" * 40, "7.3.8-test", "1" * 64
+        receipt = f"{head} {kernel} {digest}"
+
+        def format_log(data):
+            return "\n".join([
+                f"REPORT=/var/log/nvdriver-gp104/{boot}/handoff-abcdef",
+                "LIVE=PASS VALIDATION=36/36",
+                f"DMA_BUILD={head}",
+                f"DMA_KERNEL={kernel}",
+                f"DMA_MODULE_SHA256={digest}",
+                *(f"{k}={v}" for k, v in data.items()),
+                "LAB_EXIT=0 PHASE=after",
+            ])
+
+        # Historical format (no 0x8f readback block).
+        self.decode(rows)
+        hist_data, hist_ok = report.verdict(self.root, "nvdec-qualification")
+        self.assertTrue(hist_ok, hist_data)
+        hist_log = format_log(hist_data)
+        replay_dma.parse(hist_log, receipt, boot, window=True, nvdec=True, capacity=True, qualify=True)
+        with self.assertRaises(ValueError):
+            replay_dma.parse(hist_log, receipt, boot, window=True, nvdec=True, capacity=False, qualify=True)
+        with self.assertRaises(ValueError):
+            replay_dma.parse(hist_log, receipt, boot, window=True, nvdec=True, capacity=True, qualify=False)
+        for injected in (
+            "NVDEC_TRANSITION_VPR=NON_OBSERVEE_SANS_DEMARRAGE",
+            "NVDEC_VPR_APRES_PMC=00000008 00000009 0000003a 00000003",
+        ):
+            forged = hist_log.replace("LAB_EXIT=0 PHASE=after", f"{injected}\nLAB_EXIT=0 PHASE=after")
+            with self.assertRaises(ValueError, msg=injected):
+                replay_dma.parse(forged, receipt, boot, window=True, nvdec=True, capacity=True, qualify=True)
+
+        # Current d463315c format (with 0x8f + 0xc4..0xcd + 0xf3..0xfc readbacks).
+        words = [0x08000000, 1, 0x1ffffe02, 3, 4, 5, 8, 9, 0x3a, 3]
+        captures = [(0xd8f, 10), *enumerate(words, 0xdc4), *enumerate(words, 0xdf3)]
+        at = rows.index((0xd8d, 1))
+        self.decode(rows[:at] + captures + rows[at:])
+        cur_data, cur_ok = report.verdict(self.root, "nvdec-qualification")
+        self.assertTrue(cur_ok, cur_data)
+        cur_log = format_log(cur_data)
+        replay_dma.parse(cur_log, receipt, boot, window=True, nvdec=True, capacity=True, qualify=True)
+        decisive = (
+            "NVDEC_FALCON_AUTH",
+            "NVDEC_AUTORISATION_START",
+            "NVDEC_START",
+            "NVDEC_RETOUR",
+            "NVDEC_PROTECTIONS",
+            "NVDEC_LSFM_ETAT",
+            "NVDEC_TRANSITION_VPR",
+            "NVDEC_WPR_APRES_PMC",
+            "NVDEC_VPR_APRES_PMC",
+            "NVDEC_WPR_APRES_LISTES",
+            "NVDEC_VPR_APRES_LISTES",
+            "VRAM_REUSE",
+        )
+        for field in decisive:
+            line = f"{field}={cur_data[field]}"
+            self.assertIn(line, cur_log)
+            for mutated in ("", f"{field}=FALSIFIE"):
+                with self.assertRaises(ValueError, msg=f"{field}:{mutated}"):
+                    replay_dma.parse(
+                        cur_log.replace(line, mutated, 1),
+                        receipt,
+                        boot,
+                        window=True,
+                        nvdec=True,
+                        capacity=True,
+                        qualify=True,
+                    )
+        for injected in ("NVDEC_SCTL=00000001", "NVDEC_IRQSTAT=00000000"):
+            forged = cur_log.replace("LAB_EXIT=0 PHASE=after", f"{injected}\nLAB_EXIT=0 PHASE=after")
+            with self.assertRaises(ValueError, msg=injected):
+                replay_dma.parse(forged, receipt, boot, window=True, nvdec=True, capacity=True, qualify=True)
+
+        # Full format (218 notes: 0x8f readbacks + 9 passive NVDEC0 state notes).
+        state_notes = [
+            (0xd9c, 0x00000050),
+            (0xd9d, 0x0000fff2),
+            (0xd9e, 0x00000010),
+            (0xd9f, 0x00000001),
+            (0xdac, 0x00000000),
+            (0xdad, 0x00000000),
+            (0xdae, 0x00000001),
+            (0xdaf, 0x00000011),
+            (0xdce, 0x00000110),
+        ]
+        pos_6b = rows.index((0xd6b, on))
+        full_rows = rows[:pos_6b] + state_notes + rows[pos_6b:]
+        full_at = full_rows.index((0xd8d, 1))
+        full_rows = full_rows[:full_at] + captures + full_rows[full_at:]
+        self.assertEqual(len([k for k, _ in full_rows if k >= 0xd00]), 218)
+        self.decode(full_rows)
+        full_data, full_ok = report.verdict(self.root, "nvdec-qualification")
+        self.assertTrue(full_ok, full_data)
+        self.assertEqual(full_data["NVDEC_IRQ_PENDING"], "00000010")
+        self.assertEqual(full_data["NVDEC_IRQSTAT"], "00000050")
+        self.assertEqual(full_data["NVDEC_IRQMASK"], "0000fff2")
+        self.assertEqual(full_data["NVDEC_IRQDEST"], "00000010")
+        self.assertEqual(full_data["NVDEC_ITFEN"], "00000001")
+        self.assertEqual(full_data["NVDEC_MAILBOX0"], "00000000")
+        self.assertEqual(full_data["NVDEC_MAILBOX1"], "00000000")
+        self.assertEqual(full_data["NVDEC_SCTL"], "00000001")
+        self.assertEqual(full_data["NVDEC_READY_STATE"], "00000011")
+        self.assertEqual(full_data["NVDEC_BASE2_24"], "00000110")
+        self.assertEqual(full_data["NVDEC_START"], "NON_ATTEINT")
+        self.assertEqual(full_data["NVDEC_FALCON_AUTH"], "NON_ATTEINTE")
+        self.assertEqual(full_data["NVDEC_AUTORISATION_START"], "REFUSEE")
+        self.assertEqual(full_data["NVDEC_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(full_data["VRAM_REUSE"], "REFUSEE")
+
+        full_log = format_log(full_data)
+        replay_dma.parse(full_log, receipt, boot, window=True, nvdec=True, capacity=True, qualify=True)
+        state_fields = (
+            "NVDEC_IRQSTAT",
+            "NVDEC_IRQMASK",
+            "NVDEC_IRQDEST",
+            "NVDEC_IRQ_PENDING",
+            "NVDEC_ITFEN",
+            "NVDEC_MAILBOX0",
+            "NVDEC_MAILBOX1",
+            "NVDEC_SCTL",
+            "NVDEC_READY_STATE",
+            "NVDEC_BASE2_24",
+        )
+        for field in state_fields:
+            line = f"{field}={full_data[field]}"
+            self.assertIn(line, full_log)
+            for mutated in ("", f"{field}=deadbeef"):
+                with self.assertRaises(ValueError, msg=f"{field}:{mutated}"):
+                    replay_dma.parse(
+                        full_log.replace(line, mutated, 1),
+                        receipt,
+                        boot,
+                        window=True,
+                        nvdec=True,
+                        capacity=True,
+                        qualify=True,
+                    )
+        # Reject deletion, duplication, poison words, and reordering of each state note.
+        for j, (key, value) in enumerate(state_notes):
+            idx = pos_6b + j
+            for bad in (
+                full_rows[:idx] + full_rows[idx + 1:],
+                full_rows[:idx] + [(key, value), (key, value)] + full_rows[idx + 1:],
+                full_rows[:idx] + [(key, 0xffffffff)] + full_rows[idx + 1:],
+                full_rows[:idx] + [(key, 0xbad00001)] + full_rows[idx + 1:],
+            ):
+                self.decode(bad)
+                self.assertFalse(report.verdict(self.root, "nvdec-qualification")[1], f"{key:x}")
+            swapped = full_rows[:]
+            other = idx + 1 if j + 1 < len(state_notes) else idx - 1
+            swapped[idx], swapped[other] = swapped[other], swapped[idx]
+            self.decode(swapped)
+            self.assertFalse(report.verdict(self.root, "nvdec-qualification")[1], f"swap {key:x}")
+
     def test_nvdec_conditional_reads_and_replay(self):
         boot = "01234567-aaaa-bbbb-cccc-123456789abc"
         head, kernel, digest = "2" * 40, "7.3.8-test", "1" * 64

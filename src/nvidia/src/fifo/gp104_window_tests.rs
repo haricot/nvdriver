@@ -41,6 +41,9 @@ struct Model {
     stop_reads: Vec<(usize, u32)>,
     config: [u32; 4],
     caps: Vec<(usize, u32)>,
+    nvdec_state: [u32; 9],
+    nvdec_state_override: Option<(usize, u32)>,
+    state_reads: Vec<(usize, u32)>,
     foreign_pmc: bool,
     dropped_at: usize,
     minimal: bool,
@@ -85,6 +88,7 @@ impl Model {
             config: [0x996b1136, 0x996b1136, 0x2040c028, 0x2040c028],
             // Synthetic CPUCTL and DMACTL. The capacity trace has neither.
             stop: [0x10, 1, 0x10, 1],
+            nvdec_state: [0, 0xfff2, 0x10, 1, 0, 0, 0x1, 0x11, 0x110],
             ..Self::capacity()
         }
     }
@@ -269,6 +273,32 @@ impl gp10x_probe::Io for Model {
                     self.pmc_extra = 0;
                 }
                 self.config[self.caps.len() - 1]
+            }
+            0x84008 | 0x84018 | 0x8401c | 0x84048 | 0x84040 | 0x84044 | 0x84240 | 0x84294
+            | 0x84624 => {
+                assert!(self.qualify && self.capacity);
+                assert_eq!(self.last_owned + 1, self.calls);
+                assert_eq!((self.scheduler, self.pmc_extra), (127, 1 << 15));
+                let idx = self.state_reads.len();
+                self.state_reads.push((self.calls, reg));
+                if let Some((at, word)) = self.nvdec_state_override {
+                    if idx == at {
+                        return Ok(word);
+                    }
+                }
+                let slot = match reg {
+                    0x84008 => 0,
+                    0x84018 => 1,
+                    0x8401c => 2,
+                    0x84048 => 3,
+                    0x84040 => 4,
+                    0x84044 => 5,
+                    0x84240 => 6,
+                    0x84294 => 7,
+                    0x84624 => 8,
+                    _ => unreachable!(),
+                };
+                self.nvdec_state[slot]
             }
             0x1373a0 | 0x21434 | 0x10e5f8 | 0x21c04 | 0x627100 | 0x10e5f4 | 0x10e5fc | 0x2167c => {
                 assert!(self.observe);
@@ -1279,4 +1309,75 @@ fn retained_provider_requires_the_same_published_cache_after_return() {
     assert_ne!(other.owner(), slot.cache.owner());
     slot.cache = other;
     assert!(!slot.provider_retained());
+}
+
+#[test]
+fn qualification_samples_passive_nvdec_state_and_restores_pmc_on_fault() {
+    let regs = [
+        0x84008u32, 0x84018, 0x8401c, 0x84048, 0x84040, 0x84044, 0x84240, 0x84294, 0x84624,
+    ];
+    let notes = [0x9cu32, 0x9d, 0x9e, 0x9f, 0xac, 0xad, 0xae, 0xaf, 0xce];
+    let mut nominal = Model::qualification();
+    nominal.run().unwrap();
+    let on = nominal.writes[33].0;
+    let off = nominal.writes[34].0;
+    let expected_reads: Vec<u32> = regs.iter().flat_map(|&r| [r, r]).collect();
+    assert_eq!(
+        nominal.state_reads.iter().map(|x| x.1).collect::<Vec<_>>(),
+        expected_reads
+    );
+    assert!(nominal.state_reads.iter().all(|&(i, _)| on < i && i < off));
+    let pos_6a = nominal.notes.iter().position(|&(k, _)| k == 0x6a).unwrap();
+    let pos_6b = nominal.notes.iter().position(|&(k, _)| k == 0x6b).unwrap();
+    let expected_notes: Vec<(u32, u32)> = notes.iter().copied().zip(nominal.nvdec_state).collect();
+    assert_eq!(
+        &nominal.notes[pos_6a + 1..pos_6b],
+        expected_notes.as_slice()
+    );
+
+    for (slot, &reg) in regs.iter().enumerate() {
+        for bad in [u32::MAX, 0xbad0_0001] {
+            let mut m = Model::qualification();
+            m.nvdec_state_override = Some((slot * 2, bad));
+            assert!(m.run().is_err(), "{reg:x} {bad:x}");
+            assert!(m.notes.contains(&(0x73, reg)), "{reg:x}");
+            assert_eq!((m.pmc_extra, m.scheduler, m.writes.len()), (0, 0, 42));
+            assert!(!m
+                .notes
+                .iter()
+                .any(|&(k, _)| matches!(k, 0x75 | 0x5b | 0x8d)));
+        }
+        let mut drift = Model::qualification();
+        drift.nvdec_state_override = Some((slot * 2 + 1, drift.nvdec_state[slot] ^ 1));
+        assert_eq!(drift.run(), Err(-116), "{reg:x}");
+        assert!(drift.notes.contains(&(0x73, reg)), "{reg:x}");
+        assert_eq!(
+            (drift.pmc_extra, drift.scheduler, drift.writes.len()),
+            (0, 0, 42)
+        );
+        assert!(!drift
+            .notes
+            .iter()
+            .any(|&(k, _)| matches!(k, 0x75 | 0x5b | 0x8d)));
+        let call = nominal.state_reads[slot * 2].0;
+        let mut io_err = Model::qualification();
+        io_err.fault = call;
+        assert_eq!(io_err.run(), Err(-5), "{reg:x}");
+        assert!(io_err.notes.contains(&(0x73, reg)), "{reg:x}");
+        assert_eq!(
+            (io_err.pmc_extra, io_err.scheduler, io_err.writes.len()),
+            (0, 0, 42)
+        );
+        assert!(!io_err
+            .notes
+            .iter()
+            .any(|&(k, _)| matches!(k, 0x75 | 0x5b | 0x8d)));
+    }
+
+    let loss_call = nominal.state_reads[0].0;
+    let mut lost = Model::qualification();
+    lost.loss = loss_call;
+    assert!(lost.run().is_err());
+    assert_eq!(lost.scheduler, 127);
+    assert!(lost.writes.iter().all(|&(i, _, _)| i < loss_call));
 }

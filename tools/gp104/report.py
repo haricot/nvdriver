@@ -950,7 +950,7 @@ def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify
             if code in values:
                 rc = values[code]
                 result[name] = rc - 2**32 if rc >> 31 else rc
-    limit = 210 if qualify else 198 if capacity else 182 if nvdec else 160
+    limit = 220 if qualify else 198 if capacity else 182 if nvdec else 160
     result["LISTES_BRUT"] = " ".join(f"{k:02x}={v:08x}" for k, v in tail[:limit])
     if not dma_findings(notes[:cut], result):
         return False
@@ -1082,6 +1082,26 @@ def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify
             return False
         power[power.index(0x6c):power.index(0x6c)] = range(0x78, 0x7c)
         power.insert(power.index(0x75), 0x7c)
+        state_notes = [0x9c, 0x9d, 0x9e, 0x9f, 0xac, 0xad, 0xae, 0xaf, 0xce]
+        if any(k in values for k in state_notes):
+            if not all(k in values for k in state_notes):
+                return False
+            power[power.index(0x6b):power.index(0x6b)] = state_notes
+            irqstat, irqmask, irqdest, itfen = block(0x9c, 4)
+            mb0, mb1, sctl, ready = block(0xac, 4)
+            base2_24 = values[0xce]
+            extra.update(
+                NVDEC_IRQSTAT=f"{irqstat:08x}",
+                NVDEC_IRQMASK=f"{irqmask:08x}",
+                NVDEC_IRQDEST=f"{irqdest:08x}",
+                NVDEC_IRQ_PENDING=f"{irqstat & irqmask & irqdest:08x}",
+                NVDEC_ITFEN=f"{itfen:08x}",
+                NVDEC_MAILBOX0=f"{mb0:08x}",
+                NVDEC_MAILBOX1=f"{mb1:08x}",
+                NVDEC_SCTL=f"{sctl:08x}",
+                NVDEC_READY_STATE=f"{ready:08x}",
+                NVDEC_BASE2_24=f"{base2_24:08x}",
+            )
         # Older qualifications only logged the two pre-power queries
         # and the restored cursor heads. Never synthesize later samples.
         if 0x8f in values:

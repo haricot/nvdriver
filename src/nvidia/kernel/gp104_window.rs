@@ -130,7 +130,9 @@ impl gp10x_probe::Io for Window<'_> {
         if (0x84000..0x85000).contains(&reg) {
             match reg {
                 0x84108 | 0x8412c if self.nvdec_capacity() => (),
-                0x84100 | 0x8410c if self.nvdec_qualify() => (),
+                0x84008 | 0x84018 | 0x8401c | 0x84040 | 0x84044 | 0x84048 | 0x84100 | 0x8410c
+                | 0x84240 | 0x84294 | 0x84624
+                    if self.nvdec_qualify() => {}
                 _ => return Err(-22),
             }
         }
