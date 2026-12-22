@@ -5290,6 +5290,17 @@ impl LiveEngine {
         bind.map(|()| inst).map_err(|status| (status, Some(inst)))
     }
 
+    /// Programs pre-Volta `NV_PCCSR_CHANNEL_RUNLIST` (`0x800004 + 8 * chid` bits `[19:16]`).
+    /// Origin: PR #1607 (`0cb90c44`).
+    fn set_legacy_ccsr_runlist_checked(&self, channel: u32, runlist: u32) -> Result<(), NvStatus> {
+        if !self.arch_mode.is_legacy_8b_runlist() {
+            return Ok(());
+        }
+        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        let cur = self.read_uvm_ccsr_status(reg)?;
+        self.pci_write32_checked(reg, (cur & 0xfff0_ffff) | ((runlist & 0xf) << 16))
+    }
+
     fn read_uvm_ccsr_status(&self, reg: u64) -> Result<u32, NvStatus> {
         let value = self.pci_read32_checked(reg)?;
         if value == u32::MAX || value >> 20 == 0xbad {
@@ -9841,6 +9852,10 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn uses_pre_volta_ramfc(&self, _gpu: u32) -> bool {
+        self.arch_mode.is_legacy_8b_runlist()
+    }
+
     fn ramfc_policy(&mut self, _gpu: u32) -> RamfcPolicy {
         RamfcPolicy {
             flag_3f9: false,
@@ -10330,6 +10345,13 @@ impl Engine for LiveEngine {
         self.record_channel(channel);
         self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
         status::OK
+    }
+
+    fn bind_on_runlist(&mut self, gpu: u32, channel: u32, runlist: u32, word: u32) -> NvStatus {
+        if let Err(err) = self.set_legacy_ccsr_runlist_checked(channel, runlist) {
+            return err;
+        }
+        self.bind(gpu, channel, word)
     }
 
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
@@ -12795,6 +12817,11 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu)?.engine_runlist(gpu, engine)
     }
 
+    fn uses_pre_volta_ramfc(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|e| e.uses_pre_volta_ramfc(gpu))
+    }
+
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.ramfc_policy(gpu),
@@ -12949,6 +12976,13 @@ impl Engine for LiveEnginePool {
     fn bind(&mut self, gpu: u32, channel: u32, word: u32) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.bind(gpu, channel, word),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn bind_on_runlist(&mut self, gpu: u32, channel: u32, runlist: u32, word: u32) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.bind_on_runlist(gpu, channel, runlist, word),
             None => status::INVALID_STATE,
         }
     }

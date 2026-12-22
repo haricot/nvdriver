@@ -304,6 +304,13 @@ pub trait Engine {
     /// `pChidMgr->channelGrpMgr.pHwIdInUse`). No hardware access. Level 6.
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds;
 
+    /// Whether hardware group (TSG) id `group` on `gpu` is reserved by a kernel
+    /// subsystem outside the 64-bit [`KernelIds::groups`] bitmap (origin: PR #1607).
+    /// No hardware access.
+    fn group_id_reserved(&self, _gpu: u32, _group: u32) -> bool {
+        false
+    }
+
     /// Runlist of an engine given by its NV2080 type: column 3 of the engine table
     /// (`kfifoEngineInfoXlate_GV100` `_nv040256rm`; `mmu/engine_discovery.rs`, built from
     /// the PTOP registers). `None` when the table has no such engine. Level 6.
@@ -312,6 +319,14 @@ pub trait Engine {
     /// GPU-object inputs of the RAMFC image (`_nv027965rm`, `_nv027989rm`,
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
+
+    /// True on pre-Volta architectures (Maxwell `0xb06f` / Pascal `0xc06f`) whose
+    /// instance blocks use `gk104_chan_ramfc_write` (`+0xf4 = 0`, `+0x9c = 0x100`,
+    /// `+0xac = 0x1f`, `+0xb8 = 0xf800_0000`, `+0xfc = 0x1000_0010`) and have no
+    /// Volta subcontext table or fault method buffer (origin: PR #1607 `0cb90c44`).
+    fn uses_pre_volta_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
 
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
@@ -433,6 +448,13 @@ pub trait Engine {
     /// = `word` (`fifo::ccsr_binding`: `0x80000000 | target << 28 | instance >> 12`).
     /// Level 6.
     fn bind(&mut self, gpu: u32, channel: u32, word: u32) -> NvStatus;
+
+    /// Runlist-aware channel bind: on Maxwell/Pascal (`gk104_chan_bind`), writes
+    /// `NV_PCCSR_CHANNEL_RUNLIST` (`0x800004 + 8 * channel` bits `[19:16]`) before
+    /// binding `0x800000 + 8 * channel`. Defaults to [`Self::bind`] for GV100+ and mocks.
+    fn bind_on_runlist(&mut self, gpu: u32, channel: u32, _runlist: u32, word: u32) -> NvStatus {
+        self.bind(gpu, channel, word)
+    }
 
     /// `_nv027689rm` -> KernelFifo+0x2d0 `_nv040207rm`: R `0x800004 + 8 * channel`,
     /// W the value `| 0x400` (`fifo::ccsr_enable_command(raw, true)`), then the status
@@ -2450,9 +2472,10 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// `kfifoChidMgrAllocChannelGroupHwID_IMPL`: the least unused group id.
-    fn allocate_group_id(&self, gpu: u32, kernel: &KernelIds) -> Option<u32> {
+    fn allocate_group_id(&self, gpu: u32, kernel: &KernelIds, engine: &dyn Engine) -> Option<u32> {
         (0..kernel.channels).find(|id| {
             !(*id < 64 && kernel.groups >> id & 1 != 0)
+                && !engine.group_id_reserved(gpu, *id)
                 && !self
                     .groups
                     .iter()
@@ -2540,7 +2563,7 @@ impl<A: RmAlloc> Table<A> {
         // kchangrpInit: group id, default timeslice, the heaps, the method buffers, the
         // unique id.
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) = self.allocate_group_id(request.gpu, &kernel) else {
+        let Some(id) = self.allocate_group_id(request.gpu, &kernel, engine) else {
             // `_nv040225rm` with a full bitmap.
             return status::NO_FREE_FIFOS;
         };
@@ -3274,7 +3297,7 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::INVALID_STATE;
         };
-        let result = engine.bind(channel.gpu, channel.id, word);
+        let result = engine.bind_on_runlist(channel.gpu, channel.id, channel.runlist, word);
         if result != status::OK {
             return result;
         }
@@ -3361,10 +3384,11 @@ impl<A: RmAlloc> Table<A> {
                 space.fault_capable && replay,
             )))
         };
+        let pre_volta = engine.uses_pre_volta_ramfc(gpu);
         let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
             apply(engine, gpu, instance, op)
         });
-        if result == status::OK {
+        if result == status::OK && !pre_volta {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }
@@ -3394,7 +3418,9 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = ramfc(pre_volta, &parameters, &mut |op| {
+                apply(engine, gpu, instance, op)
+            });
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -4305,7 +4331,7 @@ impl<A: RmAlloc> Table<A> {
                     bind_err = Some(status::INVALID_STATE);
                     break;
                 };
-                let result = engine.bind(channel.gpu, channel.id, word);
+                let result = engine.bind_on_runlist(channel.gpu, channel.id, channel.runlist, word);
                 if result != status::OK {
                     bind_err = Some(result);
                     break;
@@ -5995,7 +6021,14 @@ struct Physical<'a> {
 /// The RAMFC of a new channel as the write sequence of `_nv028300rm`; the values are
 /// those of `fifo::initialize_ramfc`.
 #[inline(never)]
-fn ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {
+fn ramfc(
+    pre_volta: bool,
+    parameters: &RamfcParameters,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    if pre_volta {
+        return image::ramfc_words_pre_volta(parameters, sink);
+    }
     let mut memory = [0u8; image::RAMFC_IMAGE_BYTES];
     if fifo::initialize_ramfc(&mut memory, *parameters, &mut ImageOnly).is_err() {
         return status::INVALID_ARGUMENT;
