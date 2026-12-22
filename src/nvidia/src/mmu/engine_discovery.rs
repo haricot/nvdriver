@@ -1,4 +1,4 @@
-//! Original GV100 device-info/PBDMA discovery and exact100-byte engine records.
+//! Original device-info/PBDMA discovery and 100-byte engine records.
 //! Reading/decoding topology never allocates a channel or establishes readiness.
 use crate::gpu::{registers::RegisterIo, RuntimeVariant};
 use nv_rs_abi::NvStatus;
@@ -70,6 +70,8 @@ pub fn decode_device_data(raw: u32) -> Result<(u8, u8), Error> {
     decode_device_data_for(raw, EngineArchitecture::Gv100)
 }
 
+pub type Profile = EngineArchitecture;
+
 pub fn decode_device_data_for(
     raw: u32,
     architecture: EngineArchitecture,
@@ -118,6 +120,15 @@ impl Topology {
         io: &mut impl RegisterIo,
         variant: RuntimeVariant,
     ) -> Result<(), Error> {
+        self.read_into_for(io, variant, Profile::Gv100)
+    }
+
+    pub(crate) fn read_into_for(
+        &mut self,
+        io: &mut impl RegisterIo,
+        variant: RuntimeVariant,
+        profile: Profile,
+    ) -> Result<(), Error> {
         if variant != RuntimeVariant::PfMonolithic {
             return Err(Error::Runtime);
         }
@@ -129,7 +140,11 @@ impl Topology {
         for (i, mask) in self.runlist_masks[..count as usize].iter_mut().enumerate() {
             *mask = io.read32(0x2390 + i as u32 * 4).map_err(Error::Backend)?;
         }
-        let fault_id_base = ((io.read32(0x2004).map_err(Error::Backend)? >> 16) & 0xff) as u8;
+        let fault_id_base = match profile {
+            Profile::Gv100 => ((io.read32(0x2004).map_err(Error::Backend)? >> 16) & 0xff) as u8,
+            // GP104 OBJFIFO+5e0 selects `_nv027827rm`. The local zero survives.
+            Profile::Gp104 => 0,
+        };
         for (i, word) in self.device_words.iter_mut().enumerate() {
             *word = io.read32(0x22700 + i as u32 * 4).map_err(Error::Backend)?;
         }

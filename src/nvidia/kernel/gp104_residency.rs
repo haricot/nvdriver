@@ -228,9 +228,10 @@ impl PmuReservation {
         let (slot, io) = guard.gp104_residency_io();
         let inputs = prepared.inputs();
         check_maxq_engines(io)?;
+        let nvdec_select_word = inputs.nvdec_select_word.ok_or(-116)?;
         for (reg, expected) in [
             (0x10ac08, inputs.pmu_debug_word),
-            (0x21644, inputs.nvdec_select_word),
+            (0x21644, nvdec_select_word),
             (0x10a108, inputs.pmu_hwcfg),
             (0x87108, inputs.sec2_hwcfg),
         ] {

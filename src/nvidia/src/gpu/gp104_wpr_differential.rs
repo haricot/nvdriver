@@ -41,7 +41,7 @@ fn projection(end: u64) -> Projection {
 fn inputs(select: u32) -> Inputs {
     Inputs {
         region_base: 0, // A placeholder to catch use instead of the primary grant.
-        nvdec_select_word: select,
+        nvdec_select_word: Some(select),
         pmu_debug_word: 0,
         pmu_hwcfg: 0x400e_0100,
         sec2_hwcfg: 0x2042_0100,
@@ -108,7 +108,12 @@ fn gp104_wpr_registered_images() {
             let area = full.internal();
             let ceiling = area.end - transport::CODE_BYTES - transport::INSTANCE_BYTES as u64;
             let mut heap = placement::InternalHeap::<4>::new(area.start, ceiling).unwrap();
-            let mut scratch = vec![0; Firmware::Gp104.scratch_bytes(&pack, select as u32).unwrap()];
+            let mut scratch = vec![
+                0;
+                Firmware::Gp104
+                    .scratch_bytes(&pack, Some(select as u32))
+                    .unwrap()
+            ];
             let mut held = stage_gp104(
                 &mut heap,
                 &pack,
@@ -167,7 +172,7 @@ fn gp104_wpr_registered_images() {
 fn gp104_wpr_rejects_small_areas_and_rolls_back_late_failure() {
     let runtime = read("NV_RS_GP104_WPR_FIRMWARE");
     let pack = Pack::parse(&runtime).unwrap();
-    let mut scratch = vec![0; Firmware::Gp104.scratch_bytes(&pack, 1).unwrap()];
+    let mut scratch = vec![0; Firmware::Gp104.scratch_bytes(&pack, Some(1)).unwrap()];
     let mut workspace = Box::new(Workspace::new());
     let mut output = vec![0xa5; 0xe0000];
     let mut image = Composed::EMPTY;

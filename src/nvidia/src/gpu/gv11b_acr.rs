@@ -12,6 +12,7 @@
 use super::gv11b_bringup::{GV11B_DMA_BITS, GV11B_WPR_ALIGN_BYTES};
 use super::gv11b_fw::{self, read_u32_le, AcrHeader, FalconCtxswDesc};
 use super::registers::RegisterIo;
+use crate::le::idx::{copy, copy_within, put_u32, put_u64, zero};
 use nv_rs_abi::NvStatus;
 
 /// `fuse_opt_priv_sec_en_r`.
@@ -168,11 +169,30 @@ impl SecurityState {
     }
 }
 
+const GENERIC: NvStatus = NvStatus(0xffff);
+
+/// Returns `true` if `val` is a PRI bus fault or unpowered all-ones readback.
+pub const fn is_pri_error(v: u32) -> bool {
+    v == u32::MAX || (v >> 20) == 0xbad
+}
+
+fn read_checked_status<R: RegisterIo>(io: &mut R, reg: u32) -> Result<u32, NvStatus> {
+    let val = io.read32(reg)?;
+    if is_pri_error(val) {
+        return Err(GENERIC);
+    }
+    Ok(val)
+}
+
+fn read_checked<R: RegisterIo>(io: &mut R, reg: u32) -> Result<u32, Error> {
+    read_checked_status(io, reg).map_err(Error::Io)
+}
+
 /// Reads `priv_sec_en`, `sec_debug_en` and the PMU SCP debug bit.
 pub fn read_security_state<R: RegisterIo>(io: &mut R) -> Result<SecurityState, Error> {
-    let priv_sec_en = io.read32(FUSE_OPT_PRIV_SEC_EN)? != 0;
-    let sec_debug_en = io.read32(FUSE_OPT_SEC_DEBUG_EN)? != 0;
-    let debug_mode = io.read32(PWR_PMU_SCPCTL_STAT)? & SCPCTL_STAT_DEBUG_MODE != 0;
+    let priv_sec_en = read_checked(io, FUSE_OPT_PRIV_SEC_EN)? != 0;
+    let sec_debug_en = read_checked(io, FUSE_OPT_SEC_DEBUG_EN)? != 0;
+    let debug_mode = read_checked(io, PWR_PMU_SCPCTL_STAT)? & SCPCTL_STAT_DEBUG_MODE != 0;
     Ok(SecurityState {
         priv_sec_en,
         sec_debug_en,
@@ -213,6 +233,9 @@ fn read_wpr_info<R: RegisterIo>(io: &mut R, index: u32) -> Result<u64, Error> {
     for _ in 0..WPR_INFO_POLLS {
         io.write32(FB_MMU_WPR_INFO, want)?;
         let val = io.read32(FB_MMU_WPR_INFO)?;
+        if is_pri_error(val) {
+            return Err(Error::Io(GENERIC));
+        }
         if val & 0xf == want {
             return Ok(((val & !0xf) as u64) << 8);
         }
@@ -382,20 +405,6 @@ fn check_load_layout(img: &HsAcrImage) -> Result<(), Error> {
     Ok(())
 }
 
-fn put_u32(buf: &mut [u8], off: usize, value: u32) {
-    buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put_u64(buf: &mut [u8], off: usize, value: u64) {
-    buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-fn zero(buf: &mut [u8]) {
-    for byte in buf {
-        *byte = 0;
-    }
-}
-
 fn check_dma(base: u64, size: u64) -> Result<(), Error> {
     match base.checked_add(size) {
         Some(end) if end <= 1u64 << GV11B_DMA_BITS => Ok(()),
@@ -415,13 +424,19 @@ pub fn patch_hs_signature(file: &mut [u8], img: &HsAcrImage, image: AcrImage) ->
     if src_end > file.len() || dst_end > file.len() {
         return Err(Error::Truncated);
     }
-    file.copy_within(src..src_end, dst);
+    copy_within(file, src, len, dst);
     Ok(())
 }
 
 /// Patches the non-WPR blob location into the image's `flcn_acr_desc_v1`
 /// (`acr_sw_gv11b.c:58-105`): one region, `wpr_offset = 0`, zeroed
 /// `region_props` (the ACR reads WPR1 from hardware).
+///
+/// `wpr_region_id` (`0x210`) and `mmu_memory_range` (`0x218`) are left as
+/// shipped: nvgpu writes only `nonwpr_ucode_blob_{start,size}`,
+/// `regions.no_regions` and `wpr_offset` on `GV11B`. The dGPU-style
+/// `wpr_region_id = 1` / `no_regions = 2` of `gm200_acr_load_setup` does not
+/// apply, and the L4T images ship a zeroed descriptor, so no value is forced.
 pub fn patch_acr_desc_v1(
     file: &mut [u8],
     img: &HsAcrImage,
@@ -496,7 +511,10 @@ fn len32(bytes: &[u8]) -> Result<u32, Error> {
     u32::try_from(bytes.len()).map_err(|_| Error::InvalidBounds)
 }
 
-/// FECS keeps raw resident sizes; GPCCS rounds them to 256 B (`acr_blob_construct.c`).
+/// `ls_falcon_ucode_desc.app_resident_{code,data}_size`: FECS keeps the raw
+/// netlist sizes, GPCCS rounds them to 256 B (`nvgpu_acr_lsf_{fecs,gpccs}_ucode_details`).
+/// These feed only `flcn_bl_dmem_desc_v2`; the `lsb_header_v1` tail always
+/// carries the 256-B-aligned sizes (`lsf_gen_wpr_requirements`).
 fn resident(id: LsFalcon, size: u32) -> Result<u32, Error> {
     match id {
         LsFalcon::Fecs => Ok(size),
@@ -527,10 +545,12 @@ fn place(fw: &LsFalconFw<'_>, at: u32) -> Result<(LsbPlacement, u32), Error> {
         bl_imem_off: fw.desc.imem_offset,
         bl_data_off,
         bl_data_size,
+        // `lsf_gen_wpr_requirements` (non-PMU falcons): app_code_size =
+        // ucode_size - bl_code_size, app_data_size = data_size.
         app_code_off: bl_code_size,
-        app_code_size: resident(fw.id, len32(fw.inst)?)?,
+        app_code_size: code,
         app_data_off: ucode_size,
-        app_data_size: resident(fw.id, len32(fw.data)?)?,
+        app_data_size: data,
         flags: match fw.id {
             LsFalcon::Fecs => 0,
             LsFalcon::Gpccs => FLAG_FORCE_PRIV_LOAD,
@@ -539,8 +559,10 @@ fn place(fw: &LsFalconFw<'_>, at: u32) -> Result<(LsbPlacement, u32), Error> {
     Ok((p, add(bl_data_off, bl_data_size)?))
 }
 
-fn is_words_len(bytes: &[u8]) -> bool {
-    u32::try_from(bytes.len()).is_ok_and(is_words)
+/// Netlist FECS/GPCCS inst/data regions are variable-length (not word
+/// multiples); nvgpu copies `code.size`/`data.size` bytes verbatim.
+fn is_region_len(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && u32::try_from(bytes.len()).is_ok()
 }
 
 fn check_falcons(falcons: &[LsFalconFw<'_>]) -> Result<(), Error> {
@@ -553,8 +575,8 @@ fn check_falcons(falcons: &[LsFalconFw<'_>]) -> Result<(), Error> {
     for fw in falcons {
         if fw.sig.len() != TEGRA_LS_SIG_BYTES
             || fw.bootloader.len() != fw.desc.size as usize
-            || !is_words_len(fw.inst)
-            || !is_words_len(fw.data)
+            || !is_region_len(fw.inst)
+            || !is_region_len(fw.data)
         {
             return Err(Error::InvalidFalcons);
         }
@@ -575,7 +597,7 @@ fn write_wpr_header(out: &mut [u8], slot: usize, fw: &LsFalconFw<'_>, p: &LsbPla
 
 fn write_lsb(out: &mut [u8], fw: &LsFalconFw<'_>, p: &LsbPlacement) {
     let lsb = p.lsb_offset as usize;
-    out[lsb..lsb + TEGRA_LS_SIG_BYTES].copy_from_slice(fw.sig);
+    copy(&mut out[lsb..lsb + TEGRA_LS_SIG_BYTES], fw.sig);
     put_u32(out, lsb + SIG_FALCON_ID, fw.id as u32);
     let tail = [
         p.ucode_off,
@@ -598,7 +620,7 @@ fn write_lsb(out: &mut [u8], fw: &LsFalconFw<'_>, p: &LsbPlacement) {
 
 fn copy_at(out: &mut [u8], at: u32, src: &[u8]) {
     let at = at as usize;
-    out[at..at + src.len()].copy_from_slice(src);
+    copy(&mut out[at..at + src.len()], src);
 }
 
 fn write_image(out: &mut [u8], fw: &LsFalconFw<'_>, p: &LsbPlacement) {
@@ -607,17 +629,26 @@ fn write_image(out: &mut [u8], fw: &LsFalconFw<'_>, p: &LsbPlacement) {
     copy_at(out, p.ucode_off + p.app_data_off, fw.data);
 }
 
-fn write_bl_desc(out: &mut [u8], p: &LsbPlacement, wpr: &Wpr1) {
+/// `lsfm_populate_flcn_bl_dmem_desc`: `code_dma_base = wpr_base + ucode_off +
+/// app_start_offset`, `data_dma_base = code + app_resident_data_offset`,
+/// `non_sec_code_size`/`data_size` = `app_resident_{code,data}_size`.
+fn write_bl_desc(
+    out: &mut [u8],
+    fw: &LsFalconFw<'_>,
+    p: &LsbPlacement,
+    wpr: &Wpr1,
+) -> Result<(), Error> {
     let code = wpr.start + p.ucode_off as u64 + p.app_code_off as u64;
     let data = code + (p.app_data_off - p.app_code_off) as u64;
     let off = p.bl_data_off as usize;
     put_u32(out, off + 0x20, 0);
     put_u64(out, off + 0x24, code);
     put_u32(out, off + 0x2c, 0);
-    put_u32(out, off + 0x30, p.app_code_size);
+    put_u32(out, off + 0x30, resident(fw.id, len32(fw.inst)?)?);
     put_u32(out, off + 0x3c, 0);
     put_u64(out, off + 0x40, data);
-    put_u32(out, off + 0x48, p.app_data_size);
+    put_u32(out, off + 0x48, resident(fw.id, len32(fw.data)?)?);
+    Ok(())
 }
 
 /// Lays out the non-WPR LS blob into `out` and returns its size. nvgpu orders
@@ -656,7 +687,7 @@ pub fn compose_wpr_blob(
         write_wpr_header(out, slot, fw, &p);
         write_lsb(out, fw, &p);
         write_image(out, fw, &p);
-        write_bl_desc(out, &p, wpr);
+        write_bl_desc(out, fw, &p, wpr)?;
     }
     put_u32(
         out,
@@ -664,6 +695,26 @@ pub fn compose_wpr_blob(
         WPR_HEADER_V1_TERMINATOR,
     );
     Ok(blob)
+}
+
+/// Checks the sysmem non-WPR blob the HS ACR copies into WPR1 before
+/// `patch_acr_desc_v1`: non-empty, inside the 40-bit DMA window, no larger than
+/// WPR1 and disjoint from it (WPR1 is firmware-locked against CPU/DMA writes,
+/// so the blob must live in ordinary sysmem).
+pub fn validate_nonwpr_blob(blob_start: u64, blob_size: u32, wpr: &Wpr1) -> Result<(), Error> {
+    wpr.validate()?;
+    if blob_start == 0 || blob_size == 0 {
+        return Err(Error::InvalidBounds);
+    }
+    let size = blob_size as u64;
+    check_dma(blob_start, size)?;
+    if size > wpr.size() {
+        return Err(Error::InvalidWpr);
+    }
+    if blob_start < wpr.end && wpr.start < blob_start + size {
+        return Err(Error::InvalidWpr);
+    }
+    Ok(())
 }
 
 /// Sysmem aperture of the PMU instance block; `GV11B` has no VRAM.
@@ -718,7 +769,8 @@ fn poll<R: RegisterIo, D: FnMut(u32)>(
     polls: u32,
 ) -> Result<bool, NvStatus> {
     for _ in 0..polls {
-        if io.read32(reg)? & mask == want {
+        let v = read_checked_status(io, reg)?;
+        if v & mask == want {
             return Ok(true);
         }
         delay(POLL_STEP_US);
@@ -727,19 +779,21 @@ fn poll<R: RegisterIo, D: FnMut(u32)>(
 }
 
 fn modify<R: RegisterIo>(io: &mut R, reg: u32, clear: u32, set: u32) -> Result<(), Error> {
-    let value = io.read32(reg)?;
+    let value = read_checked(io, reg)?;
     io.write32(reg, (value & !clear) | set)?;
     Ok(())
 }
 
 /// Asserts `PMU_ENGINE` reset and reads it back to flush posted writes and confirm quiescence.
 fn assert_pmu_reset<R: RegisterIo>(io: &mut R) -> Result<(), QuiesceFailure> {
-    modify(io, PMU_ENGINE, ENGINE_RESET, ENGINE_RESET).map_err(|err| match err {
-        Error::Io(status) => QuiesceFailure::Io(status),
-        _ => QuiesceFailure::ResetNotAsserted(0),
-    })?;
+    let cur = io.read32(PMU_ENGINE).map_err(QuiesceFailure::Io)?;
+    if is_pri_error(cur) {
+        return Err(QuiesceFailure::ResetNotAsserted(cur));
+    }
+    io.write32(PMU_ENGINE, cur | ENGINE_RESET)
+        .map_err(QuiesceFailure::Io)?;
     let val = io.read32(PMU_ENGINE).map_err(QuiesceFailure::Io)?;
-    if val & ENGINE_RESET == 0 {
+    if is_pri_error(val) || val & ENGINE_RESET == 0 {
         return Err(QuiesceFailure::ResetNotAsserted(val));
     }
     Ok(())
@@ -748,10 +802,16 @@ fn assert_pmu_reset<R: RegisterIo>(io: &mut R) -> Result<(), QuiesceFailure> {
 /// `gv11b_pmu_engine_reset`: pulse `0x10a3c0` bit 0, then wait for IMEM/DMEM scrub.
 fn reset_pmu<R: RegisterIo, D: FnMut(u32)>(io: &mut R, delay: &mut D) -> Result<(), Error> {
     modify(io, PMU_ENGINE, ENGINE_RESET, ENGINE_RESET)?;
-    let _ = io.read32(PMU_ENGINE)?;
+    let asserted = read_checked(io, PMU_ENGINE)?;
+    if asserted & ENGINE_RESET == 0 {
+        return Err(Error::Io(GENERIC));
+    }
     delay(RESET_HOLD_US);
     modify(io, PMU_ENGINE, ENGINE_RESET, 0)?;
-    let _ = io.read32(PMU_ENGINE)?;
+    let deasserted = read_checked(io, PMU_ENGINE)?;
+    if deasserted & ENGINE_RESET != 0 {
+        return Err(Error::Io(GENERIC));
+    }
     if !poll(io, delay, PMU_DMACTL, DMACTL_SCRUBBING, 0, SCRUB_POLLS)? {
         return Err(Error::ScrubTimeout);
     }
@@ -759,7 +819,11 @@ fn reset_pmu<R: RegisterIo, D: FnMut(u32)>(io: &mut R, delay: &mut D) -> Result<
 }
 
 /// `gv11b_pmu_flcn_setup_boot_config`: sysmem FBIF apertures and the instance block.
-fn setup_boot_config<R: RegisterIo>(io: &mut R, inst: &PmuInstBlock) -> Result<(), Error> {
+fn setup_boot_config_with_publish<R: RegisterIo, P: FnMut()>(
+    io: &mut R,
+    inst: &PmuInstBlock,
+    mut on_publish: P,
+) -> Result<(), Error> {
     inst.validate()?;
     let inst_cfg = FBIF_PHYSICAL | inst.aperture.fbif_target();
     let fbif = [
@@ -774,6 +838,7 @@ fn setup_boot_config<R: RegisterIo>(io: &mut R, inst: &PmuInstBlock) -> Result<(
     }
     io.write32(PMU_MAILBOX1, 0)?;
     modify(io, PMU_ITFEN, 0, ITFEN_CTXEN)?;
+    on_publish();
     let ptr = (inst.phys >> 12) as u32;
     io.write32(
         PMU_NEW_INSTBLK,
@@ -810,7 +875,7 @@ fn load_imem<R: RegisterIo>(
 }
 
 fn check_hwcfg<R: RegisterIo>(io: &mut R, img: &HsAcrImage) -> Result<(), Error> {
-    let hwcfg = io.read32(PMU_HWCFG)?;
+    let hwcfg = read_checked(io, PMU_HWCFG)?;
     // `PMU_IMEMC` destination address field is 16-bit (`[15:0]`, 64 KiB).
     let imem = ((hwcfg & 0x1ff) * BLOCK).min(0x1_0000);
     let dmem = ((hwcfg >> 9) & 0x1ff) * BLOCK;
@@ -901,16 +966,30 @@ fn load_hs_image<R: RegisterIo>(
 /// any write-back I/O error is ignored so the captured status is never masked.
 pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
-    mut delay: D,
+    delay: D,
     file: &[u8],
     img: &HsAcrImage,
     image: AcrImage,
     inst: &PmuInstBlock,
 ) -> Result<AcrStatus, Error> {
+    run_pmu_hs_acr_with_publish(io, delay, file, img, image, inst, || {})
+}
+
+/// Same as `run_pmu_hs_acr`, invoking `on_publish` immediately before writing
+/// `PMU_NEW_INSTBLK` (the first hardware write exposing `inst` or the LS blob).
+pub fn run_pmu_hs_acr_with_publish<R: RegisterIo, D: FnMut(u32), P: FnMut()>(
+    io: &mut R,
+    mut delay: D,
+    file: &[u8],
+    img: &HsAcrImage,
+    image: AcrImage,
+    inst: &PmuInstBlock,
+    on_publish: P,
+) -> Result<AcrStatus, Error> {
     inst.validate()?;
     reset_pmu(io, &mut delay)?;
     check_hwcfg(io, img)?;
-    setup_boot_config(io, inst)?;
+    setup_boot_config_with_publish(io, inst, on_publish)?;
     load_hs_image(io, file, img, image)?;
     io.write32(PMU_MAILBOX0, ACR_MAILBOX0_SENTINEL)?;
     io.write32(PMU_DMACTL, 0)?;
@@ -944,7 +1023,7 @@ pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
         }
     }
     let read_post_halt = |io: &mut R, reg: u32| -> Result<u32, Error> {
-        io.read32(reg).map_err(|cause| match assert_pmu_reset(io) {
+        read_checked_status(io, reg).map_err(|cause| match assert_pmu_reset(io) {
             Ok(()) => Error::Io(cause),
             Err(reset) => Error::PostStartIoUnquiesced { cause, reset },
         })

@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Run the original GV100 WPR image build and write an oracle.
 
+With --gp104, run just the GP104 registration and image checks under Unicorn.
+Set NV_RS_580_BINARY to the 580.178.04 nv-kernel.o_binary. The GP104 cases
+use the same engine setup order and service fixtures, HAL 0x1f, the GP104
+netlist and a modeled primary address. No V100 transcripts are needed.
+
 The light-secure Falcon manager composes one image (WPR headers, LSB headers,
 boot descriptors and ucode images) that the SEC2 HS ACR later authenticates.
 This harness executes the original code that builds it for a GV100 with its
@@ -110,16 +115,15 @@ HOOKED = ("_nv053907rm", "_nv053912rm", "_nv052687rm", "_nv052701rm", "_nv059714
           "_nv031478rm", "_nv000333rm", "_nv043743rm", "_nv017883rm", "_nv017897rm",
           "_nv031521rm", "_nv030258rm") + DIAGNOSTICS
 # Register values of the traced V100 (target/trace/b3-bar0.txt).
-GP104 = globals().get("GP104_INIT", False) or "--gp104-out" in sys.argv
+GP104 = "--gp104" in sys.argv or globals().get("GP104_INIT", False) or "--gp104-out" in sys.argv
 if "--gp104-out" in sys.argv and (not __debug__ or len(sys.argv) != 3 or sys.argv[1] != "--gp104-out"):
     raise SystemExit("use unoptimized Python with --gp104-out NEW_DIRECTORY")
 if GP104:
     BOOT0, BOOT42, HAL, ARCH, IMPL, NETLIST_DESC = 0x134000a1, 0x134a1000, 31, 0x130, 4, 0x11484f8
-    # A saved laboratory transcript can supply the two identification
-    # words. Keep the original constructor and HAL/arch checks below.
     if globals().get("GP104_INIT", False):
         BOOT0, BOOT42 = globals().get("GP104_BOOT_WORDS", (BOOT0, BOOT42))
         assert BOOT0 >> 20 == 0x134 and 0 <= BOOT42 < 0xffffffff and BOOT42 >> 20 != 0xbad
+        ARCH, IMPL = (BOOT42 >> 20) & 0x3f0, (BOOT42 >> 20) & 0xf
 else:
     BOOT0, BOOT42, HAL, ARCH, IMPL, NETLIST_DESC = 0x140000a1, 0x140a1000, 35, 0x140, 0, 0x1148528
 PHYSICAL = dict(base=0x7fde80000, r10ac08=0, r21644=1, r10a108=0x400e0100, r87108=0x20420100)
@@ -539,6 +543,7 @@ q(PMU + 0xb08, PMU_CHILD)
 assert call("_nv027357rm", GPU, FECS, 0x5ee8dc00) == 0
 assert call("_nv029624rm", GPU, GPCCS, 0x4781e800) == 0
 assert call("_nv046468rm", GPU, NVDEC) == 0
+assert pointer(PMU + 0x308) == text("_nv052063rm")
 assert call("_nv052063rm", GPU, PMU) == 0
 assert call("_nv055607rm", GPU, SEC2) == 0
 FALCONS = [pointer(GPU + 0x3bc8 + 8 * index) for index in range(word(GPU + 0x3e00))]
@@ -593,8 +598,9 @@ def snapshot():
 # start from RAW; a row's `pre` input says which state it used.
 RAW = snapshot()
 case.update(registers={0x10ac08: PHYSICAL["r10ac08"], 0x21644: PHYSICAL["r21644"]})
-for falcon in (F_NVDEC, F_PMU, F_SEC2):
-    assert call("_nv028614rm", GPU, falcon) == 0
+if not GP104:
+    for falcon in (F_NVDEC, F_PMU, F_SEC2):
+        assert call("_nv028614rm", GPU, falcon) == 0
 PREPARED = snapshot()
 rows, counts, records_used = [], {}, {}
 CLIENTS = ("NVDEC", "GPCCS", "FECS", "PMU", "SEC2")
@@ -784,6 +790,33 @@ if "--gp104-out" in sys.argv:
     sys.exit(0)
 
 # ------------------------------------------------- the traced V100 case
+if GP104:
+    # _nv043236rm takes the PMU directly from its owner after SEC2. Neither
+    # its Falcon id nor the signature is supplied by the harness. The image
+    # bundle lacks a signature tag because a separate PMU method returns it.
+    assert {"_nv052061rm", "_nv028412rm", "_nv030167rm"} <= executed
+    assert pointer(PMU + 0x318) == text("_nv052098rm")
+    assert pointer(PMU + 0x378) == text("_nv052124rm")
+    assert word(F_PMU + 0x5ec) == 0xf3d72200
+    for select in (0, 1, None):
+        executed.clear()
+        # Each distinct case starts from RAW with entry tracking enabled.
+        # The skipped NVDEC engine has +0x3a8 set.
+        result = run(f"GP104-{select}", base=0x1defe0000, r21644=select or 0,
+                     skip="NVDEC" if select is None else "")
+        assert result["status"] == [0, 0, 0] and not diagnostics[0]
+        assert any(reg == 0x21644 for reg, _ in result["phases"][0]) == (select is not None)
+        assert {"_nv043182rm", "_nv052119rm", "_nv052098rm", "_nv052142rm",
+                "_nv052124rm", "_nv028614rm"} <= executed
+        assert pointer(F_PMU + 0x4b0) == rodata(0x114b120)
+        assert word(F_PMU + 0x608) == 0 and byte(F_PMU + 0x3a7) == 1
+        blob = result["blob"]
+        ids = [struct.unpack_from("<I", blob, i * 24)[0] for i in range(len(result["nodes"]))]
+        assert ids == ([3, 2, 0, 7] if select is None else [4, 3, 2, 0, 7]), ids
+        print(f"GP104 NVDEC={select} clients={ids} bytes={len(blob):#x} "
+              f"region={result['request'][1]:#x} sha256={hashlib.sha256(blob).hexdigest()}")
+    sys.exit(0)
+
 physical = run("V")
 assert physical["status"] == [0, 0, 0] and len(physical["blob"]) == 0xc1000, physical["status"]
 blob = physical["blob"]

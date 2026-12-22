@@ -106,12 +106,12 @@ fn resident_claim_binds_the_primary_and_rejects_mismatched_payloads() {
         gp104_pmu::prepare(&Pack::parse(&single).unwrap(), &mut buf, &mut workspace).unwrap();
     let mut inputs = Inputs {
         region_base: u64::MAX,
-        nvdec_select_word: 1,
+        nvdec_select_word: Some(1),
         pmu_debug_word: 0,
         pmu_hwcfg: 0x400e0100,
         sec2_hwcfg: 0x20420100,
     };
-    let mut scratch = vec![0; Firmware::Gp104.scratch_bytes(&pack, 1).unwrap()];
+    let mut scratch = vec![0; Firmware::Gp104.scratch_bytes(&pack, Some(1)).unwrap()];
     let mut output = vec![0xa5; 0xe0000];
     let mut image = Composed::EMPTY;
     macro_rules! build {
@@ -133,10 +133,10 @@ fn resident_claim_binds_the_primary_and_rejects_mismatched_payloads() {
     assert!(matches!(build!(), Err(PrepareError::Profile)));
     inputs.pmu_debug_word = 0;
     for invalid in [0xbad00001, u32::MAX] {
-        inputs.nvdec_select_word = invalid;
+        inputs.nvdec_select_word = Some(invalid);
         assert!(matches!(build!(), Err(PrepareError::Profile)));
     }
-    inputs.nvdec_select_word = 1;
+    inputs.nvdec_select_word = Some(1);
     let payload = resident.image;
     resident.image = &payload[1..];
     assert!(matches!(build!(), Err(PrepareError::ResidentMismatch)));
@@ -306,12 +306,12 @@ fn shadow_transfer_is_bounded_verified_and_never_grants_a_start() {
         let shadow = layout.shadow;
         let inputs = Inputs {
             region_base: 0,
-            nvdec_select_word: 1,
+            nvdec_select_word: Some(1),
             pmu_debug_word: 0,
             pmu_hwcfg: 0x400e0100,
             sec2_hwcfg: 0x20420100,
         };
-        let mut scratch = vec![0; Firmware::Gp104.scratch_bytes(&pack, 1).unwrap()];
+        let mut scratch = vec![0; Firmware::Gp104.scratch_bytes(&pack, Some(1)).unwrap()];
         let mut output = vec![0xa5; 0xe0000];
         let mut composed = Composed::EMPTY;
         let prepared = pmu

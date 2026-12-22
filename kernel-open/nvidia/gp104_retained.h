@@ -129,9 +129,10 @@ static int retained_prepare(struct pci_dev *pdev, struct nv_rs_pci *lease,
     struct fb_info *fb;
     int rc;
 
-    if (!retained_format() || pci_resource_start(pdev, 3) != 0xc0000000 ||
-        pci_resource_start(pdev, 1) != 0xb0000000 ||
-        pci_resource_len(pdev, 1) != (256ULL << 20))
+    if (!retained_format() ||
+        pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 2)) != 0xc0000000 ||
+        pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1)) != 0xb0000000 ||
+        pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1)) != (256ULL << 20))
         return -ESTALE;
     rc = nv_rs_gp104_signal(lease);
     if (rc)

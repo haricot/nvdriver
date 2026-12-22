@@ -130,9 +130,14 @@ impl PmuClaim {
         if self.id == 0 {
             return Err(Retired);
         }
-        if [inputs.pmu_debug_word, inputs.nvdec_select_word]
-            .iter()
-            .any(|&v| v == u32::MAX || v >> 20 == 0xbad)
+        if let Some(word) = inputs.nvdec_select_word {
+            if word == u32::MAX || word >> 20 == 0xbad {
+                return Err(Profile);
+            }
+        }
+        if inputs.nvdec_select_word.is_none()
+            || inputs.pmu_debug_word == u32::MAX
+            || inputs.pmu_debug_word >> 20 == 0xbad
             || inputs.pmu_debug_word & (1 << 20) != 0
             || inputs.pmu_hwcfg != 0x400e0100
             || inputs.sec2_hwcfg != 0x20420100
