@@ -1,9 +1,87 @@
 NV_RS_VM_START
 NV_RS_VM_PASS {"checks":321,"rust_backing_checks":36,"gpu_cleanup_retries":1,"gpu_register_checks":11,"gpu_operation_checks":22,"dma_poll_reads":324,"host_os_checks":9,"host_irq_checks":72,"thread_state_checks":12,"nano_timer_checks":29,"os_event_checks":32,"device_software_checks":16,"gpu_registry_checks":16,"native_memory_checks":24,"gpu_registry_cleanup_retries":1,"rom_cpu_checks":5,"fault_word_checks":45,"rom_fw_checks":947,"rom_fw_uc_pages":133,"rom_fw_cached_pages":2,"rom_fw_wb_pages":135,"rom_fw_wb_retries":1,"rom_fw_dma_bytes":12305,"rom_fw_removed":1,"dma_roundtrip_bytes":64,"irq_mode":2,"iommu_dma_domain":true,"gpu_parity":false}
+NV_RS_VM_PAGE_BATCH_CAPABILITY 1
 NV_RS_VM_MODULE_LOADED_2
-NV_RS_VM_RMAPI_PASS {"checks":457,"gpus":1,"gpu_id":1}
+NV_RS_VM_PAGE_BATCH_BEGIN
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":0,"maps":8,"scalar_ns":40452,"batch_ns":29666}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":1,"maps":8,"scalar_ns":53027,"batch_ns":35589}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":2,"maps":8,"scalar_ns":82847,"batch_ns":48207}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":3,"maps":8,"scalar_ns":53561,"batch_ns":39904}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":4,"maps":8,"scalar_ns":96649,"batch_ns":40628}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":5,"maps":8,"scalar_ns":48694,"batch_ns":41206}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":6,"maps":8,"scalar_ns":56262,"batch_ns":44646}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":7,"maps":8,"scalar_ns":53439,"batch_ns":43104}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":8,"maps":8,"scalar_ns":66860,"batch_ns":46774}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":9,"maps":8,"scalar_ns":51601,"batch_ns":43306}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":10,"maps":8,"scalar_ns":53764,"batch_ns":51191}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":11,"maps":8,"scalar_ns":58768,"batch_ns":40596}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":12,"maps":8,"scalar_ns":54472,"batch_ns":46015}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":13,"maps":8,"scalar_ns":58249,"batch_ns":39420}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":14,"maps":8,"scalar_ns":40248,"batch_ns":48854}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":15,"maps":8,"scalar_ns":43212,"batch_ns":35702}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":0,"maps":8,"scalar_ns":575974,"batch_ns":317002}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":1,"maps":8,"scalar_ns":677212,"batch_ns":303373}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":2,"maps":8,"scalar_ns":656255,"batch_ns":384984}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":3,"maps":8,"scalar_ns":684117,"batch_ns":399800}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":4,"maps":8,"scalar_ns":682073,"batch_ns":364810}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":5,"maps":8,"scalar_ns":673541,"batch_ns":371784}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":6,"maps":8,"scalar_ns":611078,"batch_ns":286193}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":7,"maps":8,"scalar_ns":547590,"batch_ns":266235}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":8,"maps":8,"scalar_ns":572047,"batch_ns":281282}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":9,"maps":8,"scalar_ns":686761,"batch_ns":295624}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":10,"maps":8,"scalar_ns":495530,"batch_ns":303831}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":11,"maps":8,"scalar_ns":577950,"batch_ns":291604}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":12,"maps":8,"scalar_ns":795404,"batch_ns":378095}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":13,"maps":8,"scalar_ns":612791,"batch_ns":335109}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":14,"maps":8,"scalar_ns":621693,"batch_ns":380790}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":15,"maps":8,"scalar_ns":662654,"batch_ns":291248}
+NV_RS_VM_PAGE_BATCH_END
+NV_RS_VM_BATCH_PARTIAL_FAIL
+NV_RS_VM_BATCH_REFS_RESTORED
+NV_RS_VM_BATCH_RETRY_PASS
+NV_RS_VM_PAGE_BATCH_USER_MODE 1
+NV_RS_VM_RMAPI_PASS {"checks":462,"gpus":1,"gpu_id":1}
 NV_RS_VM_CLEAN_UNLOAD_2
 NV_RS_VM_PASS {"checks":321,"rust_backing_checks":36,"gpu_cleanup_retries":1,"gpu_register_checks":11,"gpu_operation_checks":22,"dma_poll_reads":324,"host_os_checks":9,"host_irq_checks":72,"thread_state_checks":12,"nano_timer_checks":29,"os_event_checks":32,"device_software_checks":16,"gpu_registry_checks":16,"native_memory_checks":24,"gpu_registry_cleanup_retries":1,"rom_cpu_checks":5,"fault_word_checks":45,"rom_fw_checks":947,"rom_fw_uc_pages":133,"rom_fw_cached_pages":2,"rom_fw_wb_pages":135,"rom_fw_wb_retries":1,"rom_fw_dma_bytes":12305,"rom_fw_removed":1,"dma_roundtrip_bytes":64,"irq_mode":4,"iommu_dma_domain":true,"gpu_parity":false}
+NV_RS_VM_PAGE_BATCH_CAPABILITY 1
 NV_RS_VM_MODULE_LOADED_4
-NV_RS_VM_RMAPI_PASS {"checks":457,"gpus":1,"gpu_id":1}
+NV_RS_VM_PAGE_BATCH_BEGIN
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":0,"maps":8,"scalar_ns":35625,"batch_ns":27320}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":1,"maps":8,"scalar_ns":33627,"batch_ns":27445}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":2,"maps":8,"scalar_ns":33692,"batch_ns":40162}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":3,"maps":8,"scalar_ns":46837,"batch_ns":27355}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":4,"maps":8,"scalar_ns":33333,"batch_ns":27048}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":5,"maps":8,"scalar_ns":34107,"batch_ns":26662}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":6,"maps":8,"scalar_ns":33557,"batch_ns":45317}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":7,"maps":8,"scalar_ns":33783,"batch_ns":39800}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":8,"maps":8,"scalar_ns":77516,"batch_ns":40014}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":9,"maps":8,"scalar_ns":33563,"batch_ns":26662}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":10,"maps":8,"scalar_ns":34264,"batch_ns":29054}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":11,"maps":8,"scalar_ns":36818,"batch_ns":52168}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":12,"maps":8,"scalar_ns":56317,"batch_ns":33011}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":13,"maps":8,"scalar_ns":34832,"batch_ns":26586}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":14,"maps":8,"scalar_ns":56502,"batch_ns":28073}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":16,"pair":15,"maps":8,"scalar_ns":35099,"batch_ns":31726}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":0,"maps":8,"scalar_ns":559340,"batch_ns":288660}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":1,"maps":8,"scalar_ns":557899,"batch_ns":254755}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":2,"maps":8,"scalar_ns":540760,"batch_ns":280570}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":3,"maps":8,"scalar_ns":544298,"batch_ns":262694}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":4,"maps":8,"scalar_ns":524235,"batch_ns":265703}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":5,"maps":8,"scalar_ns":486643,"batch_ns":302422}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":6,"maps":8,"scalar_ns":502078,"batch_ns":279896}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":7,"maps":8,"scalar_ns":545059,"batch_ns":286346}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":8,"maps":8,"scalar_ns":506858,"batch_ns":260535}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":9,"maps":8,"scalar_ns":496261,"batch_ns":266908}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":10,"maps":8,"scalar_ns":537973,"batch_ns":272661}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":11,"maps":8,"scalar_ns":489359,"batch_ns":290631}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":12,"maps":8,"scalar_ns":508896,"batch_ns":309067}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":13,"maps":8,"scalar_ns":521136,"batch_ns":332237}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":14,"maps":8,"scalar_ns":522117,"batch_ns":287520}
+NV_RS_VM_PAGE_BATCH_PAIR {"pages":512,"pair":15,"maps":8,"scalar_ns":495698,"batch_ns":252857}
+NV_RS_VM_PAGE_BATCH_END
+NV_RS_VM_BATCH_PARTIAL_FAIL
+NV_RS_VM_BATCH_REFS_RESTORED
+NV_RS_VM_BATCH_RETRY_PASS
+NV_RS_VM_PAGE_BATCH_USER_MODE 1
+NV_RS_VM_RMAPI_PASS {"checks":462,"gpus":1,"gpu_id":1}
 NV_RS_VM_CLEAN_UNLOAD_4

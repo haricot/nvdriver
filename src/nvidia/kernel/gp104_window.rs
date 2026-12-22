@@ -11,7 +11,9 @@ use nv_rs_core::{
 
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_sleep_us(microseconds: u32);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
 }
@@ -244,6 +246,7 @@ pub unsafe extern "C" fn nv_rs_gp104_provider_valid(
     0
 }
 
+#[cfg(not(nv_rs_edu_guest))]
 fn scrub_reg_allowed(reg: u32, write: bool) -> bool {
     if !write && (reg == 0 || (0x2_2700..0x2_2800).contains(&reg)) {
         return true;
@@ -272,6 +275,7 @@ fn scrub_reg_allowed(reg: u32, write: bool) -> bool {
     )
 }
 
+#[cfg(not(nv_rs_edu_guest))]
 impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
     fn delay_us(&mut self, microseconds: u32) {
         unsafe { nv_rs_os_busy_us(microseconds) };
@@ -315,6 +319,7 @@ impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
 /// Same ownership, console, exclusive BAR0, PCI config lock, and lifetime
 /// guarantees as [`nv_rs_gp104_window`] mode 3, plus a verified immutable
 /// `scrubber` firmware slice of length `scrubber_len` (`3840` bytes).
+#[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gp104_scrub_window(
     pci: *mut c_void,

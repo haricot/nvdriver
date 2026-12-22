@@ -211,6 +211,8 @@ class GuestReportTests(unittest.TestCase):
     def test_result_gate_reads_utf8_logs_in_an_ascii_locale(self):
         gate = self.root / "tests/vm/test_result_gate.py"
         gate.parent.mkdir(parents=True)
+        fixtures = gate.parent / "fixtures"
+        fixtures.mkdir(parents=True)
         shutil.copyfile(ROOT / "tests/vm/test_result_gate.py", gate)
         shutil.copyfile(MODULE.with_name("guest_results.py"), self.runner.with_name("guest_results.py"))
         for suffix in ("", "-iommu"):
@@ -220,6 +222,10 @@ class GuestReportTests(unittest.TestCase):
             serial.write_bytes(saved.read_bytes() + "\ndiagnostic: \ufffd\n".encode("utf-8"))
             report_name = f"{stem}-validation.json"
             shutil.copyfile(ROOT / "reports" / report_name, self.report.parent / report_name)
+            fx_name = f"gp104-edu{suffix}.txt"
+            (fixtures / fx_name).write_bytes(
+                (ROOT / "tests/vm/fixtures" / fx_name).read_bytes() + "\ndiagnostic: \ufffd\n".encode("utf-8")
+            )
 
         result = subprocess.run(
             [sys.executable, gate, "-q"], capture_output=True,

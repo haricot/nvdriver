@@ -14,7 +14,7 @@ def recorded(suffix=""):
     # Guest result lines only. Keep the mutation tests independent of the
     # local reports directory, which the VM runner rewrites during a run.
     # run_guest.py separately validates every complete fresh serial log.
-    serial = (Path(__file__).parent / "fixtures" / f"gp104-edu{suffix}.txt").read_text()
+    serial = (Path(__file__).parent / "fixtures" / f"gp104-edu{suffix}.txt").read_text(encoding="utf-8")
     results = [json.loads(line.split(" ", 1)[1]) for line in serial.splitlines()
                if line.startswith("NV_RS_VM_PASS ")]
     return results, serial

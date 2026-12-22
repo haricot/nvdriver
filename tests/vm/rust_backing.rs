@@ -1080,3 +1080,7 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
     let _ = (gpu_id, aux_state, out_aux_state, out_has_aux);
     -19
 }
+
+/// Guest stub of the GA10x ACPI NVPCF event hook called by `acpi_power_adapter.c`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_nvpcf_event() {}
