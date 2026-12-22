@@ -60,6 +60,70 @@ pub trait Io: gp10x_probe::Io<Error = i32> {
     /// Same private PCI lease, D0, BARs, DMA drain and registered console.
     fn owned(&mut self) -> Result<(), i32>;
     fn note(&mut self, index: u32, value: u32);
+    /// Emit a dedicated `0x4c470e00 + index` note for `nvdec-scrub-trial`.
+    fn scrub_note(&mut self, _index: u32, _value: u32) {}
+}
+
+/// Additional timing and tightly allow-listed Falcon PIO access for the
+/// dedicated `nvdec-scrub-trial` mode (`nvdec_mode == 4`).
+pub trait ScrubIo: Io {
+    fn delay_us(&mut self, microseconds: u32);
+    fn sleep_ms(&mut self, milliseconds: u32);
+    fn monotonic_ns(&mut self) -> u64;
+    /// Read a register permitted for the bounded signed scrubber transaction.
+    fn scrub_read32(&mut self, reg: u32) -> Result<u32, i32>;
+    /// Write a register permitted for the bounded signed scrubber transaction.
+    fn scrub_write32(&mut self, reg: u32, value: u32) -> Result<(), i32>;
+}
+
+/// Operational verdict of a bounded signed scrubber trial.
+/// Never claims hardware cryptographic authentication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrubTrialReport {
+    pub halted_cleanly: bool,
+    pub mailbox0: u32,
+    pub vpr_locked_after: bool,
+    pub wpr2_active_after: bool,
+    pub pmc_restored: bool,
+    pub quarantined: bool,
+}
+
+impl ScrubTrialReport {
+    pub const fn hardware_auth_verified(&self) -> bool {
+        false
+    }
+}
+
+struct ScrubAdapter<'a, I> {
+    io: &'a mut I,
+}
+
+impl<I: ScrubIo> crate::gpu::registers::RegisterIo for ScrubAdapter<'_, I> {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        self.io
+            .scrub_read32(offset)
+            .map_err(|_| crate::rmapi::status::INVALID_STATE)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        self.io
+            .scrub_write32(offset, value)
+            .map_err(|_| crate::rmapi::status::INVALID_STATE)
+    }
+}
+
+impl<I: ScrubIo> crate::gpu::gp10x_vpr_scrub::Io for ScrubAdapter<'_, I> {
+    fn delay_us(&mut self, microseconds: u32) {
+        self.io.delay_us(microseconds);
+    }
+
+    fn sleep_ms(&mut self, milliseconds: u32) {
+        self.io.sleep_ms(milliseconds);
+    }
+
+    fn monotonic_ns(&mut self) -> u64 {
+        self.io.monotonic_ns()
+    }
 }
 
 // Zeroed devres storage is valid: EngineCache's empty representation,
@@ -562,6 +626,223 @@ impl Storage {
         }
         io.note(0x5b, 1);
         Ok(())
+    }
+
+    /// Executes the bounded signed NVDEC scrubber trial (`nvdec_mode == 4`)
+    /// under the exact same exclusive 7-runlist parked window as qualification.
+    ///
+    /// Guarantees:
+    /// - Validates `Scrubber::parse(scrubber_blob)` before any hardware write.
+    /// - Requires `Signature::Production` (`WPR_DEBUG_MODE == 0`), `IMEM`/`DMEM`
+    ///   capacity verification, and confirmed initial NVDEC stop (`CPUCTL`/`DMACTL`).
+    /// - Always retires NVDEC via [`crate::gpu::gp10x_vpr_scrub::retire`]; if
+    ///   disable or `PMC_ENABLE == PMC_OFF` readback cannot be verified, sets
+    ///   strict quarantine (keeps all 7 runlists suspended) and returns `-116`.
+    /// - Never claims cryptographic hardware authentication from HALT/mailbox 0.
+    #[inline(never)]
+    pub fn run_scrub_trial(
+        &mut self,
+        io: &mut impl ScrubIo,
+        scrubber_blob: &[u8],
+    ) -> Result<ScrubTrialReport, i32> {
+        use crate::gpu::gp10x_vpr_scrub::{self, Error as ScrubError, Scrubber, TOP_NVDEC};
+        use crate::gpu::nvdec_hs_run::{CPUCTL, PMC_ENABLE};
+        const NVDEC_BASE: u32 = 0x8_4000;
+
+        if self.used != 0 {
+            return Err(-16);
+        }
+        if !io.nvdec_qualify() || !io.nvdec_capacity() || !io.nvdec_observe() {
+            return Err(-22);
+        }
+        if Scrubber::parse(scrubber_blob).is_none() {
+            return Err(-22);
+        }
+        self.used = 1;
+
+        let (masks, engines) = self.prepare(io)?;
+        let cache = self.cache.published(self.cache.owner()).map_err(|_| -116)?;
+        let io = &mut binding::Bound::new(io, &cache, true)?;
+        let initial = sample(io, 1, engines)?;
+        let capacity = init::capacity(initial[0], None).map_err(|_| -22)?;
+        for (code, gr) in [(0xd, true), (0xe, false)] {
+            let size = request(capacity, gr).map_err(|_| -22)?.size;
+            io.note(code, u32::try_from(size).map_err(|_| -22)?);
+        }
+        empty(io, 0, 0x0f)?;
+        fifo::check_enabled(&mut self.scratch, |r| read(io, r))?;
+        if !unchanged(&self.scratch, &self.topology) {
+            return Err(-116);
+        }
+        let baseline = sample(io, 0x80, engines)?;
+        if !preflight(initial, &baseline) || !matches(&sample(io, 0xa0, engines)?, &baseline) {
+            return Err(-116);
+        }
+        {
+            use crate::gpu::gp104_nvdec_signature::Signature;
+            if Signature::from_pmu(baseline[7]) != Signature::Production {
+                return Err(-129);
+            }
+        }
+        let saved = Cursors::capture(io)?;
+        if !saved.full_cycles() {
+            return Err(-116);
+        }
+        let probe = self.probe.write(Probe::new());
+        let mut nvdec = nvdec::Inputs::default();
+        let mut uncertain = false;
+        let mut quarantine = false;
+
+        let op: Result<ScrubTrialReport, i32> = (|| {
+            let mut current = 0;
+            for (i, &next) in masks.iter().enumerate() {
+                change(io, current, next, || {
+                    self.attempted = i as u32 + 1;
+                    uncertain = true;
+                })?;
+                uncertain = false;
+                current = next;
+                io.note(0x10 + i as u32, current);
+            }
+            parked(io, &mut self.scratch, &self.topology)?;
+            io.note(0x17, 127);
+            empty(io, 127, 0x1a)?;
+            io.note(0xf0, 1);
+            nvdec.before(io, false)?;
+            let first = protections(io, probe, &saved, 0x20)?;
+            nvdec.after(io, false, &first)?;
+            parked(io, &mut self.scratch, &self.topology)?;
+            nvdec.before(io, true)?;
+            if !matches(&protections(io, probe, &saved, 0x30)?, &first) {
+                return Err(-116);
+            }
+            nvdec.after(io, true, &first)?;
+            if !matches(&sample(io, 0x40, engines)?, &baseline) {
+                return Err(-116);
+            }
+            empty(io, 127, 0x4d)?;
+            parked(io, &mut self.scratch, &self.topology)?;
+            io.note(0x4c, 127);
+
+            const OBSERVED_FLAGS: u32 = 1 | (1 << 2) | (1 << 4) | (1 << 5);
+            if nvdec.flags() != OBSERVED_FLAGS || baseline[11] & 6 != 0 || probe.recovery_required()
+            {
+                return Err(-16);
+            }
+            self.provider
+                .construct(io, &nvdec, &baseline, &first, &cache)?;
+            let _parked =
+                self.power
+                    .run(io, &baseline, &mut self.scratch, &self.topology, &saved)?;
+
+            // Pre-scrub qualification succeeded cleanly with PMC back at OFF.
+            // Execute the bounded signed NVDEC scrubber transaction now.
+            io.scrub_note(0x00, 1);
+            let mut adapter = ScrubAdapter { io };
+            let scrub_res =
+                gp10x_vpr_scrub::scrub_with_protection_check(&mut adapter, scrubber_blob, true);
+            let (err_kind, err_rc, halted_cleanly, mailbox0, vpr_locked_after, wpr2_active_after) =
+                match scrub_res {
+                    Ok(outcome) => (
+                        0u32,
+                        0i32,
+                        outcome.halted_cleanly,
+                        outcome.mailbox0,
+                        outcome.vpr_locked_after,
+                        outcome.wpr2_active_after,
+                    ),
+                    Err(ScrubError::Image) => (1, -22, false, 0, true, true),
+                    Err(ScrubError::NoEngine) => (2, -19, false, 0, true, true),
+                    Err(ScrubError::Timeout) => (3, -110, false, 0, true, true),
+                    Err(ScrubError::Mailbox(mb)) => (4, -5, true, mb, true, true),
+                    Err(ScrubError::StillLocked) => (5, -16, true, 0, true, true),
+                    Err(ScrubError::ShutdownUnverified(_)) => {
+                        quarantine = true;
+                        (6, -116, false, 0, true, true)
+                    }
+                    Err(ScrubError::Register(_)) => (7, -5, false, 0, true, true),
+                };
+
+            // Read post-scrub diagnostics while checking engine stop & PMC return.
+            let cpuctl = io.scrub_read32(NVDEC_BASE + CPUCTL).unwrap_or(u32::MAX);
+            let mbox1 = io.scrub_read32(NVDEC_BASE + 0x044).unwrap_or(u32::MAX);
+            let irqstat = io.scrub_read32(NVDEC_BASE + 0x008).unwrap_or(u32::MAX);
+            let sctl = io.scrub_read32(NVDEC_BASE + 0x240).unwrap_or(u32::MAX);
+
+            // Always ensure NVDEC is retired and PMC_ENABLE == PMC_OFF.
+            let mut adapter = ScrubAdapter { io };
+            let retired_ok = gp10x_vpr_scrub::top_engine(&mut adapter, TOP_NVDEC)
+                .ok()
+                .flatten()
+                .is_some_and(|eng| gp10x_vpr_scrub::retire(&mut adapter, eng).is_ok());
+            let pmc_after = io.scrub_read32(PMC_ENABLE).unwrap_or(u32::MAX);
+            let pmc_restored = retired_ok && pmc_after == PMC_OFF;
+            if !pmc_restored {
+                quarantine = true;
+                self.power.lost = true;
+            }
+
+            let snap_after = gp10x_vpr_scrub::ProtectionSnapshot::read_with_fwsec(
+                &mut ScrubAdapter { io },
+                true,
+            )
+            .ok();
+            let vpr_info_after = snap_after.map_or(u32::MAX, |s| s.vpr_info);
+            let wpr2_lo_after = snap_after.map_or(u32::MAX, |s| s.wpr2[0]);
+            let wpr2_hi_after = snap_after.map_or(u32::MAX, |s| s.wpr2[1]);
+
+            io.scrub_note(0x01, err_rc as u32);
+            io.scrub_note(0x02, err_kind);
+            io.scrub_note(0x03, mailbox0);
+            io.scrub_note(0x04, mbox1);
+            io.scrub_note(0x05, cpuctl);
+            io.scrub_note(0x06, irqstat);
+            io.scrub_note(0x07, sctl);
+            io.scrub_note(0x08, vpr_info_after);
+            io.scrub_note(0x09, wpr2_lo_after);
+            io.scrub_note(0x0a, wpr2_hi_after);
+            io.scrub_note(0x0b, pmc_after);
+            io.scrub_note(0x0c, u32::from(quarantine));
+
+            if quarantine {
+                return Err(-116);
+            }
+            if err_rc != 0 {
+                return Err(err_rc);
+            }
+            Ok(ScrubTrialReport {
+                halted_cleanly,
+                mailbox0,
+                vpr_locked_after,
+                wpr2_active_after,
+                pmc_restored,
+                quarantined: quarantine,
+            })
+        })();
+
+        // Strict quarantine: never resume runlists when engine stop or PMC return is unverified.
+        let restored = if quarantine || self.power.pending || self.power.lost {
+            io.note(
+                0x76,
+                u32::from(self.power.pending) | u32::from(self.power.lost || quarantine) << 1,
+            );
+            Err(-116)
+        } else {
+            restore(io, &masks, &mut self.attempted, uncertain)
+        };
+        io.note(0x58, op.as_ref().err().copied().unwrap_or(0) as u32);
+        io.note(0x59, self.attempted);
+        io.note(0x5a, probe.recovery_required() as u32);
+        restored?;
+        let report = op?;
+        io.owned()?;
+        if !self.provider.matches(&cache) {
+            return Err(-116);
+        }
+        io.note(0xf1, nvdec.flags());
+        self.complete = true;
+        io.note(0x5b, 1);
+        Ok(report)
     }
 }
 

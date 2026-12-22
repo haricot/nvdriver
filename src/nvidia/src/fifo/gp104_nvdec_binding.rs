@@ -1,6 +1,6 @@
 //! Keep the exact published FIFO cache borrowed until the last ownership
 //! check, including the error paths. No list or LSFM ownership grant.
-use super::{gp10x_probe, Io};
+use super::{gp10x_probe, Io, ScrubIo};
 use crate::mmu::engine_cache::Published;
 
 pub(super) struct Bound<'a, I> {
@@ -89,5 +89,26 @@ impl<I: Io> Io for Bound<'_, I> {
     }
     fn note(&mut self, index: u32, value: u32) {
         self.io.note(index, value);
+    }
+    fn scrub_note(&mut self, index: u32, value: u32) {
+        self.io.scrub_note(index, value);
+    }
+}
+
+impl<I: ScrubIo> ScrubIo for Bound<'_, I> {
+    fn delay_us(&mut self, microseconds: u32) {
+        self.io.delay_us(microseconds);
+    }
+    fn sleep_ms(&mut self, milliseconds: u32) {
+        self.io.sleep_ms(milliseconds);
+    }
+    fn monotonic_ns(&mut self) -> u64 {
+        self.io.monotonic_ns()
+    }
+    fn scrub_read32(&mut self, reg: u32) -> Result<u32, i32> {
+        self.access(|io| io.scrub_read32(reg))
+    }
+    fn scrub_write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
+        self.access(|io| io.scrub_write32(reg, value))
     }
 }

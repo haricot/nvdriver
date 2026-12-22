@@ -101,13 +101,39 @@ module_param(gp104_nvdec_qualify, bool, 0400);
 MODULE_PARM_DESC(gp104_nvdec_qualify,
     "Laboratory only: retain GP104 LSFM/ACR host objects and active power after stopped NVDEC checks, no upload or start");
 
+static bool gp104_nvdec_scrub;
+module_param(gp104_nvdec_scrub, bool, 0400);
+MODULE_PARM_DESC(gp104_nvdec_scrub,
+    "Laboratory only: opt-in signed NVDEC scrubber trial with strict quarantine on unverified stop");
+
 /* The exact 580.178.04 GP104 +450 image after _nv016965rm, production
  * signature, including the entire data segment. No hash supplied by the
  * file or by userspace. This never attests to Falcon execution. */
 struct gp104_images {
     const struct firmware *hs;
     const struct firmware *ls;
+    const struct firmware *scrubber;
 };
+
+static int gp104_scrubber_image(const struct firmware *scrubber)
+{
+#if IS_REACHABLE(CONFIG_CRYPTO_LIB_SHA256) && defined(NV_RS_RETAINED_AVAILABLE) && !defined(NV_RS_PCI_TEST_EDU)
+    static const u8 expected[SHA256_DIGEST_SIZE] = {
+        0x0f, 0x70, 0xa4, 0x3c, 0x18, 0x4d, 0x6d, 0xb4,
+        0xc4, 0xc4, 0xf1, 0x82, 0x1b, 0xc5, 0x15, 0x76,
+        0xde, 0xcc, 0x9e, 0x3d, 0x61, 0xf4, 0x53, 0x49,
+        0xed, 0x11, 0x36, 0x21, 0xdf, 0x1e, 0x06, 0xe7,
+    };
+    u8 digest[SHA256_DIGEST_SIZE];
+
+    if (!scrubber || !scrubber->data || scrubber->size != 3840)
+        return -EBADMSG;
+    sha256(scrubber->data, scrubber->size, digest);
+    return memcmp(digest, expected, sizeof(digest)) ? -EKEYREJECTED : 0;
+#else
+    return -EOPNOTSUPP;
+#endif
+}
 
 static int gp104_nvdec_image(const struct gp104_images *images)
 {
@@ -145,6 +171,10 @@ static int gp104_nvdec_image(const struct gp104_images *images)
 extern int nv_rs_gp104_window(void *lease, void *owner, void *memory,
                               int (*check)(void *, void *), unsigned int nvdec_mode,
                               const u8 *records);
+extern int nv_rs_gp104_scrub_window(void *lease, void *owner, void *memory,
+                                    int (*check)(void *, void *),
+                                    const u8 *records, const u8 *scrubber,
+                                    size_t scrubber_len);
 extern int nv_rs_gp104_provider_valid(void *lease, void *owner, const void *memory,
                                       const u8 *records);
 
@@ -165,6 +195,7 @@ static void gp104_provider_release(struct device *dev, void *data)
 
     atomic_set(&provider->state, GP104_REVOKED);
     if (provider->images.hs) {
+        release_firmware(provider->images.scrubber);
         release_firmware(provider->images.ls);
         release_firmware(provider->images.hs);
         pm_runtime_put_noidle(dev);
@@ -207,6 +238,7 @@ static ssize_t gp104_lsfm_show(struct device *dev, struct device_attribute *attr
         READ_ONCE(pdev->current_state) != PCI_D0 || !pm_runtime_active(dev) ||
         nv_rs_pci_gp104_bootfb_owned(p->lease, 0xc0000000, &screen) ||
         gp104_nvdec_image(&provider->images) ||
+        (provider->images.scrubber && gp104_scrubber_image(provider->images.scrubber)) ||
         nv_rs_gp104_provider_valid(p->lease, p, provider->memory, provider->images.ls->data) ||
         atomic_read_acquire(&p->console_opens) <= 0 || READ_ONCE(p->console_released))
         atomic_set(&provider->state, GP104_REVOKED);
@@ -231,6 +263,7 @@ static int gp104_provider_prepare(struct nv_rs_retained *p, void *memory)
     provider->memory = memory;
     provider->images.hs = NULL;
     provider->images.ls = NULL;
+    provider->images.scrubber = NULL;
     atomic_set(&provider->state, GP104_PENDING);
     devres_add(dev, provider);
     return devm_device_add_group(dev, &gp104_provider_group);
@@ -252,10 +285,12 @@ static int gp104_provider_commit(struct nv_rs_retained *p, void *memory,
     if (atomic_cmpxchg(&provider->state, GP104_PENDING, GP104_RETAINED) != GP104_PENDING) {
         provider->images.hs = NULL;
         provider->images.ls = NULL;
+        provider->images.scrubber = NULL;
         return -ESTALE;
     }
     images->hs = NULL;
     images->ls = NULL;
+    images->scrubber = NULL;
     return 0;
 }
 
@@ -320,10 +355,23 @@ static int window_run(struct nv_rs_retained *p, void *memory, struct gp104_image
         nv_rs_bringup_note(p->lease, 0x4c470d77, fw->hs->size);
     }
     nv_rs_bringup_note(p->lease, 0x4c470d00, 1);
-    rc = nv_rs_gp104_window(p->lease, p, memory, window_owned,
-                            qualify ? 3 :
-                            gp104_nvdec_capacity ? 2 : gp104_nvdec_observe,
-                            qualify ? fw->ls->data : NULL);
+    if (gp104_nvdec_scrub) {
+        if (!fw || !fw->scrubber) {
+            rc = -EINVAL;
+            goto out;
+        }
+        rc = gp104_scrubber_image(fw->scrubber);
+        if (rc)
+            goto out;
+        rc = nv_rs_gp104_scrub_window(p->lease, p, memory, window_owned,
+                                      fw->ls->data, fw->scrubber->data,
+                                      fw->scrubber->size);
+    } else {
+        rc = nv_rs_gp104_window(p->lease, p, memory, window_owned,
+                                qualify ? 3 :
+                                gp104_nvdec_capacity ? 2 : gp104_nvdec_observe,
+                                qualify ? fw->ls->data : NULL);
+    }
     if (!rc)
         rc = window_owned(p->lease, p);
     if (!rc && qualify)
@@ -481,6 +529,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * userspace open. Validate policy before even considering ReBAR. */
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
         return -EINVAL;
+    if (gp104_nvdec_scrub && !gp104_nvdec_qualify)
+        return -EINVAL;
     if (gp104_nvdec_qualify && !gp104_nvdec_capacity)
         return -EINVAL;
     if (gp104_nvdec_capacity && !gp104_nvdec_observe)
@@ -519,6 +569,12 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         return error;
     }
     error = gp104_nvdec_image(&fw);
+    if (!error && gp104_nvdec_scrub) {
+        error = request_firmware_direct(&fw.scrubber, "nvidia/gp104/nvdec/scrubber.bin",
+                                        &pdev->dev);
+        if (!error)
+            error = gp104_scrubber_image(fw.scrubber);
+    }
     if (!error) {
         /* Pin the already active device across the private lease, FIFO
          * construction, PMC return and final checks. Never request resume
@@ -530,9 +586,10 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         else
             error = nv_rs_probe_selected(pdev, &fw);
         if (!fw.hs)
-            return error; /* provider owns both files and the power pin */
+            return error; /* provider owns files and the power pin */
         pm_runtime_put_noidle(&pdev->dev);
     }
+    release_firmware(fw.scrubber);
     release_firmware(fw.ls);
     release_firmware(fw.hs);
     return error;

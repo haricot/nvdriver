@@ -349,6 +349,67 @@ class Laboratory(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Overlapping"):
             resources.check(self.directory, "before")
 
+    def test_scrub_trial_report_distinguishes_success_locked_and_quarantine(self):
+        from test_dma import fixture
+        self.write("detached", report.BDF)
+        self.write("claims", "0 1 3")
+        self.write("console", "nvrs-gp104")
+        self.write("lsfm", "host-retained")
+        (self.directory / "first-open.errno").unlink()
+        base_dma = fixture()
+
+        def scrub_notes(rc=0, kind=0, mbox0=0, cpuctl=0x10, vpr_info=0x22,
+                        wpr2=(0x1ffffe04, 0x00000005), pmc=0x40002121, q=0):
+            return [
+                (0x0e00, 1),
+                (0x0e01, rc & 0xffffffff),
+                (0x0e02, kind),
+                (0x0e03, mbox0),
+                (0x0e04, 0),
+                (0x0e05, cpuctl),
+                (0x0e06, 0),
+                (0x0e07, 0x3000),
+                (0x0e08, vpr_info),
+                (0x0e09, wpr2[0]),
+                (0x0e0a, wpr2[1]),
+                (0x0e0b, pmc),
+                (0x0e0c, q),
+            ]
+
+        tail_ok = [(0x0d58, 0), (0x0d59, 0), (0x0d5a, 0), (0x0d5b, 1),
+                   (0x0d7e, 1), (0x0d60, 1), (0x0dff, 0)]
+        data, ok = self.run_report(base_dma + scrub_notes() + tail_ok, "nvdec-scrub-trial")
+        self.assertTrue(ok)
+        self.assertEqual(data["NVDEC_SCRUB_HALT"], "CONFIRME")
+        self.assertEqual(data["NVDEC_TRANSITION_VPR"], "RELACHEE")
+        self.assertEqual(data["NVDEC_PMC_RETOUR"], "CONFIRME")
+        self.assertEqual(data["NVDEC_QUARANTAINE"], "AUCUNE")
+        self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_DEMONTREE_PAR_HALT")
+        self.assertEqual(data["FIRMWARE_AUTH"], "NON_ATTEINT")
+        self.assertEqual(data["ETAT_FINAL"], "PROGRAMMATION_RETABLIE")
+
+        # StillLocked must fail closed even with HALT and mailbox0=0.
+        tail_locked = [(0x0d58, (-16) & 0xffffffff), (0x0d59, 0), (0x0d5a, 0), (0x0dff, (-16) & 0xffffffff)]
+        data, ok = self.run_report(
+            base_dma + scrub_notes(rc=-16, kind=5, vpr_info=0x32) + tail_locked,
+            "nvdec-scrub-trial",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(data["NVDEC_TRANSITION_VPR"], "TOUJOURS_VERROUILLEE")
+        self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_DEMONTREE_PAR_HALT")
+
+        # Quarantine must fail closed and report suspended runlists.
+        self.write("lsfm", "unavailable")
+        tail_q = [(0x0d76, 2), (0x0d58, (-116) & 0xffffffff), (0x0d59, 7), (0x0d5a, 0), (0x0dff, (-116) & 0xffffffff)]
+        data, ok = self.run_report(
+            base_dma + scrub_notes(rc=-116, kind=6, pmc=0x4000a121, q=1, vpr_info=0x32) + tail_q,
+            "nvdec-scrub-trial",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(data["NVDEC_QUARANTAINE"], "ACTIVE")
+        self.assertEqual(data["NVDEC_PMC_RETOUR"], "NON_CONFIRME")
+        self.assertEqual(data["ETAT_FINAL"], "QUARANTAINE_LISTES_SUSPENDUES")
+
     def test_reject_partial_duplicate_bad_selector_or_pri_fault(self):
         self.check_resources()
         for notes in [self.notes[:-1], self.notes + [(0x310, 0)], self.notes * 2,

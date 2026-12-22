@@ -124,7 +124,7 @@ impl<'a> ReservationProvider<'a> {
             self.quarantine(QuarantineState::SelectorRecoveryPending);
             -5
         })?;
-        let snapshot = ProtectionSnapshot::read_with_fwsec(&mut self.guard.registers, true)
+        let snapshot = ProtectionSnapshot::read_with_fwsec(self.guard, true)
             .map_err(|_| {
                 self.quarantine(QuarantineState::SelectorRecoveryPending);
                 -116

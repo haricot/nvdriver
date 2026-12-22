@@ -913,6 +913,131 @@ def nvdec_capacity(values, baseline):
                        NVDEC_IMEM_OCTETS=imem * 256, NVDEC_DMEM_OCTETS=dmem * 256)
 
 
+def _signed_i32(value):
+    return value - 2**32 if value >> 31 else value
+
+
+def _pri_bad(value):
+    return value is None or value == 0xffffffff or value >> 20 == 0xbad
+
+
+def scrub_trial_findings(notes, result, read):
+    """Decode bounded signed NVDEC scrubber trial notes (0x0e00..=0x0e0c).
+
+    Never promotes Falcon HALT or mailbox0=0 to cryptographic authentication.
+    """
+    cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
+    tail = notes[cut:]
+    d_values = {k - 0xd00: v for k, v in tail if 0xd00 <= k < 0xe00}
+    e_values = {k - 0xe00: v for k, v in tail if 0xe00 <= k <= 0xe0c}
+
+    result["NVDEC_FALCON_AUTH"] = "NON_DEMONTREE_PAR_HALT"
+    result["FIRMWARE_AUTH"] = "NON_ATTEINT"
+    result["NVDEC_QUARANTAINE"] = "INCONNUE"
+    result["NVDEC_SCRUB_HALT"] = "NON_ATTEINT"
+    result["NVDEC_TRANSITION_VPR"] = "INCONNUE"
+    result["NVDEC_PMC_RETOUR"] = "NON_CONFIRME"
+
+    if 0x01 in e_values:
+        result["NVDEC_SCRUB_RC"] = _signed_i32(e_values[0x01])
+    if 0x02 in e_values:
+        result["NVDEC_SCRUB_ERR_KIND"] = e_values[0x02]
+    if 0x03 in e_values:
+        result["NVDEC_SCRUB_MAILBOX0"] = f"{e_values[0x03]:08x}"
+    if 0x04 in e_values:
+        result["NVDEC_SCRUB_MAILBOX1"] = f"{e_values[0x04]:08x}"
+    if 0x05 in e_values:
+        result["NVDEC_SCRUB_CPUCTL"] = f"{e_values[0x05]:08x}"
+    if 0x06 in e_values:
+        result["NVDEC_SCRUB_IRQSTAT"] = f"{e_values[0x06]:08x}"
+    if 0x07 in e_values:
+        result["NVDEC_SCRUB_SCTL"] = f"{e_values[0x07]:08x}"
+    if 0x08 in e_values:
+        result["NVDEC_VPR_APRES_SCRUB"] = f"{e_values[0x08]:08x}"
+    if 0x09 in e_values and 0x0a in e_values:
+        result["NVDEC_WPR2_APRES_SCRUB"] = f"{e_values[0x09]:08x} {e_values[0x0a]:08x}"
+    if 0x0b in e_values:
+        result["NVDEC_PMC_APRES_SCRUB"] = f"{e_values[0x0b]:08x}"
+
+    quarantine = e_values.get(0x0c)
+    if quarantine is not None:
+        result["NVDEC_QUARANTAINE"] = "ACTIVE" if quarantine else "AUCUNE"
+
+    cpuctl = e_values.get(0x05)
+    err_kind = e_values.get(0x02)
+    if cpuctl is not None and not _pri_bad(cpuctl) and (cpuctl & 0x10) and err_kind in (0, 4, 5):
+        result["NVDEC_SCRUB_HALT"] = "CONFIRME"
+
+    vpr_after = e_values.get(0x08)
+    wpr2_lo = e_values.get(0x09)
+    wpr2_hi = e_values.get(0x0a)
+    if not _pri_bad(vpr_after) and not _pri_bad(wpr2_lo) and not _pri_bad(wpr2_hi):
+        vpr_locked = bool(vpr_after & 0x10)
+        wpr2_active = (wpr2_hi >> 4) >= (wpr2_lo >> 4)
+        result["NVDEC_TRANSITION_VPR"] = (
+            "TOUJOURS_VERROUILLEE" if (vpr_locked or wpr2_active) else "RELACHEE"
+        )
+
+    pmc_after = e_values.get(0x0b)
+    if pmc_after == 0x40002121 and quarantine == 0:
+        result["NVDEC_PMC_RETOUR"] = "CONFIRME"
+
+    if quarantine:
+        result["ETAT_FINAL"] = "QUARANTAINE_LISTES_SUSPENDUES"
+    elif d_values.get(0x5b) == 1 and d_values.get(0x60) == 1:
+        result["ETAT_FINAL"] = "PROGRAMMATION_RETABLIE"
+
+    if not dma_findings(notes[:cut], result):
+        return False
+    if read("console") != "nvrs-gp104":
+        return False
+    result["CONSOLE_FB"] = "nvrs-gp104"
+
+    e_keys = [k - 0xe00 for k, _ in tail if 0xe00 <= k <= 0xe0c]
+    if e_keys != list(range(13)):
+        return False
+    if any(_pri_bad(e_values[k]) for k in (0x05, 0x08, 0x09, 0x0a, 0x0b)):
+        return False
+
+    vpr_locked = bool(e_values[0x08] & 0x10)
+    wpr2_active = (e_values[0x0a] >> 4) >= (e_values[0x09] >> 4)
+    ok = (
+        e_values[0x00] == 1
+        and e_values[0x01] == 0
+        and e_values[0x02] == 0
+        and e_values[0x03] == 0
+        and bool(e_values[0x05] & 0x10)
+        and not vpr_locked
+        and not wpr2_active
+        and e_values[0x0b] == 0x40002121
+        and e_values[0x0c] == 0
+        and d_values.get(0x58) == 0
+        and d_values.get(0x59) == 0
+        and d_values.get(0x5a) == 0
+        and d_values.get(0x5b) == 1
+        and d_values.get(0x60) == 1
+        and d_values.get(0xff) == 0
+        and d_values.get(0x7e) == 1
+        and read("lsfm") == "host-retained"
+    )
+    if ok:
+        result.update(
+            NVDEC_START="ATTEINT_SCRUBBER_HALT",
+            NVDEC_RELEVES="2/2",
+            NVDEC_BAR0="RESERVATION_EXCLUSIVE",
+            NVDEC_CONFIG_PCI="VERROUILLEE_PENDANT_FENETRE",
+            NVDEC_CONSOLE="SANS_FERMETURE",
+            NVDEC_LSFM_ETAT="host-retained",
+            LISTES_RESTITUEES="7/7",
+            ETAT_FINAL="PROGRAMMATION_RETABLIE",
+        )
+    elif not quarantine and d_values.get(0x59) == 0 and d_values.get(0x5a) == 0 and d_values.get(0x5b, 0) == 0:
+        # Cleanly restored runlists despite a non-passing scrub result.
+        if 0x76 not in d_values:
+            result["ETAT_FINAL"] = "PROGRAMMATION_RETABLIE"
+    return ok
+
+
 def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify=False):
     """Only a complete single transaction proves a temporary scheduling hold."""
     cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
@@ -1204,13 +1329,14 @@ def verdict(directory, mode):
         result["HOST_APERTURES"] = "FAIL"
     pmu = mode == "pmu-observe"
     claimed = (display and (probe[:3] if pmu else probe) == PROBE
-               and read("claims") == ("0 1 3" if mode == "nvdec-qualification" else "1 3"))
+               and read("claims") == ("0 1 3" if mode in ("nvdec-qualification", "nvdec-scrub-trial") else "1 3"))
     if claimed:
         result["HOST_APERTURES"] = "PASS"
-    if mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe", "window-observe", "nvdec-observe", "nvdec-capacity", "nvdec-qualification"):
-        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification"):
+    if mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe", "window-observe",
+                "nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial"):
+        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial"):
             result.update(NVDEC_RELEVES="INCOMPLETS", NVDEC_START="NON_ATTEINT",
-                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification") else "NON_LUE",
+                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial") else "NON_LUE",
                           NVDEC_OWNERSHIP="NON_ETABLIE")
         if mode == "mire-observe":
             result.update(MIRE_VISIBLE="NON_CONFIRMEE", IMAGE_RESTORED="NON_CONFIRMEE",
@@ -1230,7 +1356,9 @@ def verdict(directory, mode):
         if (not claimed or (directory / "first-open.errno").exists() or
                 any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
             return result, False
-        if mode in ("window-observe", "nvdec-observe", "nvdec-capacity", "nvdec-qualification"):
+        if mode == "nvdec-scrub-trial":
+            ok = scrub_trial_findings(notes, result, read)
+        elif mode in ("window-observe", "nvdec-observe", "nvdec-capacity", "nvdec-qualification"):
             ok = window_findings(notes, result, read, nvdec=mode != "window-observe",
                                  capacity=mode in ("nvdec-capacity", "nvdec-qualification"),
                                  qualify=mode == "nvdec-qualification")

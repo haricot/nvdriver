@@ -11,6 +11,8 @@ use nv_rs_core::{
 
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_os_sleep_us(microseconds: u32);
+    fn nv_rs_os_cpu_clock(which: u32) -> u64;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
 }
 
@@ -118,6 +120,9 @@ impl Io for Window<'_> {
     }
     fn note(&mut self, index: u32, value: u32) {
         unsafe { nv_rs_bringup_note(self.pci, 0x4c470d00 + index, value) };
+    }
+    fn scrub_note(&mut self, index: u32, value: u32) {
+        unsafe { nv_rs_bringup_note(self.pci, 0x4c470e00 + index, value) };
     }
 }
 
@@ -237,4 +242,120 @@ pub unsafe extern "C" fn nv_rs_gp104_provider_valid(
         return -116;
     }
     0
+}
+
+fn scrub_reg_allowed(reg: u32, write: bool) -> bool {
+    if !write && (reg == 0 || (0x2_2700..0x2_2800).contains(&reg)) {
+        return true;
+    }
+    if !write && matches!(reg, 0x10_e5f4 | 0x10_e5fc | 0x8_4008 | 0x8_4044 | 0x8_4240 | 0x8_4294 | 0x8_4d00) {
+        return true;
+    }
+    matches!(
+        reg,
+        0x200
+            | 0x10_0cd0
+            | 0x10_0cd4
+            | 0x8_4014
+            | 0x8_4040
+            | 0x8_4048
+            | 0x8_4084
+            | 0x8_4100
+            | 0x8_4104
+            | 0x8_410c
+            | 0x8_4180
+            | 0x8_4184
+            | 0x8_4188
+            | 0x8_41c0
+            | 0x8_41c4
+            | 0x8_4624
+    )
+}
+
+impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
+    fn delay_us(&mut self, microseconds: u32) {
+        unsafe { nv_rs_os_busy_us(microseconds) };
+    }
+
+    fn sleep_ms(&mut self, milliseconds: u32) {
+        unsafe { nv_rs_os_sleep_us(milliseconds.saturating_mul(1000)) };
+    }
+
+    fn monotonic_ns(&mut self) -> u64 {
+        unsafe { nv_rs_os_cpu_clock(3) }
+    }
+
+    fn scrub_read32(&mut self, reg: u32) -> Result<u32, i32> {
+        if self.lost {
+            return Err(-116);
+        }
+        if !scrub_reg_allowed(reg, false) {
+            return Err(-22);
+        }
+        let mut word = 0;
+        let rc = unsafe { nv_rs_pci_read32(self.pci, reg.into(), &mut word) };
+        self.access(rc)?;
+        Ok(word)
+    }
+
+    fn scrub_write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
+        if !scrub_reg_allowed(reg, true) {
+            return Err(-22);
+        }
+        self.owned()?;
+        let rc = unsafe { nv_rs_pci_write32(self.pci, reg.into(), value) };
+        self.access(rc)
+    }
+}
+
+/// Dedicated bounded signed NVDEC scrubber trial (`nvdec_mode == 4`).
+/// Keeps `nv_rs_gp104_window` ABI unchanged.
+///
+/// # Safety
+/// Same ownership, console, exclusive BAR0, PCI config lock, and lifetime
+/// guarantees as [`nv_rs_gp104_window`] mode 3, plus a verified immutable
+/// `scrubber` firmware slice of length `scrubber_len` (`3840` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp104_scrub_window(
+    pci: *mut c_void,
+    console: *mut c_void,
+    memory: *mut c_void,
+    check: Option<Check>,
+    records: *const u8,
+    scrubber: *const u8,
+    scrubber_len: usize,
+) -> i32 {
+    let Some(check) = check else { return -22 };
+    if pci.is_null()
+        || console.is_null()
+        || memory.is_null()
+        || records.is_null()
+        || scrubber.is_null()
+        || scrubber_len == 0
+        || scrubber_len > 65536
+        || !memory.cast::<Allocation>().is_aligned()
+    {
+        return -22;
+    }
+    let slot = unsafe { &mut *memory.cast::<Allocation>() };
+    if !slot.pci.is_null() {
+        return -16;
+    }
+    slot.pci = pci;
+    slot.console = console;
+    slot.records = records;
+    let mut window = Window {
+        records: Some(unsafe { core::slice::from_raw_parts(records, 5 * 192) }),
+        pci,
+        console,
+        check,
+        nvdec_mode: 3,
+        fifo: None,
+        lost: false,
+    };
+    let blob = unsafe { core::slice::from_raw_parts(scrubber, scrubber_len) };
+    slot.storage
+        .run_scrub_trial(&mut window, blob)
+        .map(|_| 0)
+        .unwrap_or_else(|e| e)
 }

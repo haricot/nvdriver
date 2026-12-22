@@ -1381,3 +1381,298 @@ fn qualification_samples_passive_nvdec_state_and_restores_pmc_on_fault() {
     assert_eq!(lost.scheduler, 127);
     assert!(lost.writes.iter().all(|&(i, _, _)| i < loss_call));
 }
+
+#[derive(Default)]
+struct ScrubSim {
+    inner: Model,
+    now_ns: u64,
+    scrub_notes: Vec<(u32, u32)>,
+    scrub_pmc: u32,
+    vpr_info: u32,
+    wpr2: [u32; 2],
+    cpuctl: u32,
+    mbox0: u32,
+    mbox1: u32,
+    halt_after_polls: Option<u32>,
+    polls: u32,
+    release_vpr: bool,
+    release_wpr2: bool,
+    stick_pmc_on_disable: bool,
+    vpr_sel: u32,
+    wpr_sel: u32,
+}
+
+impl ScrubSim {
+    fn new() -> Self {
+        Self {
+            inner: Model::qualification(),
+            scrub_pmc: PMC_OFF,
+            vpr_info: 0x0000_0032, // bit 4 locked
+            wpr2: [0x001d_3004, 0x01ef_fe05],
+            cpuctl: 0x10,
+            mbox0: 0,
+            mbox1: 0,
+            halt_after_polls: Some(1),
+            release_vpr: true,
+            release_wpr2: true,
+            ..Self::default()
+        }
+    }
+
+    fn synthetic_scrubber() -> Vec<u8> {
+        let mut blob = std::vec![0u8; 0x600];
+        let put = |b: &mut [u8], off: usize, v: u32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // Header: vendor=0x10de, version=1, total_size=0x600, hs_hdr=0x40, image=0x100..0x600
+        put(&mut blob, 0x00, 0x10de);
+        put(&mut blob, 0x04, 1);
+        put(&mut blob, 0x08, 0x600);
+        put(&mut blob, 0x0c, 0x40);
+        put(&mut blob, 0x10, 0x100);
+        put(&mut blob, 0x14, 0x500);
+        // hs_hdr at 0x40: dbg_sig=0x60, sz=16, prod_sig=0x70, sz=16, patch_loc=0x80, sel=0x84, load_hdr=0x90
+        put(&mut blob, 0x40, 0x60);
+        put(&mut blob, 0x44, 16);
+        put(&mut blob, 0x48, 0x70);
+        put(&mut blob, 0x4c, 16);
+        put(&mut blob, 0x50, 0x80);
+        put(&mut blob, 0x54, 0x84);
+        put(&mut blob, 0x58, 0x90);
+        put(&mut blob, 0x80, 0x400); // patch offset inside data
+        put(&mut blob, 0x84, 0); // sig selector
+                                 // load_hdr at 0x90: plain_base=0, plain_size=0x100, data_base=0x400, data_size=0x100, apps=1, sec_off=0x100, sec_size=0x100
+        put(&mut blob, 0x90, 0);
+        put(&mut blob, 0x94, 0x100);
+        put(&mut blob, 0x98, 0x400);
+        put(&mut blob, 0x9c, 0x100);
+        put(&mut blob, 0xa0, 1);
+        put(&mut blob, 0xa4, 0x100);
+        put(&mut blob, 0xa8, 0x100);
+        blob
+    }
+}
+
+impl Io for ScrubSim {
+    fn nvdec_observe(&self) -> bool {
+        self.inner.nvdec_observe()
+    }
+    fn nvdec_capacity(&self) -> bool {
+        self.inner.nvdec_capacity()
+    }
+    fn nvdec_qualify(&self) -> bool {
+        self.inner.nvdec_qualify()
+    }
+    fn bind_fifo(&mut self, owner: Owner) -> Result<(), i32> {
+        self.inner.bind_fifo(owner)
+    }
+    fn fifo_owner(&self) -> Option<Owner> {
+        self.inner.fifo_owner()
+    }
+    fn lsfm_records(&self) -> Option<&[u8]> {
+        self.inner.lsfm_records()
+    }
+    fn switch_nvdec(&mut self, enable: bool) -> Result<(), i32> {
+        self.inner.switch_nvdec(enable)?;
+        self.scrub_pmc = if enable { PMC_ON } else { PMC_OFF };
+        Ok(())
+    }
+    fn owned(&mut self) -> Result<(), i32> {
+        self.inner.owned()
+    }
+    fn note(&mut self, index: u32, value: u32) {
+        self.inner.note(index, value);
+    }
+    fn scrub_note(&mut self, index: u32, value: u32) {
+        self.scrub_notes.push((index, value));
+    }
+}
+
+impl gp10x_probe::Io for ScrubSim {
+    type Error = i32;
+    fn read32(&mut self, reg: u32) -> Result<u32, i32> {
+        self.inner.read32(reg)
+    }
+    fn write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
+        self.inner.write32(reg, value)
+    }
+}
+
+impl ScrubIo for ScrubSim {
+    fn delay_us(&mut self, microseconds: u32) {
+        self.now_ns += u64::from(microseconds) * 1000;
+    }
+    fn sleep_ms(&mut self, milliseconds: u32) {
+        self.now_ns += u64::from(milliseconds) * 1_000_000;
+    }
+    fn monotonic_ns(&mut self) -> u64 {
+        self.now_ns
+    }
+    fn scrub_read32(&mut self, reg: u32) -> Result<u32, i32> {
+        Ok(match reg {
+            0 => 0x1340_00a1,
+            0x200 => self.scrub_pmc,
+            0x2_2700..=0x2_27fc => {
+                let i = (reg - 0x2_2700) / 4;
+                match i {
+                    0 => 0x8008_4001,     // base = 0x84000
+                    1 => 0x8000_1e06,     // reset bit 15 (bit 2 = valid reset)
+                    2 => (0x10 << 2) | 3, // TOP_NVDEC
+                    _ => 0,
+                }
+            }
+            0x8_4100 => {
+                if self.cpuctl & 0x10 == 0 {
+                    self.polls += 1;
+                    if let Some(target) = self.halt_after_polls {
+                        if self.polls >= target {
+                            self.cpuctl = 0x10;
+                            if self.release_vpr {
+                                self.vpr_info = 0x0000_0022; // bit 4 cleared
+                            }
+                            if self.release_wpr2 {
+                                self.wpr2 = [0x1fff_fe04, 0x0000_0005]; // inverted/inactive
+                            }
+                        }
+                    }
+                }
+                self.cpuctl
+            }
+            0x8_410c => 0,
+            0x8_4040 => self.mbox0,
+            0x8_4044 => self.mbox1,
+            0x8_4008 => 0,
+            0x8_4048 => 0,
+            0x8_4240 => 0x3000,
+            0x8_4d00 => 0, // production signature
+            0x8_4624 => 0x110,
+            0x10_0cd0 => match self.vpr_sel {
+                0 => 0x001d_3000,
+                1 => 0x01ef_f001,
+                _ => self.vpr_info,
+            },
+            0x10_0cd4 => match self.wpr_sel {
+                2 => 0x1fff_fe02,
+                3 => 0x0000_0003,
+                4 => self.wpr2[0],
+                5 => self.wpr2[1],
+                _ => 0,
+            },
+            0x10_e5f4 => 0x1e00,
+            0x10_e5fc => 0x2060_01d3,
+            _ => return Err(-22),
+        })
+    }
+    fn scrub_write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
+        match reg {
+            0x200 => {
+                if self.stick_pmc_on_disable && value & (1 << 15) == 0 {
+                    // Simulate stuck NVDEC PMC bit on disable -> must trigger quarantine.
+                    self.scrub_pmc = PMC_ON;
+                } else {
+                    self.scrub_pmc = value;
+                }
+            }
+            0x10_0cd0 => self.vpr_sel = value & 3,
+            0x10_0cd4 => self.wpr_sel = value & 0xf,
+            0x8_4100 if value == 2 => {
+                self.cpuctl = 0;
+                self.polls = 0;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn scrub_trial_success_failure_and_quarantine() {
+    let blob = ScrubSim::synthetic_scrubber();
+
+    // 1. Clean operational success: runlists restored, PMC returned, auth STILL false.
+    let mut ok_sim = ScrubSim::new();
+    let mut slot = Model::storage();
+    let report = slot.run_scrub_trial(&mut ok_sim, &blob).unwrap();
+    assert!(slot.provider_retained());
+    assert!(report.halted_cleanly);
+    assert_eq!(report.mailbox0, 0);
+    assert!(!report.vpr_locked_after);
+    assert!(!report.wpr2_active_after);
+    assert!(report.pmc_restored);
+    assert!(!report.quarantined);
+    assert!(!report.hardware_auth_verified());
+    assert_eq!(ok_sim.inner.scheduler, 0);
+    assert_eq!(ok_sim.scrub_pmc, PMC_OFF);
+    assert_eq!(
+        ok_sim
+            .scrub_notes
+            .iter()
+            .map(|&(k, _)| k)
+            .collect::<Vec<_>>(),
+        (0..=0x0c).collect::<Vec<_>>()
+    );
+    assert_eq!(ok_sim.scrub_notes[0x0c], (0x0c, 0));
+
+    // 2. Timeout: -110, PMC retired, runlists restored (no quarantine).
+    let mut timeout_sim = ScrubSim::new();
+    timeout_sim.halt_after_polls = None;
+    let mut slot = Model::storage();
+    assert_eq!(slot.run_scrub_trial(&mut timeout_sim, &blob), Err(-110));
+    assert!(!slot.provider_retained());
+    assert_eq!(timeout_sim.scrub_pmc, PMC_OFF);
+    assert_eq!(timeout_sim.inner.scheduler, 0);
+    assert_eq!(timeout_sim.scrub_notes[0x0c], (0x0c, 0));
+
+    // 3. Non-zero mailbox: -5, PMC retired, runlists restored.
+    let mut mb_sim = ScrubSim::new();
+    mb_sim.mbox0 = 0xdead_0001;
+    let mut slot = Model::storage();
+    assert_eq!(slot.run_scrub_trial(&mut mb_sim, &blob), Err(-5));
+    assert!(!slot.provider_retained());
+    assert_eq!(mb_sim.scrub_pmc, PMC_OFF);
+    assert_eq!(mb_sim.inner.scheduler, 0);
+    assert_eq!(mb_sim.scrub_notes[0x03], (0x03, 0xdead_0001));
+
+    // 4. StillLocked when either VPR bit 4 remains set OR WPR2 stays active.
+    for (rel_vpr, rel_wpr2) in [(false, true), (true, false)] {
+        let mut locked_sim = ScrubSim::new();
+        locked_sim.release_vpr = rel_vpr;
+        locked_sim.release_wpr2 = rel_wpr2;
+        let mut slot = Model::storage();
+        assert_eq!(slot.run_scrub_trial(&mut locked_sim, &blob), Err(-16));
+        assert!(!slot.provider_retained());
+        assert_eq!(locked_sim.scrub_pmc, PMC_OFF);
+        assert_eq!(locked_sim.inner.scheduler, 0);
+    }
+
+    // 5. Quarantine when PMC_ENABLE stays stuck on disable: -116, runlists stay parked (127).
+    let mut q_sim = ScrubSim::new();
+    q_sim.stick_pmc_on_disable = true;
+    let mut slot = Model::storage();
+    assert_eq!(slot.run_scrub_trial(&mut q_sim, &blob), Err(-116));
+    assert!(!slot.provider_retained());
+    assert_eq!(q_sim.scrub_pmc, PMC_ON);
+    assert_eq!(q_sim.inner.scheduler, 127);
+    assert_eq!(q_sim.scrub_notes[0x0c], (0x0c, 1));
+    assert!(q_sim.inner.notes.contains(&(0x76, 2)));
+}
+
+#[test]
+fn host_signed_scrubber_parses_and_fits_maxq_limits() {
+    let path = std::path::Path::new("/usr/lib/firmware/nvidia/gp104/nvdec/scrubber.bin.zst");
+    if !path.is_file() {
+        return;
+    }
+    let resolved = std::fs::canonicalize(path).unwrap();
+    let out = std::process::Command::new("zstd")
+        .args(["-qdc", "--"])
+        .arg(&resolved)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout.len(), 3840);
+    let parsed = crate::gpu::gp10x_vpr_scrub::Scrubber::parse(&out.stdout).unwrap();
+    // Max-Q run-KbKtIptZ limits: NVDEC_IMEM_OCTETS=10240, NVDEC_DMEM_OCTETS=24576.
+    assert!(parsed.secure_base <= 10240);
+    assert!(out.stdout.len() <= 24576);
+}

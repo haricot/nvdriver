@@ -111,7 +111,8 @@ if __name__ == "__main__":
     try:
         check(Path(sys.argv[1]), sys.argv[2],
               retained=sys.argv[3:] in (["mire-observe"], ["window-observe"], ["nvdec-observe"],
-                                        ["nvdec-capacity"], ["nvdec-qualification"]),
-              qualify=sys.argv[3:] == ["nvdec-qualification"])
+                                        ["nvdec-capacity"], ["nvdec-qualification"],
+                                        ["nvdec-scrub-trial"]),
+              qualify=sys.argv[3:] in (["nvdec-qualification"], ["nvdec-scrub-trial"]))
     except (OSError, ValueError, IndexError) as error:
         sys.exit(str(error))

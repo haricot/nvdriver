@@ -19,6 +19,22 @@ class Production(unittest.TestCase):
         self.assertIn(f"ls->size != {nv.LS_SIZE}", src)
         for part in ("hs", "ls"):
             self.assertIn(f"request_firmware_direct(&fw.{part},", src)
+        body = src.split("expected[SHA256_DIGEST_SIZE] = {", 1)[1].split("}", 1)[0]
+        self.assertEqual("".join(re.findall(r"0x([0-9a-f]{2})", body)), nv.SCRUBBER_SHA)
+        self.assertIn(f"scrubber->size != {nv.SCRUBBER_SIZE}", src)
+        self.assertIn("request_firmware_direct(&fw.scrubber,", src)
+
+    def test_host_scrubber_verification_and_tamper_rejection(self):
+        scrubber = Path("/usr/lib/firmware/nvidia/gp104/nvdec/scrubber.bin.zst")
+        if not scrubber.is_file():
+            self.skipTest("host scrubber.bin.zst absent")
+        data = nv.read_scrubber(scrubber)
+        self.assertEqual(len(data), nv.SCRUBBER_SIZE)
+        nv.verify(data, scrubber=True)
+        with self.assertRaises(ValueError):
+            nv.verify(data[:0] + bytes([data[0] ^ 1]) + data[1:], scrubber=True)
+        with self.assertRaises(ValueError):
+            nv.verify(data[:-1], scrubber=True)
 
     @unittest.skipUnless(os.environ.get("NV_RS_580_BINARY"), "requires local 580.178.04")
     def test_exact_lsfm_records_and_independent_pins(self):
