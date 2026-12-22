@@ -1,0 +1,396 @@
+//! Offline regression and fault-injection tests anchored on real ASUS GX501VIK
+//! GTX 1080 Max-Q (GP104 `10de:1be0`, subsystem `1043:1bf0`) capture `run-KbKtIptZ`.
+//!
+//! Offline simulation only: passing these tests never constitutes hardware
+//! qualification, VRAM ownership, or cryptographic firmware authentication.
+
+use nv_rs_abi::NvStatus;
+use nv_rs_core::fifo::{self, RamfcParameters};
+use nv_rs_core::gpu::gp10x_vpr_scrub::{
+    self, Error as ScrubError, Io as ScrubIo, ProtectionSnapshot, WprBounds, FWSEC_SCRATCH_BASE,
+    FWSEC_SCRATCH_END, TOP_NVDEC, VPR_INFO, WPR_INFO,
+};
+use nv_rs_core::gpu::legacy_hal::{chip::ChipId, fifo as legacy_fifo, mmu_v2_pascal};
+use nv_rs_core::gpu::registers::RegisterIo;
+use nv_rs_core::rmapi::channel_image::ramfc_pre_volta_slots;
+use nv_rs_core::rmapi::status;
+
+const PMC_ENABLE: u32 = 0x200;
+const TOP: u32 = 0x2_2700;
+const NVDEC_BASE: u32 = 0x8_4000;
+const NVDEC_RESET_BIT: u32 = 1 << 15;
+
+/// Real read-only silicon measurements from `run-KbKtIptZ` (`10de:1be0`).
+const MAXQ_BOOT0: u32 = 0x1340_00a1;
+const MAXQ_FIFO_PMC: u32 = 0x4000_2121;
+const MAXQ_WPR1: [u32; 2] = [0x1fff_fe02, 0x0000_0003];
+const MAXQ_WPR2: [u32; 2] = [0x001d_3004, 0x01ef_fe05];
+const MAXQ_VPR_START: u32 = 0x001d_3000;
+const MAXQ_VPR_END: u32 = 0x01ef_f001;
+const MAXQ_VPR_INFO: u32 = 0x0000_003a;
+const MAXQ_NVDEC_SCTL: u32 = 0x0000_3000;
+const MAXQ_NVDEC_ITFEN: u32 = 0x0000_0004;
+const MAXQ_NVDEC_READY_STATE: u32 = 0x0000_0077;
+const MAXQ_NVDEC_BASE2_24: u32 = 0x0000_0110;
+const MAXQ_NVDEC_CPUCTL: u32 = 0x0000_0010;
+const MAXQ_NVDEC_DMACTL: u32 = 0x0000_0001;
+
+struct MaxQScrubMock {
+    pmc: u32,
+    vpr_index: u32,
+    wpr_index: u32,
+    vpr_info: u32,
+    wpr1: [u32; 2],
+    wpr2: [u32; 2],
+    fwsec: [u32; 2],
+    started: bool,
+    halts: bool,
+    releases_vpr: bool,
+    releases_wpr2: bool,
+    mailbox0: u32,
+    refuse_shutdown: bool,
+    fault_reg: Option<(u32, u32)>,
+    top: [u32; 6],
+    busy_us: u32,
+    slept_ms: u32,
+    writes: Vec<(u32, u32)>,
+}
+
+impl MaxQScrubMock {
+    fn from_kbktiptz() -> Self {
+        Self {
+            pmc: MAXQ_FIFO_PMC,
+            vpr_index: 3,
+            wpr_index: 0,
+            vpr_info: MAXQ_VPR_INFO,
+            wpr1: MAXQ_WPR1,
+            wpr2: MAXQ_WPR2,
+            fwsec: [0, 0],
+            started: false,
+            halts: true,
+            releases_vpr: true,
+            releases_wpr2: true,
+            mailbox0: 0,
+            refuse_shutdown: false,
+            fault_reg: None,
+            top: [
+                0x8000_0003,
+                0x8040_9001,
+                0x0000_1836,
+                0x8000_0043,
+                0x8008_4001,
+                0x0020_1e16,
+            ],
+            busy_us: 0,
+            slept_ms: 0,
+            writes: Vec::new(),
+        }
+    }
+}
+
+impl RegisterIo for MaxQScrubMock {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if let Some((reg, word)) = self.fault_reg {
+            if offset == reg {
+                return Ok(word);
+            }
+        }
+        Ok(match offset {
+            0 => MAXQ_BOOT0,
+            PMC_ENABLE => self.pmc,
+            VPR_INFO if self.vpr_index == 0 => MAXQ_VPR_START,
+            VPR_INFO if self.vpr_index == 1 => MAXQ_VPR_END,
+            VPR_INFO if self.vpr_index == 2 => self.vpr_info,
+            VPR_INFO => self.vpr_index,
+            WPR_INFO if self.wpr_index == 2 => self.wpr1[0],
+            WPR_INFO if self.wpr_index == 3 => self.wpr1[1],
+            WPR_INFO if self.wpr_index == 4 => self.wpr2[0],
+            WPR_INFO if self.wpr_index == 5 => self.wpr2[1],
+            WPR_INFO => self.wpr_index,
+            FWSEC_SCRATCH_BASE => self.fwsec[0],
+            FWSEC_SCRATCH_END => self.fwsec[1],
+            0x2_2700..0x2_2800 => *self.top.get(((offset - TOP) / 4) as usize).unwrap_or(&0),
+            o if o == NVDEC_BASE + 0x100 => {
+                if self.started {
+                    u32::from(self.halts) << 4
+                } else {
+                    MAXQ_NVDEC_CPUCTL
+                }
+            }
+            o if o == NVDEC_BASE + 0x10c => {
+                if self.started {
+                    0
+                } else {
+                    MAXQ_NVDEC_DMACTL & !6
+                }
+            }
+            o if o == NVDEC_BASE + 0x040 && self.started => self.mailbox0,
+            _ => 0,
+        })
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.writes.push((offset, value));
+        match offset {
+            PMC_ENABLE => {
+                if !self.refuse_shutdown || value & NVDEC_RESET_BIT != 0 {
+                    self.pmc = value;
+                }
+            }
+            VPR_INFO => self.vpr_index = value & 3,
+            WPR_INFO => self.wpr_index = value & 0xf,
+            o if o == NVDEC_BASE + 0x100 && value == 2 => {
+                self.started = true;
+                if self.halts {
+                    if self.releases_vpr {
+                        self.vpr_info &= !0x10;
+                    }
+                    if self.releases_wpr2 {
+                        self.wpr2 = [0x1fff_fe04, 0x0000_0005];
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl ScrubIo for MaxQScrubMock {
+    fn delay_us(&mut self, microseconds: u32) {
+        self.busy_us += microseconds;
+    }
+
+    fn sleep_ms(&mut self, milliseconds: u32) {
+        self.slept_ms += milliseconds;
+    }
+
+    fn monotonic_ns(&mut self) -> u64 {
+        u64::from(self.busy_us) * 1000 + u64::from(self.slept_ms) * 1_000_000
+    }
+}
+
+fn synthetic_scrubber_blob() -> Vec<u8> {
+    let secure = 0x100u32;
+    let image_bytes = 0x100 + secure + 0x100;
+    let mut blob = vec![0u8; 0x200 + image_bytes as usize];
+    let mut put = |offset: usize, value: u32| {
+        blob[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    for (i, v) in [0x10de, 1, 0x200 + image_bytes, 0x100, 0x200, image_bytes]
+        .into_iter()
+        .enumerate()
+    {
+        put(i * 4, v);
+    }
+    for (i, v) in [0x120, 0x10, 0x130, 0x10, 0x140, 0x144, 0x148, 0x24]
+        .into_iter()
+        .enumerate()
+    {
+        put(0x100 + i * 4, v);
+    }
+    put(0x140, 0x100 + secure);
+    put(0x144, 0);
+    for (i, v) in [0, 0x100, 0x100 + secure, 0x100, 1, 0x100, secure]
+        .into_iter()
+        .enumerate()
+    {
+        put(0x148 + i * 4, v);
+    }
+    blob
+}
+
+#[test]
+fn kbktiptz_protection_snapshot_and_selector_restore() {
+    // Document measured read-only NVDEC control invariants from run-KbKtIptZ.
+    assert_eq!(MAXQ_NVDEC_SCTL, 0x3000);
+    assert_eq!(MAXQ_NVDEC_ITFEN, 0x4);
+    assert_eq!(MAXQ_NVDEC_READY_STATE, 0x77);
+    assert_eq!(MAXQ_NVDEC_BASE2_24, 0x110);
+    assert_eq!(MAXQ_NVDEC_CPUCTL, 0x10);
+    assert_eq!(MAXQ_NVDEC_DMACTL, 0x1);
+
+    let mut mock = MaxQScrubMock::from_kbktiptz();
+    let snap = ProtectionSnapshot::read_with_fwsec(&mut mock, true).unwrap();
+    assert!(snap.vpr_locked());
+    assert_eq!(snap.wpr1_bounds(), None); // inverted / FIN_NULLE on real Max-Q
+    assert_eq!(
+        snap.wpr2_bounds(),
+        Some(WprBounds {
+            start: 0x1d30_0000,
+            end: 0x1_efff_ffff,
+        })
+    );
+    assert_eq!(mock.vpr_index, 3);
+    assert_eq!(mock.wpr_index, 0);
+}
+
+#[test]
+fn kbktiptz_fault_injection_paths_fail_closed_and_never_promote_auth() {
+    let blob = synthetic_scrubber_blob();
+
+    // 1. Clean halt + mailbox 0 + VPR/WPR2 released still never promotes HW auth.
+    let mut ok = MaxQScrubMock::from_kbktiptz();
+    let outcome = gp10x_vpr_scrub::scrub_with_protection_check(&mut ok, &blob, true).unwrap();
+    assert!(outcome.halted_cleanly);
+    assert_eq!(outcome.mailbox0, 0);
+    assert!(!outcome.vpr_locked_after);
+    assert!(!outcome.wpr2_active_after);
+    assert!(!outcome.hardware_auth_verified());
+    assert_eq!(ok.vpr_index, 3);
+    assert_eq!(ok.wpr_index, 0);
+
+    // 2. Non-zero mailbox returns Mailbox error and retires NVDEC.
+    let mut mbox = MaxQScrubMock::from_kbktiptz();
+    mbox.mailbox0 = 0x2a;
+    assert_eq!(
+        gp10x_vpr_scrub::scrub_with_protection_check(&mut mbox, &blob, true),
+        Err(ScrubError::Mailbox(0x2a))
+    );
+    assert_eq!(mbox.pmc & NVDEC_RESET_BIT, 0);
+
+    // 3. Timeout returns Timeout after bounded wait and retires NVDEC.
+    let mut timeout = MaxQScrubMock::from_kbktiptz();
+    timeout.halts = false;
+    assert_eq!(
+        gp10x_vpr_scrub::scrub_with_protection_check(&mut timeout, &blob, true),
+        Err(ScrubError::Timeout)
+    );
+    assert_eq!((timeout.busy_us, timeout.slept_ms), (1000, 1999));
+    assert_eq!(timeout.pmc & NVDEC_RESET_BIT, 0);
+
+    // 4. VPR bit 4 still locked OR WPR2 still active fails closed with StillLocked.
+    let mut vpr_stuck = MaxQScrubMock::from_kbktiptz();
+    vpr_stuck.releases_vpr = false;
+    assert_eq!(
+        gp10x_vpr_scrub::scrub_with_protection_check(&mut vpr_stuck, &blob, true),
+        Err(ScrubError::StillLocked)
+    );
+    assert_eq!(vpr_stuck.pmc & NVDEC_RESET_BIT, 0);
+
+    let mut wpr2_stuck = MaxQScrubMock::from_kbktiptz();
+    wpr2_stuck.releases_wpr2 = false;
+    assert_eq!(
+        gp10x_vpr_scrub::scrub_with_protection_check(&mut wpr2_stuck, &blob, true),
+        Err(ScrubError::StillLocked)
+    );
+    assert_eq!(wpr2_stuck.pmc & NVDEC_RESET_BIT, 0);
+
+    // 5. Refused shutdown reports ShutdownUnverified(engine).
+    let mut stuck_pmc = MaxQScrubMock::from_kbktiptz();
+    stuck_pmc.mailbox0 = 1;
+    stuck_pmc.refuse_shutdown = true;
+    let err = gp10x_vpr_scrub::scrub_with_protection_check(&mut stuck_pmc, &blob, true);
+    assert!(matches!(err, Err(ScrubError::ShutdownUnverified(_))));
+    assert_ne!(stuck_pmc.pmc & NVDEC_RESET_BIT, 0);
+
+    // 6. PRI error words on VPR_INFO, WPR_INFO, FWSEC, TOP, PMC_ENABLE fail closed.
+    for word in [0xbad0_0200, 0xbadf_1100, u32::MAX] {
+        for reg in [VPR_INFO, WPR_INFO, FWSEC_SCRATCH_BASE, FWSEC_SCRATCH_END] {
+            let mut pri = MaxQScrubMock::from_kbktiptz();
+            pri.fault_reg = Some((reg, word));
+            assert_eq!(
+                ProtectionSnapshot::read_with_fwsec(&mut pri, true),
+                Err(status::INVALID_STATE),
+                "reg={reg:#x} word={word:#x}"
+            );
+            assert_eq!(pri.vpr_index, 3);
+            assert_eq!(pri.wpr_index, 0);
+        }
+        let mut pri_top = MaxQScrubMock::from_kbktiptz();
+        pri_top.top[0] = word;
+        assert_eq!(
+            gp10x_vpr_scrub::top_engine(&mut pri_top, TOP_NVDEC),
+            Err(status::INVALID_STATE)
+        );
+    }
+}
+
+#[test]
+fn reconciled_pr1607_ramfc_and_pr2246_vram_pte_invariants() {
+    let params = RamfcParameters {
+        gpfifo_va: 0x0002_0000_0000,
+        gpfifo_entries: 1024,
+        channel_id: 7,
+        veid: 0,
+        device_mask: 0,
+        default_device: 0,
+        acquire_timeout_ms: 0,
+        acquire_timeout_enabled: false,
+        privileged: false,
+        flag_3f9: false,
+        engine_mode_84c: Some(2),
+        method_buffer: Some(0x1_0000),
+    };
+    let slots = ramfc_pre_volta_slots(&params).unwrap();
+    // Pre-Volta RAMFC must NOT arm Volta's +0xf4 PBENTRY trap or write +0x218/+0x220/+0x224.
+    for forbidden in [0xf4, 0x218, 0x220, 0x224] {
+        assert!(
+            !slots.iter().any(|&(off, _)| off == forbidden),
+            "forbidden Volta RAMFC offset {forbidden:#x}"
+        );
+    }
+    assert!(slots.contains(&(0x9c, 0x100)));
+    assert!(slots.contains(&(0xac, 0x1f)));
+    assert!(slots.contains(&(0xfc, 0x1000_0010)));
+
+    // PR #2246: Pascal hardware VRAM PTE aperture bits [2:1] == 0, Peer == 1.
+    let vram_pte = mmu_v2_pascal::encode_pte(mmu_v2_pascal::PteParams {
+        valid: true,
+        aperture: mmu_v2_pascal::Aperture::VideoMemory,
+        volatile: false,
+        encrypted: false,
+        privilege: false,
+        read_only: false,
+        atomic_disable: false,
+        phys_addr: 0x1000_0000,
+        peer_id: 0,
+        comptagline: 0,
+        kind: 0,
+    });
+    assert_eq!((vram_pte >> 1) & 3, 0);
+    assert_eq!(
+        mmu_v2_pascal::decode_pte(vram_pte).aperture,
+        mmu_v2_pascal::Aperture::VideoMemory
+    );
+    let peer_pte = mmu_v2_pascal::encode_pte(mmu_v2_pascal::PteParams {
+        valid: true,
+        aperture: mmu_v2_pascal::Aperture::Peer,
+        volatile: false,
+        encrypted: false,
+        privilege: false,
+        read_only: false,
+        atomic_disable: false,
+        phys_addr: 0x1000_0000,
+        peer_id: 1,
+        comptagline: 0,
+        kind: 0,
+    });
+    assert_eq!((peer_pte >> 1) & 3, 1);
+
+    // PR #1607: PTOP discovery applies to GP104 and all Maxwell/Pascal chips.
+    assert!(legacy_fifo::copy_runlists_from_ptop(ChipId::Gp104));
+    assert!(legacy_fifo::copy_runlists_from_ptop(ChipId::Gp106));
+    assert!(legacy_fifo::copy_runlists_from_ptop(ChipId::Gm204));
+
+    // Verify 580-verified CCSR enable/disable bits remain 0x400/0x800 in core fifo.
+    assert_eq!(fifo::ccsr_enable_command(0, true), 0x400);
+    assert_eq!(fifo::ccsr_enable_command(0, false), 0x800);
+}
+
+#[test]
+fn maxq_exclusivity_display_and_contract_guards_intact() {
+    let rmapi_node_c = include_str!("../../../kernel-open/nvidia/rmapi_node.c");
+    assert!(rmapi_node_c.contains("0x1be0"));
+
+    let rmapi_node_rs = include_str!("../kernel/rmapi_node.rs");
+    assert!(rmapi_node_rs.contains("if !gp104 {"));
+    assert!(rmapi_node_rs.contains("register_live_legacy_gpu("));
+
+    let gp104_wpr = include_str!("../src/gpu/gp104_wpr.rs");
+    assert!(gp104_wpr.contains("wpr_blob::stage_gp104"));
+
+    let vpr_scrub = include_str!("../src/gpu/gp10x_vpr_scrub.rs");
+    assert!(vpr_scrub
+        .contains("pub const fn hardware_auth_verified(&self) -> bool {\n        false\n    }"));
+}
