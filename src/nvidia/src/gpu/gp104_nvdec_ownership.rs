@@ -606,6 +606,80 @@ pub fn review(inputs: Inputs) -> Result<Blocker, Error> {
     Ok(Blocker::NativeProviderAbsent)
 }
 
+/// Proof fields supplied exclusively by a live, serialized kernel PCI provider
+/// (never from offline replays or unverified owner claims).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveProviderProof {
+    pub capture_id: CaptureId,
+    pub exclusive_pci_lease: bool,
+    pub d0_pinned: bool,
+    pub retained_console: bool,
+    pub runlists_parked: bool,
+    pub production_fuse_verified: bool,
+    pub signed_firmware_sha256_verified: bool,
+    pub quarantine_clear: bool,
+    pub conservative_envelope_recorded: bool,
+}
+
+/// Bounded admission token allowing ONLY the signed NVDEC VPR scrub attempt.
+/// Never authorizes VRAM reuse or claims cryptographic hardware authentication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrubAdmission {
+    pub capture_id: CaptureId,
+}
+
+impl ScrubAdmission {
+    pub const fn grants_vram_reuse(&self) -> bool {
+        false
+    }
+
+    pub const fn hardware_auth_verified(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Blocked(Blocker),
+    ReadyForScrub(ScrubAdmission),
+}
+
+/// Evaluates ownership inputs together with an optional live kernel provider proof.
+/// Without a provider proof (`None`), preserves [`review`]'s `Blocker::NativeProviderAbsent`.
+pub fn review_with_provider(
+    inputs: Inputs,
+    provider: Option<LiveProviderProof>,
+) -> Result<Outcome, Error> {
+    let blocker = review(inputs)?;
+    if blocker != Blocker::NativeProviderAbsent {
+        return Ok(Outcome::Blocked(blocker));
+    }
+    let Some(proof) = provider else {
+        return Ok(Outcome::Blocked(Blocker::NativeProviderAbsent));
+    };
+    if proof.capture_id != inputs.id {
+        return Err(Error::ForeignCapture);
+    }
+    if !proof.quarantine_clear {
+        return Ok(Outcome::Blocked(Blocker::RecoveryClear));
+    }
+    if !proof.exclusive_pci_lease || !proof.d0_pinned || !proof.retained_console {
+        return Ok(Outcome::Blocked(Blocker::ExclusiveDriver));
+    }
+    if !proof.runlists_parked {
+        return Ok(Outcome::Blocked(Blocker::EngineQuiesced));
+    }
+    if !proof.production_fuse_verified || !proof.signed_firmware_sha256_verified {
+        return Ok(Outcome::Blocked(Blocker::LsfmIdentity));
+    }
+    if !proof.conservative_envelope_recorded {
+        return Ok(Outcome::Blocked(Blocker::CapacitySemantics));
+    }
+    Ok(Outcome::ReadyForScrub(ScrubAdmission {
+        capture_id: proof.capture_id,
+    }))
+}
+
 #[cfg(test)]
 #[path = "gp104_nvdec_ownership_tests.rs"]
 mod tests;

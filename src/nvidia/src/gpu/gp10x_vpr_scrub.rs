@@ -169,6 +169,118 @@ impl ProtectionSnapshot {
     pub const fn wpr2_active(&self) -> bool {
         self.wpr2_bounds().is_some()
     }
+
+    /// Decodes VPR bounds (`0x10_0cd0` selectors 0/1) as inclusive byte bounds
+    /// when VPR bit 4 is set and the pair is ordered.
+    pub const fn vpr_bounds(&self) -> Option<WprBounds> {
+        if !self.vpr_locked() {
+            return None;
+        }
+        let start = ((self.vpr_start_word >> 4) as u64) << 12;
+        let last_base = ((self.vpr_end_word >> 4) as u64) << 12;
+        if last_base < start {
+            None
+        } else {
+            Some(WprBounds {
+                start,
+                end: last_base + 0xf_ffff,
+            })
+        }
+    }
+
+    /// Computes the conservative protection envelope comparing hardware WPR1/WPR2/VPR
+    /// bounds against the FwSec `+ca8` range (`0x10_e5f4` MiB size, `0x10_e5fc` MiB base).
+    ///
+    /// On Max-Q `run-KbKtIptZ` (8192 MiB VRAM):
+    /// - `WPR2` == `VPR` == `[0x1d30_0000, 0x1_f000_0000)` (end `7936 MiB`),
+    /// - `+ca8` reports `[0x1d30_0000, 0x1_fd30_0000)` (end `8147 MiB`),
+    ///
+    /// yielding a `211 MiB` (`0x0d30_0000`) overshoot above `WPR2`/`VPR`.
+    pub fn protection_envelope(&self, total_vram_bytes: u64) -> ProtectionEnvelope {
+        let wpr1 = self.wpr1_bounds();
+        let wpr2 = self.wpr2_bounds();
+        let vpr = self.vpr_bounds();
+        let ca8 = self.fwsec_scratch.and_then(|[size_reg, base_reg]| {
+            let size_mib = u64::from(size_reg & 0xffff);
+            if size_mib == 0 {
+                return None;
+            }
+            let start = u64::from(base_reg & 0xfffff) << 20;
+            let bytes = size_mib << 20;
+            let end_excl = start.checked_add(bytes)?;
+            Some(WprBounds {
+                start,
+                end: end_excl.checked_sub(1)?,
+            })
+        });
+
+        let vpr_wpr2_aligned = match (vpr, wpr2) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+
+        let ca8_overshoot_bytes = match (ca8, wpr2.or(vpr)) {
+            (Some(c), Some(hw)) => c.end.saturating_sub(hw.end),
+            _ => 0,
+        };
+
+        let mut union: Option<(u64, u64)> = None;
+        for region in [wpr1, wpr2, vpr, ca8].into_iter().flatten() {
+            union = Some(match union {
+                Some((lo, hi)) => (lo.min(region.start), hi.max(region.end)),
+                None => (region.start, region.end),
+            });
+        }
+        let conservative_protected_range =
+            union.map(|(lo, hi)| (lo, hi.saturating_add(1).min(total_vram_bytes)));
+
+        ProtectionEnvelope {
+            total_vram_bytes,
+            wpr1,
+            wpr2,
+            vpr,
+            ca8,
+            vpr_wpr2_aligned,
+            ca8_overshoot_bytes,
+            conservative_protected_range,
+        }
+    }
+}
+
+/// Conservative union of hardware WPR/VPR and FwSec `+ca8` protection intervals.
+/// Never trusts `+ca8` alone nor ignores an overshoot above `WPR2`/`VPR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProtectionEnvelope {
+    pub total_vram_bytes: u64,
+    pub wpr1: Option<WprBounds>,
+    pub wpr2: Option<WprBounds>,
+    pub vpr: Option<WprBounds>,
+    pub ca8: Option<WprBounds>,
+    pub vpr_wpr2_aligned: bool,
+    pub ca8_overshoot_bytes: u64,
+    /// Exclusive `[start, end)` conservative union clamped to `total_vram_bytes`.
+    pub conservative_protected_range: Option<(u64, u64)>,
+}
+
+impl ProtectionEnvelope {
+    /// Returns true if `[base, base + size)` overlaps the conservative protected
+    /// envelope, overflows, or extends past `total_vram_bytes`.
+    pub const fn interval_conflicts(&self, base: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let Some(end) = base.checked_add(size) else {
+            return true;
+        };
+        if end > self.total_vram_bytes {
+            return true;
+        }
+        match self.conservative_protected_range {
+            Some((lo, hi)) => base < hi && lo < end,
+            None => false,
+        }
+    }
 }
 
 /// Operational result of a VPR scrub attempt with post-scrub protection observation.

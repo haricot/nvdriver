@@ -224,6 +224,56 @@ fn fifo_correlates_without_gv100_default() {
 fn no_admission_even_with_all_assertions() {
     let mut i = inputs();
     assert_eq!(review(i), Ok(Blocker::NativeProviderAbsent));
+    assert_eq!(
+        review_with_provider(i, None),
+        Ok(Outcome::Blocked(Blocker::NativeProviderAbsent))
+    );
+    let proof = LiveProviderProof {
+        capture_id: i.id,
+        exclusive_pci_lease: true,
+        d0_pinned: true,
+        retained_console: true,
+        runlists_parked: true,
+        production_fuse_verified: true,
+        signed_firmware_sha256_verified: true,
+        quarantine_clear: true,
+        conservative_envelope_recorded: true,
+    };
+    let Outcome::ReadyForScrub(admission) = review_with_provider(i, Some(proof)).unwrap() else {
+        panic!("expected ReadyForScrub");
+    };
+    assert!(!admission.grants_vram_reuse());
+    assert!(!admission.hardware_auth_verified());
+    assert_eq!(
+        review_with_provider(
+            i,
+            Some(LiveProviderProof {
+                quarantine_clear: false,
+                ..proof
+            })
+        ),
+        Ok(Outcome::Blocked(Blocker::RecoveryClear))
+    );
+    assert_eq!(
+        review_with_provider(
+            i,
+            Some(LiveProviderProof {
+                runlists_parked: false,
+                ..proof
+            })
+        ),
+        Ok(Outcome::Blocked(Blocker::EngineQuiesced))
+    );
+    assert_eq!(
+        review_with_provider(
+            i,
+            Some(LiveProviderProof {
+                capture_id: capture_id(99),
+                ..proof
+            })
+        ),
+        Err(Error::ForeignCapture)
+    );
     i.capacity = Observation::Refused;
     assert_eq!(review(i), Ok(Blocker::Capacity));
     i = inputs();

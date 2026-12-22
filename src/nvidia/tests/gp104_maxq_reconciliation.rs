@@ -223,6 +223,23 @@ fn kbktiptz_protection_snapshot_and_selector_restore() {
     );
     assert_eq!(mock.vpr_index, 3);
     assert_eq!(mock.wpr_index, 0);
+
+    // Exact 211 MiB discrepancy measured on run-KbKtIptZ (8192 MiB VRAM):
+    // WPR2 == VPR == [0x1d30_0000, 0x1_f000_0000), +ca8 == [0x1d30_0000, 0x1_fd30_0000).
+    let mut mock_ca8 = MaxQScrubMock::from_kbktiptz();
+    mock_ca8.fwsec = [7680, 0x1d3];
+    let snap_ca8 = ProtectionSnapshot::read_with_fwsec(&mut mock_ca8, true).unwrap();
+    let env = snap_ca8.protection_envelope(8192u64 * 1024 * 1024);
+    assert!(env.vpr_wpr2_aligned);
+    assert_eq!(env.ca8_overshoot_bytes, 211u64 * 1024 * 1024);
+    assert_eq!(
+        env.conservative_protected_range,
+        Some((0x1d30_0000, 0x1_fd30_0000))
+    );
+    // Any allocation touching the 211 MiB overshoot is refused while locked.
+    assert!(env.interval_conflicts(0x1_f000_0000, 0x10_0000));
+    // Top WPR staging interval (0x1_fef0_0000..0x1_fff0_0000) clears +ca8 by 28 MiB.
+    assert!(!env.interval_conflicts(0x1_fef0_0000, 0x0100_0000));
 }
 
 #[test]
