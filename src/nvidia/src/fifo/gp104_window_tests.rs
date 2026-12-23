@@ -1423,10 +1423,30 @@ struct ScrubSim {
     acr_pmu_reset_reg: u32,
     acr_pmu_irqsclr: u32,
     acr_pmu_runs: u32,
+    fecs_mode: bool,
+    fecs_ready_timeout: bool,
+    fecs_gr_disable_stuck: bool,
+    fecs_emem: Vec<u8>,
+    fecs_emem_pos: usize,
+    fecs_cmd_head: u32,
+    fecs_msg_head: u32,
+    fecs_msg_tail: u32,
+    fecs_bootstrapped: u8,
+    fecs_cpuctl: u32,
+    gpccs_cpuctl: u32,
+    fecs_mbox0: u32,
+    fecs_method_data: u32,
+    fecs_started: bool,
+    fecs_sec2_ls_unload: bool,
 }
 
 impl ScrubSim {
     fn new() -> Self {
+        let mut fecs_emem = std::vec![0u8; 256];
+        let init = &mut fecs_emem[0x80..0xa0];
+        init[..8].copy_from_slice(&[1, 32, 0, 0, 0, 2, 0, 0]);
+        init[8..16].copy_from_slice(&[0, 0, 0, 1, 0x80, 0, 0, 0]);
+        init[16..24].copy_from_slice(&[0x80, 0, 0, 1, 0x80, 0, 0, 1]);
         Self {
             inner: Model::qualification(),
             scrub_pmc: PMC_OFF,
@@ -1444,6 +1464,12 @@ impl ScrubSim {
             acr_wpr1: [0x1fff_fe02, 0x0000_0003],
             acr_sec2_cpuctl: 0x10,
             acr_pmu_cpuctl: 0x20,
+            fecs_emem,
+            fecs_cmd_head: 0x100_0000,
+            fecs_msg_head: 0x100_00a0,
+            fecs_msg_tail: 0x100_0080,
+            fecs_cpuctl: 0x40,
+            gpccs_cpuctl: 0x40,
             ..Self::default()
         }
     }
@@ -1538,7 +1564,21 @@ impl ScrubIo for ScrubSim {
         self.now_ns
     }
     fn scrub_read32(&mut self, reg: u32) -> Result<u32, i32> {
-        if self.acr_mode
+        if self.fecs_mode
+            && ((0x8_7000..=0x8_7fff).contains(&reg)
+                || (0x10_a000..=0x10_afff).contains(&reg)
+                || (0x40_0000..0x42_0000).contains(&reg)
+                || (0x50_0000..0x53_0000).contains(&reg)
+                || matches!(
+                    reg,
+                    0x10_0800 | 0x10_0804 | 0x10_0cc4 | 0x10_0cc8 | 0x10_0ccc | 0x12_006c
+                ))
+            && !crate::gpu::gp104_fecs_lifecycle::fecs_reg_allowed(reg, false)
+        {
+            return Err(-22);
+        }
+        if !self.fecs_mode
+            && self.acr_mode
             && ((0x8_7000..=0x8_7fff).contains(&reg) || (0x10_a000..=0x10_afff).contains(&reg))
             && !crate::gpu::gp104_acr_lifecycle::acr_reg_allowed(reg, false)
         {
@@ -1550,12 +1590,15 @@ impl ScrubIo for ScrubSim {
             0x2_2700..=0x2_27fc => {
                 let i = (reg - 0x2_2700) / 4;
                 match i {
-                    0 => 0x8008_4001,     // NVDEC base = 0x84000
-                    1 => 0x8000_1e06,     // reset bit 15
-                    2 => (0x10 << 2) | 3, // TOP_NVDEC
-                    3 => 0x8c67_9c3e,     // SEC2 reset bit 14 (from run-KbKtIptZ)
-                    4 => 0x8000_0037,     // TOP_SEC2 (0x0d)
-                    5 => 0x0008_7095,     // SEC2 base = 0x87000
+                    0 => 0x8008_4001,                   // NVDEC base = 0x84000
+                    1 => 0x8000_1e06,                   // reset bit 15
+                    2 => (0x10 << 2) | 3,               // TOP_NVDEC
+                    3 => 0x8c67_9c3e,                   // SEC2 reset bit 14 (from run-KbKtIptZ)
+                    4 => 0x8000_0037,                   // TOP_SEC2 (0x0d)
+                    5 => 0x0008_7095,                   // SEC2 base = 0x87000
+                    6 if self.fecs_mode => 0x8006_183e, // GR reset bit 12
+                    7 if self.fecs_mode => 0x8000_0003, // TOP_GR (0x00)
+                    8 if self.fecs_mode => 0x0040_0005, // GR base = 0x400000
                     _ => 0,
                 }
             }
@@ -1619,7 +1662,31 @@ impl ScrubIo for ScrubSim {
             0x8_7100 => self.acr_sec2_cpuctl,
             0x8_7040 => self.acr_sec2_mbox0,
             0x8_7044 => 0,
+            0x8_7a00 | 0x8_7a04 if self.fecs_mode => self.fecs_cmd_head,
+            0x8_7a30 if self.fecs_mode => self.fecs_msg_head,
+            0x8_7a34 if self.fecs_mode => self.fecs_msg_tail,
+            0x8_7ac4 if self.fecs_mode => {
+                let v = u32::from_le_bytes(
+                    self.fecs_emem[self.fecs_emem_pos..self.fecs_emem_pos + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                self.fecs_emem_pos = (self.fecs_emem_pos + 4).min(self.fecs_emem.len() - 4);
+                v
+            }
             0x8_7000..=0x8_7fff if self.acr_mode => 0,
+            0x40_060c if self.fecs_mode => 0,
+            0x40_9604 if self.fecs_mode => 4,
+            0x12_006c if self.fecs_mode => 8,
+            0x50_2608 | 0x50_a608 | 0x51_2608 | 0x51_a608 if self.fecs_mode => 5,
+            0x50_0c30 | 0x50_8c30 | 0x51_0c30 | 0x51_8c30 if self.fecs_mode => 0x7,
+            0x50_0c34 | 0x50_8c34 | 0x51_0c34 | 0x51_8c34 if self.fecs_mode => 0x18,
+            0x40_9100 if self.fecs_mode => self.fecs_cpuctl,
+            0x41_a100 if self.fecs_mode => self.gpccs_cpuctl,
+            0x40_9800 if self.fecs_mode => self.fecs_mbox0,
+            0x10_0800 | 0x10_0804 | 0x10_0cc4 | 0x10_0cc8 | 0x10_0ccc if self.fecs_mode => 0,
+            0x40_0000..=0x41_fffc if self.fecs_mode => 0,
+            0x50_0000..=0x52_fffc if self.fecs_mode => 0,
             0x10_ac08 if self.acr_mode => 0,
             0x10_a108 if self.acr_mode => 0x400e_0100,
             0x10_a10c if self.acr_mode => 0,
@@ -1648,7 +1715,21 @@ impl ScrubIo for ScrubSim {
         })
     }
     fn scrub_write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
-        if self.acr_mode
+        if self.fecs_mode
+            && ((0x8_7000..=0x8_7fff).contains(&reg)
+                || (0x10_a000..=0x10_afff).contains(&reg)
+                || (0x40_0000..0x42_0000).contains(&reg)
+                || (0x50_0000..0x53_0000).contains(&reg)
+                || matches!(
+                    reg,
+                    0x10_0800 | 0x10_0804 | 0x10_0cc4 | 0x10_0cc8 | 0x10_0ccc | 0x12_006c
+                ))
+            && !crate::gpu::gp104_fecs_lifecycle::fecs_reg_allowed(reg, true)
+        {
+            return Err(-22);
+        }
+        if !self.fecs_mode
+            && self.acr_mode
             && ((0x8_7000..=0x8_7fff).contains(&reg) || (0x10_a000..=0x10_afff).contains(&reg))
             && !crate::gpu::gp104_acr_lifecycle::acr_reg_allowed(reg, true)
         {
@@ -1659,6 +1740,11 @@ impl ScrubIo for ScrubSim {
                 if self.stick_pmc_on_disable && value & (1 << 15) == 0 {
                     // Simulate stuck NVDEC PMC bit on disable -> must trigger quarantine.
                     self.scrub_pmc = PMC_ON;
+                } else if self.fecs_gr_disable_stuck
+                    && (self.scrub_pmc & (1 << 12)) != 0
+                    && (value & (1 << 12)) == 0
+                {
+                    self.scrub_pmc = value | (1 << 12);
                 } else {
                     self.scrub_pmc = value;
                 }
@@ -1697,8 +1783,66 @@ impl ScrubIo for ScrubSim {
                 self.acr_wpr_attr = [0, (mask << 4) | 1];
                 self.acr_wpr1 = [(lo << 4) | 2, (hi << 4) | 3];
                 self.wpr2 = [0x1fff_fe04, 0x0000_0005];
-                self.acr_sec2_cpuctl = 0x10;
+                self.acr_sec2_cpuctl = if self.fecs_mode { 0x50 } else { 0x10 };
                 self.acr_sec2_mbox0 = 0;
+            }
+            0x8_7130 if self.fecs_mode && value == 2 => {
+                self.acr_sec2_cpuctl = 0x40;
+            }
+            0x8_7a34 if self.fecs_mode => self.fecs_msg_tail = value,
+            0x8_7ac0 if self.fecs_mode => self.fecs_emem_pos = (value & 0xffff) as usize,
+            0x8_7ac4 if self.fecs_mode => {
+                self.fecs_emem[self.fecs_emem_pos..self.fecs_emem_pos + 4]
+                    .copy_from_slice(&value.to_le_bytes());
+                self.fecs_emem_pos = (self.fecs_emem_pos + 4).min(self.fecs_emem.len() - 4);
+            }
+            0x8_7a00 if self.fecs_mode => {
+                let start = (self.fecs_cmd_head - 0x100_0000) as usize;
+                if value == self.fecs_cmd_head + 16 {
+                    let id = 2 + self.fecs_bootstrapped;
+                    let msg = (self.fecs_msg_head - 0x100_0000) as usize;
+                    self.fecs_emem[msg..msg + 16].copy_from_slice(&[
+                        8,
+                        16,
+                        0,
+                        self.fecs_bootstrapped,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        id,
+                        0,
+                        0,
+                        0,
+                    ]);
+                    self.fecs_bootstrapped += 1;
+                    self.fecs_msg_head += 16;
+                } else if value == self.fecs_cmd_head + 4
+                    && self.fecs_emem[start..start + 4] == [6, 4, 3, 2]
+                {
+                    self.fecs_sec2_ls_unload = true;
+                    self.acr_sec2_cpuctl = 0x50;
+                }
+                self.fecs_cmd_head = value;
+            }
+            0x40_9800 if self.fecs_mode => self.fecs_mbox0 = value,
+            0x40_9504 if self.fecs_mode => self.fecs_method_data = value,
+            0x40_9500 if self.fecs_mode && value == 0x10 => {
+                if self.fecs_started && self.fecs_method_data == 0 {
+                    self.fecs_mbox0 = 0x18_0000;
+                }
+            }
+            0x41_a130 if self.fecs_mode && value == 2 => self.gpccs_cpuctl = 0,
+            0x40_9130 if self.fecs_mode && value == 2 => {
+                self.fecs_started = true;
+                self.fecs_cpuctl = 0;
+                if !self.fecs_ready_timeout {
+                    self.fecs_mbox0 = 1;
+                }
             }
             0x10_a3c0 if self.acr_mode => {
                 self.acr_pmu_reset_reg = value;
@@ -2011,6 +2155,122 @@ fn acr_check_trial_success_wpr_mismatch_and_quarantine() {
         );
         assert_eq!(q_sim.inner.scheduler, 127, "case {case}");
         assert!(q_sim.scrub_notes.contains(&(0x42, 1)), "case {case}");
+        assert!(q_sim.inner.notes.contains(&(0x76, 2)), "case {case}");
+    }
+}
+
+#[test]
+fn fecs_check_trial_success_clean_failure_and_quarantine() {
+    use crate::gpu::gp104_acr_lifecycle::{AcrFirmwareSet, AcrWorkspace};
+    let load_fw = |rel: &str| -> Option<Vec<u8>> {
+        let p = std::path::Path::new("/usr/lib/firmware").join(rel);
+        if !p.is_file() {
+            return None;
+        }
+        let real = std::fs::canonicalize(p).ok()?;
+        let out = std::process::Command::new("zstd")
+            .args(["-qdc", "--"])
+            .arg(real)
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let Some(fecs_bl) = load_fw("nvidia/gp104/gr/fecs_bl.bin.zst") else {
+        return;
+    };
+    let fecs_inst = load_fw("nvidia/gp104/gr/fecs_inst.bin.zst").unwrap();
+    let fecs_data = load_fw("nvidia/gp104/gr/fecs_data.bin.zst").unwrap();
+    let fecs_sig = load_fw("nvidia/gp104/gr/fecs_sig.bin.zst").unwrap();
+    let gpccs_bl = load_fw("nvidia/gp104/gr/gpccs_bl.bin.zst").unwrap();
+    let gpccs_inst = load_fw("nvidia/gp104/gr/gpccs_inst.bin.zst").unwrap();
+    let gpccs_data = load_fw("nvidia/gp104/gr/gpccs_data.bin.zst").unwrap();
+    let gpccs_sig = load_fw("nvidia/gp104/gr/gpccs_sig.bin.zst").unwrap();
+    let sec2_desc = load_fw("nvidia/gp104/sec2/desc-1.bin.zst").unwrap();
+    let sec2_image = load_fw("nvidia/gp104/sec2/image-1.bin.zst").unwrap();
+    let sec2_sig = load_fw("nvidia/gp104/sec2/sig-1.bin.zst").unwrap();
+    let acr_bl = load_fw("nvidia/gp104/acr/bl.bin.zst").unwrap();
+    let acr_load = load_fw("nvidia/gp104/acr/ucode_load.bin.zst").unwrap();
+    let acr_unload = load_fw("nvidia/gp104/acr/ucode_unload.bin.zst").unwrap();
+    let acr_unload_bl = load_fw("nvidia/gp104/acr/unload_bl.bin.zst").unwrap();
+    let gr_nonctx = load_fw("nvidia/gp104/gr/sw_nonctx.bin.zst").unwrap();
+    let fw = AcrFirmwareSet {
+        fecs_bl: &fecs_bl,
+        fecs_inst: &fecs_inst,
+        fecs_data: &fecs_data,
+        fecs_sig: &fecs_sig,
+        gpccs_bl: &gpccs_bl,
+        gpccs_inst: &gpccs_inst,
+        gpccs_data: &gpccs_data,
+        gpccs_sig: &gpccs_sig,
+        sec2_desc: &sec2_desc,
+        sec2_image: &sec2_image,
+        sec2_sig: &sec2_sig,
+        acr_bl: &acr_bl,
+        acr_load: &acr_load,
+        acr_unload: &acr_unload,
+        acr_unload_bl: &acr_unload_bl,
+    };
+    let blob = ScrubSim::synthetic_scrubber();
+    let mut ws = std::boxed::Box::new(AcrWorkspace::zeroed());
+
+    // 1. Full PASS: FECS_READY, FECS_CONTEXT_BYTES, 7/7 runlists restored, notes 0x30..=0x47 + 0x50..=0x5d.
+    let mut ok_sim = ScrubSim::new();
+    ok_sim.acr_mode = true;
+    ok_sim.fecs_mode = true;
+    let mut slot = Model::storage();
+    let rep = slot
+        .run_fecs_check_trial(&mut ok_sim, &blob, &fw, &gr_nonctx, &mut ws)
+        .unwrap();
+    assert_eq!(rep.fecs.fecs_ready_word, 1);
+    assert_eq!(rep.fecs.fecs_context_bytes, 0x18_0000);
+    assert!(ok_sim.fecs_sec2_ls_unload);
+    assert!(!rep.grants_vram_ownership());
+    assert!(!rep.grants_runlist_ownership());
+    assert!(!rep.golden_context_built());
+    assert!(!rep.runtime_activated());
+    assert!(!rep.hardware_auth_verified());
+    assert_eq!(ok_sim.inner.scheduler, 0);
+    let tail_keys: Vec<u32> = ok_sim
+        .scrub_notes
+        .iter()
+        .copied()
+        .filter_map(|(k, _)| (0x30..=0x5d).contains(&k).then_some(k))
+        .collect();
+    let mut expected: Vec<u32> = (0x30..=0x47).collect();
+    expected.extend(0x50..=0x5d);
+    assert_eq!(tail_keys, expected);
+
+    // 2. FECS ready timeout with clean teardown: -110, 7/7 runlists restored, no quarantine.
+    let mut to_sim = ScrubSim::new();
+    to_sim.acr_mode = true;
+    to_sim.fecs_mode = true;
+    to_sim.fecs_ready_timeout = true;
+    let mut slot = Model::storage();
+    assert_eq!(
+        slot.run_fecs_check_trial(&mut to_sim, &blob, &fw, &gr_nonctx, &mut ws),
+        Err(-110)
+    );
+    assert_eq!(to_sim.inner.scheduler, 0);
+    assert!(to_sim.scrub_notes.contains(&(0x5d, 0)));
+
+    // 3. Teardown failures latch strict quarantine (-116, 7/7 runlists parked).
+    for case in 0..2 {
+        let mut q_sim = ScrubSim::new();
+        q_sim.acr_mode = true;
+        q_sim.fecs_mode = true;
+        if case == 0 {
+            q_sim.fecs_gr_disable_stuck = true;
+        } else {
+            q_sim.acr_keep_wpr1 = true;
+        }
+        let mut slot = Model::storage();
+        assert_eq!(
+            slot.run_fecs_check_trial(&mut q_sim, &blob, &fw, &gr_nonctx, &mut ws),
+            Err(-116),
+            "case {case}"
+        );
+        assert_eq!(q_sim.inner.scheduler, 127, "case {case}");
+        assert!(q_sim.scrub_notes.contains(&(0x5d, 1)), "case {case}");
         assert!(q_sim.inner.notes.contains(&(0x76, 2)), "case {case}");
     }
 }

@@ -174,6 +174,18 @@ class Session(unittest.TestCase):
             self.shell(cmd + "gp104-acr-check")
         vram.write_text("N")
         acr.write_text("N")
+        fecs = self.root / "gp104_fecs_check"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "gp104-fecs-check")
+        fecs.write_text("Y")
+        self.shell(cmd + "gp104-fecs-check")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "gp104-acr-check")
+        acr.write_text("Y")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "gp104-fecs-check")
+        acr.write_text("N")
+        fecs.write_text("N")
         scrub.write_text("N")
         qualify.write_text("N")
         capacity.write_text("N")
@@ -229,9 +241,13 @@ class Session(unittest.TestCase):
                            ("window-observe", "OUI LISTES"), ("nvdec-observe", "OUI NVDEC"),
                            ("nvdec-capacity", "OUI CAPACITE"), ("nvdec-qualification", "OUI QUALIFICATION"),
                            ("nvdec-scrub-trial", "OUI SCRUB"), ("gp104-vram-check", "OUI VRAM"),
-                           ("gp104-acr-check", "OUI ACR")):
+                           ("gp104-acr-check", "OUI ACR"), ("gp104-fecs-check", "OUI FECS")):
             command = f'mode={mode}; fail() {{ exit 1; }}; confirm_local'
             prompt = self.shell(command + f' <<< "{word}"').stdout
+            if mode == "gp104-fecs-check":
+                self.assertIn("bootstrap FECS/GPCCS", prompt)
+                self.assertIn("unload ACR sur PMU 0x10a000 mbox0=0x1d", prompt)
+                self.assertNotIn("Aucun démarrage de firmware", prompt)
             if mode == "gp104-acr-check":
                 self.assertIn("load ACR sur SEC2", prompt)
                 self.assertIn("unload ACR sur PMU (0x10a000, mbox0=0x1d)", prompt)
@@ -244,7 +260,7 @@ class Session(unittest.TestCase):
                           "OUI ROUTES", "OUI SOR1", "OUI EVO", "OUI EVO ", "OUI MIRE", "OUI MIRE ",
                           "OUI LISTES", "OUI LISTES ", "OUI NVDEC", "OUI NVDEC ", "OUI CAPACITE", "OUI CAPACITE ",
                           "OUI QUALIFICATION", "OUI QUALIFICATION ", "OUI SCRUB", "OUI SCRUB ",
-                          "OUI VRAM", "OUI VRAM ", "OUI ACR", "OUI ACR "):
+                          "OUI VRAM", "OUI VRAM ", "OUI ACR", "OUI ACR ", "OUI FECS", "OUI FECS "):
                 if other != word:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.shell(command + f' <<< "{other}"')
@@ -254,9 +270,9 @@ class Session(unittest.TestCase):
     def test_confirmed_nvdec_preserves_last_across_modes(self):
         last = self.root / "last"
         last.mkdir()
-        for token in ("NVDEC", "CAPACITE", "QUALIFICATION", "SCRUB", "VRAM", "ACR"):
+        for token in ("NVDEC", "CAPACITE", "QUALIFICATION", "SCRUB", "VRAM", "ACR", "FECS"):
             (last / "launch.log").write_text(f"CONFIRMATION_{token}=ACCEPTEE\n")
-            for mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "window-observe", "local", "live", "mire-observe"):
+            for mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "window-observe", "local", "live", "mire-observe"):
                 command = ('state=.; fail() { exit 17; }; read_receipt() { exit 18; }; '
                            f'mode={mode}; start_user')
                 with self.assertRaises(subprocess.CalledProcessError) as failed:

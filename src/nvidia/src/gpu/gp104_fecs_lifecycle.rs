@@ -161,9 +161,9 @@ impl FecsStageError {
             Self::InvalidGrNonctx | Self::FecsDiscoverInvalid => -22,
             Self::NoGrEngine | Self::GrTopologyInvalid => -19,
             Self::AcrLoadFailed => -5,
-            Self::GrEnableFailed
-            | Self::GrDisableUnverified
-            | Self::AcrUnloadOrTeardownFailed => -116,
+            Self::GrEnableFailed | Self::GrDisableUnverified | Self::AcrUnloadOrTeardownFailed => {
+                -116
+            }
             Self::GrNonctxInitFailed
             | Self::Sec2LsStartFailed
             | Self::Sec2InitMsgMalformed
@@ -663,9 +663,7 @@ fn sec2_ls_and_bootstrap(
 
     {
         let mut bus = PriBus(io);
-        queues.bootstrap_falcon_io(&mut bus, GraphicsFalcon::Fecs, 0, 2000, |b| {
-            b.0.sleep_ms(1)
-        })
+        queues.bootstrap_falcon_io(&mut bus, GraphicsFalcon::Fecs, 0, 2000, |b| b.0.sleep_ms(1))
     }
     .map_err(|_| FecsStageError::Sec2BootstrapFecsFailed)?;
     report.flags |= FLAG_FECS_BOOTSTRAPPED;
@@ -1155,8 +1153,8 @@ pub fn run_acr_fecs_bootstrap_trial(
 mod tests {
     extern crate std;
 
-    use super::*;
     use super::super::gp10x_secure_transport::REGION;
+    use super::*;
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::process::Command;
@@ -1644,11 +1642,15 @@ mod tests {
             assert!(fecs_reg_allowed(reg, false));
             assert!(fecs_reg_allowed(reg, true));
         }
-        for reg in [0x40_0500, 0x40_9500, 0x40_9800, 0x41_a100, 0x50_2608, 0x52_fffc] {
+        for reg in [
+            0x40_0500, 0x40_9500, 0x40_9800, 0x41_a100, 0x50_2608, 0x52_fffc,
+        ] {
             assert!(fecs_reg_allowed(reg, false));
             assert!(fecs_reg_allowed(reg, true));
         }
-        for reg in [0x10_0800, 0x10_0804, 0x10_0cc4, 0x10_0cc8, 0x10_0ccc, 0x12_006c] {
+        for reg in [
+            0x10_0800, 0x10_0804, 0x10_0cc4, 0x10_0cc8, 0x10_0ccc, 0x12_006c,
+        ] {
             assert!(fecs_reg_allowed(reg, false));
             assert!(!fecs_reg_allowed(reg, true));
         }
@@ -1785,7 +1787,10 @@ mod tests {
                 generation,
             );
             assert_eq!(r.fecs_err, expected_err, "case {name}");
-            assert!(!r.quarantined, "case {name} must not quarantine on clean teardown");
+            assert!(
+                !r.quarantined,
+                "case {name} must not quarantine on clean teardown"
+            );
             assert_eq!(sim.pmc, PMC_OFF, "case {name} PMC");
             assert!(r.acr.wpr1_released_after_unload, "case {name} WPR1");
             assert!(r.acr.window_restored, "case {name} window");

@@ -1282,6 +1282,106 @@ def acr_check_findings(notes, result, read):
     return scrub_ok and unload_ok
 
 
+def fecs_check_findings(notes, result, read):
+    """Decode bounded scrub + 24-note ACR/PMU 0x1d + 14-note GR/SEC2 LS/FECS notes (0x0e50..=0x0e5d).
+
+    Requires full scrub PASS, full linux-firmware ACR/PMU 0x1d PASS, contiguous
+    0x0e50..=0x0e5d immediately after 0x0e47, all 11 lifecycle flags set (0x7ff),
+    FECS_READY == 1, FECS_CONTEXT_BYTES >= 0x1000, GR disable verified (0x40006121),
+    and zero quarantine.
+
+    Never grants golden context, VRAM ownership, VRAM reuse, runlist ownership,
+    runtime activation, or cryptographic hardware authentication.
+    """
+    acr_ok = acr_check_findings(notes, result, read)
+    cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
+    tail = notes[cut:]
+    f_keys = [k - 0xe50 for k, _ in tail if 0xe50 <= k <= 0xe5d]
+    f_values = {k - 0xe50: v for k, v in tail if 0xe50 <= k <= 0xe5d}
+    complete = f_keys == list(range(0x0e))
+    if complete:
+        start = next(i for i, (k, _) in enumerate(tail) if k == 0xe50)
+        complete = (
+            start > 0
+            and tail[start - 1][0] == 0xe47
+            and [k for k, _ in tail[start:start + 0x0e]] == list(range(0xe50, 0xe5e))
+        )
+
+    # Strict negative-authority invariants.
+    result["GOLDEN_CONTEXT"] = "NON_ATTEINT"
+    result["VRAM_OWNERSHIP"] = "NON_ETABLIE"
+    result["VRAM_REUSE"] = "REFUSEE"
+    result["RUNLIST_OWNERSHIP"] = "NON_ETABLIE"
+    result["RM_RUNTIME_ACTIVATION"] = "NON_ATTEINT"
+    result["FIRMWARE_AUTH"] = "NON_ATTEINT"
+    result["NVDEC_FALCON_AUTH"] = "NON_DEMONTREE_PAR_HALT"
+    result["FECS_READY"] = "NON_ATTEINT"
+    result["FECS_CONTEXT_BYTES"] = "NON_ATTEINT"
+    result["GR_DISABLE_RETOUR"] = "INCONNU"
+    result["SEC2_LS_UNLOAD"] = "NON_ATTEINT"
+
+    if 0x00 in f_values:
+        result["FECS_CHECK_RC"] = _signed_i32(f_values[0x00])
+    if 0x01 in f_values:
+        result["FECS_STAGE_ERR"] = f_values[0x01]
+    flags = f_values.get(0x02, 0)
+    if 0x03 in f_values:
+        t = f_values[0x03]
+        result["GR_TOPOLOGY"] = f"GPC={t & 0xff} TPC={(t >> 8) & 0xff} ROP={(t >> 16) & 0xff}"
+    if 0x04 in f_values:
+        result["GR_NONCTX_ROWS"] = f_values[0x04]
+    if 0x02 in f_values:
+        result["SEC2_LS_INIT"] = "PASS" if (flags & 0x0c) == 0x0c else "NON_ATTEINT"
+        result["FECS_BOOTSTRAP"] = "PASS" if (flags & 0x10) else "NON_ATTEINT"
+        result["GPCCS_BOOTSTRAP"] = "PASS" if (flags & 0x20) else "NON_ATTEINT"
+        result["SEC2_LS_UNLOAD"] = (
+            "CONFIRME" if (flags & 0x600) == 0x600
+            else ("NON_CONFIRME" if (flags & 0x200) else "NON_ATTEINT")
+        )
+    if 0x05 in f_values:
+        b = f_values[0x05]
+        result["SEC2_CMDQ_EMEM"] = f"{0x1000000 + (b & 0xffff):#x}+{(b >> 16) & 0xffff:#x}"
+    if 0x06 in f_values:
+        b = f_values[0x06]
+        result["SEC2_MSGQ_EMEM"] = f"{0x1000000 + (b & 0xffff):#x}+{(b >> 16) & 0xffff:#x}"
+    if 0x07 in f_values:
+        result["FECS_READY_WORD"] = f"{f_values[0x07]:08x}"
+    if 0x08 in f_values:
+        result["FECS_CONTEXT_BYTES"] = f"{f_values[0x08]:#x}" if f_values[0x08] else "NON_ATTEINT"
+    if 0x09 in f_values:
+        result["FECS_CPUCTL_START"] = f"{f_values[0x09]:08x}"
+    if 0x0a in f_values:
+        result["GPCCS_CPUCTL_START"] = f"{f_values[0x0a]:08x}"
+    if 0x0b in f_values:
+        result["SEC2_LS_CPUCTL_APRES"] = f"{f_values[0x0b]:08x}"
+    if 0x0c in f_values:
+        result["GR_PMC_APRES_DISABLE"] = f"{f_values[0x0c]:08x}"
+        result["GR_DISABLE_RETOUR"] = "CONFIRME" if f_values[0x0c] == 0x40006121 else "NON_CONFIRME"
+    if f_values.get(0x0d) or any(v for k, v in tail if k in (0xe42, 0xd76)):
+        result["NVDEC_QUARANTAINE"] = "ACTIVE"
+        result["ETAT_FINAL"] = "QUARANTAINE_LISTES_SUSPENDUES"
+        result.pop("LISTES_RESTITUEES", None)
+
+    if not complete:
+        return False
+    fecs_ok = (
+        f_values[0x00] == 0
+        and f_values[0x01] == 0
+        and (flags & 0x7ff) == 0x7ff
+        and f_values[0x07] == 1
+        and f_values[0x08] >= 0x1000
+        and not _pri_bad(f_values[0x08])
+        and f_values[0x0c] == 0x40006121
+        and f_values[0x0d] == 0
+        and result["NVDEC_QUARANTAINE"] == "AUCUNE"
+    )
+    if (flags & 0x40) and f_values[0x07] == 1:
+        result["FECS_READY"] = "PASS"
+    elif f_values[0x01] in (13, 14, 15):
+        result["FECS_READY"] = "FAIL"
+    return acr_ok and fecs_ok
+
+
 def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify=False):
     """Only a complete single transaction proves a temporary scheduling hold."""
     cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
@@ -1573,14 +1673,14 @@ def verdict(directory, mode):
         result["HOST_APERTURES"] = "FAIL"
     pmu = mode == "pmu-observe"
     claimed = (display and (probe[:3] if pmu else probe) == PROBE
-               and read("claims") == ("0 1 3" if mode in ("nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check") else "1 3"))
+               and read("claims") == ("0 1 3" if mode in ("nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check") else "1 3"))
     if claimed:
         result["HOST_APERTURES"] = "PASS"
     if mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe", "window-observe",
-                "nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check"):
-        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check"):
+                "nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check"):
+        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check"):
             result.update(NVDEC_RELEVES="INCOMPLETS", NVDEC_START="NON_ATTEINT",
-                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check") else "NON_LUE",
+                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check") else "NON_LUE",
                           NVDEC_OWNERSHIP="NON_ETABLIE")
         if mode == "mire-observe":
             result.update(MIRE_VISIBLE="NON_CONFIRMEE", IMAGE_RESTORED="NON_CONFIRMEE",
@@ -1600,7 +1700,9 @@ def verdict(directory, mode):
         if (not claimed or (directory / "first-open.errno").exists() or
                 any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
             return result, False
-        if mode == "gp104-acr-check":
+        if mode == "gp104-fecs-check":
+            ok = fecs_check_findings(notes, result, read)
+        elif mode == "gp104-acr-check":
             ok = acr_check_findings(notes, result, read)
         elif mode == "gp104-vram-check":
             ok = vram_check_findings(notes, result, read)

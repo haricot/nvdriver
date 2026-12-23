@@ -126,6 +126,110 @@ impl AcrCheckTrialReport {
     }
 }
 
+/// Operational verdict of a bounded scrub + ACR + SEC2 LS -> FECS/GPCCS bootstrap trial.
+/// Never grants VRAM ownership, runlist ownership, golden context, runtime activation,
+/// or cryptographic hardware authentication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FecsCheckTrialReport {
+    pub scrub: ScrubTrialReport,
+    pub fecs: crate::gpu::gp104_fecs_lifecycle::FecsTrialReport,
+}
+
+impl FecsCheckTrialReport {
+    pub const fn grants_vram_ownership(&self) -> bool {
+        false
+    }
+
+    pub const fn grants_runlist_ownership(&self) -> bool {
+        false
+    }
+
+    pub const fn golden_context_built(&self) -> bool {
+        false
+    }
+
+    pub const fn runtime_activated(&self) -> bool {
+        false
+    }
+
+    pub const fn hardware_auth_verified(&self) -> bool {
+        false
+    }
+}
+
+#[inline(never)]
+fn run_fecs_phase(
+    io: &mut impl ScrubIo,
+    total_vram_bytes: u64,
+    snap_after: Option<crate::gpu::gp10x_vpr_scrub::ProtectionSnapshot>,
+    acr_fw: &crate::gpu::gp104_acr_lifecycle::AcrFirmwareSet<'_>,
+    gr_nonctx: &[u8],
+    workspace: &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
+) -> (crate::gpu::gp104_fecs_lifecycle::FecsTrialReport, i32, bool) {
+    use crate::gpu::gp104_acr_lifecycle::AcrStageError;
+    use crate::gpu::gp104_fecs_lifecycle::{self, FecsStageError, FecsTrialReport};
+
+    let Some(snap) = snap_after else {
+        let mut r = FecsTrialReport::empty();
+        r.acr.stage_err = AcrStageError::ReservationRefused;
+        r.fecs_err = FecsStageError::AcrLoadFailed;
+        emit_acr_notes(io, &r.acr, -16);
+        emit_fecs_notes(io, &r, -16);
+        return (r, -16, false);
+    };
+    let Some(generation) = core::num::NonZeroU64::new(1) else {
+        let mut r = FecsTrialReport::empty();
+        r.acr.stage_err = AcrStageError::InvalidInput;
+        r.fecs_err = FecsStageError::AcrLoadFailed;
+        emit_acr_notes(io, &r.acr, -22);
+        emit_fecs_notes(io, &r, -22);
+        return (r, -22, false);
+    };
+    let mut adapter = ScrubAdapter { io };
+    let r = gp104_fecs_lifecycle::run_acr_fecs_bootstrap_trial(
+        &mut adapter,
+        total_vram_bytes,
+        snap,
+        acr_fw,
+        gr_nonctx,
+        workspace,
+        generation,
+    );
+    let acr_rc = if r.acr.quarantined {
+        -116
+    } else {
+        r.acr.stage_err.errno()
+    };
+    let fecs_rc = r.errno();
+    emit_acr_notes(io, &r.acr, acr_rc);
+    emit_fecs_notes(io, &r, fecs_rc);
+    (r, fecs_rc, r.quarantined)
+}
+
+#[inline(never)]
+fn emit_fecs_notes(
+    io: &mut impl ScrubIo,
+    r: &crate::gpu::gp104_fecs_lifecycle::FecsTrialReport,
+    rc: i32,
+) {
+    io.scrub_note(0x50, rc as u32);
+    io.scrub_note(0x51, r.fecs_err as u32);
+    io.scrub_note(0x52, r.flags);
+    let topo =
+        u32::from(r.gr_gpcs) | (u32::from(r.gr_tpc_total) << 8) | (u32::from(r.gr_rops) << 16);
+    io.scrub_note(0x53, topo);
+    io.scrub_note(0x54, r.gr_nonctx_rows);
+    io.scrub_note(0x55, r.sec2_cmdq_bounds);
+    io.scrub_note(0x56, r.sec2_msgq_bounds);
+    io.scrub_note(0x57, r.fecs_ready_word);
+    io.scrub_note(0x58, r.fecs_context_bytes);
+    io.scrub_note(0x59, r.fecs_cpuctl_after_start);
+    io.scrub_note(0x5a, r.gpccs_cpuctl_after_start);
+    io.scrub_note(0x5b, r.sec2_cpuctl_after_ls_unload);
+    io.scrub_note(0x5c, r.pmc_after_gr_disable);
+    io.scrub_note(0x5d, u32::from(r.quarantined));
+}
+
 #[inline(never)]
 fn run_acr_phase(
     io: &mut impl ScrubIo,
@@ -881,8 +985,8 @@ impl Storage {
         io: &mut impl ScrubIo,
         scrubber_blob: &[u8],
     ) -> Result<ScrubTrialReport, i32> {
-        self.run_scrub_trial_inner(io, scrubber_blob, false, None)
-            .map(|(scrub, _, _)| scrub)
+        self.run_scrub_trial_inner(io, scrubber_blob, false, None, None)
+            .map(|(scrub, _, _, _)| scrub)
     }
 
     /// Runs the bounded scrub trial and, only when VPR/WPR2 are released and
@@ -894,7 +998,8 @@ impl Storage {
         io: &mut impl ScrubIo,
         scrubber_blob: &[u8],
     ) -> Result<VramCheckTrialReport, i32> {
-        let (scrub, vram, _) = self.run_scrub_trial_inner(io, scrubber_blob, true, None)?;
+        let (scrub, vram, _, _) =
+            self.run_scrub_trial_inner(io, scrubber_blob, true, None, None)?;
         let vram = vram.ok_or(-116)?;
         Ok(VramCheckTrialReport {
             scrub,
@@ -918,10 +1023,34 @@ impl Storage {
         acr_fw: &crate::gpu::gp104_acr_lifecycle::AcrFirmwareSet<'_>,
         workspace: &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
     ) -> Result<AcrCheckTrialReport, i32> {
-        let (scrub, _, acr) =
-            self.run_scrub_trial_inner(io, scrubber_blob, false, Some((acr_fw, workspace)))?;
+        let (scrub, _, acr, _) =
+            self.run_scrub_trial_inner(io, scrubber_blob, false, Some((acr_fw, workspace)), None)?;
         let acr = acr.ok_or(-116)?;
         Ok(AcrCheckTrialReport { scrub, acr })
+    }
+
+    /// Runs the bounded scrub trial and, only after clean NVDEC retirement at
+    /// `PMC_OFF`, runs the bounded ACR load -> GR non-context init -> SEC2 LS ->
+    /// FECS/GPCCS bootstrap -> `FECS_READY` + `FECS_CONTEXT_BYTES` -> reverse
+    /// teardown -> PMU ACR unload (`0x1d`) trial.
+    #[inline(never)]
+    pub fn run_fecs_check_trial(
+        &mut self,
+        io: &mut impl ScrubIo,
+        scrubber_blob: &[u8],
+        acr_fw: &crate::gpu::gp104_acr_lifecycle::AcrFirmwareSet<'_>,
+        gr_nonctx: &[u8],
+        workspace: &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
+    ) -> Result<FecsCheckTrialReport, i32> {
+        let (scrub, _, _, fecs) = self.run_scrub_trial_inner(
+            io,
+            scrubber_blob,
+            false,
+            None,
+            Some((acr_fw, gr_nonctx, workspace)),
+        )?;
+        let fecs = fecs.ok_or(-116)?;
+        Ok(FecsCheckTrialReport { scrub, fecs })
     }
 
     #[inline(never)]
@@ -934,11 +1063,17 @@ impl Storage {
             &crate::gpu::gp104_acr_lifecycle::AcrFirmwareSet<'_>,
             &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
         )>,
+        fecs_ctx: Option<(
+            &crate::gpu::gp104_acr_lifecycle::AcrFirmwareSet<'_>,
+            &[u8],
+            &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
+        )>,
     ) -> Result<
         (
             ScrubTrialReport,
             Option<crate::gpu::gp104_vram_check::VramRoundtripReport>,
             Option<crate::gpu::gp104_acr_lifecycle::AcrTrialReport>,
+            Option<crate::gpu::gp104_fecs_lifecycle::FecsTrialReport>,
         ),
         i32,
     > {
@@ -995,6 +1130,7 @@ impl Storage {
                 ScrubTrialReport,
                 Option<crate::gpu::gp104_vram_check::VramRoundtripReport>,
                 Option<crate::gpu::gp104_acr_lifecycle::AcrTrialReport>,
+                Option<crate::gpu::gp104_fecs_lifecycle::FecsTrialReport>,
             ),
             i32,
         > = (|| {
@@ -1137,6 +1273,31 @@ impl Storage {
                 fwsec_before,
                 fwsec_after,
             };
+            if let Some((acr_fw, gr_nonctx, workspace)) = fecs_ctx {
+                let total_vram_bytes = crate::mmu::gp10x_vram::Gp10xCapacity::from_register(
+                    crate::gpu::legacy_hal::chip::ChipId::Gp104,
+                    0x208,
+                )
+                .map_err(|_| -116)?
+                .addressable_bytes();
+                let (fecs_report, fecs_rc, fecs_quarantine) = run_fecs_phase(
+                    io,
+                    total_vram_bytes,
+                    snap_after,
+                    acr_fw,
+                    gr_nonctx,
+                    workspace,
+                );
+                if fecs_quarantine {
+                    quarantine = true;
+                    self.power.lost = true;
+                    return Err(-116);
+                }
+                if fecs_rc != 0 {
+                    return Err(fecs_rc);
+                }
+                return Ok((scrub_report, None, None, Some(fecs_report)));
+            }
             if let Some((acr_fw, workspace)) = acr_ctx {
                 let total_vram_bytes = crate::mmu::gp10x_vram::Gp10xCapacity::from_register(
                     crate::gpu::legacy_hal::chip::ChipId::Gp104,
@@ -1154,10 +1315,10 @@ impl Storage {
                 if acr_rc != 0 {
                     return Err(acr_rc);
                 }
-                return Ok((scrub_report, None, Some(acr_report)));
+                return Ok((scrub_report, None, Some(acr_report), None));
             }
             if !with_vram_check {
-                return Ok((scrub_report, None, None));
+                return Ok((scrub_report, None, None, None));
             }
             let total_vram_bytes = crate::mmu::gp10x_vram::Gp10xCapacity::from_register(
                 crate::gpu::legacy_hal::chip::ChipId::Gp104,
@@ -1172,7 +1333,7 @@ impl Storage {
                 return Err(-116);
             }
             let vram_report = vram_res?;
-            Ok((scrub_report, Some(vram_report), None))
+            Ok((scrub_report, Some(vram_report), None, None))
         })();
 
         // Strict quarantine: never resume runlists when engine stop or PMC return is unverified.

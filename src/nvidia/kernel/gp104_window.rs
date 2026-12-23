@@ -37,6 +37,7 @@ struct Window<'a> {
     nvdec_mode: u32,
     vram_check: bool,
     acr_check: bool,
+    fecs_check: bool,
     fifo: Option<Owner>,
     lost: bool,
 }
@@ -212,6 +213,7 @@ pub unsafe extern "C" fn nv_rs_gp104_window(
             nvdec_mode,
             vram_check: false,
             acr_check: false,
+            fecs_check: false,
             fifo: None,
             lost: false,
         })
@@ -255,7 +257,12 @@ fn scrub_reg_allowed(reg: u32, write: bool) -> bool {
     if !write && (reg == 0 || (0x2_2700..0x2_2800).contains(&reg)) {
         return true;
     }
-    if !write && matches!(reg, 0x10_e5f4 | 0x10_e5fc | 0x8_4008 | 0x8_4044 | 0x8_4240 | 0x8_4294 | 0x8_4d00) {
+    if !write
+        && matches!(
+            reg,
+            0x10_e5f4 | 0x10_e5fc | 0x8_4008 | 0x8_4044 | 0x8_4240 | 0x8_4294 | 0x8_4d00
+        )
+    {
         return true;
     }
     matches!(
@@ -306,6 +313,8 @@ impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
             && !(self.vram_check && vram_reg_allowed(reg))
             && !(self.acr_check
                 && nv_rs_core::gpu::gp104_acr_lifecycle::acr_reg_allowed(reg, false))
+            && !(self.fecs_check
+                && nv_rs_core::gpu::gp104_fecs_lifecycle::fecs_reg_allowed(reg, false))
         {
             return Err(-22);
         }
@@ -319,6 +328,8 @@ impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
         if !scrub_reg_allowed(reg, true)
             && !(self.vram_check && vram_reg_allowed(reg))
             && !(self.acr_check && nv_rs_core::gpu::gp104_acr_lifecycle::acr_reg_allowed(reg, true))
+            && !(self.fecs_check
+                && nv_rs_core::gpu::gp104_fecs_lifecycle::fecs_reg_allowed(reg, true))
         {
             return Err(-22);
         }
@@ -373,6 +384,7 @@ pub unsafe extern "C" fn nv_rs_gp104_scrub_window(
         nvdec_mode: 3,
         vram_check: false,
         acr_check: false,
+        fecs_check: false,
         fifo: None,
         lost: false,
     };
@@ -427,6 +439,7 @@ pub unsafe extern "C" fn nv_rs_gp104_vram_check_window(
         nvdec_mode: 3,
         vram_check: true,
         acr_check: false,
+        fecs_check: false,
         fifo: None,
         lost: false,
     };
@@ -524,6 +537,7 @@ pub unsafe extern "C" fn nv_rs_gp104_acr_check_window(
         nvdec_mode: 3,
         vram_check: false,
         acr_check: true,
+        fecs_check: false,
         fifo: None,
         lost: false,
     };
@@ -531,6 +545,105 @@ pub unsafe extern "C" fn nv_rs_gp104_acr_check_window(
     let ws = unsafe { &mut *workspace.cast::<AcrWorkspace>() };
     slot.storage
         .run_acr_check_trial(&mut window, blob, &acr_fw, ws)
+        .map(|_| 0)
+        .unwrap_or_else(|e| e)
+}
+
+/// Dedicated bounded scrub + ACR load -> GR non-context init -> SEC2 LS ->
+/// FECS/GPCCS bootstrap -> `FECS_READY` + `FECS_CONTEXT_BYTES` -> clean reverse
+/// teardown -> PMU ACR unload (`0x1d`) trial.
+/// Keeps all prior window ABIs unchanged.
+///
+/// # Safety
+/// Same ownership, console, exclusive BAR0, PCI config lock, lifetime, and
+/// immutable firmware guarantees as [`nv_rs_gp104_acr_check_window`], plus
+/// validated immutable `gr_nonctx` (`sw_nonctx.bin`) bytes.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp104_fecs_check_window(
+    pci: *mut c_void,
+    console: *mut c_void,
+    memory: *mut c_void,
+    check: Option<Check>,
+    records: *const u8,
+    scrubber: *const u8,
+    scrubber_len: usize,
+    slices: *const AcrSlice,
+    gr_nonctx: *const u8,
+    gr_nonctx_len: usize,
+    workspace: *mut c_void,
+    workspace_len: usize,
+) -> i32 {
+    use nv_rs_core::gpu::gp104_acr_lifecycle::{AcrFirmwareSet, AcrWorkspace};
+
+    let Some(check) = check else { return -22 };
+    if pci.is_null()
+        || console.is_null()
+        || memory.is_null()
+        || records.is_null()
+        || scrubber.is_null()
+        || scrubber_len == 0
+        || scrubber_len > 65536
+        || slices.is_null()
+        || gr_nonctx.is_null()
+        || gr_nonctx_len == 0
+        || gr_nonctx_len > 65536
+        || workspace.is_null()
+        || workspace_len != core::mem::size_of::<AcrWorkspace>()
+        || !memory.cast::<Allocation>().is_aligned()
+        || !workspace.cast::<AcrWorkspace>().is_aligned()
+    {
+        return -22;
+    }
+    let slice_arr = unsafe { core::slice::from_raw_parts(slices, 15) };
+    let mut parts: [&[u8]; 15] = [&[]; 15];
+    for (i, s) in slice_arr.iter().enumerate() {
+        if s.ptr.is_null() || s.len == 0 || s.len > 262_144 {
+            return -22;
+        }
+        parts[i] = unsafe { core::slice::from_raw_parts(s.ptr, s.len) };
+    }
+    let acr_fw = AcrFirmwareSet {
+        fecs_bl: parts[0],
+        fecs_inst: parts[1],
+        fecs_data: parts[2],
+        fecs_sig: parts[3],
+        gpccs_bl: parts[4],
+        gpccs_inst: parts[5],
+        gpccs_data: parts[6],
+        gpccs_sig: parts[7],
+        sec2_desc: parts[8],
+        sec2_image: parts[9],
+        sec2_sig: parts[10],
+        acr_bl: parts[11],
+        acr_load: parts[12],
+        acr_unload: parts[13],
+        acr_unload_bl: parts[14],
+    };
+    let slot = unsafe { &mut *memory.cast::<Allocation>() };
+    if !slot.pci.is_null() {
+        return -16;
+    }
+    slot.pci = pci;
+    slot.console = console;
+    slot.records = records;
+    let mut window = Window {
+        records: Some(unsafe { core::slice::from_raw_parts(records, 5 * 192) }),
+        pci,
+        console,
+        check,
+        nvdec_mode: 3,
+        vram_check: false,
+        acr_check: false,
+        fecs_check: true,
+        fifo: None,
+        lost: false,
+    };
+    let blob = unsafe { core::slice::from_raw_parts(scrubber, scrubber_len) };
+    let nonctx = unsafe { core::slice::from_raw_parts(gr_nonctx, gr_nonctx_len) };
+    let ws = unsafe { &mut *workspace.cast::<AcrWorkspace>() };
+    slot.storage
+        .run_fecs_check_trial(&mut window, blob, &acr_fw, nonctx, ws)
         .map(|_| 0)
         .unwrap_or_else(|e| e)
 }

@@ -117,6 +117,11 @@ module_param(gp104_acr_check, bool, 0400);
 MODULE_PARM_DESC(gp104_acr_check,
     "Laboratory only: opt-in 3-client linux-firmware SEC2 ACR load/unload check after clean NVDEC scrub");
 
+static bool gp104_fecs_check;
+module_param(gp104_fecs_check, bool, 0400);
+MODULE_PARM_DESC(gp104_fecs_check,
+    "Laboratory only: opt-in bounded ACR + GR non-context + SEC2 LS -> FECS/GPCCS bootstrap check");
+
 /* The exact 580.178.04 GP104 +450 image after _nv016965rm, production
  * signature, including the entire data segment. No hash supplied by the
  * file or by userspace. This never attests to Falcon execution. */
@@ -139,6 +144,13 @@ struct gp104_images {
     const struct firmware *ls;
     const struct firmware *scrubber;
     const struct firmware *acr[GP104_ACR_FW_COUNT];
+    const struct firmware *gr_nonctx;
+};
+
+static const struct gp104_acr_spec gp104_gr_nonctx_spec = {
+    "nvidia/gp104/gr/sw_nonctx.bin", 2496,
+    { 0x29,0xb2,0x24,0x45,0xed,0x53,0x6a,0x85,0x29,0x08,0xec,0x6f,0x16,0x00,0xfe,0x75,
+      0x79,0x51,0xde,0x7d,0xd7,0xef,0xf7,0x3c,0x62,0x7f,0x61,0x46,0x39,0x54,0x31,0x72 }
 };
 
 static const struct gp104_acr_spec gp104_acr_specs[GP104_ACR_FW_COUNT] = {
@@ -210,6 +222,20 @@ static int gp104_verify_acr_fw(const struct gp104_images *images)
 #endif
 }
 
+static int gp104_verify_gr_nonctx(const struct firmware *f)
+{
+#if IS_REACHABLE(CONFIG_CRYPTO_LIB_SHA256) && defined(NV_RS_RETAINED_AVAILABLE) && !defined(NV_RS_PCI_TEST_EDU)
+    u8 digest[SHA256_DIGEST_SIZE];
+
+    if (!f || !f->data || f->size != gp104_gr_nonctx_spec.size)
+        return -EBADMSG;
+    sha256(f->data, f->size, digest);
+    return memcmp(digest, gp104_gr_nonctx_spec.sha256, sizeof(digest)) ? -EKEYREJECTED : 0;
+#else
+    return -EOPNOTSUPP;
+#endif
+}
+
 static void gp104_release_acr_fw(struct gp104_images *images)
 {
     unsigned int i;
@@ -218,6 +244,8 @@ static void gp104_release_acr_fw(struct gp104_images *images)
         release_firmware(images->acr[i]);
         images->acr[i] = NULL;
     }
+    release_firmware(images->gr_nonctx);
+    images->gr_nonctx = NULL;
 }
 
 static int gp104_scrubber_image(const struct firmware *scrubber)
@@ -290,6 +318,13 @@ extern int nv_rs_gp104_acr_check_window(void *lease, void *owner, void *memory,
                                         size_t scrubber_len,
                                         const struct gp104_acr_slice *slices,
                                         void *workspace, size_t workspace_len);
+extern int nv_rs_gp104_fecs_check_window(void *lease, void *owner, void *memory,
+                                         int (*check)(void *, void *),
+                                         const u8 *records, const u8 *scrubber,
+                                         size_t scrubber_len,
+                                         const struct gp104_acr_slice *slices,
+                                         const u8 *gr_nonctx, size_t gr_nonctx_len,
+                                         void *workspace, size_t workspace_len);
 extern int nv_rs_gp104_provider_valid(void *lease, void *owner, const void *memory,
                                       const u8 *records);
 
@@ -489,7 +524,32 @@ static int window_run(struct nv_rs_retained *p, void *memory, struct gp104_image
         rc = gp104_scrubber_image(fw->scrubber);
         if (rc)
             goto out;
-        if (gp104_acr_check) {
+        if (gp104_fecs_check) {
+            struct gp104_acr_slice slices[GP104_ACR_FW_COUNT];
+            void *ws;
+            unsigned int i;
+
+            rc = gp104_verify_acr_fw(fw);
+            if (!rc)
+                rc = gp104_verify_gr_nonctx(fw->gr_nonctx);
+            if (rc)
+                goto out;
+            for (i = 0; i < GP104_ACR_FW_COUNT; i++) {
+                slices[i].ptr = fw->acr[i]->data;
+                slices[i].len = fw->acr[i]->size;
+            }
+            ws = kvzalloc(GP104_ACR_WS_BYTES, GFP_KERNEL);
+            if (!ws) {
+                rc = -ENOMEM;
+                goto out;
+            }
+            rc = nv_rs_gp104_fecs_check_window(p->lease, p, memory, window_owned,
+                                               fw->ls->data, fw->scrubber->data,
+                                               fw->scrubber->size, slices,
+                                               fw->gr_nonctx->data, fw->gr_nonctx->size,
+                                               ws, GP104_ACR_WS_BYTES);
+            kvfree(ws);
+        } else if (gp104_acr_check) {
             struct gp104_acr_slice slices[GP104_ACR_FW_COUNT];
             void *ws;
             unsigned int i;
@@ -683,6 +743,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * userspace open. Validate policy before even considering ReBAR. */
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
         return -EINVAL;
+    if (gp104_fecs_check && (!gp104_nvdec_scrub || gp104_vram_check || gp104_acr_check))
+        return -EINVAL;
     if (gp104_acr_check && (!gp104_nvdec_scrub || gp104_vram_check))
         return -EINVAL;
     if (gp104_vram_check && !gp104_nvdec_scrub)
@@ -733,7 +795,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         if (!error)
             error = gp104_scrubber_image(fw.scrubber);
     }
-    if (!error && gp104_acr_check) {
+    if (!error && (gp104_acr_check || gp104_fecs_check)) {
         unsigned int i;
 
         for (i = 0; i < GP104_ACR_FW_COUNT && !error; i++)
@@ -741,6 +803,12 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                                             &pdev->dev);
         if (!error)
             error = gp104_verify_acr_fw(&fw);
+        if (!error && gp104_fecs_check) {
+            error = request_firmware_direct(&fw.gr_nonctx, gp104_gr_nonctx_spec.path,
+                                            &pdev->dev);
+            if (!error)
+                error = gp104_verify_gr_nonctx(fw.gr_nonctx);
+        }
     }
     if (!error) {
         /* Pin the already active device across the private lease, FIFO

@@ -740,6 +740,63 @@ class Laboratory(unittest.TestCase):
                 self.assertNotEqual(data["ACR_UNLOAD"], "PASS")
                 self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
 
+        # Phase 4B: gp104-fecs-check (scrub + 24-note ACR/PMU 0x1d + 14-note GR/SEC2 LS/FECS).
+        def fecs_notes(rc=0, err=0, flags=0x7ff, ready=1, ctx=0x180000, pmc_gr=0x40006121, q=0):
+            return [
+                (0x0e50, rc & 0xffffffff), (0x0e51, err), (0x0e52, flags),
+                (0x0e53, 4 | (20 << 8) | (8 << 16)), (0x0e54, 312),
+                (0x0e55, 0x00800000), (0x0e56, 0x00800080),
+                (0x0e57, ready), (0x0e58, ctx),
+                (0x0e59, 0x0), (0x0e5a, 0x0), (0x0e5b, 0x50),
+                (0x0e5c, pmc_gr), (0x0e5d, q),
+            ]
+
+        acr_ok = acr_pmu_notes(wpr1=(0x00fffe02, 0x00000003), pmu_cpuctl=0x10)
+        data, ok = self.run_report(base_dma + wkp + acr_ok + fecs_notes() + tail_ok, "gp104-fecs-check")
+        self.assertTrue(ok)
+        self.assertEqual(data["FECS_READY"], "PASS")
+        self.assertEqual(data["FECS_READY_WORD"], "00000001")
+        self.assertEqual(data["FECS_CONTEXT_BYTES"], "0x180000")
+        self.assertEqual(data["GR_TOPOLOGY"], "GPC=4 TPC=20 ROP=8")
+        self.assertEqual(data["GR_NONCTX_ROWS"], 312)
+        self.assertEqual(data["GR_DISABLE_RETOUR"], "CONFIRME")
+        self.assertEqual(data["SEC2_LS_UNLOAD"], "CONFIRME")
+        self.assertEqual(data["ACR_UNLOAD"], "PASS")
+        self.assertEqual(data["LISTES_RESTITUEES"], "7/7")
+        for neg, val in (
+            ("GOLDEN_CONTEXT", "NON_ATTEINT"),
+            ("VRAM_OWNERSHIP", "NON_ETABLIE"),
+            ("VRAM_REUSE", "REFUSEE"),
+            ("RUNLIST_OWNERSHIP", "NON_ETABLIE"),
+            ("RM_RUNTIME_ACTIVATION", "NON_ATTEINT"),
+            ("FIRMWARE_AUTH", "NON_ATTEINT"),
+            ("NVDEC_FALCON_AUTH", "NON_DEMONTREE_PAR_HALT"),
+        ):
+            self.assertEqual(data[neg], val)
+
+        # Negative FECS cases must all fail closed.
+        for bad_fecs in (
+            fecs_notes(rc=-110, err=14, flags=0x73f, ready=0, ctx=0),
+            fecs_notes(ready=2),
+            fecs_notes(ctx=0x100),
+            fecs_notes(flags=0x5ff),
+            fecs_notes(pmc_gr=0x40007121, q=1),
+            fecs_notes(q=1),
+        ):
+            with self.subTest(bad_fecs=bad_fecs):
+                data, ok = self.run_report(base_dma + wkp + acr_ok + bad_fecs + tail_ok, "gp104-fecs-check")
+                self.assertFalse(ok)
+                self.assertEqual(data["GOLDEN_CONTEXT"], "NON_ATTEINT")
+                self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+
+        # Failed PMU ACR unload invalidates gp104-fecs-check even if FECS notes are clean.
+        data, ok = self.run_report(
+            base_dma + wkp + acr_pmu_notes(umb0=0xfe) + fecs_notes() + tail_q,
+            "gp104-fecs-check",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(data["NVDEC_QUARANTAINE"], "ACTIVE")
+
     def test_reject_partial_duplicate_bad_selector_or_pri_fault(self):
         self.check_resources()
         for notes in [self.notes[:-1], self.notes + [(0x310, 0)], self.notes * 2,
