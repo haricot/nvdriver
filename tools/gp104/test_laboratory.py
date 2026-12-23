@@ -683,10 +683,10 @@ class Laboratory(unittest.TestCase):
         # (distinct from NVIDIA 580 mode 6 SEC2 mailbox 0).
         self.write("lsfm", "host-retained")
         def acr_pmu_notes(rc=0, err=0, umb0=0x1d, proto=1, flags=0xf, wpr1=(0x1ffffe02, 0x00000003),
-                          pmc=0x40002121, win=1, q=0, rberr=0):
+                          pmc=0x40002121, win=1, q=0, rberr=0, pmu_cpuctl=0x10):
             base = acr_notes(rc=rc, err=err, umb0=umb0, pmc=pmc, win=win, q=q, rberr=rberr)
             base[14:16] = [(0x0e3e, wpr1[0]), (0x0e3f, wpr1[1])]
-            return base + [(0x0e44, proto), (0x0e45, flags), (0x0e46, 0), (0x0e47, 0)]
+            return base + [(0x0e44, proto), (0x0e45, flags), (0x0e46, 0), (0x0e47, pmu_cpuctl)]
 
         data, ok = self.run_report(base_dma + wkp + acr_pmu_notes() + tail_ok, "gp104-acr-check")
         self.assertTrue(ok)
@@ -697,6 +697,31 @@ class Laboratory(unittest.TestCase):
         self.assertEqual(data["PMU_START"], "ATTEINT")
         self.assertEqual(data["PMU_RETOUR"], "CONFIRME")
         self.assertEqual(data["FECS_READY"], "NON_ATTEINT")
+
+        # run-wNkZod9C (build 0b698730): exact real-silicon PASS replay.
+        data, ok = self.run_report(
+            base_dma + wkp + acr_pmu_notes(wpr1=(0x00fffe02, 0x00000003), pmu_cpuctl=0x10) + tail_ok,
+            "gp104-acr-check",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(data["ACR_SEC2_BOOT"], "PASS")
+        self.assertEqual(data["ACR_WPR_READBACK"], "PASS")
+        self.assertEqual(data["ACR_UNLOAD"], "PASS")
+        self.assertEqual(data["ACR_UNLOAD_PROTOCOLE"], "LINUX_FIRMWARE_PMU_0X1D")
+        self.assertEqual(data["ACR_UNLOAD_MBOX0_ATTENDU"], "0000001d")
+        self.assertEqual(data["ACR_UNLOAD_MAILBOX0"], "0000001d")
+        self.assertEqual(data["ACR_WPR1_APRES_UNLOAD"], "00fffe02 00000003")
+        self.assertEqual(data["ACR_WPR1_ETAT_APRES_UNLOAD"], "BORNES_INVERSEES")
+        self.assertEqual(data["PMU_RESET"], "CONFIRME")
+        self.assertEqual(data["PMU_START"], "ATTEINT")
+        self.assertEqual(data["PMU_RETOUR"], "CONFIRME")
+        self.assertEqual(data["PMU_CPUCTL_APRES"], "00000010")
+        self.assertEqual(data["LISTES_RESTITUEES"], "7/7")
+        self.assertEqual(data["ETAT_FINAL"], "PROGRAMMATION_RETABLIE")
+        self.assertEqual(data["FECS_READY"], "NON_ATTEINT")
+        self.assertEqual(data["GOLDEN_CONTEXT"], "NON_ATTEINT")
+        self.assertEqual(data["VRAM_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
 
         # Under linux-firmware PMU protocol, mb0=0, 0xfe, 0xcafebeef, active WPR1,
         # missing PMU flags, or proto=2 MUST ALL fail closed.
