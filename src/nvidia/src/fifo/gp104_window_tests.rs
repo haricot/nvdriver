@@ -1404,6 +1404,16 @@ struct ScrubSim {
     pramin: [u32; 16],
     corrupt_pramin_read: Option<usize>,
     stick_bar0_window_restore: bool,
+    acr_mode: bool,
+    acr_vram: std::collections::BTreeMap<u64, u32>,
+    acr_wpr_attr: [u32; 2],
+    acr_wpr1: [u32; 2],
+    acr_sec2_cpuctl: u32,
+    acr_sec2_mbox0: u32,
+    acr_sec2_bind_state: u32,
+    acr_runs: u32,
+    acr_bad_mask: bool,
+    acr_unload_timeout: bool,
 }
 
 impl ScrubSim {
@@ -1421,6 +1431,9 @@ impl ScrubSim {
             release_wpr2: true,
             bar0_window: 0x0000_0042,
             pramin: core::array::from_fn(|i| 0x1122_0000 + i as u32),
+            acr_wpr_attr: [0x0800_0000, 0x0800_0001],
+            acr_wpr1: [0x1fff_fe02, 0x0000_0003],
+            acr_sec2_cpuctl: 0x10,
             ..Self::default()
         }
     }
@@ -1521,9 +1534,12 @@ impl ScrubIo for ScrubSim {
             0x2_2700..=0x2_27fc => {
                 let i = (reg - 0x2_2700) / 4;
                 match i {
-                    0 => 0x8008_4001,     // base = 0x84000
-                    1 => 0x8000_1e06,     // reset bit 15 (bit 2 = valid reset)
+                    0 => 0x8008_4001,     // NVDEC base = 0x84000
+                    1 => 0x8000_1e06,     // reset bit 15
                     2 => (0x10 << 2) | 3, // TOP_NVDEC
+                    3 => 0x8c67_9c3e,     // SEC2 reset bit 14 (from run-KbKtIptZ)
+                    4 => 0x8000_0037,     // TOP_SEC2 (0x0d)
+                    5 => 0x0008_7095,     // SEC2 base = 0x87000
                     _ => 0,
                 }
             }
@@ -1558,15 +1574,41 @@ impl ScrubIo for ScrubSim {
                 _ => self.vpr_info,
             },
             0x10_0cd4 => match self.wpr_sel {
+                0 if self.acr_mode => self.acr_wpr_attr[0],
+                1 if self.acr_mode => self.acr_wpr_attr[1],
+                2 if self.acr_mode => self.acr_wpr1[0],
+                3 if self.acr_mode => self.acr_wpr1[1],
                 2 => 0x1fff_fe02,
                 3 => 0x0000_0003,
                 4 => self.wpr2[0],
                 5 => self.wpr2[1],
-                _ => 0,
+                _ => self.wpr_sel,
             },
             0x10_e5f4 => 0x1e00,
-            0x10_e5fc => 0x2060_01d3,
+            0x10_e5fc => {
+                if self.acr_mode {
+                    0x6860_01d3
+                } else {
+                    0x2060_01d3
+                }
+            }
             0x1700 => self.bar0_window,
+            0x70000 => 0,
+            0x10_0c80 => 0x0001_8000,
+            0x8_7108 => 0x2042_0100,
+            0x8_712c => 0x30,
+            0x8_710c => 0,
+            0x8_7008 => 8,
+            0x8_70dc => self.acr_sec2_bind_state,
+            0x8_7100 => self.acr_sec2_cpuctl,
+            0x8_7040 => self.acr_sec2_mbox0,
+            0x8_7044 => 0,
+            0x8_7000..=0x8_7fff if self.acr_mode => 0,
+            0x70_0000..=0x7f_fffc if self.acr_mode && (reg - 0x70_0000).is_multiple_of(4) => {
+                let phys =
+                    (u64::from(self.bar0_window & 0x00ff_ffff) << 16) + u64::from(reg - 0x70_0000);
+                *self.acr_vram.get(&phys).unwrap_or(&0)
+            }
             0x70_0000..=0x70_003c if (reg - 0x70_0000).is_multiple_of(4) => {
                 let idx = ((reg - 0x70_0000) / 4) as usize;
                 let word = self.pramin[idx];
@@ -1600,9 +1642,36 @@ impl ScrubIo for ScrubSim {
                     self.bar0_window = value;
                 }
             }
-            0x70_0000..=0x70_003c if (reg - 0x70_0000).is_multiple_of(4) => {
+            0x70_0000..=0x70_003c if !self.acr_mode && (reg - 0x70_0000).is_multiple_of(4) => {
                 let idx = ((reg - 0x70_0000) / 4) as usize;
                 self.pramin[idx] = value;
+            }
+            0x70_0000..=0x7f_fffc if self.acr_mode && (reg - 0x70_0000).is_multiple_of(4) => {
+                let phys =
+                    (u64::from(self.bar0_window & 0x00ff_ffff) << 16) + u64::from(reg - 0x70_0000);
+                self.acr_vram.insert(phys, value);
+            }
+            0x8_70a4 if value & 8 != 0 => self.acr_sec2_bind_state = 5 << 12,
+            0x8_7058 if value & 2 != 0 => self.acr_sec2_bind_state = 0,
+            0x8_7100 if value == 2 => {
+                self.acr_runs += 1;
+                if self.acr_runs == 1 {
+                    let lo = (0x1_fee8_0000u64 >> 12) as u32;
+                    let hi = ((0x1_fee8_0000u64 + 0x4_0000 - 1 - 0x1_ffff) >> 12) as u32;
+                    let mask = if self.acr_bad_mask { 0xf } else { 0xc };
+                    self.acr_wpr_attr = [0, (mask << 4) | 1];
+                    self.acr_wpr1 = [(lo << 4) | 2, (hi << 4) | 3];
+                    self.wpr2 = [0x1fff_fe04, 0x0000_0005];
+                    self.acr_sec2_cpuctl = 0x10;
+                    self.acr_sec2_mbox0 = 0;
+                } else if self.acr_unload_timeout {
+                    self.acr_sec2_cpuctl = 0;
+                } else {
+                    self.acr_wpr_attr = [0x0800_0000, 0x0800_0001];
+                    self.acr_wpr1 = [0x1fff_fe02, 0x0000_0003];
+                    self.acr_sec2_cpuctl = 0x10;
+                    self.acr_sec2_mbox0 = 0;
+                }
             }
             _ => {}
         }
@@ -1770,5 +1839,102 @@ fn vram_check_trial_success_mismatch_and_quarantine() {
     assert_eq!(q_sim.inner.scheduler, 127);
     assert!(q_sim.scrub_notes.contains(&(0x23, (-116i32) as u32)));
     assert!(q_sim.scrub_notes.contains(&(0x27, 1)));
+    assert!(q_sim.inner.notes.contains(&(0x76, 2)));
+}
+
+#[test]
+fn acr_check_trial_success_wpr_mismatch_and_quarantine() {
+    use crate::gpu::gp104_acr_lifecycle::{AcrFirmwareSet, AcrWorkspace};
+    let load_fw = |rel: &str| -> Option<Vec<u8>> {
+        let p = std::path::Path::new("/usr/lib/firmware").join(rel);
+        if !p.is_file() {
+            return None;
+        }
+        let real = std::fs::canonicalize(p).ok()?;
+        let out = std::process::Command::new("zstd")
+            .args(["-qdc", "--"])
+            .arg(real)
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let Some(fecs_bl) = load_fw("nvidia/gp104/gr/fecs_bl.bin.zst") else {
+        return;
+    };
+    let fecs_inst = load_fw("nvidia/gp104/gr/fecs_inst.bin.zst").unwrap();
+    let fecs_data = load_fw("nvidia/gp104/gr/fecs_data.bin.zst").unwrap();
+    let fecs_sig = load_fw("nvidia/gp104/gr/fecs_sig.bin.zst").unwrap();
+    let gpccs_bl = load_fw("nvidia/gp104/gr/gpccs_bl.bin.zst").unwrap();
+    let gpccs_inst = load_fw("nvidia/gp104/gr/gpccs_inst.bin.zst").unwrap();
+    let gpccs_data = load_fw("nvidia/gp104/gr/gpccs_data.bin.zst").unwrap();
+    let gpccs_sig = load_fw("nvidia/gp104/gr/gpccs_sig.bin.zst").unwrap();
+    let sec2_desc = load_fw("nvidia/gp104/sec2/desc-1.bin.zst").unwrap();
+    let sec2_image = load_fw("nvidia/gp104/sec2/image-1.bin.zst").unwrap();
+    let sec2_sig = load_fw("nvidia/gp104/sec2/sig-1.bin.zst").unwrap();
+    let acr_bl = load_fw("nvidia/gp104/acr/bl.bin.zst").unwrap();
+    let acr_load = load_fw("nvidia/gp104/acr/ucode_load.bin.zst").unwrap();
+    let acr_unload = load_fw("nvidia/gp104/acr/ucode_unload.bin.zst").unwrap();
+    let acr_unload_bl = load_fw("nvidia/gp104/acr/unload_bl.bin.zst").unwrap();
+    let fw = AcrFirmwareSet {
+        fecs_bl: &fecs_bl,
+        fecs_inst: &fecs_inst,
+        fecs_data: &fecs_data,
+        fecs_sig: &fecs_sig,
+        gpccs_bl: &gpccs_bl,
+        gpccs_inst: &gpccs_inst,
+        gpccs_data: &gpccs_data,
+        gpccs_sig: &gpccs_sig,
+        sec2_desc: &sec2_desc,
+        sec2_image: &sec2_image,
+        sec2_sig: &sec2_sig,
+        acr_bl: &acr_bl,
+        acr_load: &acr_load,
+        acr_unload: &acr_unload,
+        acr_unload_bl: &acr_unload_bl,
+    };
+    let blob = ScrubSim::synthetic_scrubber();
+    let mut ws = std::boxed::Box::new(AcrWorkspace::zeroed());
+
+    // 1. Clean operational pass: runlists restored, notes 0x30..=0x43 emitted.
+    let mut ok_sim = ScrubSim::new();
+    ok_sim.acr_mode = true;
+    let mut slot = Model::storage();
+    let rep = slot
+        .run_acr_check_trial(&mut ok_sim, &blob, &fw, &mut ws)
+        .unwrap();
+    assert!(rep.acr.wpr1_verified && rep.acr.wpr1_released_after_unload && !rep.acr.quarantined);
+    assert!(!rep.grants_vram_ownership() && !rep.fecs_started() && !rep.pmu_touched());
+    assert_eq!(ok_sim.inner.scheduler, 0);
+    let anotes: Vec<u32> = ok_sim
+        .scrub_notes
+        .iter()
+        .copied()
+        .filter_map(|(k, _)| (0x30..=0x43).contains(&k).then_some(k))
+        .collect();
+    assert_eq!(anotes, (0x30..=0x43).collect::<Vec<_>>());
+
+    // 2. WPR1 mask mismatch still runs unload and restores runlists (no quarantine).
+    let mut mm_sim = ScrubSim::new();
+    mm_sim.acr_mode = true;
+    mm_sim.acr_bad_mask = true;
+    let mut slot = Model::storage();
+    assert_eq!(
+        slot.run_acr_check_trial(&mut mm_sim, &blob, &fw, &mut ws),
+        Err(-5)
+    );
+    assert_eq!(mm_sim.inner.scheduler, 0);
+    assert!(mm_sim.scrub_notes.contains(&(0x42, 0)));
+
+    // 3. Unload timeout latches strict quarantine: -116, runlists stay parked (127).
+    let mut q_sim = ScrubSim::new();
+    q_sim.acr_mode = true;
+    q_sim.acr_unload_timeout = true;
+    let mut slot = Model::storage();
+    assert_eq!(
+        slot.run_acr_check_trial(&mut q_sim, &blob, &fw, &mut ws),
+        Err(-116)
+    );
+    assert_eq!(q_sim.inner.scheduler, 127);
+    assert!(q_sim.scrub_notes.contains(&(0x42, 1)));
     assert!(q_sim.inner.notes.contains(&(0x76, 2)));
 }

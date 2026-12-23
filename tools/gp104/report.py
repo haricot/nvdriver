@@ -1126,6 +1126,86 @@ def vram_check_findings(notes, result, read):
     )
 
 
+def acr_check_findings(notes, result, read):
+    """Decode bounded scrub + 3-client linux-firmware SEC2 ACR load/unload notes (0x0e30..=0x0e43).
+
+    Never grants VRAM ownership, runlist ownership, FECS readiness, or runtime activation.
+    """
+    scrub_ok = scrub_trial_findings(notes, result, read)
+    cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
+    tail = notes[cut:]
+    a_keys = [k - 0xe30 for k, _ in tail if 0xe30 <= k <= 0xe43]
+    a_values = {k - 0xe30: v for k, v in tail if 0xe30 <= k <= 0xe43}
+    result["VRAM_OWNERSHIP"] = "NON_ETABLIE"
+    result["VRAM_REUSE"] = "REFUSEE"
+    result["RUNLIST_OWNERSHIP"] = "NON_ETABLIE"
+    result["NVDEC_FALCON_AUTH"] = "NON_DEMONTREE_PAR_HALT"
+    result["FIRMWARE_AUTH"] = "NON_ATTEINT"
+    result["FECS_READY"] = "NON_ATTEINT"
+    result["GOLDEN_CONTEXT"] = "NON_ATTEINT"
+    result["PMU_RESET"] = "NON_ATTEINT"
+    result["PMU_START"] = "NON_ATTEINT"
+    result["RM_RUNTIME_ACTIVATION"] = "NON_ATTEINT"
+    result["ACR_SEC2_BOOT"] = "NON_ATTEINT"
+    result["ACR_WPR_READBACK"] = "NON_ATTEINT"
+    result["ACR_UNLOAD"] = "NON_ATTEINT"
+    result["ACR_SEC2_PMC_RETOUR"] = "INCONNU"
+    result["ACR_WINDOW_RETOUR"] = "INCONNU"
+
+    if 0x01 in a_values and 0x02 in a_values:
+        result["ACR_SHADOW_BASE"] = f"{(a_values[0x01] | (a_values[0x02] << 32)):#x}"
+    if 0x03 in a_values and 0x04 in a_values:
+        result["ACR_PROTECTED_BASE"] = f"{(a_values[0x03] | (a_values[0x04] << 32)):#x}"
+    if 0x05 in a_values:
+        result["ACR_CHECK_RC"] = _signed_i32(a_values[0x05])
+    if 0x06 in a_values:
+        result["ACR_STAGE_ERR"] = a_values[0x06]
+    if 0x07 in a_values:
+        result["ACR_LOAD_MAILBOX0"] = f"{a_values[0x07]:08x}"
+    if 0x08 in a_values:
+        result["ACR_LOAD_MAILBOX1"] = f"{a_values[0x08]:08x}"
+    if 0x0b in a_values:
+        result["ACR_WPR1_MASK"] = f"{a_values[0x0b]:#x}"
+    if 0x0c in a_values:
+        result["ACR_WPR2_INACTIF"] = "OUI" if a_values[0x0c] else "NON"
+    if 0x0d in a_values:
+        result["ACR_UNLOAD_MAILBOX0"] = f"{a_values[0x0d]:08x}"
+    if 0x0e in a_values and 0x0f in a_values:
+        result["ACR_WPR1_APRES_UNLOAD"] = f"{a_values[0x0e]:08x} {a_values[0x0f]:08x}"
+    if 0x10 in a_values:
+        result["ACR_SEC2_PMC_APRES"] = f"{a_values[0x10]:08x}"
+        result["ACR_SEC2_PMC_RETOUR"] = "CONFIRME" if a_values[0x10] == 0x40002121 else "NON_CONFIRME"
+    if 0x11 in a_values:
+        result["ACR_WINDOW_RETOUR"] = "CONFIRME" if a_values[0x11] else "NON_CONFIRME"
+    if 0x13 in a_values:
+        result["ACR_WPR_READBACK_ERR"] = a_values[0x13]
+    if a_values.get(0x12):
+        result["NVDEC_QUARANTAINE"] = "ACTIVE"
+        result["ETAT_FINAL"] = "QUARANTAINE_LISTES_SUSPENDUES"
+    if a_values.get(0x05) == 0 and a_values.get(0x06) == 0 and a_values.get(0x07) == 0 and a_values.get(0x0b) == 0xc and a_values.get(0x0c) == 1:
+        result["ACR_SEC2_BOOT"] = "PASS"
+        result["ACR_WPR_READBACK"] = "PASS"
+        result["ACR_UNLOAD"] = "PASS"
+    elif 0x05 in a_values:
+        result["ACR_SEC2_BOOT"] = "FAIL" if a_values.get(0x06) in (10, 11, 12, 13, 14) else "ATTEINT"
+        result["ACR_WPR_READBACK"] = "FAIL" if a_values.get(0x06) == 15 else ("PASS" if a_values.get(0x0b) == 0xc and a_values.get(0x0c) == 1 else "NON_ATTEINT")
+        result["ACR_UNLOAD"] = "FAIL" if a_values.get(0x06) in (16, 17, 18, 19, 20, 21) else "NON_ATTEINT"
+    return (
+        scrub_ok
+        and a_keys == list(range(0x14))
+        and a_values[0x00] == 1
+        and a_values[0x05] == 0
+        and a_values[0x06] == 0
+        and a_values[0x07] == 0
+        and a_values[0x0b] == 0xc
+        and a_values[0x0c] == 1
+        and a_values[0x0d] == 0
+        and a_values[0x10] == 0x40002121
+        and a_values[0x11] == 1
+        and a_values[0x12] == 0
+    )
+
+
 def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify=False):
     """Only a complete single transaction proves a temporary scheduling hold."""
     cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
@@ -1417,14 +1497,14 @@ def verdict(directory, mode):
         result["HOST_APERTURES"] = "FAIL"
     pmu = mode == "pmu-observe"
     claimed = (display and (probe[:3] if pmu else probe) == PROBE
-               and read("claims") == ("0 1 3" if mode in ("nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check") else "1 3"))
+               and read("claims") == ("0 1 3" if mode in ("nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check") else "1 3"))
     if claimed:
         result["HOST_APERTURES"] = "PASS"
     if mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe", "window-observe",
-                "nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check"):
-        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check"):
+                "nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check"):
+        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check"):
             result.update(NVDEC_RELEVES="INCOMPLETS", NVDEC_START="NON_ATTEINT",
-                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check") else "NON_LUE",
+                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check") else "NON_LUE",
                           NVDEC_OWNERSHIP="NON_ETABLIE")
         if mode == "mire-observe":
             result.update(MIRE_VISIBLE="NON_CONFIRMEE", IMAGE_RESTORED="NON_CONFIRMEE",
@@ -1444,7 +1524,9 @@ def verdict(directory, mode):
         if (not claimed or (directory / "first-open.errno").exists() or
                 any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
             return result, False
-        if mode == "gp104-vram-check":
+        if mode == "gp104-acr-check":
+            ok = acr_check_findings(notes, result, read)
+        elif mode == "gp104-vram-check":
             ok = vram_check_findings(notes, result, read)
         elif mode == "nvdec-scrub-trial":
             ok = scrub_trial_findings(notes, result, read)

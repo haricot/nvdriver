@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/mm.h>
 #include <linux/string.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -111,14 +112,113 @@ module_param(gp104_vram_check, bool, 0400);
 MODULE_PARM_DESC(gp104_vram_check,
     "Laboratory only: opt-in safe-page PRAMIN VRAM roundtrip after clean signed NVDEC scrub");
 
+static bool gp104_acr_check;
+module_param(gp104_acr_check, bool, 0400);
+MODULE_PARM_DESC(gp104_acr_check,
+    "Laboratory only: opt-in 3-client linux-firmware SEC2 ACR load/unload check after clean NVDEC scrub");
+
 /* The exact 580.178.04 GP104 +450 image after _nv016965rm, production
  * signature, including the entire data segment. No hash supplied by the
  * file or by userspace. This never attests to Falcon execution. */
+struct gp104_acr_slice {
+    const u8 *ptr;
+    size_t len;
+};
+
+struct gp104_acr_spec {
+    const char *path;
+    size_t size;
+    u8 sha256[32];
+};
+
+#define GP104_ACR_FW_COUNT 15
+#define GP104_ACR_WS_BYTES ((262144u) + (65536u) + (24576u))
+
 struct gp104_images {
     const struct firmware *hs;
     const struct firmware *ls;
     const struct firmware *scrubber;
+    const struct firmware *acr[GP104_ACR_FW_COUNT];
 };
+
+static const struct gp104_acr_spec gp104_acr_specs[GP104_ACR_FW_COUNT] = {
+    { "nvidia/gp104/gr/fecs_bl.bin", 576,
+      { 0x58,0xa1,0x49,0x06,0xa9,0xad,0x69,0xa1,0x41,0xea,0x41,0x74,0x81,0xa9,0x46,0x49,
+        0x28,0xaa,0x0e,0x56,0xcf,0xf9,0x8a,0x35,0x75,0x3d,0x71,0x2a,0x91,0x02,0x9a,0xc7 } },
+    { "nvidia/gp104/gr/fecs_inst.bin", 22760,
+      { 0xd4,0xf0,0x70,0x6e,0x22,0x6f,0xd4,0x47,0x89,0x9f,0xa0,0x5b,0xdc,0x94,0xa6,0xed,
+        0x3f,0x71,0xc6,0x7e,0x3e,0xbd,0xb8,0x81,0xf4,0x7e,0xcd,0x0c,0x7d,0x29,0x4e,0x63 } },
+    { "nvidia/gp104/gr/fecs_data.bin", 2576,
+      { 0x5d,0xc0,0x52,0x87,0x18,0xdc,0xff,0x24,0xa2,0x92,0xfb,0x4a,0x92,0xbd,0x1d,0x73,
+        0x96,0x7e,0xeb,0x11,0xe2,0xe8,0x38,0x85,0x28,0x53,0x49,0x6e,0xde,0x46,0xde,0xa0 } },
+    { "nvidia/gp104/gr/fecs_sig.bin", 192,
+      { 0x9a,0x47,0x56,0x0b,0x4a,0x60,0xc6,0xc2,0x03,0xfe,0xd3,0xe4,0xdb,0xbf,0x5d,0xb5,
+        0xda,0x48,0x14,0x00,0xee,0x13,0xb9,0x4c,0x92,0x1f,0xf9,0xf7,0x03,0x60,0x9b,0x9f } },
+    { "nvidia/gp104/gr/gpccs_bl.bin", 576,
+      { 0xaf,0x1d,0x42,0x21,0x9e,0x81,0x84,0xc1,0x0a,0xb8,0x9f,0xcd,0x93,0x60,0x7b,0x36,
+        0xb2,0x24,0x0c,0x9c,0x56,0xe2,0x39,0xec,0x79,0x79,0x46,0x89,0x0c,0x80,0x64,0xc2 } },
+    { "nvidia/gp104/gr/gpccs_inst.bin", 13307,
+      { 0x36,0xad,0x0e,0xe7,0x4d,0xe6,0xb7,0x9a,0x41,0x01,0xcc,0x6c,0x4d,0x4a,0xa7,0x61,
+        0x8c,0x49,0xa9,0x67,0x57,0x1c,0x04,0x4b,0x37,0xf5,0x1d,0x0f,0x53,0x6c,0xd5,0x2c } },
+    { "nvidia/gp104/gr/gpccs_data.bin", 1832,
+      { 0x6d,0xb5,0x4b,0x7a,0x0b,0x75,0xac,0x9f,0xbb,0x8f,0xeb,0x64,0x48,0x8c,0x36,0xc8,
+        0x43,0xee,0xc4,0x7b,0xf4,0xdc,0xcd,0x72,0xb2,0x9b,0x7f,0x4c,0x55,0xbd,0xee,0x5e } },
+    { "nvidia/gp104/gr/gpccs_sig.bin", 192,
+      { 0x34,0x68,0x06,0x2a,0x8f,0x2e,0x02,0xb4,0x7a,0x00,0x99,0x3e,0x61,0x90,0xfb,0xd2,
+        0x56,0x97,0x47,0xb4,0x30,0x4f,0xe9,0xeb,0x06,0xf9,0x3f,0xda,0xcb,0x62,0x62,0x99 } },
+    { "nvidia/gp104/sec2/desc-1.bin", 656,
+      { 0x0d,0x0c,0xe7,0x98,0x82,0x81,0xfc,0x91,0x15,0xd3,0xc6,0x32,0x0e,0x7b,0x90,0x4d,
+        0x53,0x07,0x19,0xdd,0xea,0xcd,0xd8,0x5e,0xa2,0x9f,0x74,0x4b,0xa7,0xb0,0x39,0xee } },
+    { "nvidia/gp104/sec2/image-1.bin", 109568,
+      { 0x90,0x40,0x4a,0x9c,0x36,0x5e,0xb9,0xb2,0xd3,0xf6,0x92,0xc2,0x55,0xbc,0x3b,0x50,
+        0xaf,0x93,0x13,0xcc,0xae,0x73,0x30,0x6d,0xf3,0x69,0xec,0x71,0x2c,0x4b,0x51,0x1e } },
+    { "nvidia/gp104/sec2/sig-1.bin", 192,
+      { 0x14,0xc3,0x52,0x44,0x27,0xb0,0x8a,0x6d,0xca,0x1f,0xc8,0x46,0xf3,0x83,0x03,0x87,
+        0xee,0x83,0x5c,0x32,0x57,0x79,0x28,0x60,0x78,0x3e,0x5e,0x41,0x48,0x83,0x3e,0xbb } },
+    { "nvidia/gp104/acr/bl.bin", 1280,
+      { 0x01,0x32,0x6c,0xc9,0x97,0x71,0x6b,0xeb,0xb0,0xea,0xb9,0xfe,0x1f,0x46,0x3f,0xff,
+        0xa0,0xee,0x58,0x60,0x79,0xe4,0xca,0x0e,0x5b,0xb0,0x96,0xab,0x6f,0xcf,0xed,0xab } },
+    { "nvidia/gp104/acr/ucode_load.bin", 17152,
+      { 0x5d,0x2c,0xe9,0x2a,0x78,0x1c,0x6c,0x42,0xa7,0x81,0xa5,0x0b,0xad,0xfb,0xfc,0x7d,
+        0xb9,0x26,0x79,0x45,0x99,0x6e,0xe4,0x6a,0xaa,0x15,0x42,0x9f,0xac,0xdf,0x29,0x20 } },
+    { "nvidia/gp104/acr/ucode_unload.bin", 3328,
+      { 0x1f,0x13,0x9e,0x5a,0xda,0x19,0x3f,0xc1,0x91,0xed,0x9a,0x23,0x5a,0x53,0x90,0x10,
+        0x76,0xd0,0x00,0x8f,0x3e,0xa1,0x5a,0xb7,0xca,0x66,0xd3,0x37,0x48,0xea,0x6a,0x03 } },
+    { "nvidia/gp104/acr/unload_bl.bin", 1280,
+      { 0xdc,0xee,0x20,0xbf,0xa5,0x64,0xda,0x6a,0x8f,0xad,0xc2,0x1d,0xd9,0xe0,0x08,0x7d,
+        0x45,0xf6,0x30,0xb8,0xb1,0x8f,0x8e,0x29,0x69,0x54,0xa3,0xb8,0xf0,0xe2,0x81,0x73 } },
+};
+
+static int gp104_verify_acr_fw(const struct gp104_images *images)
+{
+#if IS_REACHABLE(CONFIG_CRYPTO_LIB_SHA256) && defined(NV_RS_RETAINED_AVAILABLE) && !defined(NV_RS_PCI_TEST_EDU)
+    u8 digest[SHA256_DIGEST_SIZE];
+    unsigned int i;
+
+    for (i = 0; i < GP104_ACR_FW_COUNT; i++) {
+        const struct firmware *f = images->acr[i];
+
+        if (!f || !f->data || f->size != gp104_acr_specs[i].size)
+            return -EBADMSG;
+        sha256(f->data, f->size, digest);
+        if (memcmp(digest, gp104_acr_specs[i].sha256, sizeof(digest)))
+            return -EKEYREJECTED;
+    }
+    return 0;
+#else
+    return -EOPNOTSUPP;
+#endif
+}
+
+static void gp104_release_acr_fw(struct gp104_images *images)
+{
+    unsigned int i;
+
+    for (i = 0; i < GP104_ACR_FW_COUNT; i++) {
+        release_firmware(images->acr[i]);
+        images->acr[i] = NULL;
+    }
+}
 
 static int gp104_scrubber_image(const struct firmware *scrubber)
 {
@@ -184,6 +284,12 @@ extern int nv_rs_gp104_vram_check_window(void *lease, void *owner, void *memory,
                                          int (*check)(void *, void *),
                                          const u8 *records, const u8 *scrubber,
                                          size_t scrubber_len);
+extern int nv_rs_gp104_acr_check_window(void *lease, void *owner, void *memory,
+                                        int (*check)(void *, void *),
+                                        const u8 *records, const u8 *scrubber,
+                                        size_t scrubber_len,
+                                        const struct gp104_acr_slice *slices,
+                                        void *workspace, size_t workspace_len);
 extern int nv_rs_gp104_provider_valid(void *lease, void *owner, const void *memory,
                                       const u8 *records);
 
@@ -204,6 +310,7 @@ static void gp104_provider_release(struct device *dev, void *data)
 
     atomic_set(&provider->state, GP104_REVOKED);
     if (provider->images.hs) {
+        gp104_release_acr_fw(&provider->images);
         release_firmware(provider->images.scrubber);
         release_firmware(provider->images.ls);
         release_firmware(provider->images.hs);
@@ -292,14 +399,24 @@ static int gp104_provider_commit(struct nv_rs_retained *p, void *memory,
         return -ESTALE;
     provider->images = *images;
     if (atomic_cmpxchg(&provider->state, GP104_PENDING, GP104_RETAINED) != GP104_PENDING) {
+        unsigned int i;
+
         provider->images.hs = NULL;
         provider->images.ls = NULL;
         provider->images.scrubber = NULL;
+        for (i = 0; i < GP104_ACR_FW_COUNT; i++)
+            provider->images.acr[i] = NULL;
         return -ESTALE;
     }
     images->hs = NULL;
     images->ls = NULL;
     images->scrubber = NULL;
+    {
+        unsigned int i;
+
+        for (i = 0; i < GP104_ACR_FW_COUNT; i++)
+            images->acr[i] = NULL;
+    }
     return 0;
 }
 
@@ -372,14 +489,37 @@ static int window_run(struct nv_rs_retained *p, void *memory, struct gp104_image
         rc = gp104_scrubber_image(fw->scrubber);
         if (rc)
             goto out;
-        if (gp104_vram_check)
+        if (gp104_acr_check) {
+            struct gp104_acr_slice slices[GP104_ACR_FW_COUNT];
+            void *ws;
+            unsigned int i;
+
+            rc = gp104_verify_acr_fw(fw);
+            if (rc)
+                goto out;
+            for (i = 0; i < GP104_ACR_FW_COUNT; i++) {
+                slices[i].ptr = fw->acr[i]->data;
+                slices[i].len = fw->acr[i]->size;
+            }
+            ws = kvzalloc(GP104_ACR_WS_BYTES, GFP_KERNEL);
+            if (!ws) {
+                rc = -ENOMEM;
+                goto out;
+            }
+            rc = nv_rs_gp104_acr_check_window(p->lease, p, memory, window_owned,
+                                              fw->ls->data, fw->scrubber->data,
+                                              fw->scrubber->size, slices,
+                                              ws, GP104_ACR_WS_BYTES);
+            kvfree(ws);
+        } else if (gp104_vram_check) {
             rc = nv_rs_gp104_vram_check_window(p->lease, p, memory, window_owned,
                                                fw->ls->data, fw->scrubber->data,
                                                fw->scrubber->size);
-        else
+        } else {
             rc = nv_rs_gp104_scrub_window(p->lease, p, memory, window_owned,
                                           fw->ls->data, fw->scrubber->data,
                                           fw->scrubber->size);
+        }
     } else {
         rc = nv_rs_gp104_window(p->lease, p, memory, window_owned,
                                 qualify ? 3 :
@@ -543,6 +683,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * userspace open. Validate policy before even considering ReBAR. */
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
         return -EINVAL;
+    if (gp104_acr_check && (!gp104_nvdec_scrub || gp104_vram_check))
+        return -EINVAL;
     if (gp104_vram_check && !gp104_nvdec_scrub)
         return -EINVAL;
     if (gp104_nvdec_scrub && !gp104_nvdec_qualify)
@@ -591,6 +733,15 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         if (!error)
             error = gp104_scrubber_image(fw.scrubber);
     }
+    if (!error && gp104_acr_check) {
+        unsigned int i;
+
+        for (i = 0; i < GP104_ACR_FW_COUNT && !error; i++)
+            error = request_firmware_direct(&fw.acr[i], gp104_acr_specs[i].path,
+                                            &pdev->dev);
+        if (!error)
+            error = gp104_verify_acr_fw(&fw);
+    }
     if (!error) {
         /* Pin the already active device across the private lease, FIFO
          * construction, PMC return and final checks. Never request resume
@@ -605,6 +756,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
             return error; /* provider owns files and the power pin */
         pm_runtime_put_noidle(&pdev->dev);
     }
+    gp104_release_acr_fw(&fw);
     release_firmware(fw.scrubber);
     release_firmware(fw.ls);
     release_firmware(fw.hs);

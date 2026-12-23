@@ -162,6 +162,18 @@ class Session(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.shell(cmd + "nvdec-scrub-trial")
         vram.write_text("N")
+        acr = self.root / "gp104_acr_check"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "gp104-acr-check")
+        acr.write_text("Y")
+        self.shell(cmd + "gp104-acr-check")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "nvdec-scrub-trial")
+        vram.write_text("Y")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "gp104-acr-check")
+        vram.write_text("N")
+        acr.write_text("N")
         scrub.write_text("N")
         qualify.write_text("N")
         capacity.write_text("N")
@@ -216,7 +228,8 @@ class Session(unittest.TestCase):
                            ("surface-observe", "OUI EVO"), ("mire-observe", "OUI MIRE"),
                            ("window-observe", "OUI LISTES"), ("nvdec-observe", "OUI NVDEC"),
                            ("nvdec-capacity", "OUI CAPACITE"), ("nvdec-qualification", "OUI QUALIFICATION"),
-                           ("nvdec-scrub-trial", "OUI SCRUB"), ("gp104-vram-check", "OUI VRAM")):
+                           ("nvdec-scrub-trial", "OUI SCRUB"), ("gp104-vram-check", "OUI VRAM"),
+                           ("gp104-acr-check", "OUI ACR")):
             command = f'mode={mode}; fail() {{ exit 1; }}; confirm_local'
             self.shell(command + f' <<< "{word}"')
             for other in ("", "OUI", "OUI PMU", "OUI PMU ", "OUI DMA", "OUI DMA ",
@@ -224,7 +237,7 @@ class Session(unittest.TestCase):
                           "OUI ROUTES", "OUI SOR1", "OUI EVO", "OUI EVO ", "OUI MIRE", "OUI MIRE ",
                           "OUI LISTES", "OUI LISTES ", "OUI NVDEC", "OUI NVDEC ", "OUI CAPACITE", "OUI CAPACITE ",
                           "OUI QUALIFICATION", "OUI QUALIFICATION ", "OUI SCRUB", "OUI SCRUB ",
-                          "OUI VRAM", "OUI VRAM "):
+                          "OUI VRAM", "OUI VRAM ", "OUI ACR", "OUI ACR "):
                 if other != word:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.shell(command + f' <<< "{other}"')
@@ -234,9 +247,9 @@ class Session(unittest.TestCase):
     def test_confirmed_nvdec_preserves_last_across_modes(self):
         last = self.root / "last"
         last.mkdir()
-        for token in ("NVDEC", "CAPACITE", "QUALIFICATION", "SCRUB", "VRAM"):
+        for token in ("NVDEC", "CAPACITE", "QUALIFICATION", "SCRUB", "VRAM", "ACR"):
             (last / "launch.log").write_text(f"CONFIRMATION_{token}=ACCEPTEE\n")
-            for mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "window-observe", "local", "live", "mire-observe"):
+            for mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "window-observe", "local", "live", "mire-observe"):
                 command = ('state=.; fail() { exit 17; }; read_receipt() { exit 18; }; '
                            f'mode={mode}; start_user')
                 with self.assertRaises(subprocess.CalledProcessError) as failed:

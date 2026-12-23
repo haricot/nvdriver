@@ -570,6 +570,72 @@ class Laboratory(unittest.TestCase):
         self.assertEqual(data["FIRMWARE_AUTH"], "NON_ATTEINT")
         self.assertEqual(data["ETAT_FINAL"], "PROGRAMMATION_RETABLIE")
 
+    def test_acr_check_report_distinguishes_pass_wpr_mismatch_and_quarantine(self):
+        from test_dma import fixture
+        self.write("detached", report.BDF)
+        self.write("claims", "0 1 3")
+        self.write("console", "nvrs-gp104")
+        self.write("lsfm", "host-retained")
+        (self.directory / "first-open.errno").unlink()
+        base_dma = fixture()
+        wkp = [
+            (0x0e00, 1), (0x0e01, 0), (0x0e02, 0), (0x0e03, 0), (0x0e04, 0),
+            (0x0e05, 0x10), (0x0e06, 0x10), (0x0e07, 0x3002), (0x0e08, 0x2a),
+            (0x0e09, 0x1ffffe04), (0x0e0a, 0x00000005), (0x0e0b, 0x40002121), (0x0e0c, 0),
+            (0x0e0d, 0x00001e00), (0x0e0e, 0x206001d3), (0x0e0f, 0x00001e00), (0x0e10, 0x686001d3),
+        ]
+
+        def acr_notes(rc=0, err=0, mb0=0, mask=0xc, wpr2_ok=1, umb0=0, pmc=0x40002121, win=1, q=0, rberr=0):
+            return [
+                (0x0e30, 1), (0x0e31, 0xfee40000), (0x0e32, 1), (0x0e33, 0xfee80000), (0x0e34, 1),
+                (0x0e35, rc & 0xffffffff), (0x0e36, err), (0x0e37, mb0), (0x0e38, 0),
+                (0x0e39, 0xfee80000), (0x0e3a, 0xfeebffff), (0x0e3b, mask), (0x0e3c, wpr2_ok),
+                (0x0e3d, umb0), (0x0e3e, 0x1ffffe02), (0x0e3f, 0x00000003),
+                (0x0e40, pmc), (0x0e41, win), (0x0e42, q), (0x0e43, rberr),
+            ]
+
+        tail_ok = [(0x0d58, 0), (0x0d59, 0), (0x0d5a, 0), (0x0d5b, 1),
+                   (0x0d7e, 1), (0x0d60, 1), (0x0dff, 0)]
+        data, ok = self.run_report(base_dma + wkp + acr_notes() + tail_ok, "gp104-acr-check")
+        self.assertTrue(ok)
+        self.assertEqual(data["ACR_SEC2_BOOT"], "PASS")
+        self.assertEqual(data["ACR_WPR_READBACK"], "PASS")
+        self.assertEqual(data["ACR_UNLOAD"], "PASS")
+        self.assertEqual(data["ACR_SEC2_PMC_RETOUR"], "CONFIRME")
+        self.assertEqual(data["ACR_WINDOW_RETOUR"], "CONFIRME")
+        self.assertEqual(data["FECS_READY"], "NON_ATTEINT")
+        self.assertEqual(data["GOLDEN_CONTEXT"], "NON_ATTEINT")
+        self.assertEqual(data["PMU_RESET"], "NON_ATTEINT")
+        self.assertEqual(data["VRAM_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+        self.assertEqual(data["RM_RUNTIME_ACTIVATION"], "NON_ATTEINT")
+        self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_DEMONTREE_PAR_HALT")
+
+        # WPR1 mismatch with clean unload fails closed without quarantine.
+        self.write("lsfm", "unavailable")
+        tail_mm = [(0x0d58, (-5) & 0xffffffff), (0x0d59, 0), (0x0d5a, 0), (0x0dff, (-5) & 0xffffffff)]
+        data, ok = self.run_report(
+            base_dma + wkp + acr_notes(rc=-5, err=15, mask=0xf, rberr=5) + tail_mm,
+            "gp104-acr-check",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(data["ACR_WPR_READBACK"], "FAIL")
+        self.assertEqual(data["NVDEC_QUARANTAINE"], "AUCUNE")
+        self.assertEqual(data["VRAM_OWNERSHIP"], "NON_ETABLIE")
+
+        # Unverified unload latches strict quarantine.
+        tail_q = [(0x0d76, 2), (0x0d58, (-116) & 0xffffffff), (0x0d59, 7), (0x0d5a, 0), (0x0dff, (-116) & 0xffffffff)]
+        data, ok = self.run_report(
+            base_dma + wkp + acr_notes(rc=-116, err=17, umb0=0x11, pmc=0x40006121, win=0, q=1) + tail_q,
+            "gp104-acr-check",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(data["ACR_UNLOAD"], "FAIL")
+        self.assertEqual(data["ACR_SEC2_PMC_RETOUR"], "NON_CONFIRME")
+        self.assertEqual(data["ACR_WINDOW_RETOUR"], "NON_CONFIRME")
+        self.assertEqual(data["NVDEC_QUARANTAINE"], "ACTIVE")
+        self.assertEqual(data["ETAT_FINAL"], "QUARANTAINE_LISTES_SUSPENDUES")
+
     def test_reject_partial_duplicate_bad_selector_or_pri_fault(self):
         self.check_resources()
         for notes in [self.notes[:-1], self.notes + [(0x310, 0)], self.notes * 2,

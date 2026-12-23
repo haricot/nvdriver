@@ -36,6 +36,7 @@ struct Window<'a> {
     check: Check,
     nvdec_mode: u32,
     vram_check: bool,
+    acr_check: bool,
     fifo: Option<Owner>,
     lost: bool,
 }
@@ -210,6 +211,7 @@ pub unsafe extern "C" fn nv_rs_gp104_window(
             check,
             nvdec_mode,
             vram_check: false,
+            acr_check: false,
             fifo: None,
             lost: false,
         })
@@ -283,6 +285,47 @@ fn vram_reg_allowed(reg: u32) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn acr_reg_allowed(reg: u32) -> bool {
+    if reg == 0x1700 || ((0x70_0000..0x80_0000).contains(&reg) && reg & 3 == 0) {
+        return true;
+    }
+    matches!(
+        reg,
+        0x70000
+            | 0x10_0c80
+            | 0x10_0cb8
+            | 0x10_0cbc
+            | 0x10_0cec
+            | 0x8_7004
+            | 0x8_7008
+            | 0x8_7014
+            | 0x8_7040
+            | 0x8_7044
+            | 0x8_7048
+            | 0x8_7054
+            | 0x8_7058
+            | 0x8_7084
+            | 0x8_7090
+            | 0x8_70a4
+            | 0x8_70dc
+            | 0x8_7100
+            | 0x8_7104
+            | 0x8_7108
+            | 0x8_710c
+            | 0x8_712c
+            | 0x8_7130
+            | 0x8_7180
+            | 0x8_7184
+            | 0x8_7188
+            | 0x8_71c0
+            | 0x8_71c4
+            | 0x8_7240
+            | 0x8_73c0
+            | 0x8_7604
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
     fn delay_us(&mut self, microseconds: u32) {
         unsafe { nv_rs_os_busy_us(microseconds) };
@@ -300,7 +343,10 @@ impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
         if self.lost {
             return Err(-116);
         }
-        if !scrub_reg_allowed(reg, false) && !(self.vram_check && vram_reg_allowed(reg)) {
+        if !scrub_reg_allowed(reg, false)
+            && !(self.vram_check && vram_reg_allowed(reg))
+            && !(self.acr_check && acr_reg_allowed(reg))
+        {
             return Err(-22);
         }
         let mut word = 0;
@@ -310,7 +356,10 @@ impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
     }
 
     fn scrub_write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
-        if !scrub_reg_allowed(reg, true) && !(self.vram_check && vram_reg_allowed(reg)) {
+        if !scrub_reg_allowed(reg, true)
+            && !(self.vram_check && vram_reg_allowed(reg))
+            && !(self.acr_check && acr_reg_allowed(reg))
+        {
             return Err(-22);
         }
         self.owned()?;
@@ -363,6 +412,7 @@ pub unsafe extern "C" fn nv_rs_gp104_scrub_window(
         check,
         nvdec_mode: 3,
         vram_check: false,
+        acr_check: false,
         fifo: None,
         lost: false,
     };
@@ -416,12 +466,111 @@ pub unsafe extern "C" fn nv_rs_gp104_vram_check_window(
         check,
         nvdec_mode: 3,
         vram_check: true,
+        acr_check: false,
         fifo: None,
         lost: false,
     };
     let blob = unsafe { core::slice::from_raw_parts(scrubber, scrubber_len) };
     slot.storage
         .run_vram_check_trial(&mut window, blob)
+        .map(|_| 0)
+        .unwrap_or_else(|e| e)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[repr(C)]
+pub struct AcrSlice {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+/// Dedicated bounded scrub + 3-client `linux-firmware` SEC2 ACR load/unload trial.
+/// Keeps all prior window ABIs unchanged. Caller passes a zeroed heap workspace
+/// of size `size_of::<AcrWorkspace>()` (`352256` bytes) and exactly 15 immutable
+/// verified firmware slices.
+///
+/// # Safety
+/// Same ownership, console, exclusive BAR0, PCI config lock, lifetime, and
+/// immutable firmware guarantees as [`nv_rs_gp104_scrub_window`].
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp104_acr_check_window(
+    pci: *mut c_void,
+    console: *mut c_void,
+    memory: *mut c_void,
+    check: Option<Check>,
+    records: *const u8,
+    scrubber: *const u8,
+    scrubber_len: usize,
+    slices: *const AcrSlice,
+    workspace: *mut c_void,
+    workspace_len: usize,
+) -> i32 {
+    use nv_rs_core::gpu::gp104_acr_lifecycle::{AcrFirmwareSet, AcrWorkspace};
+
+    let Some(check) = check else { return -22 };
+    if pci.is_null()
+        || console.is_null()
+        || memory.is_null()
+        || records.is_null()
+        || scrubber.is_null()
+        || scrubber_len == 0
+        || scrubber_len > 65536
+        || slices.is_null()
+        || workspace.is_null()
+        || workspace_len != core::mem::size_of::<AcrWorkspace>()
+        || !memory.cast::<Allocation>().is_aligned()
+        || !workspace.cast::<AcrWorkspace>().is_aligned()
+    {
+        return -22;
+    }
+    let slice_arr = unsafe { core::slice::from_raw_parts(slices, 15) };
+    let mut parts: [&[u8]; 15] = [&[]; 15];
+    for (i, s) in slice_arr.iter().enumerate() {
+        if s.ptr.is_null() || s.len == 0 || s.len > 262_144 {
+            return -22;
+        }
+        parts[i] = unsafe { core::slice::from_raw_parts(s.ptr, s.len) };
+    }
+    let acr_fw = AcrFirmwareSet {
+        fecs_bl: parts[0],
+        fecs_inst: parts[1],
+        fecs_data: parts[2],
+        fecs_sig: parts[3],
+        gpccs_bl: parts[4],
+        gpccs_inst: parts[5],
+        gpccs_data: parts[6],
+        gpccs_sig: parts[7],
+        sec2_desc: parts[8],
+        sec2_image: parts[9],
+        sec2_sig: parts[10],
+        acr_bl: parts[11],
+        acr_load: parts[12],
+        acr_unload: parts[13],
+        acr_unload_bl: parts[14],
+    };
+    let slot = unsafe { &mut *memory.cast::<Allocation>() };
+    if !slot.pci.is_null() {
+        return -16;
+    }
+    slot.pci = pci;
+    slot.console = console;
+    slot.records = records;
+    let mut window = Window {
+        records: Some(unsafe { core::slice::from_raw_parts(records, 5 * 192) }),
+        pci,
+        console,
+        check,
+        nvdec_mode: 3,
+        vram_check: false,
+        acr_check: true,
+        fifo: None,
+        lost: false,
+    };
+    let blob = unsafe { core::slice::from_raw_parts(scrubber, scrubber_len) };
+    let ws = unsafe { &mut *workspace.cast::<AcrWorkspace>() };
+    slot.storage
+        .run_acr_check_trial(&mut window, blob, &acr_fw, ws)
         .map(|_| 0)
         .unwrap_or_else(|e| e)
 }
