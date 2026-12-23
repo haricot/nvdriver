@@ -61,9 +61,9 @@ pub const PMC_OFF: u32 = 0x4000_2121;
 /// Exact size of the 3-client `Placement` (`2 * 256 KiB + 64 KiB + 24 KiB = 600 KiB`).
 pub const PLACEMENT_SPAN_BYTES: u64 = 2 * REGION + CODE_BYTES + INSTANCE_BYTES as u64;
 /// Bounded wait for SEC2 ACR load/unload completion (2000 ms, same as Falcon halt policy).
-const SEC2_TIMEOUT_NS: u64 = 2_000 * 1_000_000;
+pub(crate) const SEC2_TIMEOUT_NS: u64 = 2_000 * 1_000_000;
 /// Bounded wait for FB flush / MMU TLB invalidate (200 ms).
-const TLB_TIMEOUT_NS: u64 = 200 * 1_000_000;
+pub(crate) const TLB_TIMEOUT_NS: u64 = 200 * 1_000_000;
 /// Maximum bootloader words accepted by PIO loader (matches 4 KiB IMEM safety bound).
 const MAX_BL_WORDS: u32 = 1024;
 /// `NV_PBUS_BAR0_WINDOW` register offset.
@@ -497,7 +497,7 @@ impl AcrTrialReport {
     }
 }
 
-struct PraminBus<'a, I>(&'a mut I);
+pub(crate) struct PraminBus<'a, I>(pub(crate) &'a mut I);
 
 impl<I: AcrIo> pramin::Registers for PraminBus<'_, I> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -631,7 +631,7 @@ fn flush_fb_and_invalidate_tlb(
 }
 
 #[inline(never)]
-fn read_wpr_observations(
+pub(crate) fn read_wpr_observations(
     io: &mut impl AcrIo,
     capacity: Gp10xCapacity,
 ) -> Result<(Gp104WprObservations, Option<WprBounds>, [u32; 2]), AcrStageError> {
@@ -675,7 +675,7 @@ fn read_wpr_observations(
 }
 
 #[inline(never)]
-fn sec2_disable_and_verify(
+pub(crate) fn sec2_disable_and_verify(
     io: &mut impl AcrIo,
     boot0: u32,
     fields: &mut ResetFields,
@@ -693,7 +693,7 @@ fn sec2_disable_and_verify(
 }
 
 #[inline(never)]
-fn prepare_acr_images(
+pub(crate) fn prepare_acr_images(
     fw: &AcrFirmwareSet<'_>,
     placement: Placement,
     workspace: &mut AcrWorkspace,
@@ -764,7 +764,7 @@ fn prepare_acr_images(
 }
 
 #[inline(never)]
-fn run_sec2_hs_once(
+pub(crate) fn run_sec2_hs_once(
     io: &mut impl AcrIo,
     boot0: u32,
     fields: &mut ResetFields,
@@ -883,7 +883,7 @@ fn pmu_reset_eng(io: &mut impl AcrIo) -> Result<(), AcrStageError> {
 }
 
 #[inline(never)]
-fn pmu_disable_and_verify(io: &mut impl AcrIo) -> (bool, u32) {
+pub(crate) fn pmu_disable_and_verify(io: &mut impl AcrIo) -> (bool, u32) {
     // Matches Nouveau `gm200_flcn_disable` for `gp102_pmu_flcn` (reset_pmc = false).
     let itfen_ok = io
         .read32(PMU_ITFEN)
@@ -972,7 +972,7 @@ fn pmu_bind_vid_instance(io: &mut impl AcrIo, instance_addr: u64) -> Result<(), 
 }
 
 #[inline(never)]
-fn run_pmu_hs_unload_once(
+pub(crate) fn run_pmu_hs_unload_once(
     io: &mut impl AcrIo,
     boot0: u32,
     placement: Placement,
@@ -1080,7 +1080,7 @@ fn run_pmu_hs_unload_once(
 }
 
 #[inline(never)]
-fn restore_bar0_window(io: &mut impl AcrIo, saved: u32) -> bool {
+pub(crate) fn restore_bar0_window(io: &mut impl AcrIo, saved: u32) -> bool {
     if io.write32(BAR0_WINDOW_REG, saved).is_err() {
         return false;
     }
@@ -1088,7 +1088,7 @@ fn restore_bar0_window(io: &mut impl AcrIo, saved: u32) -> bool {
 }
 
 #[inline(never)]
-fn reserve_and_preflight(
+pub(crate) fn reserve_and_preflight(
     io: &mut impl AcrIo,
     total_vram_bytes: u64,
     snap_after_scrub: ProtectionSnapshot,

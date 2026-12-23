@@ -75,16 +75,24 @@ fn write_emem(io: &mut impl RegisterIo, address: u32, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
-struct Queues {
+pub struct Queues {
     command: Ring,
     message: Ring,
 }
 
 impl Queues {
-    fn initialize(
+    pub fn initialize(
         io: &mut impl RegisterIo,
         polls: usize,
         mut wait: impl FnMut(),
+    ) -> Result<Self, Error> {
+        Self::initialize_io(io, polls, |_| wait())
+    }
+
+    pub fn initialize_io<I: RegisterIo>(
+        io: &mut I,
+        polls: usize,
+        mut wait: impl FnMut(&mut I),
     ) -> Result<Self, Error> {
         for _ in 0..polls {
             let head = io.read32(MSG_HEAD)?;
@@ -93,7 +101,7 @@ impl Queues {
                 return Err(Error::Malformed);
             }
             if head == tail {
-                wait();
+                wait(io);
                 continue;
             }
             if tail < EMEM_BASE
@@ -127,13 +135,69 @@ impl Queues {
         Err(Error::Timeout)
     }
 
-    fn send(
+    pub const fn command_bounds(&self) -> (u32, u32) {
+        (self.command.start, self.command.end - self.command.start)
+    }
+
+    pub const fn message_bounds(&self) -> (u32, u32) {
+        (self.message.start, self.message.end - self.message.start)
+    }
+
+    pub fn bootstrap_falcon(
         &self,
         io: &mut impl RegisterIo,
-        command: &[u8; 16],
+        falcon: GraphicsFalcon,
+        sequence: u8,
         polls: usize,
         mut wait: impl FnMut(),
     ) -> Result<(), Error> {
+        self.bootstrap_falcon_io(io, falcon, sequence, polls, |_| wait())
+    }
+
+    pub fn bootstrap_falcon_io<I: RegisterIo>(
+        &self,
+        io: &mut I,
+        falcon: GraphicsFalcon,
+        sequence: u8,
+        polls: usize,
+        mut wait: impl FnMut(&mut I),
+    ) -> Result<(), Error> {
+        self.send_bytes_io(io, &bootstrap_command(falcon, sequence), polls, &mut wait)?;
+        self.receive_io(io, falcon, sequence, polls, &mut wait)
+    }
+
+    /// Send the 4-byte Nouveau `NV_SEC2_UNIT_UNLOAD` command (`unit_id=6, size=4,
+    /// ctrl_flags=3, seq_id=sequence`) to request a clean SEC2 LS shutdown.
+    pub fn send_unload(
+        &self,
+        io: &mut impl RegisterIo,
+        sequence: u8,
+        polls: usize,
+        mut wait: impl FnMut(),
+    ) -> Result<(), Error> {
+        self.send_unload_io(io, sequence, polls, |_| wait())
+    }
+
+    pub fn send_unload_io<I: RegisterIo>(
+        &self,
+        io: &mut I,
+        sequence: u8,
+        polls: usize,
+        wait: impl FnMut(&mut I),
+    ) -> Result<(), Error> {
+        self.send_bytes_io(io, &[6, 4, 3, sequence], polls, wait)
+    }
+
+    fn send_bytes_io<I: RegisterIo>(
+        &self,
+        io: &mut I,
+        command: &[u8],
+        polls: usize,
+        mut wait: impl FnMut(&mut I),
+    ) -> Result<(), Error> {
+        if command.is_empty() || !command.len().is_multiple_of(4) || command.len() > 256 {
+            return Err(Error::Malformed);
+        }
         for _ in 0..polls {
             let head = io.read32(CMD_HEAD)?;
             let tail = io.read32(CMD_TAIL)?;
@@ -149,7 +213,7 @@ impl Queues {
                 write_emem(io, head, &[0, 4, 0, 0])?;
                 self.command.start
             } else {
-                wait();
+                wait(io);
                 continue;
             };
             write_emem(io, address, command)?;
@@ -159,13 +223,13 @@ impl Queues {
         Err(Error::Timeout)
     }
 
-    fn receive(
+    fn receive_io<I: RegisterIo>(
         &self,
-        io: &mut impl RegisterIo,
+        io: &mut I,
         falcon: GraphicsFalcon,
         sequence: u8,
         polls: usize,
-        mut wait: impl FnMut(),
+        mut wait: impl FnMut(&mut I),
     ) -> Result<(), Error> {
         for _ in 0..polls {
             let head = io.read32(MSG_HEAD)?;
@@ -179,7 +243,7 @@ impl Queues {
                 tail
             };
             if head == position {
-                wait();
+                wait(io);
                 continue;
             }
             let mut reply = [0u8; 16];
@@ -209,8 +273,7 @@ pub fn bootstrap_graphics(
         .enumerate()
     {
         let sequence = sequence as u8;
-        queues.send(io, &bootstrap_command(falcon, sequence), polls, &mut wait)?;
-        queues.receive(io, falcon, sequence, polls, &mut wait)?;
+        queues.bootstrap_falcon(io, falcon, sequence, polls, &mut wait)?;
     }
     Ok(())
 }
@@ -354,5 +417,50 @@ mod tests {
         minimal.memory[0x8c] = 36;
         assert_eq!(bootstrap_graphics(&mut minimal, 10, || {}), Ok(()));
         assert_eq!(minimal.started, 2);
+    }
+
+    #[test]
+    fn p4_sec2_queues_bounds_and_unload() {
+        struct UnloadSec2 {
+            inner: Sec2,
+            unload_cmd: Option<[u8; 4]>,
+            last_advance: u32,
+        }
+        impl RegisterIo for UnloadSec2 {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == CMD_HEAD && value == self.inner.command_head + 4 {
+                    let start = (self.inner.command_head - EMEM_BASE) as usize;
+                    let mut cmd = [0u8; 4];
+                    cmd.copy_from_slice(&self.inner.memory[start..start + 4]);
+                    self.unload_cmd = Some(cmd);
+                    self.last_advance = value - self.inner.command_head;
+                    self.inner.command_head = value;
+                    return Ok(());
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut sim = UnloadSec2 {
+            inner: Sec2::new(),
+            unload_cmd: None,
+            last_advance: 0,
+        };
+        let queues = Queues::initialize(&mut sim, 10, || {}).unwrap();
+        assert_eq!(queues.command_bounds(), (EMEM_BASE, 0x80));
+        assert_eq!(queues.message_bounds(), (EMEM_BASE + 0x80, 0x80));
+        queues
+            .bootstrap_falcon(&mut sim, GraphicsFalcon::Fecs, 0, 10, || {})
+            .unwrap();
+        queues
+            .bootstrap_falcon(&mut sim, GraphicsFalcon::Gpccs, 1, 10, || {})
+            .unwrap();
+        assert_eq!(sim.inner.started, 2);
+        queues.send_unload(&mut sim, 2, 10, || {}).unwrap();
+        assert_eq!(sim.unload_cmd, Some([6, 4, 3, 2]));
+        assert_eq!(sim.last_advance, 4);
     }
 }
