@@ -533,6 +533,43 @@ class Laboratory(unittest.TestCase):
         self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
         self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_DEMONTREE_PAR_HALT")
 
+    def test_vram_check_gihopjxt_silicon_regression(self):
+        from test_dma import fixture
+        self.write("detached", report.BDF)
+        self.write("claims", "0 1 3")
+        self.write("console", "nvrs-gp104")
+        self.write("lsfm", "host-retained")
+        (self.directory / "first-open.errno").unlink()
+        base_dma = fixture()
+
+        # Exact run-giHopjxT silicon values: FwSec +ca8 0x206001d3 -> 0x686001d3 (MODIFIE),
+        # PRAMIN 64-byte roundtrip 16/16 matched & restored, BAR0_WINDOW restored.
+        wkp = [
+            (0x0e00, 1), (0x0e01, 0), (0x0e02, 0), (0x0e03, 0), (0x0e04, 0),
+            (0x0e05, 0x10), (0x0e06, 0x10), (0x0e07, 0x3002), (0x0e08, 0x2a),
+            (0x0e09, 0x1ffffe04), (0x0e0a, 0x00000005), (0x0e0b, 0x40002121), (0x0e0c, 0),
+            (0x0e0d, 0x00001e00), (0x0e0e, 0x206001d3), (0x0e0f, 0x00001e00), (0x0e10, 0x686001d3),
+        ]
+        vram = [
+            (0x0e20, 1), (0x0e21, 0x10000000), (0x0e22, 0), (0x0e23, 0),
+            (0x0e24, 16), (0x0e25, 16), (0x0e26, 1), (0x0e27, 0),
+        ]
+        tail_ok = [(0x0d58, 0), (0x0d59, 0), (0x0d5a, 0), (0x0d5b, 1),
+                   (0x0d7e, 1), (0x0d60, 1), (0x0dff, 0)]
+        data, ok = self.run_report(base_dma + wkp + vram + tail_ok, "gp104-vram-check")
+        self.assertTrue(ok)
+        self.assertEqual(data["NVDEC_FWSEC_CA8_AVANT"], "00001e00 206001d3")
+        self.assertEqual(data["NVDEC_FWSEC_CA8_APRES"], "00001e00 686001d3")
+        self.assertEqual(data["NVDEC_FWSEC_CA8_ETAT"], "MODIFIE")
+        self.assertEqual(data["VRAM_READBACK"], "PASS")
+        self.assertEqual(data["VRAM_RESTAURATION"], "CONFIRMEE")
+        self.assertEqual(data["VRAM_WINDOW_RETOUR"], "CONFIRME")
+        self.assertEqual(data["VRAM_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+        self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_DEMONTREE_PAR_HALT")
+        self.assertEqual(data["FIRMWARE_AUTH"], "NON_ATTEINT")
+        self.assertEqual(data["ETAT_FINAL"], "PROGRAMMATION_RETABLIE")
+
     def test_reject_partial_duplicate_bad_selector_or_pri_fault(self):
         self.check_resources()
         for notes in [self.notes[:-1], self.notes + [(0x310, 0)], self.notes * 2,

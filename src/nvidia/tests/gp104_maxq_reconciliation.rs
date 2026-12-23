@@ -446,3 +446,88 @@ fn run_wkp1el3k_released_vpr_wpr2_and_envelope_regression() {
     assert_eq!(clear_env.conservative_protected_range, None);
     assert_eq!(clear_env.ca8_overshoot_bytes, 0);
 }
+
+#[test]
+fn run_gihopjxt_fwsec_ca8_transition_and_conservative_exclusion() {
+    use nv_rs_core::gpu::gp104_vram_check::{
+        self, ExclusionKind, VramExclusion, GP104_STAGE_BASE, GP104_STAGE_BYTES,
+        LOW_VBIOS_GUARD_BYTES,
+    };
+    use nv_rs_core::gpu::gp10x_secure_transport::Placement;
+    use nv_rs_core::mmu::gp10x_geometry::{GeometryRequest, Gp10xGeometry, ReservationInventory};
+    use nv_rs_core::mmu::gp10x_vram::Gp10xCapacity;
+    use nv_rs_core::mmu::vram::Range;
+    use nv_rs_core::rmapi::gp10x_layout::Projection;
+
+    // Exact silicon FwSec +ca8 scratch words measured on run-giHopjxT:
+    // before: 0x00001e00 / 0x206001d3, after: 0x00001e00 / 0x686001d3.
+    // Bits 27 and 30 changed (XOR 0x4800_0000); base (0x1d3) and size (0x1e00) stayed intact.
+    // Conservative policy: keep +ca8 excluded until freeing it is formally proven.
+    let before_base = 0x2060_01d3u32;
+    let after_base = 0x6860_01d3u32;
+    assert_eq!(before_base ^ after_base, (1 << 27) | (1 << 30));
+    assert_eq!(before_base & 0x000f_ffff, after_base & 0x000f_ffff);
+
+    let mut mock = MaxQScrubMock::from_kbktiptz();
+    mock.vpr_info = 0x0000_002a;
+    mock.wpr2 = [0x1fff_fe04, 0x0000_0005];
+    mock.fwsec = [0x0000_1e00, after_base];
+    let snap = ProtectionSnapshot::read_with_fwsec(&mut mock, true).unwrap();
+    assert!(!snap.vpr_locked());
+    assert!(!snap.wpr2_active());
+
+    let total = 8192u64 * 1024 * 1024;
+    let env = snap.protection_envelope(total);
+    assert_eq!(
+        env.conservative_protected_range,
+        Some((0x1d30_0000, 0x1_fd30_0000))
+    );
+    assert!(env.interval_conflicts(0x1_f000_0000, 0x10_0000));
+
+    let extras = [
+        VramExclusion {
+            base: 0,
+            size: LOW_VBIOS_GUARD_BYTES,
+            kind: ExclusionKind::DisplayBootFb,
+        },
+        VramExclusion {
+            base: GP104_STAGE_BASE,
+            size: GP104_STAGE_BYTES,
+            kind: ExclusionKind::EngineStaging,
+        },
+    ];
+    let probe = gp104_vram_check::select_probe_page(total, &env, &extras).unwrap();
+    assert_eq!(probe, 0x1000_0000);
+
+    // 8 GiB Max-Q descending 600 KiB + 168 KiB alignment placement stays 27.25 MiB above +ca8 end.
+    let capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x208).unwrap();
+    let top_guard = [Range {
+        start: GP104_STAGE_BASE,
+        end: total,
+    }];
+    let geometry = Gp10xGeometry::plan(
+        capacity,
+        ReservationInventory {
+            wpr: Some(&[]),
+            vpr: Some(&[]),
+            firmware: Some(&top_guard),
+            display: Some(&[]),
+            existing_allocations: Some(&[]),
+            other: Some(&[]),
+        },
+        GeometryRequest {
+            alignment: 4096,
+            internal_bytes: 8 << 20,
+            min_user_bytes: 0x20000,
+        },
+    )
+    .unwrap();
+    let projection = Projection::new(geometry).unwrap();
+    let (placement, remaining) = Placement::split(projection).unwrap();
+    assert_eq!(placement.shadow, 0x1_fee4_0000);
+    assert_eq!(placement.protected, 0x1_fee8_0000);
+    assert_eq!(remaining.internal().end, placement.shadow);
+    assert!(placement.shadow > 0x1_fd30_0000);
+    assert_eq!(placement.shadow - 0x1_fd30_0000, 0x01b4_0000); // 27.25 MiB
+    assert!(!env.interval_conflicts(placement.shadow, GP104_STAGE_BASE - placement.shadow));
+}
