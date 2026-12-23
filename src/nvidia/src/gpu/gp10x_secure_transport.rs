@@ -179,7 +179,9 @@ impl Placement {
         {
             return None;
         }
-        image.fill(0);
+        for byte in image.iter_mut() {
+            *byte = core::hint::black_box(0);
+        }
         let store = |image: &mut [u8], offset: usize, value: u64| {
             image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
         };
@@ -279,7 +281,7 @@ fn verify_bytes(
     address: u64,
     image: &[u8],
 ) -> Result<(), StageError> {
-    let mut buffer = [0; 256];
+    let mut buffer = [0u8; 32];
     for (index, expected) in image.chunks(buffer.len()).enumerate() {
         let start = address + (index * buffer.len()) as u64;
         let actual = &mut buffer[..expected.len()];

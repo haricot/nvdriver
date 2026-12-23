@@ -132,7 +132,7 @@ struct gp104_acr_spec {
 };
 
 #define GP104_ACR_FW_COUNT 15
-#define GP104_ACR_WS_BYTES ((262144u) + (65536u) + (24576u))
+#define GP104_ACR_WS_BYTES ((262144u) + (65536u) + (24576u) + (0x4cu * 2u))
 
 struct gp104_images {
     const struct firmware *hs;

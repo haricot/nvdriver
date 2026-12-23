@@ -26,7 +26,7 @@ use super::gp104_wpr::{self, GraphicsFirmware, Sec2Firmware};
 use super::gp106_acr_verify::check_mailbox;
 use super::gp106_sec2_boot::{self, Loader, BASE as SEC2_BASE};
 use super::gp106_sec2_control::{self, ResetFields, ResetInputs, TIMEOUT};
-use super::gp10x_secure_transport::residency::Residency;
+use super::gp10x_secure_transport::residency::{Claim, Residency};
 use super::gp10x_secure_transport::{
     verify_wpr_readback, Image, Placement, CODE_BYTES, CODE_VA, INSTANCE_BYTES, REGION,
 };
@@ -65,12 +65,14 @@ const MMU_INVALIDATE_PDB: u32 = 0x10_0cb8;
 const MMU_INVALIDATE: u32 = 0x10_0cbc;
 const MMU_INVALIDATE_PDB_HI: u32 = 0x10_0cec;
 
-/// Caller-owned heap storage (`344 KiB`). Never placed on a kernel stack.
+/// Caller-owned heap storage (`~344 KiB`). Never placed on a kernel stack.
 #[repr(C)]
 pub struct AcrWorkspace {
     pub shadow: [u8; REGION as usize],
     pub code: [u8; CODE_BYTES as usize],
     pub tables: [u8; INSTANCE_BYTES],
+    pub load_desc: [u8; 0x4c],
+    pub unload_desc: [u8; 0x4c],
 }
 
 impl AcrWorkspace {
@@ -79,6 +81,8 @@ impl AcrWorkspace {
             shadow: [0; REGION as usize],
             code: [0; CODE_BYTES as usize],
             tables: [0; INSTANCE_BYTES],
+            load_desc: [0; 0x4c],
+            unload_desc: [0; 0x4c],
         }
     }
 }
@@ -538,7 +542,7 @@ fn prepare_acr_images(
     fw: &AcrFirmwareSet<'_>,
     placement: Placement,
     workspace: &mut AcrWorkspace,
-) -> Result<(u32, u32, [u8; 0x4c], usize, [u8; 0x4c], usize), AcrStageError> {
+) -> Result<(u32, u32, usize, usize), AcrStageError> {
     let region_bytes = gp104_wpr::compose(
         GraphicsFirmware {
             bootloader: fw.fecs_bl,
@@ -590,20 +594,16 @@ fn prepare_acr_images(
             &mut workspace.code[..load_len],
         )
         .map_err(|_| AcrStageError::FirmwareParse)?;
-    let mut load_desc = [0u8; 0x4c];
     acr_load
-        .boot_descriptor(CODE_VA, &mut load_desc)
+        .boot_descriptor(CODE_VA, &mut workspace.load_desc)
         .map_err(|_| AcrStageError::FirmwareParse)?;
-    let mut unload_desc = [0u8; 0x4c];
     acr_unload
-        .boot_descriptor(CODE_VA, &mut unload_desc)
+        .boot_descriptor(CODE_VA, &mut workspace.unload_desc)
         .map_err(|_| AcrStageError::FirmwareParse)?;
     Ok((
         acr_load.boot_address >> 8,
         acr_unload.boot_address >> 8,
-        load_desc,
         load_len,
-        unload_desc,
         unload_len,
     ))
 }
@@ -672,6 +672,80 @@ fn restore_bar0_window(io: &mut impl AcrIo, saved: u32) -> bool {
     matches!(io.read32(BAR0_WINDOW_REG), Ok(v) if v == saved && !is_pri_error(v))
 }
 
+#[inline(never)]
+fn reserve_and_preflight(
+    io: &mut impl AcrIo,
+    total_vram_bytes: u64,
+    snap_after_scrub: ProtectionSnapshot,
+    generation: NonZeroU64,
+    residency: &mut Residency,
+    report: &mut AcrTrialReport,
+) -> Option<(u32, u32, Gp10xCapacity, Placement, Claim)> {
+    let saved_win = match io.read32(BAR0_WINDOW_REG) {
+        Ok(v) if !is_pri_error(v) => v,
+        _ => {
+            report.stage_err = AcrStageError::RegisterFault;
+            return None;
+        }
+    };
+    let capacity = match Gp10xCapacity::from_register(ChipId::Gp104, 0x208) {
+        Ok(c) => c,
+        Err(_) => {
+            report.stage_err = AcrStageError::ReservationRefused;
+            return None;
+        }
+    };
+    let env = snap_after_scrub.protection_envelope(total_vram_bytes);
+    let (projection, placement, _span) =
+        match MaxqAcrReservation::check_bounds(total_vram_bytes, &env, &[]) {
+            Ok(v) => v,
+            Err(e) => {
+                report.stage_err = e;
+                return None;
+            }
+        };
+    report.placement_shadow = placement.shadow;
+    report.placement_protected = placement.protected;
+
+    let claim = match residency.reserve_capture(projection, generation) {
+        Ok(c) => c,
+        Err(_) => {
+            report.stage_err = AcrStageError::ReservationRefused;
+            return None;
+        }
+    };
+
+    // Confirm baseline hardware state and SEC2 PTOP entry before any write.
+    let boot0 = match io.read32(0) {
+        Ok(v) if !is_pri_error(v) => v,
+        _ => {
+            report.stage_err = AcrStageError::RegisterFault;
+            return None;
+        }
+    };
+    let pmc_before = match io.read32(0x200) {
+        Ok(v) if !is_pri_error(v) => v,
+        _ => {
+            report.stage_err = AcrStageError::RegisterFault;
+            return None;
+        }
+    };
+    if pmc_before != PMC_OFF || pmc_before & SEC2_RESET_BIT != 0 {
+        report.stage_err = AcrStageError::PmcNotBaseline;
+        report.sec2_pmc_after = pmc_before;
+        return None;
+    }
+    let sec2_eng = match top_engine(io, TOP_SEC2) {
+        Ok(Some(e)) if e.base == SEC2_BASE && e.reset == SEC2_RESET_BIT => e,
+        _ => {
+            report.stage_err = AcrStageError::NoSec2Engine;
+            return None;
+        }
+    };
+    let _ = sec2_eng;
+    Some((saved_win, boot0, capacity, placement, claim))
+}
+
 /// Executes the bounded 3-client `linux-firmware` ACR load -> WPR1 readback -> unload
 /// sequence on SEC2 (`0x87000`), keeping the conservative `+ca8` exclusion intact and
 /// latching strict quarantine (`Err(-116)`) whenever unload, SEC2 retirement, or
@@ -686,71 +760,20 @@ pub fn run_acr_load_unload_trial(
     generation: NonZeroU64,
 ) -> AcrTrialReport {
     let mut report = AcrTrialReport::empty();
-    let saved_win = match io.read32(BAR0_WINDOW_REG) {
-        Ok(v) if !is_pri_error(v) => v,
-        _ => {
-            report.stage_err = AcrStageError::RegisterFault;
-            return report;
-        }
-    };
-    let capacity = match Gp10xCapacity::from_register(ChipId::Gp104, 0x208) {
-        Ok(c) => c,
-        Err(_) => {
-            report.stage_err = AcrStageError::ReservationRefused;
-            return report;
-        }
-    };
-    let env = snap_after_scrub.protection_envelope(total_vram_bytes);
-    let (projection, placement, _span) =
-        match MaxqAcrReservation::check_bounds(total_vram_bytes, &env, &[]) {
-            Ok(v) => v,
-            Err(e) => {
-                report.stage_err = e;
-                return report;
-            }
-        };
-    report.placement_shadow = placement.shadow;
-    report.placement_protected = placement.protected;
-
     let mut residency = Residency::new();
-    let claim = match residency.reserve_capture(projection, generation) {
-        Ok(c) => c,
-        Err(_) => {
-            report.stage_err = AcrStageError::ReservationRefused;
-            return report;
-        }
-    };
-
-    // Confirm baseline hardware state and SEC2 PTOP entry before any write.
-    let boot0 = match io.read32(0) {
-        Ok(v) if !is_pri_error(v) => v,
-        _ => {
-            report.stage_err = AcrStageError::RegisterFault;
-            return report;
-        }
-    };
-    let pmc_before = match io.read32(0x200) {
-        Ok(v) if !is_pri_error(v) => v,
-        _ => {
-            report.stage_err = AcrStageError::RegisterFault;
-            return report;
-        }
-    };
-    if pmc_before != PMC_OFF || pmc_before & SEC2_RESET_BIT != 0 {
-        report.stage_err = AcrStageError::PmcNotBaseline;
-        report.sec2_pmc_after = pmc_before;
+    let Some((saved_win, boot0, capacity, placement, claim)) = reserve_and_preflight(
+        io,
+        total_vram_bytes,
+        snap_after_scrub,
+        generation,
+        &mut residency,
+        &mut report,
+    ) else {
         return report;
-    }
-    let sec2_eng = match top_engine(io, TOP_SEC2) {
-        Ok(Some(e)) if e.base == SEC2_BASE && e.reset == SEC2_RESET_BIT => e,
-        _ => {
-            report.stage_err = AcrStageError::NoSec2Engine;
-            return report;
-        }
     };
-    let _ = sec2_eng;
+    let pmc_before = PMC_OFF;
 
-    let (load_entry_page, unload_entry_page, load_desc, load_len, unload_desc, unload_len) =
+    let (load_entry_page, unload_entry_page, load_len, unload_len) =
         match prepare_acr_images(fw, placement, workspace) {
             Ok(v) => v,
             Err(e) => {
@@ -821,7 +844,7 @@ pub fn run_acr_load_unload_trial(
         placement,
         acr_load_bl,
         load_entry_page,
-        &load_desc,
+        &workspace.load_desc,
         false,
     );
     match load_res {
@@ -910,7 +933,7 @@ pub fn run_acr_load_unload_trial(
         placement,
         acr_unload_parsed.bootloader,
         unload_entry_page,
-        &unload_desc,
+        &workspace.unload_desc,
         true,
     ) {
         Ok((mb_ok, mb0, _)) => {
