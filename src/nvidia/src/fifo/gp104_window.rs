@@ -86,6 +86,8 @@ pub struct ScrubTrialReport {
     pub wpr2_active_after: bool,
     pub pmc_restored: bool,
     pub quarantined: bool,
+    pub fwsec_before: [u32; 2],
+    pub fwsec_after: [u32; 2],
 }
 
 impl ScrubTrialReport {
@@ -736,7 +738,13 @@ impl Storage {
                     .run(io, &baseline, &mut self.scratch, &self.topology, &saved)?;
 
             // Pre-scrub qualification succeeded cleanly with PMC back at OFF.
-            // Execute the bounded signed NVDEC scrubber transaction now.
+            // Sample FwSec +ca8 scratch words before running the scrubber.
+            let fwsec_before = [
+                io.scrub_read32(gp10x_vpr_scrub::FWSEC_SCRATCH_BASE)
+                    .unwrap_or(u32::MAX),
+                io.scrub_read32(gp10x_vpr_scrub::FWSEC_SCRATCH_END)
+                    .unwrap_or(u32::MAX),
+            ];
             io.scrub_note(0x00, 1);
             let mut adapter = ScrubAdapter { io };
             let scrub_res =
@@ -790,6 +798,9 @@ impl Storage {
             let vpr_info_after = snap_after.map_or(u32::MAX, |s| s.vpr_info);
             let wpr2_lo_after = snap_after.map_or(u32::MAX, |s| s.wpr2[0]);
             let wpr2_hi_after = snap_after.map_or(u32::MAX, |s| s.wpr2[1]);
+            let fwsec_after = snap_after
+                .and_then(|s| s.fwsec_scratch)
+                .unwrap_or([u32::MAX, u32::MAX]);
 
             io.scrub_note(0x01, err_rc as u32);
             io.scrub_note(0x02, err_kind);
@@ -803,6 +814,10 @@ impl Storage {
             io.scrub_note(0x0a, wpr2_hi_after);
             io.scrub_note(0x0b, pmc_after);
             io.scrub_note(0x0c, u32::from(quarantine));
+            io.scrub_note(0x0d, fwsec_before[0]);
+            io.scrub_note(0x0e, fwsec_before[1]);
+            io.scrub_note(0x0f, fwsec_after[0]);
+            io.scrub_note(0x10, fwsec_after[1]);
 
             if quarantine {
                 return Err(-116);
@@ -817,6 +832,8 @@ impl Storage {
                 wpr2_active_after,
                 pmc_restored,
                 quarantined: quarantine,
+                fwsec_before,
+                fwsec_after,
             })
         })();
 

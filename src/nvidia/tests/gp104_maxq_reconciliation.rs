@@ -411,3 +411,38 @@ fn maxq_exclusivity_display_and_contract_guards_intact() {
     assert!(vpr_scrub
         .contains("pub const fn hardware_auth_verified(&self) -> bool {\n        false\n    }"));
 }
+
+#[test]
+fn run_wkp1el3k_released_vpr_wpr2_and_envelope_regression() {
+    // Real post-scrub silicon measurements from ASUS GX501VIK run-wkP1EL3K:
+    // VPR_INFO=0x2a (bit 4 cleared), WPR2=[0x1fff_fe04, 0x0000_0005] (inverted),
+    // WPR1=[0x1fff_fe02, 0x0000_0003] (inverted), PMC=0x4000_2121.
+    let mut mock = MaxQScrubMock::from_kbktiptz();
+    mock.vpr_info = 0x0000_002a;
+    mock.wpr2 = [0x1fff_fe04, 0x0000_0005];
+    mock.fwsec = [7680, 0x1d3];
+    let snap = ProtectionSnapshot::read_with_fwsec(&mut mock, true).unwrap();
+    assert!(!snap.vpr_locked());
+    assert!(!snap.wpr2_active());
+    assert_eq!(snap.wpr1_bounds(), None);
+    assert_eq!(snap.wpr2_bounds(), None);
+    assert_eq!(snap.vpr_bounds(), None);
+
+    // Conservative policy: if FwSec +ca8 scratch still reports [0x1d30_0000, 0x1_fd30_0000),
+    // the envelope keeps protecting it until a live FwSec readback confirms clearing.
+    let stale_env = snap.protection_envelope(8192u64 * 1024 * 1024);
+    assert!(stale_env.vpr_wpr2_aligned);
+    assert_eq!(
+        stale_env.conservative_protected_range,
+        Some((0x1d30_0000, 0x1_fd30_0000))
+    );
+    assert!(stale_env.interval_conflicts(0x1_f000_0000, 0x10_0000));
+    assert!(!stale_env.interval_conflicts(0x1000_0000, 0x1_0000));
+
+    // When FwSec +ca8 is cleared ([0, 0]), no protected range remains.
+    mock.fwsec = [0, 0];
+    let cleared = ProtectionSnapshot::read_with_fwsec(&mut mock, true).unwrap();
+    let clear_env = cleared.protection_envelope(8192u64 * 1024 * 1024);
+    assert_eq!(clear_env.conservative_protected_range, None);
+    assert_eq!(clear_env.ca8_overshoot_bytes, 0);
+}

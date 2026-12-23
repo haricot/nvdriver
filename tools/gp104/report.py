@@ -922,14 +922,16 @@ def _pri_bad(value):
 
 
 def scrub_trial_findings(notes, result, read):
-    """Decode bounded signed NVDEC scrubber trial notes (0x0e00..=0x0e0c).
+    """Decode bounded signed NVDEC scrubber trial notes (0x0e00..=0x0e0c or 0x0e00..=0x0e10).
 
+    Accepts both 13-note captures (such as run-wkP1EL3K) and 17-note captures
+    carrying FwSec +ca8 scratch words before/after the scrub.
     Never promotes Falcon HALT or mailbox0=0 to cryptographic authentication.
     """
     cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
     tail = notes[cut:]
     d_values = {k - 0xd00: v for k, v in tail if 0xd00 <= k < 0xe00}
-    e_values = {k - 0xe00: v for k, v in tail if 0xe00 <= k <= 0xe0c}
+    e_values = {k - 0xe00: v for k, v in tail if 0xe00 <= k <= 0xe10}
 
     result["NVDEC_FALCON_AUTH"] = "NON_DEMONTREE_PAR_HALT"
     result["FIRMWARE_AUTH"] = "NON_ATTEINT"
@@ -937,6 +939,25 @@ def scrub_trial_findings(notes, result, read):
     result["NVDEC_SCRUB_HALT"] = "NON_ATTEINT"
     result["NVDEC_TRANSITION_VPR"] = "INCONNUE"
     result["NVDEC_PMC_RETOUR"] = "NON_CONFIRME"
+
+    # Propagate pre-scrub capability and WPR/VPR capture facts when present and consistent.
+    if all(k in d_values for k in (0x67, 0x68, 0x69, 0x6a, 0x75)):
+        cfg1, cfg = d_values[0x67], d_values[0x69]
+        imem, dmem = cfg & 511, (cfg >> 9) & 511
+        if (cfg1 == d_values[0x68] and cfg == d_values[0x6a]
+                and imem >= 13 and dmem >= 1
+                and d_values[0x75] == (imem | (dmem << 16))):
+            result.update(
+                NVDEC_CAPACITE="VERIFIEE",
+                NVDEC_HWCFG=f"{cfg:08x}",
+                NVDEC_HWCFG1=f"{cfg1:08x}",
+                NVDEC_IMEM_OCTETS=imem * 256,
+                NVDEC_DMEM_OCTETS=dmem * 256,
+            )
+    if (all(k in d_values for k in (*range(0x20, 0x2b), *range(0x30, 0x3b)))
+            and [d_values[k] for k in range(0x20, 0x2b)] == [d_values[k] for k in range(0x30, 0x3b)]
+            and all(not _pri_bad(d_values[k]) for k in range(0x20, 0x2b))):
+        result["WPR_VPR_CAPTURE"] = "PASS"
 
     if 0x01 in e_values:
         result["NVDEC_SCRUB_RC"] = _signed_i32(e_values[0x01])
@@ -958,6 +979,19 @@ def scrub_trial_findings(notes, result, read):
         result["NVDEC_WPR2_APRES_SCRUB"] = f"{e_values[0x09]:08x} {e_values[0x0a]:08x}"
     if 0x0b in e_values:
         result["NVDEC_PMC_APRES_SCRUB"] = f"{e_values[0x0b]:08x}"
+    if all(k in e_values for k in (0x0d, 0x0e, 0x0f, 0x10)):
+        before = (e_values[0x0d], e_values[0x0e])
+        after = (e_values[0x0f], e_values[0x10])
+        result["NVDEC_FWSEC_CA8_AVANT"] = f"{before[0]:08x} {before[1]:08x}"
+        result["NVDEC_FWSEC_CA8_APRES"] = f"{after[0]:08x} {after[1]:08x}"
+        if any(_pri_bad(w) for w in (*before, *after)):
+            result["NVDEC_FWSEC_CA8_ETAT"] = "INCONNU"
+        elif after == before:
+            result["NVDEC_FWSEC_CA8_ETAT"] = "INCHANGE"
+        elif after == (0, 0):
+            result["NVDEC_FWSEC_CA8_ETAT"] = "EFFACE"
+        else:
+            result["NVDEC_FWSEC_CA8_ETAT"] = "MODIFIE"
 
     quarantine = e_values.get(0x0c)
     if quarantine is not None:
@@ -993,8 +1027,8 @@ def scrub_trial_findings(notes, result, read):
         return False
     result["CONSOLE_FB"] = "nvrs-gp104"
 
-    e_keys = [k - 0xe00 for k, _ in tail if 0xe00 <= k <= 0xe0c]
-    if e_keys != list(range(13)):
+    e_keys = [k - 0xe00 for k, _ in tail if 0xe00 <= k <= 0xe10]
+    if e_keys not in (list(range(13)), list(range(17))):
         return False
     if any(_pri_bad(e_values[k]) for k in (0x05, 0x08, 0x09, 0x0a, 0x0b)):
         return False

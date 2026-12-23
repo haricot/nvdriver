@@ -410,6 +410,63 @@ class Laboratory(unittest.TestCase):
         self.assertEqual(data["NVDEC_PMC_RETOUR"], "NON_CONFIRME")
         self.assertEqual(data["ETAT_FINAL"], "QUARANTAINE_LISTES_SUSPENDUES")
 
+    def test_scrub_trial_wkp1el3k_regression_and_fwsec_ca8_before_after(self):
+        from test_dma import fixture
+        self.write("detached", report.BDF)
+        self.write("claims", "0 1 3")
+        self.write("console", "nvrs-gp104")
+        self.write("lsfm", "host-retained")
+        (self.directory / "first-open.errno").unlink()
+        base_dma = fixture()
+
+        # Real run-wkP1EL3K 13-note values (backwards-compatible decoding).
+        wkp = [
+            (0x0e00, 1), (0x0e01, 0), (0x0e02, 0), (0x0e03, 0), (0x0e04, 0),
+            (0x0e05, 0x10), (0x0e06, 0x10), (0x0e07, 0x3002), (0x0e08, 0x2a),
+            (0x0e09, 0x1ffffe04), (0x0e0a, 0x00000005), (0x0e0b, 0x40002121), (0x0e0c, 0),
+        ]
+        tail_ok = [(0x0d58, 0), (0x0d59, 0), (0x0d5a, 0), (0x0d5b, 1),
+                   (0x0d7e, 1), (0x0d60, 1), (0x0dff, 0)]
+        data, ok = self.run_report(base_dma + wkp + tail_ok, "nvdec-scrub-trial")
+        self.assertTrue(ok)
+        self.assertEqual(data["NVDEC_SCRUB_IRQSTAT"], "00000010")
+        self.assertEqual(data["NVDEC_SCRUB_SCTL"], "00003002")
+        self.assertEqual(data["NVDEC_VPR_APRES_SCRUB"], "0000002a")
+        self.assertEqual(data["NVDEC_WPR2_APRES_SCRUB"], "1ffffe04 00000005")
+        self.assertEqual(data["NVDEC_TRANSITION_VPR"], "RELACHEE")
+        self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_DEMONTREE_PAR_HALT")
+        self.assertEqual(data["FIRMWARE_AUTH"], "NON_ATTEINT")
+        self.assertNotIn("NVDEC_FWSEC_CA8_ETAT", data)
+
+        # 17-note capture with FwSec +ca8 before/after + pre-scrub capacity & WPR/VPR capture.
+        wpr_vpr = [0x1ffffe02, 0x00000003, 0x08000000, 0x08000001,
+                   0x001d3004, 0x01effe05, 0x08000000, 0x08000001,
+                   0x001d3000, 0x01eff001, 0x0000003a]
+        prescrub = [
+            *[(0x0d20 + i, w) for i, w in enumerate(wpr_vpr)],
+            *[(0x0d30 + i, w) for i, w in enumerate(wpr_vpr)],
+            (0x0d67, 0x996b1136), (0x0d68, 0x996b1136),
+            (0x0d69, 0x2040c028), (0x0d6a, 0x2040c028),
+            (0x0d75, 0x28 | (0x60 << 16)),
+        ]
+        for (before, after, state) in [
+            ((0x1e00, 0x206001d3), (0x1e00, 0x206001d3), "INCHANGE"),
+            ((0x1e00, 0x206001d3), (0, 0), "EFFACE"),
+            ((0x1e00, 0x206001d3), (0x1d00, 0x206001d3), "MODIFIE"),
+        ]:
+            fwsec_notes = [
+                (0x0e0d, before[0]), (0x0e0e, before[1]),
+                (0x0e0f, after[0]), (0x0e10, after[1]),
+            ]
+            data, ok = self.run_report(base_dma + prescrub + wkp + fwsec_notes + tail_ok, "nvdec-scrub-trial")
+            self.assertTrue(ok)
+            self.assertEqual(data["NVDEC_FWSEC_CA8_ETAT"], state)
+            self.assertEqual(data["WPR_VPR_CAPTURE"], "PASS")
+            self.assertEqual(data["NVDEC_CAPACITE"], "VERIFIEE")
+            self.assertEqual(data["NVDEC_IMEM_OCTETS"], 10240)
+            self.assertEqual(data["NVDEC_DMEM_OCTETS"], 24576)
+            self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_DEMONTREE_PAR_HALT")
+
     def test_reject_partial_duplicate_bad_selector_or_pri_fault(self):
         self.check_resources()
         for notes in [self.notes[:-1], self.notes + [(0x310, 0)], self.notes * 2,

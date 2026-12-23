@@ -1603,15 +1603,21 @@ fn scrub_trial_success_failure_and_quarantine() {
     assert!(!report.hardware_auth_verified());
     assert_eq!(ok_sim.inner.scheduler, 0);
     assert_eq!(ok_sim.scrub_pmc, PMC_OFF);
+    assert_eq!(report.fwsec_before, [0x1e00, 0x2060_01d3]);
+    assert_eq!(report.fwsec_after, [0x1e00, 0x2060_01d3]);
     assert_eq!(
         ok_sim
             .scrub_notes
             .iter()
             .map(|&(k, _)| k)
             .collect::<Vec<_>>(),
-        (0..=0x0c).collect::<Vec<_>>()
+        (0..=0x10).collect::<Vec<_>>()
     );
     assert_eq!(ok_sim.scrub_notes[0x0c], (0x0c, 0));
+    assert_eq!(ok_sim.scrub_notes[0x0d], (0x0d, 0x1e00));
+    assert_eq!(ok_sim.scrub_notes[0x0e], (0x0e, 0x2060_01d3));
+    assert_eq!(ok_sim.scrub_notes[0x0f], (0x0f, 0x1e00));
+    assert_eq!(ok_sim.scrub_notes[0x10], (0x10, 0x2060_01d3));
 
     // 2. Timeout: -110, PMC retired, runlists restored (no quarantine).
     let mut timeout_sim = ScrubSim::new();
