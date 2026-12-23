@@ -200,7 +200,7 @@ confirm_local() {
         confirmation="OUI $token"
         echo "Reprise de la console, vidange PCI et suspension temporaire des sept listes."
         echo "Écriture du masque de programmation et des sélecteurs WPR/VPR, puis tentative de restitution."
-        if [[ $mode == @(nvdec-scrub-trial|gp104-vram-check) ]]; then
+        if [[ $mode == @(nvdec-scrub-trial|gp104-vram-check|gp104-acr-check) ]]; then
             echo "Transfert PIO du scrubber signé sur NVDEC, attente HALT bornée puis arrêt et retour PMC vérifiés."
         elif [[ $mode == @(nvdec-capacity|nvdec-qualification) ]]; then
             echo "Tentative de retour au PMC initial. Aucun lancement de micrologiciel ou recyclage de VRAM."

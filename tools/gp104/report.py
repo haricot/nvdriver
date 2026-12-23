@@ -1030,12 +1030,16 @@ def scrub_trial_findings(notes, result, read):
     e_keys = [k - 0xe00 for k, _ in tail if 0xe00 <= k <= 0xe10]
     if e_keys not in (list(range(13)), list(range(17))):
         return False
+    # One uninterrupted scrub record, before any subsequent VRAM/ACR trial.
+    first = next(i for i, (k, _) in enumerate(tail) if k >= 0xe00)
+    if [k - 0xe00 for k, _ in tail[first:first + len(e_keys)]] != e_keys:
+        return False
     if any(_pri_bad(e_values[k]) for k in (0x05, 0x08, 0x09, 0x0a, 0x0b)):
         return False
 
     vpr_locked = bool(e_values[0x08] & 0x10)
     wpr2_active = (e_values[0x0a] >> 4) >= (e_values[0x09] >> 4)
-    ok = (
+    scrub_complete = (
         e_values[0x00] == 1
         and e_values[0x01] == 0
         and e_values[0x02] == 0
@@ -1045,6 +1049,17 @@ def scrub_trial_findings(notes, result, read):
         and not wpr2_active
         and e_values[0x0b] == 0x40002121
         and e_values[0x0c] == 0
+    )
+    # The scrub finishes before ACR. A later quarantine can prevent
+    # restoration and the second sample without undoing that observation.
+    if scrub_complete:
+        result["NVDEC_START"] = "ATTEINT_SCRUBBER_HALT"
+    restore_keys = [0x58, 0x59, 0x5a, 0x5b, 0x7e, 0x60, 0xff]
+    restored = [k - 0xd00 for k, _ in tail if k - 0xd00 in restore_keys]
+    ok = (
+        scrub_complete
+        and restored == restore_keys
+        and 0x76 not in d_values
         and d_values.get(0x58) == 0
         and d_values.get(0x59) == 0
         and d_values.get(0x5a) == 0
@@ -1056,7 +1071,6 @@ def scrub_trial_findings(notes, result, read):
     )
     if ok:
         result.update(
-            NVDEC_START="ATTEINT_SCRUBBER_HALT",
             NVDEC_RELEVES="2/2",
             NVDEC_BAR0="RESERVATION_EXCLUSIVE",
             NVDEC_CONFIG_PCI="VERROUILLEE_PENDANT_FENETRE",
@@ -1136,6 +1150,11 @@ def acr_check_findings(notes, result, read):
     tail = notes[cut:]
     a_keys = [k - 0xe30 for k, _ in tail if 0xe30 <= k <= 0xe43]
     a_values = {k - 0xe30: v for k, v in tail if 0xe30 <= k <= 0xe43}
+    complete = a_keys == list(range(0x14))
+    if complete:
+        start = next(i for i, (k, _) in enumerate(tail) if k == 0xe30)
+        complete = (start > 0 and tail[start - 1][0] in (0xe0c, 0xe10)
+                    and [k for k, _ in tail[start:start + 20]] == list(range(0xe30, 0xe44)))
     result["VRAM_OWNERSHIP"] = "NON_ETABLIE"
     result["VRAM_REUSE"] = "REFUSEE"
     result["RUNLIST_OWNERSHIP"] = "NON_ETABLIE"
@@ -1149,6 +1168,7 @@ def acr_check_findings(notes, result, read):
     result["ACR_SEC2_BOOT"] = "NON_ATTEINT"
     result["ACR_WPR_READBACK"] = "NON_ATTEINT"
     result["ACR_UNLOAD"] = "NON_ATTEINT"
+    result["ACR_WPR1_ETAT_APRES_UNLOAD"] = "INCONNU"
     result["ACR_SEC2_PMC_RETOUR"] = "INCONNU"
     result["ACR_WINDOW_RETOUR"] = "INCONNU"
 
@@ -1171,7 +1191,18 @@ def acr_check_findings(notes, result, read):
     if 0x0d in a_values:
         result["ACR_UNLOAD_MAILBOX0"] = f"{a_values[0x0d]:08x}"
     if 0x0e in a_values and 0x0f in a_values:
-        result["ACR_WPR1_APRES_UNLOAD"] = f"{a_values[0x0e]:08x} {a_values[0x0f]:08x}"
+        lo, hi = a_values[0x0e], a_values[0x0f]
+        result["ACR_WPR1_APRES_UNLOAD"] = f"{lo:08x} {hi:08x}"
+        if (complete and not _pri_bad(lo) and not _pri_bad(hi)
+                and (lo & 15, hi & 15) == (2, 3)):
+            # acr_wpr_region::ordered_bounds_from_data, inclusive end.
+            # These words do not carry the post-unload permissions mask.
+            if hi >> 4 < lo >> 4:
+                result["ACR_WPR1_ETAT_APRES_UNLOAD"] = "BORNES_INVERSEES"
+            else:
+                low, high = (lo >> 4) << 12, ((hi >> 4) << 12) + 0x1ffff
+                result["ACR_WPR1_ETAT_APRES_UNLOAD"] = "PLAGE_PRESENTE"
+                result["ACR_WPR1_PLAGE_APRES_UNLOAD"] = f"[{low:#x},{high:#x}]"
     if 0x10 in a_values:
         result["ACR_SEC2_PMC_APRES"] = f"{a_values[0x10]:08x}"
         result["ACR_SEC2_PMC_RETOUR"] = "CONFIRME" if a_values[0x10] == 0x40002121 else "NON_CONFIRME"
@@ -1179,31 +1210,35 @@ def acr_check_findings(notes, result, read):
         result["ACR_WINDOW_RETOUR"] = "CONFIRME" if a_values[0x11] else "NON_CONFIRME"
     if 0x13 in a_values:
         result["ACR_WPR_READBACK_ERR"] = a_values[0x13]
-    if a_values.get(0x12):
+    if any(v for k, v in tail if k in (0xe42, 0xd76)):
         result["NVDEC_QUARANTAINE"] = "ACTIVE"
         result["ETAT_FINAL"] = "QUARANTAINE_LISTES_SUSPENDUES"
-    if a_values.get(0x05) == 0 and a_values.get(0x06) == 0 and a_values.get(0x07) == 0 and a_values.get(0x0b) == 0xc and a_values.get(0x0c) == 1:
-        result["ACR_SEC2_BOOT"] = "PASS"
-        result["ACR_WPR_READBACK"] = "PASS"
-        result["ACR_UNLOAD"] = "PASS"
-    elif 0x05 in a_values:
-        result["ACR_SEC2_BOOT"] = "FAIL" if a_values.get(0x06) in (10, 11, 12, 13, 14) else "ATTEINT"
-        result["ACR_WPR_READBACK"] = "FAIL" if a_values.get(0x06) == 15 else ("PASS" if a_values.get(0x0b) == 0xc and a_values.get(0x0c) == 1 else "NON_ATTEINT")
-        result["ACR_UNLOAD"] = "FAIL" if a_values.get(0x06) in (16, 17, 18, 19, 20, 21) else "NON_ATTEINT"
-    return (
-        scrub_ok
-        and a_keys == list(range(0x14))
-        and a_values[0x00] == 1
-        and a_values[0x05] == 0
-        and a_values[0x06] == 0
-        and a_values[0x07] == 0
-        and a_values[0x0b] == 0xc
-        and a_values[0x0c] == 1
-        and a_values[0x0d] == 0
+        result.pop("LISTES_RESTITUEES", None)
+    if not complete or a_values[0x00] != 1 or result.get("NVDEC_START") != "ATTEINT_SCRUBBER_HALT":
+        return False
+    readback = a_values[0x0b] == 0xc and a_values[0x0c] == 1 and a_values[0x13] == 0
+    unload_ok = (
+        a_values[0x05] == a_values[0x06] == a_values[0x07] == a_values[0x0d] == 0
+        and readback
+        and result["ACR_WPR1_ETAT_APRES_UNLOAD"] == "BORNES_INVERSEES"
         and a_values[0x10] == 0x40002121
         and a_values[0x11] == 1
         and a_values[0x12] == 0
+        and result["NVDEC_QUARANTAINE"] == "AUCUNE"
     )
+    if unload_ok:
+        result["ACR_SEC2_BOOT"] = "PASS"
+        result["ACR_WPR_READBACK"] = "PASS"
+        result["ACR_UNLOAD"] = "PASS"
+    else:
+        result["ACR_SEC2_BOOT"] = "FAIL" if a_values.get(0x06) in (10, 11, 12, 13, 14) else "ATTEINT"
+        if a_values[0x06] == 15 or a_values[0x13]:
+            result["ACR_WPR_READBACK"] = "FAIL"
+        elif readback:
+            result["ACR_WPR_READBACK"] = "PASS"
+        if a_values[0x06] in (0, 16, 17, 18, 19, 20, 21):
+            result["ACR_UNLOAD"] = "FAIL"
+    return scrub_ok and unload_ok
 
 
 def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify=False):

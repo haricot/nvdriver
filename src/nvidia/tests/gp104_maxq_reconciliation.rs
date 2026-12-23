@@ -531,3 +531,78 @@ fn run_gihopjxt_fwsec_ca8_transition_and_conservative_exclusion() {
     assert_eq!(placement.shadow - 0x1_fd30_0000, 0x01b4_0000); // 27.25 MiB
     assert!(!env.interval_conflicts(placement.shadow, GP104_STAGE_BASE - placement.shadow));
 }
+
+#[test]
+fn run_zn2m45il_sec2_load_wpr1_and_unload_0xfe_quarantine_regression() {
+    use nv_rs_core::gpu::gp104_acr_lifecycle::AcrStageError;
+    use nv_rs_core::gpu::gp10x_secure_transport::{verify_wpr_readback, Placement};
+    use nv_rs_core::mmu::gp10x_probe::Gp104WprObservations;
+    use nv_rs_core::mmu::gp10x_vram::Gp10xCapacity;
+
+    // Real silicon measurements from run-zN2m45il (build b3644139):
+    // - Scrub halted cleanly (0x00003002, VPR=0x2a, WPR2 inverted, PMC=0x40002121)
+    // - ACR load on SEC2 halted with MAILBOX0=0x0, MAILBOX1=0x0
+    // - WPR1 programmed at [0x1_fee8_0000, 0x1_feeb_ffff] (256 KiB), mask 0xc, WPR2 inactive
+    // - Attempting linux-firmware ucode_unload on SEC2 left MAILBOX0=0xfe (pre-boot sentinel)
+    //   and WPR1 active (0x01fee802, 0x01feea03) -> strict quarantine (-116, stage 18).
+    // - PMU remained untouched across all 4 samples (CPUCTL=0x20, HALT=0, HWCFG=0x400e0100).
+    let capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x208).unwrap();
+    let placement = Placement {
+        shadow: 0x1_fee4_0000,
+        protected: 0x1_fee8_0000,
+        code: 0x1_feec_0000,
+        instance: 0x1_feed_0000,
+        end: 0x1_feed_6000,
+    };
+
+    // Decode raw indexed WPR words [sel0=0x08000000, sel1=0x080000c1, sel2=0x01fee802, sel3=0x01feea03]
+    // matching ACR_WPR1_MASK=0xc and ACR_WPR1_APRES_UNLOAD=01fee802 01feea03.
+    let lo_word = 0x01fe_e802u32;
+    let hi_word = 0x01fe_ea03u32;
+    let wpr1_start = u64::from(lo_word >> 4) << 12;
+    let wpr1_end = (u64::from(hi_word >> 4) << 12) + 0x1_ffff;
+    assert_eq!(wpr1_start, 0x1_fee8_0000);
+    assert_eq!(wpr1_end, 0x1_feeb_ffff);
+    assert_eq!(wpr1_end - wpr1_start + 1, 0x4_0000);
+
+    let obs = Gp104WprObservations {
+        capacity,
+        regions: [
+            nv_rs_core::gpu::acr_wpr_region::Region {
+                start: wpr1_start,
+                end: wpr1_end,
+                third: 0,
+                fourth: 0xc,
+            },
+            nv_rs_core::gpu::acr_wpr_region::Region {
+                start: 0,
+                end: 0,
+                third: 0,
+                fourth: 0,
+            },
+        ],
+        raw_reads: [
+            lo_word,
+            hi_word,
+            0x0800_0000,
+            0x0800_00c1,
+            0x1fff_fe04,
+            0x0000_0005,
+            0x0800_0000,
+            0x0800_00c1,
+        ],
+    };
+    let verified = verify_wpr_readback(placement, capacity, obs).unwrap();
+    assert_eq!(verified.bounds(), (0x1_fee8_0000, 0x1_feeb_ffff));
+
+    // Confirm real Max-Q PMU snapshot attributes recorded before any PMU access.
+    let pmu_hwcfg = 0x400e_0100u32;
+    assert_eq!((pmu_hwcfg & 0x1ff) * 256, 65536);
+    assert_eq!(((pmu_hwcfg >> 9) & 0x1ff) * 256, 65536);
+    let pmu_cpuctl = 0x0000_0020u32;
+    assert_eq!(pmu_cpuctl & 0x10, 0);
+
+    // Stage 18 (UnloadMailbox) is distinct from success; real run latched quarantine (-116).
+    assert_eq!(AcrStageError::UnloadMailbox as u32, 18);
+    assert_eq!(AcrStageError::Wpr1StillActive.errno(), -116);
+}

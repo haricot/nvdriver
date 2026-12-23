@@ -231,7 +231,13 @@ class Session(unittest.TestCase):
                            ("nvdec-scrub-trial", "OUI SCRUB"), ("gp104-vram-check", "OUI VRAM"),
                            ("gp104-acr-check", "OUI ACR")):
             command = f'mode={mode}; fail() {{ exit 1; }}; confirm_local'
-            self.shell(command + f' <<< "{word}"')
+            prompt = self.shell(command + f' <<< "{word}"').stdout
+            if mode == "gp104-acr-check":
+                self.assertIn("load ACR sur SEC2", prompt)
+                self.assertIn("scrubber signé sur NVDEC", prompt)
+                self.assertNotIn("Aucun démarrage de firmware", prompt)
+            if mode == "window-observe":
+                self.assertIn("Aucun démarrage de firmware", prompt)
             for other in ("", "OUI", "OUI PMU", "OUI PMU ", "OUI DMA", "OUI DMA ",
                           "OUI ECRAN", "OUI ECRAN ", "OUI SURFACES", "OUI VGA", "OUI CRTC",
                           "OUI ROUTES", "OUI SOR1", "OUI EVO", "OUI EVO ", "OUI MIRE", "OUI MIRE ",

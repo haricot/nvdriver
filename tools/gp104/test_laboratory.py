@@ -611,6 +611,18 @@ class Laboratory(unittest.TestCase):
         self.assertEqual(data["RM_RUNTIME_ACTIVATION"], "NON_ATTEINT")
         self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_DEMONTREE_PAR_HALT")
 
+        # A zero status cannot substitute for a post-unload WPR sample,
+        # verified mailbox, controller return and restored window.
+        for changes in ({0xe3e: 0x01fee802, 0xe3f: 0x01feea03},
+                        {0xe3d: 0xfe}, {0xe3e: 0x1ffffe03}, {0xe3f: 0xbad00003},
+                        {0xe40: 0x40006121}, {0xe41: 0}, {0xe42: 1}, {0xe43: 5}):
+            with self.subTest(changes=changes):
+                bad = [(k, changes.get(k, v)) for k, v in acr_notes()]
+                data, ok = self.run_report(base_dma + wkp + bad + tail_ok, "gp104-acr-check")
+                self.assertFalse(ok)
+                self.assertNotEqual(data["ACR_UNLOAD"], "PASS")
+                self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+
         # WPR1 mismatch with clean unload fails closed without quarantine.
         self.write("lsfm", "unavailable")
         tail_mm = [(0x0d58, (-5) & 0xffffffff), (0x0d59, 0), (0x0d5a, 0), (0x0dff, (-5) & 0xffffffff)]
@@ -635,6 +647,37 @@ class Laboratory(unittest.TestCase):
         self.assertEqual(data["ACR_WINDOW_RETOUR"], "NON_CONFIRME")
         self.assertEqual(data["NVDEC_QUARANTAINE"], "ACTIVE")
         self.assertEqual(data["ETAT_FINAL"], "QUARANTAINE_LISTES_SUSPENDUES")
+
+        # run-zN2m45il: exact scrub, ACR and stop records with synthetic DMA.
+        actual = acr_notes(rc=-116, err=18, umb0=0xfe, q=1)
+        actual[14:16] = [(0xe3e, 0x01fee802), (0xe3f, 0x01feea03)]
+        data, ok = self.run_report(base_dma + wkp + actual + tail_q, "gp104-acr-check")
+        self.assertFalse(ok)
+        self.assertEqual(data["NVDEC_START"], "ATTEINT_SCRUBBER_HALT")
+        self.assertEqual(data["NVDEC_RELEVES"], "INCOMPLETS")
+        self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_DEMONTREE_PAR_HALT")
+        self.assertEqual(data["ACR_LOAD_MAILBOX0"], "00000000")
+        self.assertEqual(data["ACR_WPR1_MASK"], "0xc")
+        self.assertEqual(data["ACR_WPR_READBACK"], "PASS")
+        self.assertEqual(data["ACR_WPR1_ETAT_APRES_UNLOAD"], "PLAGE_PRESENTE")
+        self.assertEqual(data["ACR_WPR1_PLAGE_APRES_UNLOAD"], "[0x1fee80000,0x1feebffff]")
+        self.assertEqual(data["ACR_UNLOAD_MAILBOX0"], "000000fe")
+        self.assertEqual(data["ACR_UNLOAD"], "FAIL")
+        self.assertEqual(data["ACR_STAGE_ERR"], 18)
+        self.assertEqual(data["ACR_CHECK_RC"], -116)
+        self.assertEqual(data["NVDEC_QUARANTAINE"], "ACTIVE")
+        self.assertEqual(data["ETAT_FINAL"], "QUARANTAINE_LISTES_SUSPENDUES")
+        self.assertNotIn("LISTES_RESTITUEES", data)
+        for name in ("PMU_RESET", "PMU_START", "FECS_READY", "GOLDEN_CONTEXT", "RM_RUNTIME_ACTIVATION"):
+            self.assertEqual(data[name], "NON_ATTEINT")
+
+        # Neither an isolated HALT nor a spliced or incomplete scrub proves START.
+        for broken in (wkp[5:6], wkp[1:], wkp + wkp, wkp[:5] + [(0xd55, 0)] + wkp[5:],
+                       [(k, 0x3a if k == 0xe08 else v) for k, v in wkp]):
+            data, ok = self.run_report(base_dma + broken + actual + tail_q, "gp104-acr-check")
+            self.assertFalse(ok)
+            self.assertNotEqual(data["NVDEC_START"], "ATTEINT_SCRUBBER_HALT")
+            self.assertEqual(data["NVDEC_QUARANTAINE"], "ACTIVE")
 
     def test_reject_partial_duplicate_bad_selector_or_pri_fault(self):
         self.check_resources()
