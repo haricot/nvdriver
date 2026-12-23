@@ -91,7 +91,8 @@ def verify(row):
     require(row["reset"] == expected, f"{label}: reset result mismatch")
     run = {"run_timeout": 0x65, "run_timeout_halted": 0x65, "run_error_halted": 0x56}.get(label, 0)
     require(row["launcher"] == (None if recovery else run), f"{label}: launch result")
-    status = expected[-1] if recovery else 0xffff if label == "mailbox_failure" else run
+    mailbox_error = label in ("mailbox_failure", "mailbox_fe")
+    status = expected[-1] if recovery else 0xffff if mailbox_error else run
     require(row["status"] == status, f"{label}: final status")
     capture = label in ("run_timeout", "reset_initial_idle_timeout") or variant == "idle_timeout"
     require(row["pmu_capture_count"] == int(capture), f"{label}: diagnostic capture")
@@ -145,6 +146,9 @@ def scenarios():
             registers = {0x10a04c: [0] + registers[0x10a04c]}
         yield "reset_" + label, registers, times
     yield "reset_initial_idle_timeout", {0x10a04c: [1, 1, 0]}, (0x65,)
+    # Separate negative control for the reported Max-Q status. Only the
+    # simulated result of the final SEC2 mailbox read differs from normal.
+    yield "mailbox_fe", {0x87040: [0xfe]}, ()
 
 
 def check_deadlines(emu, invoke, gpu, rows, *, resident=False):
@@ -325,6 +329,8 @@ def run_cycles(emu, invoke, gpu, acr, pmu, hal, mc, header, code, image, size):
     for pc in (emu.by_name[unload.LAUNCHER], up.BASES[".text"] + 0xa3faa1):
         hooks.append(emu.cpu.hook_add(UC_HOOK_CODE, observe_launch, begin=pc, end=pc))
     rows = []
+    normal_trace = None
+    control = None
     try:
         for label, overrides, timers in scenarios():
             for ptr, data in snapshots:
@@ -383,10 +389,24 @@ def run_cycles(emu, invoke, gpu, acr, pmu, hal, mc, header, code, image, size):
                          "dmem_words": len(dmem), "imem_words": len(imem),
                          "operations": [token for token in trace if not token.startswith(("w:10a1c4:", "w:10a184:"))]})
             verify(rows[-1])
+            if label == "normal":
+                normal_trace = tuple(trace)
+            elif label == "mailbox_fe":
+                # Preserve the pinned 42-vector input to the Rust replay.
+                control = rows.pop()
+                require(normal_trace is not None and len(normal_trace) == len(trace)
+                        and normal_trace.count("r:87040:0") == 1
+                        and [(a, b) for a, b in zip(normal_trace, trace) if a != b]
+                        == [("r:87040:0", "r:87040:fe")],
+                        "mode 6 mailbox control changed other host events")
+                require(trace.index("r:10a108:400e0100") < trace.index("r:10a100:20")
+                        < trace.index("r:10a100:32") < trace.index("r:87040:fe"),
+                        "unexpected PMU profile or status ordering")
     finally:
         for hook in hooks:
             emu.cpu.hook_del(hook)
     require(len({row["name"] for row in rows}) == len(rows) == 42, "incomplete cycle matrix")
+    require(control is not None, "missing mailbox control")
     masked = [row["name"] for row in rows if any(row["reset"]) and row["status"] == 0]
     require(len(masked) == 8, "missing discarded reset errors")
     return {"source_sha256": DIGEST, "requested_chip": "gp104", "mode": 6,
@@ -397,6 +417,7 @@ def run_cycles(emu, invoke, gpu, acr, pmu, hal, mc, header, code, image, size):
             "reset_only_cases": sum(row["recovery_entry"] for row in rows),
             "discarded_reset_errors": masked, "vectors_sha256": sha(vector_bytes(rows)),
             "timeout_policy": check_deadlines(emu, invoke, gpu, rows),
-            "cases": rows, "physical_gpu_access": False, "payload_exported": False,
+            "cases": rows, "mailbox_fe_control": control,
+            "physical_gpu_access": False, "payload_exported": False,
             "firmware_executed": False, "pmu_recovery_validated": False,
             "wpr_release_verified": False, "hardware_authenticated": False}

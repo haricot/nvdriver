@@ -840,6 +840,11 @@ def main():
                 from nvi3_gp104_pmu_cycle_oracle import vector_bytes
                 with a.cycle_vectors.open("xb") as stream:
                     stream.write(vector_bytes(report["cases"]))
+            control = report["mailbox_fe_control"]
+            print(f"GP104_MODE6_CONTROL=EMULATED launcher={control['launcher']} "
+                  f"sec2_mailbox0=fe status={control['status']:#x} events={control['events']} "
+                  f"discarded_reset_errors={len(report['discarded_reset_errors'])} "
+                  "wpr_release_verified=false")
             print(marker + f"=PASS cases={len(report['cases'])} "
                   f"deadline_cases={len(report['timeout_policy']['vectors'])} firmware_executed=false "
                   "physical_gpu_access=false pmu_recovery_validated=false")

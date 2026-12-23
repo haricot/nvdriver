@@ -240,7 +240,22 @@ fn gp104_mode6_launch_and_reset_match_original() {
     let inputs = gp104_mode6_inputs();
     let mut launches = 0;
     let mut recoveries = 0;
-    for row in vectors.lines() {
+    // Supplemental negative control from --pmu-cycle (mailbox_fe_control).
+    // Protocol: NVIDIA 580 mode 6 (PMU launcher followed by SEC2 0x87040 == 0;
+    // 0xfe yields RM status 0xffff). Distinct from linux-firmware/Nouveau v6.18
+    // `gp102_acr_unload_fwif` (PMU 0x10a040 == 0x1d).
+    // Preserve the pinned 42 cases and their on-disk format.
+    let mut control: Vec<_> = vectors.lines().next().unwrap().split('|').collect();
+    assert_eq!(control[0], "normal");
+    let reads = control[1].replace("87040=0 ", "87040=fe ");
+    assert_ne!(reads, control[1]);
+    control[0] = "mailbox_fe";
+    control[1] = &reads;
+    control[3] = "1,14,0,1,300,0,1";
+    control[4] = "9bf5aa30259b7b34954c98cd35c68ad25f44621d2e6d734e1eb6dd4517737c72";
+    control[6] = "ffff";
+    let extra = control.join("|");
+    for row in vectors.lines().chain([extra.as_str()]) {
         let fields: Vec<_> = row.split('|').collect();
         assert_eq!(fields.len(), 9);
         let label = fields[0];
@@ -338,7 +353,7 @@ fn gp104_mode6_launch_and_reset_match_original() {
             "{label} trace"
         );
     }
-    assert_eq!((launches, recoveries), (24, 18));
+    assert_eq!((launches, recoveries), (24 + 1, 18));
 }
 
 #[test]
