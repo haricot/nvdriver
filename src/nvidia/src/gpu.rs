@@ -98,6 +98,7 @@ pub mod gp104_pmu;
 pub mod gp104_pmu_init;
 pub mod gp104_scan_observe;
 pub mod gp104_sec2;
+pub mod gp104_vram_check;
 pub mod gp104_wpr;
 pub mod gp106_acr;
 pub mod gp106_acr_verify;

@@ -35,6 +35,7 @@ struct Window<'a> {
     console: *mut c_void,
     check: Check,
     nvdec_mode: u32,
+    vram_check: bool,
     fifo: Option<Owner>,
     lost: bool,
 }
@@ -208,6 +209,7 @@ pub unsafe extern "C" fn nv_rs_gp104_window(
             console,
             check,
             nvdec_mode,
+            vram_check: false,
             fifo: None,
             lost: false,
         })
@@ -276,6 +278,11 @@ fn scrub_reg_allowed(reg: u32, write: bool) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn vram_reg_allowed(reg: u32) -> bool {
+    reg == 0x1700 || ((0x70_0000..0x70_0040).contains(&reg) && reg & 3 == 0)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
     fn delay_us(&mut self, microseconds: u32) {
         unsafe { nv_rs_os_busy_us(microseconds) };
@@ -293,7 +300,7 @@ impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
         if self.lost {
             return Err(-116);
         }
-        if !scrub_reg_allowed(reg, false) {
+        if !scrub_reg_allowed(reg, false) && !(self.vram_check && vram_reg_allowed(reg)) {
             return Err(-22);
         }
         let mut word = 0;
@@ -303,7 +310,7 @@ impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
     }
 
     fn scrub_write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
-        if !scrub_reg_allowed(reg, true) {
+        if !scrub_reg_allowed(reg, true) && !(self.vram_check && vram_reg_allowed(reg)) {
             return Err(-22);
         }
         self.owned()?;
@@ -355,12 +362,66 @@ pub unsafe extern "C" fn nv_rs_gp104_scrub_window(
         console,
         check,
         nvdec_mode: 3,
+        vram_check: false,
         fifo: None,
         lost: false,
     };
     let blob = unsafe { core::slice::from_raw_parts(scrubber, scrubber_len) };
     slot.storage
         .run_scrub_trial(&mut window, blob)
+        .map(|_| 0)
+        .unwrap_or_else(|e| e)
+}
+
+/// Dedicated bounded scrub + safe-page PRAMIN VRAM roundtrip trial.
+/// Keeps `nv_rs_gp104_window` and `nv_rs_gp104_scrub_window` ABI unchanged.
+///
+/// # Safety
+/// Same ownership, console, exclusive BAR0, PCI config lock, lifetime, and
+/// immutable `scrubber` firmware guarantees as [`nv_rs_gp104_scrub_window`].
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp104_vram_check_window(
+    pci: *mut c_void,
+    console: *mut c_void,
+    memory: *mut c_void,
+    check: Option<Check>,
+    records: *const u8,
+    scrubber: *const u8,
+    scrubber_len: usize,
+) -> i32 {
+    let Some(check) = check else { return -22 };
+    if pci.is_null()
+        || console.is_null()
+        || memory.is_null()
+        || records.is_null()
+        || scrubber.is_null()
+        || scrubber_len == 0
+        || scrubber_len > 65536
+        || !memory.cast::<Allocation>().is_aligned()
+    {
+        return -22;
+    }
+    let slot = unsafe { &mut *memory.cast::<Allocation>() };
+    if !slot.pci.is_null() {
+        return -16;
+    }
+    slot.pci = pci;
+    slot.console = console;
+    slot.records = records;
+    let mut window = Window {
+        records: Some(unsafe { core::slice::from_raw_parts(records, 5 * 192) }),
+        pci,
+        console,
+        check,
+        nvdec_mode: 3,
+        vram_check: true,
+        fifo: None,
+        lost: false,
+    };
+    let blob = unsafe { core::slice::from_raw_parts(scrubber, scrubber_len) };
+    slot.storage
+        .run_vram_check_trial(&mut window, blob)
         .map(|_| 0)
         .unwrap_or_else(|e| e)
 }

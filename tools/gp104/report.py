@@ -1072,6 +1072,60 @@ def scrub_trial_findings(notes, result, read):
     return ok
 
 
+def vram_check_findings(notes, result, read):
+    """Decode bounded scrub + safe-page PRAMIN VRAM roundtrip notes (0x0e20..=0x0e27).
+
+    Never grants VRAM ownership, VRAM reuse, or cryptographic authentication.
+    """
+    scrub_ok = scrub_trial_findings(notes, result, read)
+    cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
+    tail = notes[cut:]
+    v_values = {k - 0xe20: v for k, v in tail if 0xe20 <= k <= 0xe27}
+    result["VRAM_OWNERSHIP"] = "NON_ETABLIE"
+    result["VRAM_REUSE"] = "REFUSEE"
+    result["NVDEC_FALCON_AUTH"] = "NON_DEMONTREE_PAR_HALT"
+    result["FIRMWARE_AUTH"] = "NON_ATTEINT"
+    result["VRAM_READBACK"] = "NON_ATTEINT"
+    result["VRAM_RESTAURATION"] = "INCONNUE"
+    result["VRAM_WINDOW_RETOUR"] = "INCONNU"
+
+    if 0x01 in v_values and 0x02 in v_values and (v_values[0x01] or v_values[0x02]):
+        phys = v_values[0x01] | (v_values[0x02] << 32)
+        result["VRAM_RESERVATION_START"] = f"{phys:#x}"
+        result["VRAM_RESERVATION_END"] = f"{phys + 0x10000:#x}"
+    if 0x03 in v_values:
+        result["VRAM_CHECK_RC"] = _signed_i32(v_values[0x03])
+    if 0x04 in v_values:
+        result["VRAM_MATCHED_DWORDS"] = v_values[0x04]
+    if 0x05 in v_values:
+        result["VRAM_RESTORED_DWORDS"] = v_values[0x05]
+    if 0x06 in v_values:
+        result["VRAM_WINDOW_RETOUR"] = "CONFIRME" if v_values[0x06] else "NON_CONFIRME"
+    if 0x05 in v_values and 0x06 in v_values:
+        result["VRAM_RESTAURATION"] = (
+            "CONFIRMEE" if v_values[0x05] == 16 and v_values[0x06] == 1 else "NON_CONFIRMEE"
+        )
+    vram_q = v_values.get(0x07)
+    if vram_q:
+        result["NVDEC_QUARANTAINE"] = "ACTIVE"
+        result["ETAT_FINAL"] = "QUARANTAINE_LISTES_SUSPENDUES"
+    if v_values.get(0x03) == 0 and v_values.get(0x04) == 16 and v_values.get(0x05) == 16 and v_values.get(0x06) == 1:
+        result["VRAM_READBACK"] = "PASS"
+    elif 0x03 in v_values:
+        result["VRAM_READBACK"] = "FAIL"
+    v_keys = [k - 0xe20 for k, _ in tail if 0xe20 <= k <= 0xe27]
+    return (
+        scrub_ok
+        and v_keys == list(range(8))
+        and v_values[0x00] == 1
+        and v_values[0x03] == 0
+        and v_values[0x04] == 16
+        and v_values[0x05] == 16
+        and v_values[0x06] == 1
+        and v_values[0x07] == 0
+    )
+
+
 def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify=False):
     """Only a complete single transaction proves a temporary scheduling hold."""
     cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
@@ -1363,14 +1417,14 @@ def verdict(directory, mode):
         result["HOST_APERTURES"] = "FAIL"
     pmu = mode == "pmu-observe"
     claimed = (display and (probe[:3] if pmu else probe) == PROBE
-               and read("claims") == ("0 1 3" if mode in ("nvdec-qualification", "nvdec-scrub-trial") else "1 3"))
+               and read("claims") == ("0 1 3" if mode in ("nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check") else "1 3"))
     if claimed:
         result["HOST_APERTURES"] = "PASS"
     if mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe", "window-observe",
-                "nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial"):
-        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial"):
+                "nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check"):
+        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check"):
             result.update(NVDEC_RELEVES="INCOMPLETS", NVDEC_START="NON_ATTEINT",
-                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial") else "NON_LUE",
+                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check") else "NON_LUE",
                           NVDEC_OWNERSHIP="NON_ETABLIE")
         if mode == "mire-observe":
             result.update(MIRE_VISIBLE="NON_CONFIRMEE", IMAGE_RESTORED="NON_CONFIRMEE",
@@ -1390,7 +1444,9 @@ def verdict(directory, mode):
         if (not claimed or (directory / "first-open.errno").exists() or
                 any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
             return result, False
-        if mode == "nvdec-scrub-trial":
+        if mode == "gp104-vram-check":
+            ok = vram_check_findings(notes, result, read)
+        elif mode == "nvdec-scrub-trial":
             ok = scrub_trial_findings(notes, result, read)
         elif mode in ("window-observe", "nvdec-observe", "nvdec-capacity", "nvdec-qualification"):
             ok = window_findings(notes, result, read, nvdec=mode != "window-observe",

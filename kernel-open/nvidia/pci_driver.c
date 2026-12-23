@@ -106,6 +106,11 @@ module_param(gp104_nvdec_scrub, bool, 0400);
 MODULE_PARM_DESC(gp104_nvdec_scrub,
     "Laboratory only: opt-in signed NVDEC scrubber trial with strict quarantine on unverified stop");
 
+static bool gp104_vram_check;
+module_param(gp104_vram_check, bool, 0400);
+MODULE_PARM_DESC(gp104_vram_check,
+    "Laboratory only: opt-in safe-page PRAMIN VRAM roundtrip after clean signed NVDEC scrub");
+
 /* The exact 580.178.04 GP104 +450 image after _nv016965rm, production
  * signature, including the entire data segment. No hash supplied by the
  * file or by userspace. This never attests to Falcon execution. */
@@ -175,6 +180,10 @@ extern int nv_rs_gp104_scrub_window(void *lease, void *owner, void *memory,
                                     int (*check)(void *, void *),
                                     const u8 *records, const u8 *scrubber,
                                     size_t scrubber_len);
+extern int nv_rs_gp104_vram_check_window(void *lease, void *owner, void *memory,
+                                         int (*check)(void *, void *),
+                                         const u8 *records, const u8 *scrubber,
+                                         size_t scrubber_len);
 extern int nv_rs_gp104_provider_valid(void *lease, void *owner, const void *memory,
                                       const u8 *records);
 
@@ -363,9 +372,14 @@ static int window_run(struct nv_rs_retained *p, void *memory, struct gp104_image
         rc = gp104_scrubber_image(fw->scrubber);
         if (rc)
             goto out;
-        rc = nv_rs_gp104_scrub_window(p->lease, p, memory, window_owned,
-                                      fw->ls->data, fw->scrubber->data,
-                                      fw->scrubber->size);
+        if (gp104_vram_check)
+            rc = nv_rs_gp104_vram_check_window(p->lease, p, memory, window_owned,
+                                               fw->ls->data, fw->scrubber->data,
+                                               fw->scrubber->size);
+        else
+            rc = nv_rs_gp104_scrub_window(p->lease, p, memory, window_owned,
+                                          fw->ls->data, fw->scrubber->data,
+                                          fw->scrubber->size);
     } else {
         rc = nv_rs_gp104_window(p->lease, p, memory, window_owned,
                                 qualify ? 3 :
@@ -528,6 +542,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     /* Never evict a console via wildcard binding, normal startup or a
      * userspace open. Validate policy before even considering ReBAR. */
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
+        return -EINVAL;
+    if (gp104_vram_check && !gp104_nvdec_scrub)
         return -EINVAL;
     if (gp104_nvdec_scrub && !gp104_nvdec_qualify)
         return -EINVAL;

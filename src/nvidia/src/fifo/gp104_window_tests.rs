@@ -1400,6 +1400,10 @@ struct ScrubSim {
     stick_pmc_on_disable: bool,
     vpr_sel: u32,
     wpr_sel: u32,
+    bar0_window: u32,
+    pramin: [u32; 16],
+    corrupt_pramin_read: Option<usize>,
+    stick_bar0_window_restore: bool,
 }
 
 impl ScrubSim {
@@ -1415,6 +1419,8 @@ impl ScrubSim {
             halt_after_polls: Some(1),
             release_vpr: true,
             release_wpr2: true,
+            bar0_window: 0x0000_0042,
+            pramin: core::array::from_fn(|i| 0x1122_0000 + i as u32),
             ..Self::default()
         }
     }
@@ -1560,6 +1566,16 @@ impl ScrubIo for ScrubSim {
             },
             0x10_e5f4 => 0x1e00,
             0x10_e5fc => 0x2060_01d3,
+            0x1700 => self.bar0_window,
+            0x70_0000..=0x70_003c if (reg - 0x70_0000).is_multiple_of(4) => {
+                let idx = ((reg - 0x70_0000) / 4) as usize;
+                let word = self.pramin[idx];
+                if self.corrupt_pramin_read == Some(idx) && word != 0x1122_0000 + idx as u32 {
+                    word ^ 0xdead_0000
+                } else {
+                    word
+                }
+            }
             _ => return Err(-22),
         })
     }
@@ -1578,6 +1594,15 @@ impl ScrubIo for ScrubSim {
             0x8_4100 if value == 2 => {
                 self.cpuctl = 0;
                 self.polls = 0;
+            }
+            0x1700 => {
+                if !(self.stick_bar0_window_restore && value == 0x0000_0042) {
+                    self.bar0_window = value;
+                }
+            }
+            0x70_0000..=0x70_003c if (reg - 0x70_0000).is_multiple_of(4) => {
+                let idx = ((reg - 0x70_0000) / 4) as usize;
+                self.pramin[idx] = value;
             }
             _ => {}
         }
@@ -1681,4 +1706,69 @@ fn host_signed_scrubber_parses_and_fits_maxq_limits() {
     // Max-Q run-KbKtIptZ limits: NVDEC_IMEM_OCTETS=10240, NVDEC_DMEM_OCTETS=24576.
     assert!(parsed.secure_base <= 10240);
     assert!(out.stdout.len() <= 24576);
+}
+
+#[test]
+fn vram_check_trial_success_mismatch_and_quarantine() {
+    let blob = ScrubSim::synthetic_scrubber();
+    let expected_orig: [u32; 16] = core::array::from_fn(|i| 0x1122_0000 + i as u32);
+
+    // 1. Clean operational success: 16/16 matched & restored, BAR0_WINDOW restored,
+    //    never grants VRAM ownership or hardware authentication.
+    let mut ok_sim = ScrubSim::new();
+    let mut slot = Model::storage();
+    let report = slot.run_vram_check_trial(&mut ok_sim, &blob).unwrap();
+    assert!(slot.provider_retained());
+    assert_eq!(report.phys_addr, 0x1000_0000);
+    assert_eq!(report.matched_dwords, 16);
+    assert_eq!(report.restored_dwords, 16);
+    assert!(report.window_restored);
+    assert!(!report.quarantined);
+    assert!(!report.grants_vram_ownership());
+    assert!(!report.hardware_auth_verified());
+    assert_eq!(ok_sim.bar0_window, 0x0000_0042);
+    assert_eq!(ok_sim.pramin, expected_orig);
+    assert_eq!(ok_sim.inner.scheduler, 0);
+    let vnotes: Vec<(u32, u32)> = ok_sim
+        .scrub_notes
+        .iter()
+        .copied()
+        .filter(|&(k, _)| (0x20..=0x27).contains(&k))
+        .collect();
+    assert_eq!(
+        vnotes,
+        std::vec![
+            (0x20, 1),
+            (0x21, 0x1000_0000),
+            (0x22, 0),
+            (0x23, 0),
+            (0x24, 16),
+            (0x25, 16),
+            (0x26, 1),
+            (0x27, 0),
+        ]
+    );
+
+    // 2. Readback mismatch with clean restore: -5, runlists restored (no quarantine).
+    let mut mm_sim = ScrubSim::new();
+    mm_sim.corrupt_pramin_read = Some(3);
+    let mut slot = Model::storage();
+    assert_eq!(slot.run_vram_check_trial(&mut mm_sim, &blob), Err(-5));
+    assert!(!slot.provider_retained());
+    assert_eq!(mm_sim.inner.scheduler, 0);
+    assert_eq!(mm_sim.bar0_window, 0x0000_0042);
+    assert_eq!(mm_sim.pramin, expected_orig);
+    assert!(mm_sim.scrub_notes.contains(&(0x23, (-5i32) as u32)));
+    assert!(mm_sim.scrub_notes.contains(&(0x27, 0)));
+
+    // 3. Unverified BAR0_WINDOW restore: -116, strict quarantine, runlists stay parked (127).
+    let mut q_sim = ScrubSim::new();
+    q_sim.stick_bar0_window_restore = true;
+    let mut slot = Model::storage();
+    assert_eq!(slot.run_vram_check_trial(&mut q_sim, &blob), Err(-116));
+    assert!(!slot.provider_retained());
+    assert_eq!(q_sim.inner.scheduler, 127);
+    assert!(q_sim.scrub_notes.contains(&(0x23, (-116i32) as u32)));
+    assert!(q_sim.scrub_notes.contains(&(0x27, 1)));
+    assert!(q_sim.inner.notes.contains(&(0x76, 2)));
 }

@@ -467,6 +467,72 @@ class Laboratory(unittest.TestCase):
             self.assertEqual(data["NVDEC_DMEM_OCTETS"], 24576)
             self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_DEMONTREE_PAR_HALT")
 
+    def test_vram_check_report_distinguishes_pass_mismatch_and_quarantine(self):
+        from test_dma import fixture
+        self.write("detached", report.BDF)
+        self.write("claims", "0 1 3")
+        self.write("console", "nvrs-gp104")
+        self.write("lsfm", "host-retained")
+        (self.directory / "first-open.errno").unlink()
+        base_dma = fixture()
+        wkp = [
+            (0x0e00, 1), (0x0e01, 0), (0x0e02, 0), (0x0e03, 0), (0x0e04, 0),
+            (0x0e05, 0x10), (0x0e06, 0x10), (0x0e07, 0x3002), (0x0e08, 0x2a),
+            (0x0e09, 0x1ffffe04), (0x0e0a, 0x00000005), (0x0e0b, 0x40002121), (0x0e0c, 0),
+            (0x0e0d, 0x1e00), (0x0e0e, 0x206001d3), (0x0e0f, 0x1e00), (0x0e10, 0x206001d3),
+        ]
+
+        def vram_notes(rc=0, matched=16, restored=16, win_ok=1, q=0):
+            return [
+                (0x0e20, 1), (0x0e21, 0x10000000), (0x0e22, 0), (0x0e23, rc & 0xffffffff),
+                (0x0e24, matched), (0x0e25, restored), (0x0e26, win_ok), (0x0e27, q),
+            ]
+
+        tail_ok = [(0x0d58, 0), (0x0d59, 0), (0x0d5a, 0), (0x0d5b, 1),
+                   (0x0d7e, 1), (0x0d60, 1), (0x0dff, 0)]
+        data, ok = self.run_report(base_dma + wkp + vram_notes() + tail_ok, "gp104-vram-check")
+        self.assertTrue(ok)
+        self.assertEqual(data["VRAM_READBACK"], "PASS")
+        self.assertEqual(data["VRAM_RESTAURATION"], "CONFIRMEE")
+        self.assertEqual(data["VRAM_WINDOW_RETOUR"], "CONFIRME")
+        self.assertEqual(data["VRAM_RESERVATION_START"], "0x10000000")
+        self.assertEqual(data["VRAM_RESERVATION_END"], "0x10010000")
+        self.assertEqual(data["VRAM_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+        self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_DEMONTREE_PAR_HALT")
+        self.assertEqual(data["FIRMWARE_AUTH"], "NON_ATTEINT")
+        self.assertEqual(data["ETAT_FINAL"], "PROGRAMMATION_RETABLIE")
+
+        # Readback mismatch with clean restore fails closed without quarantine.
+        self.write("lsfm", "unavailable")
+        tail_mm = [(0x0d58, (-5) & 0xffffffff), (0x0d59, 0), (0x0d5a, 0), (0x0dff, (-5) & 0xffffffff)]
+        data, ok = self.run_report(
+            base_dma + wkp + vram_notes(rc=-5, matched=15, restored=16, win_ok=1, q=0) + tail_mm,
+            "gp104-vram-check",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(data["VRAM_READBACK"], "FAIL")
+        self.assertEqual(data["VRAM_RESTAURATION"], "CONFIRMEE")
+        self.assertEqual(data["NVDEC_QUARANTAINE"], "AUCUNE")
+        self.assertEqual(data["VRAM_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+
+        # Unverified restore latches strict quarantine and suspended runlists.
+        tail_q = [(0x0d76, 2), (0x0d58, (-116) & 0xffffffff), (0x0d59, 7), (0x0d5a, 0), (0x0dff, (-116) & 0xffffffff)]
+        data, ok = self.run_report(
+            base_dma + wkp + vram_notes(rc=-116, matched=0, restored=15, win_ok=0, q=1) + tail_q,
+            "gp104-vram-check",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(data["VRAM_READBACK"], "FAIL")
+        self.assertEqual(data["VRAM_RESTAURATION"], "NON_CONFIRMEE")
+        self.assertEqual(data["VRAM_WINDOW_RETOUR"], "NON_CONFIRME")
+        self.assertEqual(data["NVDEC_QUARANTAINE"], "ACTIVE")
+        self.assertEqual(data["ETAT_FINAL"], "QUARANTAINE_LISTES_SUSPENDUES")
+        self.assertEqual(data["VRAM_OWNERSHIP"], "NON_ETABLIE")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+        self.assertEqual(data["NVDEC_FALCON_AUTH"], "NON_DEMONTREE_PAR_HALT")
+
     def test_reject_partial_duplicate_bad_selector_or_pri_fault(self):
         self.check_resources()
         for notes in [self.notes[:-1], self.notes + [(0x310, 0)], self.notes * 2,

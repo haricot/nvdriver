@@ -59,6 +59,7 @@ if [[ $mode == prepare ]]; then
         modinfo -F parm "$ko" | grep '^gp104_nvdec_capacity:'
         modinfo -F parm "$ko" | grep '^gp104_nvdec_qualify:'
         modinfo -F parm "$ko" | grep '^gp104_nvdec_scrub:'
+        modinfo -F parm "$ko" | grep '^gp104_vram_check:'
         modinfo -F parm "$ko" | grep '^gp104_retained_console:'
         read -r release _ <<< "$(modinfo -F vermagic "$ko")"
         [[ $release == "$(uname -r)" ]]
@@ -84,12 +85,12 @@ PY
 fi
 source tools/gp104/session.sh
 case "$mode" in
-    check|status|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial)
+    check|status|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check)
         (( EUID != 0 )) || fail "Start from an unprivileged session"
         start_user
         exit 0 ;;
     control|worker) (( EUID == 0 )) || fail "Internal mode" ;;
-    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|status|decode" ;;
+    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|status|decode" ;;
 esac
 phase=$mode
 mode=${2:-}
@@ -113,7 +114,7 @@ uid=$6 gid=$7
 local_signal=false
 case $mode in
     local) local_signal=true; mode=handoff ;;
-    pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial) local_signal=true ;;
+    pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) local_signal=true ;;
     handoff|inventory) ;;
     *) fail "Unsupported probe mode" ;;
 esac
@@ -128,7 +129,7 @@ capture() {
     if [[ $mode == nvdec-qualification ]]; then
         # The managed attribute only checks retained host resources.
         timeout 3s cat "$pci/gp104_lsfm" > "$out/lsfm" || return 1
-    elif [[ $mode == nvdec-scrub-trial ]]; then
+    elif [[ $mode == @(nvdec-scrub-trial|gp104-vram-check) ]]; then
         # On failure or quarantine the provider is not committed; still capture
         # kernel.log so the diagnostic verdict is complete.
         if [[ -r $pci/gp104_lsfm ]]; then
@@ -158,7 +159,7 @@ finish() {
             echo "PMU_BUILD=$head"
             echo "PMU_MODULE_SHA256=$digest"
             echo "PMU_KERNEL=$release"
-        elif [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial) ]]; then
+        elif [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) ]]; then
             echo "DMA_BUILD=$head"
             echo "DMA_MODULE_SHA256=$digest"
             echo "DMA_KERNEL=$release"
@@ -170,7 +171,7 @@ finish() {
         mv "$out/summary.tmp" "$out/summary" && sync -f "$out" || exit 1
     publish_result || exit 1
     if "$local_signal" && "$attempted"; then
-        if [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial) ]]; then
+        if [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) ]]; then
             # The first publication must survive a power loss during the
             # signal. The second reports LED readback, never visibility.
             fin=NON_CONFIRMEE
@@ -202,28 +203,32 @@ runtime=1
 if [[ $mode == pmu-observe ]]; then
     modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
     probe_args=(gp104_pmu_observe=1)
-elif [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial) ]]; then
+elif [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) ]]; then
     modinfo -F parm "$ko" | grep '^gp104_dma_observe:'
     runtime=0
     probe_args=(gp104_dma_observe=1 gp104_pmu_observe=0 hardware_inventory=0)
-    if [[ $mode == @(mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial) ]]; then
+    if [[ $mode == @(mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) ]]; then
         modinfo -F parm "$ko" | grep '^gp104_retained_console:'
         probe_args+=(gp104_retained_console=1)
-        if [[ $mode == @(window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial) ]]; then
+        if [[ $mode == @(window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) ]]; then
             modinfo -F parm "$ko" | grep '^gp104_schedule_window:'
             probe_args+=(gp104_schedule_window=1)
-            if [[ $mode == @(nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial) ]]; then
+            if [[ $mode == @(nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) ]]; then
                 modinfo -F parm "$ko" | grep '^gp104_nvdec_observe:'
                 probe_args+=(gp104_nvdec_observe=1)
-                if [[ $mode == @(nvdec-capacity|nvdec-qualification|nvdec-scrub-trial) ]]; then
+                if [[ $mode == @(nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) ]]; then
                     modinfo -F parm "$ko" | grep '^gp104_nvdec_capacity:'
                     probe_args+=(gp104_nvdec_capacity=1)
-                    if [[ $mode == @(nvdec-qualification|nvdec-scrub-trial) ]]; then
+                    if [[ $mode == @(nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) ]]; then
                         modinfo -F parm "$ko" | grep '^gp104_nvdec_qualify:'
                         probe_args+=(gp104_nvdec_qualify=1)
-                        if [[ $mode == nvdec-scrub-trial ]]; then
+                        if [[ $mode == @(nvdec-scrub-trial|gp104-vram-check) ]]; then
                             modinfo -F parm "$ko" | grep '^gp104_nvdec_scrub:'
                             probe_args+=(gp104_nvdec_scrub=1)
+                            if [[ $mode == gp104-vram-check ]]; then
+                                modinfo -F parm "$ko" | grep '^gp104_vram_check:'
+                                probe_args+=(gp104_vram_check=1)
+                            fi
                         fi
                     fi
                 fi
@@ -290,7 +295,7 @@ health
 kill -0 "$watch"
 attempted=true
 limit=20s
-if [[ $mode == @(mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial) ]]; then limit=55s; fi
+if [[ $mode == @(mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) ]]; then limit=55s; fi
 timeout -k 2s "$limit" insmod "$ko" pci_target="$bdf" bringup=0 runtime_engines="$runtime" \
     gp104_protection_diagnostic="$runtime" gp104_display_handoff=1 gp104_cold_topology=0 \
     enable_resizable_bar=0 live_pci_irq=0 "${probe_args[@]}" || fail "insmod failed or timed out"
@@ -303,7 +308,7 @@ resources_rc=0
 python3 -IB tools/gp104/resources.py "$out" after "$mode" || resources_rc=$?
 cmp "$out/build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id
 verify_module_parameters /sys/module/nvidia_rs/parameters "$mode"
-if [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial) ]]; then
+if [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) ]]; then
     [[ ! -e /dev/nvidia-rs-$bdf ]] || fail "Unexpected GPU node"
 fi
 echo verified > "$out/identity"
@@ -311,9 +316,9 @@ echo verified > "$out/identity"
 [[ $(realpath -e "$pci/driver") == /sys/bus/pci/drivers/nvidia_rs ]] || fail "Probe failed"
 capture
 probe_mode=handoff
-if [[ $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial) ]]; then probe_mode=$mode; fi
+if [[ $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) ]]; then probe_mode=$mode; fi
 python3 -IB tools/gp104/report.py "$out" "$probe_mode" > "$out/probe.verdict" || {
-    if [[ $mode == @(window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial) ]]; then
+    if [[ $mode == @(window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check) ]]; then
         fail "Contrôle des listes refusé ou incomplet. Conserver le bilan sans relancer."
     fi
     fail "Probe evidence incomplete or unexpected open"

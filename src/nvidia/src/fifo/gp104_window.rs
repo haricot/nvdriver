@@ -96,6 +96,117 @@ impl ScrubTrialReport {
     }
 }
 
+/// Operational verdict of a bounded scrub + safe-page PRAMIN VRAM roundtrip trial.
+/// Never grants VRAM ownership, VRAM reuse, or cryptographic authentication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VramCheckTrialReport {
+    pub scrub: ScrubTrialReport,
+    pub phys_addr: u64,
+    pub matched_dwords: u32,
+    pub restored_dwords: u32,
+    pub window_restored: bool,
+    pub quarantined: bool,
+}
+
+impl VramCheckTrialReport {
+    pub const fn grants_vram_ownership(&self) -> bool {
+        false
+    }
+
+    pub const fn hardware_auth_verified(&self) -> bool {
+        false
+    }
+}
+
+#[inline(never)]
+fn run_vram_phase(
+    io: &mut impl ScrubIo,
+    total_vram_bytes: u64,
+    snap_after: Option<crate::gpu::gp10x_vpr_scrub::ProtectionSnapshot>,
+) -> (
+    Result<crate::gpu::gp104_vram_check::VramRoundtripReport, i32>,
+    bool,
+) {
+    use crate::gpu::gp104_vram_check::{
+        self, ExclusionKind, VramCheckError, VramExclusion, GP104_STAGE_BASE, GP104_STAGE_BYTES,
+        LOW_VBIOS_GUARD_BYTES,
+    };
+
+    let Some(snap) = snap_after else {
+        io.scrub_note(0x20, 1);
+        io.scrub_note(0x21, 0);
+        io.scrub_note(0x22, 0);
+        io.scrub_note(0x23, (-116i32) as u32);
+        io.scrub_note(0x24, 0);
+        io.scrub_note(0x25, 0);
+        io.scrub_note(0x26, 0);
+        io.scrub_note(0x27, 0);
+        return (Err(-116), false);
+    };
+    let env = snap.protection_envelope(total_vram_bytes);
+    let extras = [
+        VramExclusion {
+            base: 0,
+            size: LOW_VBIOS_GUARD_BYTES,
+            kind: ExclusionKind::DisplayBootFb,
+        },
+        VramExclusion {
+            base: GP104_STAGE_BASE,
+            size: GP104_STAGE_BYTES,
+            kind: ExclusionKind::EngineStaging,
+        },
+    ];
+    let phys = match gp104_vram_check::select_probe_page(total_vram_bytes, &env, &extras) {
+        Ok(addr) => addr,
+        Err(_) => {
+            io.scrub_note(0x20, 1);
+            io.scrub_note(0x21, 0);
+            io.scrub_note(0x22, 0);
+            io.scrub_note(0x23, (-28i32) as u32);
+            io.scrub_note(0x24, 0);
+            io.scrub_note(0x25, 0);
+            io.scrub_note(0x26, 0);
+            io.scrub_note(0x27, 0);
+            return (Err(-28), false);
+        }
+    };
+    io.scrub_note(0x20, 1);
+    io.scrub_note(0x21, phys as u32);
+    io.scrub_note(0x22, (phys >> 32) as u32);
+    let mut adapter = ScrubAdapter { io };
+    let res = gp104_vram_check::probe_page_roundtrip(&mut adapter, phys);
+    let (rc, matched, restored, win_ok, quarantine) = match res {
+        Ok(r) => (
+            0i32,
+            r.matched_dwords,
+            r.restored_dwords,
+            r.window_restored,
+            false,
+        ),
+        Err(VramCheckError::NoSafePage) => (-28, 0, 0, false, false),
+        Err(VramCheckError::InvalidWindow) => (-22, 0, 0, true, false),
+        Err(VramCheckError::PriError) => (-5, 0, 0, true, false),
+        Err(VramCheckError::ReadbackMismatch { matched, .. }) => (
+            -5,
+            matched,
+            gp104_vram_check::PROBE_DWORDS as u32,
+            true,
+            false,
+        ),
+        Err(VramCheckError::RestoreUnverified {
+            restored_dwords,
+            window_restored,
+        }) => (-116, 0, restored_dwords, window_restored, true),
+    };
+    io.scrub_note(0x23, rc as u32);
+    io.scrub_note(0x24, matched);
+    io.scrub_note(0x25, restored);
+    io.scrub_note(0x26, u32::from(win_ok));
+    io.scrub_note(0x27, u32::from(quarantine));
+    let mapped = res.map_err(|_| rc);
+    (mapped, quarantine)
+}
+
 struct ScrubAdapter<'a, I> {
     io: &'a mut I,
 }
@@ -647,6 +758,44 @@ impl Storage {
         io: &mut impl ScrubIo,
         scrubber_blob: &[u8],
     ) -> Result<ScrubTrialReport, i32> {
+        self.run_scrub_trial_inner(io, scrubber_blob, false)
+            .map(|(scrub, _)| scrub)
+    }
+
+    /// Runs the bounded scrub trial and, only when VPR/WPR2 are released and
+    /// NVDEC is retired cleanly at `PMC_OFF`, performs a conservative 64-byte
+    /// PRAMIN roundtrip with unconditional restore and quarantine on failure.
+    #[inline(never)]
+    pub fn run_vram_check_trial(
+        &mut self,
+        io: &mut impl ScrubIo,
+        scrubber_blob: &[u8],
+    ) -> Result<VramCheckTrialReport, i32> {
+        let (scrub, vram) = self.run_scrub_trial_inner(io, scrubber_blob, true)?;
+        let vram = vram.ok_or(-116)?;
+        Ok(VramCheckTrialReport {
+            scrub,
+            phys_addr: vram.phys_addr,
+            matched_dwords: vram.matched_dwords,
+            restored_dwords: vram.restored_dwords,
+            window_restored: vram.window_restored,
+            quarantined: false,
+        })
+    }
+
+    #[inline(never)]
+    fn run_scrub_trial_inner(
+        &mut self,
+        io: &mut impl ScrubIo,
+        scrubber_blob: &[u8],
+        with_vram_check: bool,
+    ) -> Result<
+        (
+            ScrubTrialReport,
+            Option<crate::gpu::gp104_vram_check::VramRoundtripReport>,
+        ),
+        i32,
+    > {
         use crate::gpu::gp10x_vpr_scrub::{self, Error as ScrubError, Scrubber, TOP_NVDEC};
         use crate::gpu::nvdec_hs_run::{CPUCTL, PMC_ENABLE};
         const NVDEC_BASE: u32 = 0x8_4000;
@@ -695,7 +844,13 @@ impl Storage {
         let mut uncertain = false;
         let mut quarantine = false;
 
-        let op: Result<ScrubTrialReport, i32> = (|| {
+        let op: Result<
+            (
+                ScrubTrialReport,
+                Option<crate::gpu::gp104_vram_check::VramRoundtripReport>,
+            ),
+            i32,
+        > = (|| {
             let mut current = 0;
             for (i, &next) in masks.iter().enumerate() {
                 change(io, current, next, || {
@@ -825,7 +980,7 @@ impl Storage {
             if err_rc != 0 {
                 return Err(err_rc);
             }
-            Ok(ScrubTrialReport {
+            let scrub_report = ScrubTrialReport {
                 halted_cleanly,
                 mailbox0,
                 vpr_locked_after,
@@ -834,7 +989,24 @@ impl Storage {
                 quarantined: quarantine,
                 fwsec_before,
                 fwsec_after,
-            })
+            };
+            if !with_vram_check {
+                return Ok((scrub_report, None));
+            }
+            let total_vram_bytes = crate::mmu::gp10x_vram::Gp10xCapacity::from_register(
+                crate::gpu::legacy_hal::chip::ChipId::Gp104,
+                0x208,
+            )
+            .map_err(|_| -116)?
+            .addressable_bytes();
+            let (vram_res, vram_quarantine) = run_vram_phase(io, total_vram_bytes, snap_after);
+            if vram_quarantine {
+                quarantine = true;
+                self.power.lost = true;
+                return Err(-116);
+            }
+            let vram_report = vram_res?;
+            Ok((scrub_report, Some(vram_report)))
         })();
 
         // Strict quarantine: never resume runlists when engine stop or PMC return is unverified.

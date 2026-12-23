@@ -112,7 +112,8 @@ if __name__ == "__main__":
         check(Path(sys.argv[1]), sys.argv[2],
               retained=sys.argv[3:] in (["mire-observe"], ["window-observe"], ["nvdec-observe"],
                                         ["nvdec-capacity"], ["nvdec-qualification"],
-                                        ["nvdec-scrub-trial"]),
-              qualify=sys.argv[3:] in (["nvdec-qualification"], ["nvdec-scrub-trial"]))
+                                        ["nvdec-scrub-trial"], ["gp104-vram-check"]),
+              qualify=sys.argv[3:] in (["nvdec-qualification"], ["nvdec-scrub-trial"],
+                                       ["gp104-vram-check"]))
     except (OSError, ValueError, IndexError) as error:
         sys.exit(str(error))
