@@ -679,6 +679,42 @@ class Laboratory(unittest.TestCase):
             self.assertNotEqual(data["NVDEC_START"], "ATTEINT_SCRUBBER_HALT")
             self.assertEqual(data["NVDEC_QUARANTAINE"], "ACTIVE")
 
+        # Phase 3D (24 notes): linux-firmware PMU unload expects boot_mbox0 == 0x1d
+        # (distinct from NVIDIA 580 mode 6 SEC2 mailbox 0).
+        self.write("lsfm", "host-retained")
+        def acr_pmu_notes(rc=0, err=0, umb0=0x1d, proto=1, flags=0xf, wpr1=(0x1ffffe02, 0x00000003),
+                          pmc=0x40002121, win=1, q=0, rberr=0):
+            base = acr_notes(rc=rc, err=err, umb0=umb0, pmc=pmc, win=win, q=q, rberr=rberr)
+            base[14:16] = [(0x0e3e, wpr1[0]), (0x0e3f, wpr1[1])]
+            return base + [(0x0e44, proto), (0x0e45, flags), (0x0e46, 0), (0x0e47, 0)]
+
+        data, ok = self.run_report(base_dma + wkp + acr_pmu_notes() + tail_ok, "gp104-acr-check")
+        self.assertTrue(ok)
+        self.assertEqual(data["ACR_UNLOAD_PROTOCOLE"], "LINUX_FIRMWARE_PMU_0X1D")
+        self.assertEqual(data["ACR_UNLOAD_MBOX0_ATTENDU"], "0000001d")
+        self.assertEqual(data["ACR_UNLOAD"], "PASS")
+        self.assertEqual(data["PMU_RESET"], "CONFIRME")
+        self.assertEqual(data["PMU_START"], "ATTEINT")
+        self.assertEqual(data["PMU_RETOUR"], "CONFIRME")
+        self.assertEqual(data["FECS_READY"], "NON_ATTEINT")
+
+        # Under linux-firmware PMU protocol, mb0=0, 0xfe, 0xcafebeef, active WPR1,
+        # missing PMU flags, or proto=2 MUST ALL fail closed.
+        for bad in (
+            acr_pmu_notes(umb0=0x0),
+            acr_pmu_notes(umb0=0xfe),
+            acr_pmu_notes(umb0=0xcafebeef),
+            acr_pmu_notes(wpr1=(0x01fee802, 0x01feea03)),
+            acr_pmu_notes(flags=0x7),
+            acr_pmu_notes(flags=0xb),
+            acr_pmu_notes(proto=2, umb0=0),
+        ):
+            with self.subTest(bad=bad[-4:]):
+                data, ok = self.run_report(base_dma + wkp + bad + tail_ok, "gp104-acr-check")
+                self.assertFalse(ok)
+                self.assertNotEqual(data["ACR_UNLOAD"], "PASS")
+                self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+
     def test_reject_partial_duplicate_bad_selector_or_pri_fault(self):
         self.check_resources()
         for notes in [self.notes[:-1], self.notes + [(0x310, 0)], self.notes * 2,

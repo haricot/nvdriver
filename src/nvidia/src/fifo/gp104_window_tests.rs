@@ -1414,6 +1414,15 @@ struct ScrubSim {
     acr_runs: u32,
     acr_bad_mask: bool,
     acr_unload_timeout: bool,
+    acr_pmu_mbox0_override: Option<u32>,
+    acr_keep_wpr1: bool,
+    acr_pmu_stick_start: bool,
+    acr_pmu_cpuctl: u32,
+    acr_pmu_mbox0: u32,
+    acr_pmu_bind_state: u32,
+    acr_pmu_reset_reg: u32,
+    acr_pmu_irqsclr: u32,
+    acr_pmu_runs: u32,
 }
 
 impl ScrubSim {
@@ -1434,6 +1443,7 @@ impl ScrubSim {
             acr_wpr_attr: [0x0800_0000, 0x0800_0001],
             acr_wpr1: [0x1fff_fe02, 0x0000_0003],
             acr_sec2_cpuctl: 0x10,
+            acr_pmu_cpuctl: 0x20,
             ..Self::default()
         }
     }
@@ -1604,6 +1614,16 @@ impl ScrubIo for ScrubSim {
             0x8_7040 => self.acr_sec2_mbox0,
             0x8_7044 => 0,
             0x8_7000..=0x8_7fff if self.acr_mode => 0,
+            0x10_ac08 if self.acr_mode => 0,
+            0x10_a108 if self.acr_mode => 0x400e_0100,
+            0x10_a10c if self.acr_mode => 0,
+            0x10_a100 if self.acr_mode => self.acr_pmu_cpuctl,
+            0x10_a040 if self.acr_mode => self.acr_pmu_mbox0,
+            0x10_a044 if self.acr_mode => 0,
+            0x10_a3c0 if self.acr_mode => self.acr_pmu_reset_reg,
+            0x10_a004 if self.acr_mode => self.acr_pmu_irqsclr,
+            0x10_a0dc if self.acr_mode => self.acr_pmu_bind_state,
+            0x10_a000..=0x10_afff if self.acr_mode => 0,
             0x70_0000..=0x7f_fffc if self.acr_mode && (reg - 0x70_0000).is_multiple_of(4) => {
                 let phys =
                     (u64::from(self.bar0_window & 0x00ff_ffff) << 16) + u64::from(reg - 0x70_0000);
@@ -1655,22 +1675,53 @@ impl ScrubIo for ScrubSim {
             0x8_7058 if value & 2 != 0 => self.acr_sec2_bind_state = 0,
             0x8_7100 if value == 2 => {
                 self.acr_runs += 1;
-                if self.acr_runs == 1 {
-                    let lo = (0x1_fee8_0000u64 >> 12) as u32;
-                    let hi = ((0x1_fee8_0000u64 + 0x4_0000 - 1 - 0x1_ffff) >> 12) as u32;
-                    let mask = if self.acr_bad_mask { 0xf } else { 0xc };
-                    self.acr_wpr_attr = [0, (mask << 4) | 1];
-                    self.acr_wpr1 = [(lo << 4) | 2, (hi << 4) | 3];
-                    self.wpr2 = [0x1fff_fe04, 0x0000_0005];
-                    self.acr_sec2_cpuctl = 0x10;
-                    self.acr_sec2_mbox0 = 0;
-                } else if self.acr_unload_timeout {
-                    self.acr_sec2_cpuctl = 0;
+                assert_eq!(
+                    self.acr_runs, 1,
+                    "linux-firmware ACR unload must use PMU, not SEC2"
+                );
+                let lo = (0x1_fee8_0000u64 >> 12) as u32;
+                let hi = ((0x1_fee8_0000u64 + 0x4_0000 - 1 - 0x1_ffff) >> 12) as u32;
+                let mask = if self.acr_bad_mask { 0xf } else { 0xc };
+                self.acr_wpr_attr = [0, (mask << 4) | 1];
+                self.acr_wpr1 = [(lo << 4) | 2, (hi << 4) | 3];
+                self.wpr2 = [0x1fff_fe04, 0x0000_0005];
+                self.acr_sec2_cpuctl = 0x10;
+                self.acr_sec2_mbox0 = 0;
+            }
+            0x10_a3c0 if self.acr_mode => {
+                self.acr_pmu_reset_reg = value;
+                if value & 1 == 0 {
+                    self.acr_pmu_cpuctl = if self.acr_pmu_stick_start && self.acr_pmu_runs > 0 {
+                        0x02
+                    } else {
+                        0x00
+                    };
+                }
+            }
+            0x10_a040 if self.acr_mode => self.acr_pmu_mbox0 = value,
+            0x10_a480 if self.acr_mode && value & (1 << 30) != 0 => {
+                self.acr_pmu_bind_state = 5 << 12;
+            }
+            0x10_a004 if self.acr_mode => self.acr_pmu_irqsclr = value,
+            0x10_a058 if self.acr_mode && value & 2 != 0 => {
+                self.acr_pmu_bind_state = 0;
+            }
+            0x10_a100 if self.acr_mode && value == 2 => {
+                self.acr_pmu_runs += 1;
+                if self.acr_unload_timeout {
+                    self.acr_pmu_cpuctl = 0;
                 } else {
-                    self.acr_wpr_attr = [0x0800_0000, 0x0800_0001];
-                    self.acr_wpr1 = [0x1fff_fe02, 0x0000_0003];
-                    self.acr_sec2_cpuctl = 0x10;
-                    self.acr_sec2_mbox0 = 0;
+                    let mb0 = self
+                        .acr_pmu_mbox0_override
+                        .unwrap_or(crate::gpu::gp104_acr_lifecycle::LINUX_FW_UNLOAD_MBOX0_OK);
+                    self.acr_pmu_cpuctl = 0x10;
+                    self.acr_pmu_mbox0 = mb0;
+                    if mb0 == crate::gpu::gp104_acr_lifecycle::LINUX_FW_UNLOAD_MBOX0_OK
+                        && !self.acr_keep_wpr1
+                    {
+                        self.acr_wpr_attr = [0x0800_0000, 0x0800_0001];
+                        self.acr_wpr1 = [0x1fff_fe02, 0x0000_0003];
+                    }
                 }
             }
             _ => {}
@@ -1895,7 +1946,8 @@ fn acr_check_trial_success_wpr_mismatch_and_quarantine() {
     let blob = ScrubSim::synthetic_scrubber();
     let mut ws = std::boxed::Box::new(AcrWorkspace::zeroed());
 
-    // 1. Clean operational pass: runlists restored, notes 0x30..=0x43 emitted.
+    // 1. Clean operational pass: runlists restored, notes 0x30..=0x47 emitted,
+    //    PMU executed linux-firmware unload with boot_mbox0 == 0x1d.
     let mut ok_sim = ScrubSim::new();
     ok_sim.acr_mode = true;
     let mut slot = Model::storage();
@@ -1903,17 +1955,20 @@ fn acr_check_trial_success_wpr_mismatch_and_quarantine() {
         .run_acr_check_trial(&mut ok_sim, &blob, &fw, &mut ws)
         .unwrap();
     assert!(rep.acr.wpr1_verified && rep.acr.wpr1_released_after_unload && !rep.acr.quarantined);
-    assert!(!rep.grants_vram_ownership() && !rep.fecs_started() && !rep.pmu_touched());
+    assert_eq!(rep.acr.unload_mailbox0, 0x1d);
+    assert!(!rep.grants_vram_ownership() && !rep.fecs_started() && rep.pmu_touched());
     assert_eq!(ok_sim.inner.scheduler, 0);
     let anotes: Vec<u32> = ok_sim
         .scrub_notes
         .iter()
         .copied()
-        .filter_map(|(k, _)| (0x30..=0x43).contains(&k).then_some(k))
+        .filter_map(|(k, _)| (0x30..=0x47).contains(&k).then_some(k))
         .collect();
-    assert_eq!(anotes, (0x30..=0x43).collect::<Vec<_>>());
+    assert_eq!(anotes, (0x30..=0x47).collect::<Vec<_>>());
+    assert!(ok_sim.scrub_notes.contains(&(0x44, 1)));
+    assert!(ok_sim.scrub_notes.contains(&(0x45, 0xf)));
 
-    // 2. WPR1 mask mismatch still runs unload and restores runlists (no quarantine).
+    // 2. WPR1 mask mismatch still runs PMU unload (0x1d) and restores runlists (no quarantine).
     let mut mm_sim = ScrubSim::new();
     mm_sim.acr_mode = true;
     mm_sim.acr_bad_mask = true;
@@ -1925,16 +1980,25 @@ fn acr_check_trial_success_wpr_mismatch_and_quarantine() {
     assert_eq!(mm_sim.inner.scheduler, 0);
     assert!(mm_sim.scrub_notes.contains(&(0x42, 0)));
 
-    // 3. Unload timeout latches strict quarantine: -116, runlists stay parked (127).
-    let mut q_sim = ScrubSim::new();
-    q_sim.acr_mode = true;
-    q_sim.acr_unload_timeout = true;
-    let mut slot = Model::storage();
-    assert_eq!(
-        slot.run_acr_check_trial(&mut q_sim, &blob, &fw, &mut ws),
-        Err(-116)
-    );
-    assert_eq!(q_sim.inner.scheduler, 127);
-    assert!(q_sim.scrub_notes.contains(&(0x42, 1)));
-    assert!(q_sim.inner.notes.contains(&(0x76, 2)));
+    // 3. Unload timeout, mailbox 0 (580 sentinel mismatch), WPR1 kept active, or stuck PMU
+    //    ALL latch strict quarantine: -116, runlists stay parked (127).
+    for case in 0..4 {
+        let mut q_sim = ScrubSim::new();
+        q_sim.acr_mode = true;
+        match case {
+            0 => q_sim.acr_unload_timeout = true,
+            1 => q_sim.acr_pmu_mbox0_override = Some(0),
+            2 => q_sim.acr_keep_wpr1 = true,
+            _ => q_sim.acr_pmu_stick_start = true,
+        }
+        let mut slot = Model::storage();
+        assert_eq!(
+            slot.run_acr_check_trial(&mut q_sim, &blob, &fw, &mut ws),
+            Err(-116),
+            "case {case}"
+        );
+        assert_eq!(q_sim.inner.scheduler, 127, "case {case}");
+        assert!(q_sim.scrub_notes.contains(&(0x42, 1)), "case {case}");
+        assert!(q_sim.inner.notes.contains(&(0x76, 2)), "case {case}");
+    }
 }

@@ -234,6 +234,7 @@ class Session(unittest.TestCase):
             prompt = self.shell(command + f' <<< "{word}"').stdout
             if mode == "gp104-acr-check":
                 self.assertIn("load ACR sur SEC2", prompt)
+                self.assertIn("unload ACR sur PMU (0x10a000, mbox0=0x1d)", prompt)
                 self.assertIn("scrubber signé sur NVDEC", prompt)
                 self.assertNotIn("Aucun démarrage de firmware", prompt)
             if mode == "window-observe":

@@ -118,7 +118,7 @@ impl AcrCheckTrialReport {
     }
 
     pub const fn pmu_touched(&self) -> bool {
-        false
+        self.acr.pmu_touched()
     }
 
     pub const fn runtime_activated(&self) -> bool {
@@ -195,6 +195,14 @@ fn emit_acr_notes(
     io.scrub_note(0x41, u32::from(r.window_restored));
     io.scrub_note(0x42, u32::from(r.quarantined));
     io.scrub_note(0x43, r.wpr_readback_err);
+    let pmu_flags = u32::from(r.pmu_reset_ok)
+        | (u32::from(r.pmu_started) << 1)
+        | (u32::from(r.pmu_teardown_ok) << 2)
+        | (u32::from(r.wpr1_released_after_unload) << 3);
+    io.scrub_note(0x44, r.unload_protocol as u32);
+    io.scrub_note(0x45, pmu_flags);
+    io.scrub_note(0x46, r.unload_mailbox1);
+    io.scrub_note(0x47, r.pmu_cpuctl_after);
 }
 
 /// Operational verdict of a bounded scrub + safe-page PRAMIN VRAM roundtrip trial.

@@ -1141,20 +1141,28 @@ def vram_check_findings(notes, result, read):
 
 
 def acr_check_findings(notes, result, read):
-    """Decode bounded scrub + 3-client linux-firmware SEC2 ACR load/unload notes (0x0e30..=0x0e43).
+    """Decode bounded scrub + 3-client linux-firmware ACR notes (0x0e30..=0x0e43 or ..=0x0e47).
+
+    Explicitly distinguishes:
+    - Phase 3D (24 notes, proto=1): linux-firmware / Nouveau v6.18 `gp102_acr_unload_fwif`
+      executing `acr/ucode_unload.bin` on PMU (`0x10a000`), expecting `MAILBOX0 == 0x1d`.
+    - Historical 20-note records (e.g. `run-zN2m45il`): legacy SEC2 unload attempt.
+    - Stock NVIDIA 580 mode 6 (proto=2): PMU launch checked via SEC2 `MAILBOX0 (0x87040) == 0`.
 
     Never grants VRAM ownership, runlist ownership, FECS readiness, or runtime activation.
     """
     scrub_ok = scrub_trial_findings(notes, result, read)
     cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
     tail = notes[cut:]
-    a_keys = [k - 0xe30 for k, _ in tail if 0xe30 <= k <= 0xe43]
-    a_values = {k - 0xe30: v for k, v in tail if 0xe30 <= k <= 0xe43}
-    complete = a_keys == list(range(0x14))
+    a_keys = [k - 0xe30 for k, _ in tail if 0xe30 <= k <= 0xe47]
+    a_values = {k - 0xe30: v for k, v in tail if 0xe30 <= k <= 0xe47}
+    is_v2_pmu = a_keys == list(range(0x18))
+    complete = a_keys == list(range(0x14)) or is_v2_pmu
     if complete:
         start = next(i for i, (k, _) in enumerate(tail) if k == 0xe30)
+        count = 0x18 if is_v2_pmu else 0x14
         complete = (start > 0 and tail[start - 1][0] in (0xe0c, 0xe10)
-                    and [k for k, _ in tail[start:start + 20]] == list(range(0xe30, 0xe44)))
+                    and [k for k, _ in tail[start:start + count]] == list(range(0xe30, 0xe30 + count)))
     result["VRAM_OWNERSHIP"] = "NON_ETABLIE"
     result["VRAM_REUSE"] = "REFUSEE"
     result["RUNLIST_OWNERSHIP"] = "NON_ETABLIE"
@@ -1210,6 +1218,23 @@ def acr_check_findings(notes, result, read):
         result["ACR_WINDOW_RETOUR"] = "CONFIRME" if a_values[0x11] else "NON_CONFIRME"
     if 0x13 in a_values:
         result["ACR_WPR_READBACK_ERR"] = a_values[0x13]
+    proto = a_values.get(0x14, 0) if is_v2_pmu else 0
+    pmu_flags = a_values.get(0x15, 0) if is_v2_pmu else 0
+    if is_v2_pmu:
+        if proto == 1:
+            result["ACR_UNLOAD_PROTOCOLE"] = "LINUX_FIRMWARE_PMU_0X1D"
+            result["ACR_UNLOAD_MBOX0_ATTENDU"] = "0000001d"
+        elif proto == 2:
+            result["ACR_UNLOAD_PROTOCOLE"] = "NVIDIA_580_MODE6_SEC2_0X0"
+            result["ACR_UNLOAD_MBOX0_ATTENDU"] = "00000000"
+        else:
+            result["ACR_UNLOAD_PROTOCOLE"] = f"INCONNU_{proto}"
+            result["ACR_UNLOAD_MBOX0_ATTENDU"] = "INCONNU"
+        result["PMU_RESET"] = "CONFIRME" if pmu_flags & 1 else "NON_ATTEINT"
+        result["PMU_START"] = "ATTEINT" if pmu_flags & 2 else "NON_ATTEINT"
+        result["PMU_RETOUR"] = "CONFIRME" if pmu_flags & 4 else ("NON_CONFIRME" if pmu_flags & 3 else "NON_ATTEINT")
+        result["ACR_UNLOAD_MAILBOX1"] = f"{a_values[0x16]:08x}"
+        result["PMU_CPUCTL_APRES"] = f"{a_values[0x17]:08x}"
     if any(v for k, v in tail if k in (0xe42, 0xd76)):
         result["NVDEC_QUARANTAINE"] = "ACTIVE"
         result["ETAT_FINAL"] = "QUARANTAINE_LISTES_SUSPENDUES"
@@ -1217,15 +1242,31 @@ def acr_check_findings(notes, result, read):
     if not complete or a_values[0x00] != 1 or result.get("NVDEC_START") != "ATTEINT_SCRUBBER_HALT":
         return False
     readback = a_values[0x0b] == 0xc and a_values[0x0c] == 1 and a_values[0x13] == 0
-    unload_ok = (
-        a_values[0x05] == a_values[0x06] == a_values[0x07] == a_values[0x0d] == 0
-        and readback
-        and result["ACR_WPR1_ETAT_APRES_UNLOAD"] == "BORNES_INVERSEES"
-        and a_values[0x10] == 0x40002121
-        and a_values[0x11] == 1
-        and a_values[0x12] == 0
-        and result["NVDEC_QUARANTAINE"] == "AUCUNE"
-    )
+    if is_v2_pmu:
+        expected_mb0 = 0x1d if proto == 1 else (0 if proto == 2 else None)
+        unload_ok = (
+            proto == 1
+            and expected_mb0 is not None
+            and a_values[0x05] == a_values[0x06] == a_values[0x07] == 0
+            and a_values[0x0d] == expected_mb0
+            and (pmu_flags & 0xf) == 0xf
+            and readback
+            and result["ACR_WPR1_ETAT_APRES_UNLOAD"] == "BORNES_INVERSEES"
+            and a_values[0x10] == 0x40002121
+            and a_values[0x11] == 1
+            and a_values[0x12] == 0
+            and result["NVDEC_QUARANTAINE"] == "AUCUNE"
+        )
+    else:
+        unload_ok = (
+            a_values[0x05] == a_values[0x06] == a_values[0x07] == a_values[0x0d] == 0
+            and readback
+            and result["ACR_WPR1_ETAT_APRES_UNLOAD"] == "BORNES_INVERSEES"
+            and a_values[0x10] == 0x40002121
+            and a_values[0x11] == 1
+            and a_values[0x12] == 0
+            and result["NVDEC_QUARANTAINE"] == "AUCUNE"
+        )
     if unload_ok:
         result["ACR_SEC2_BOOT"] = "PASS"
         result["ACR_WPR_READBACK"] = "PASS"
@@ -1236,7 +1277,7 @@ def acr_check_findings(notes, result, read):
             result["ACR_WPR_READBACK"] = "FAIL"
         elif readback:
             result["ACR_WPR_READBACK"] = "PASS"
-        if a_values[0x06] in (0, 16, 17, 18, 19, 20, 21):
+        if a_values[0x06] in (0, 16, 17, 18, 19, 20, 21, 23, 24, 25, 26, 27):
             result["ACR_UNLOAD"] = "FAIL"
     return scrub_ok and unload_ok
 

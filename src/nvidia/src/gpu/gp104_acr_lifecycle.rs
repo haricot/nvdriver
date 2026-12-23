@@ -1,16 +1,27 @@
 // SPDX-License-Identifier: MIT
 //! Offline-qualified 3-client `linux-firmware` ACR/WPR lifecycle for GP104 Max-Q
-//! (`10de:1be0`, 8 GiB) executed strictly on SEC2 (`0x87000`, PTOP kind `0x0d`,
-//! `PMC_ENABLE` bit 14).
+//! (`10de:1be0`, 8 GiB):
+//! - ACR `load` runs on SEC2 (`0x87000`, PTOP kind `0x0d`, `PMC_ENABLE` bit 14, `boot_mbox0 = 0`).
+//! - ACR `unload` runs on PMU (`0x10a000`, `gp102_acr_unload_fwif` `NVKM_ACR_HSF_PMU`,
+//!   `boot_mbox0 = 0x1d`, `intr_clear = 0x10`, engine reset via `0x10a3c0` bit 0).
 //!
-//! Strictly separated from the 5-client PMU path (`gp10x_secure_transport::residency::pmu`):
-//! - Never touches PMU (`0x10a000..`), FECS, GPCCS, clocks, voltages, or GR context.
+//! Protocol distinction:
+//! - `linux-firmware` / Nouveau Linux v6.18 `gp102_acr_unload_fwif`:
+//!   PMU (`0x10a000`) executes `acr/ucode_unload.bin` + `acr/unload_bl.bin`,
+//!   checks PMU `MAILBOX0` (`0x10a040`) == **`0x1d`**, clears `IRQSCLR` (`0x10a004`) = `0x10`.
+//! - NVIDIA 580 mode 6 (`acr_unload.rs` / Unicorn oracle):
+//!   PMU executes stock unload bundle and host checks SEC2 `MAILBOX0` (`0x87040`) == `0`.
+//!   This module implements ONLY the `linux-firmware` PMU `0x1d` path.
+//!
+//! Safety boundaries:
+//! - Never touches clocks, MCLK, Boost, voltages, fans, FECS, GPCCS, or GR context.
 //! - Reserves the full 600 KiB `Placement` + 168 KiB alignment tail
 //!   (`[0x1_fee4_0000, 0x1_fef0_0000)`, 768 KiB total) through `Residency::reserve_capture`
 //!   and checks disjointness from `[0, 32 MiB)`, `ProtectionEnvelope` (including FwSec `+ca8`),
 //!   display/BOOTFB exclusions, and the top 17 MiB firmware/staging guard.
-//! - Always attempts ACR `unload`, SEC2 shutdown, and `BAR0_WINDOW` restoration once SEC2
-//!   load was started. Any unverified teardown latches strict quarantine (`-116`).
+//! - Always attempts PMU ACR `unload`, PMU disable/reset, SEC2 shutdown, and `BAR0_WINDOW`
+//!   restoration once SEC2 load was started. Any unverified teardown, `mbox0 != 0x1d`,
+//!   or still-active WPR1 latches strict quarantine (`-116`).
 //! - Passing this trial never grants VRAM ownership, runlist ownership, FECS readiness,
 //!   runtime activation, or cryptographic attestation beyond hardware register readback.
 
@@ -64,6 +75,50 @@ const MMU_CTRL: u32 = 0x10_0c80;
 const MMU_INVALIDATE_PDB: u32 = 0x10_0cb8;
 const MMU_INVALIDATE: u32 = 0x10_0cbc;
 const MMU_INVALIDATE_PDB_HI: u32 = 0x10_0cec;
+
+/// GP104/GP102 PMU Falcon base and offsets verified against Nouveau Linux v6.18
+/// (`nvkm/subdev/acr/gp102.c`, `nvkm/subdev/pmu/{gp102,gm200}.c`, `nvkm/falcon/{gm200,gp102,fw}.c`).
+pub const PMU_BASE: u32 = 0x10_a000;
+const PMU_IRQSCLR: u32 = PMU_BASE + 0x004;
+const PMU_IRQMCLR: u32 = PMU_BASE + 0x014;
+const PMU_MAILBOX0: u32 = PMU_BASE + 0x040;
+const PMU_MAILBOX1: u32 = PMU_BASE + 0x044;
+const PMU_ITFEN: u32 = PMU_BASE + 0x048;
+const PMU_CONTEXT_CTRL: u32 = PMU_BASE + 0x058;
+const PMU_HWCFG_BOOT0: u32 = PMU_BASE + 0x084;
+const PMU_FBIF_CTL: u32 = PMU_BASE + 0x090;
+const PMU_CPUCTL: u32 = PMU_BASE + 0x100;
+const PMU_BOOTVEC: u32 = PMU_BASE + 0x104;
+const PMU_HWCFG: u32 = PMU_BASE + 0x108;
+const PMU_DMACTL: u32 = PMU_BASE + 0x10c;
+const PMU_CPUCTL_ALIAS: u32 = PMU_BASE + 0x130;
+const PMU_DMEMC: u32 = PMU_BASE + 0x1c0;
+const PMU_DMEMD: u32 = PMU_BASE + 0x1c4;
+/// `gp102_pmu_flcn` uses `.bind_stat = gm200_flcn_bind_stat` (`0x10a0dc`, NOT `0x200`/`0x20c`).
+const PMU_BIND_STAT: u32 = PMU_BASE + 0x0dc;
+const PMU_ENGINE_RESET: u32 = PMU_BASE + 0x3c0;
+const PMU_INST_BIND: u32 = PMU_BASE + 0x480;
+const PMU_DEBUG_REG: u32 = PMU_BASE + 0xc08;
+const PMU_TRANSCFG_BASE: u32 = PMU_BASE + 0xe00;
+/// `gp102_acr_unload_fwif`: `NVKM_ACR_HSF_PMU`, `boot_mbox0 = 0x1d`, `intr_clear = 0x10`.
+pub const LINUX_FW_UNLOAD_MBOX0_OK: u32 = 0x1d;
+/// Pre-boot sentinel written by Nouveau `gm200_flcn_fw_boot`.
+pub const LINUX_FW_UNLOAD_SENTINEL: u32 = 0xcafe_beef;
+/// Interrupt clear mask written to `IRQSCLR` after unload completion.
+pub const LINUX_FW_UNLOAD_IRQSCLR: u32 = 0x10;
+/// Bounded wait for PMU scrub / bind handshake (10 ms, matching Nouveau `gm200_flcn_*`).
+const PMU_HANDSHAKE_TIMEOUT_NS: u64 = 10 * 1_000_000;
+
+/// Explicit protocol identifier distinguishing `linux-firmware` from stock 580 mode 6.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AcrUnloadProtocol {
+    None = 0,
+    /// Nouveau Linux v6.18 `gp102_acr_unload_fwif`: PMU (`0x10a000`), `MAILBOX0 == 0x1d`.
+    LinuxFirmwarePmu1d = 1,
+    /// NVIDIA 580 mode 6 (`acr_unload.rs`): PMU launch, SEC2 `MAILBOX0 (0x87040) == 0`.
+    Stock580Mode6 = 2,
+}
 
 /// Caller-owned heap storage (`~344 KiB`). Never placed on a kernel stack.
 #[repr(C)]
@@ -141,6 +196,11 @@ pub enum AcrStageError {
     Sec2ShutdownUnverified = 20,
     WindowRestoreFailed = 21,
     RegisterFault = 22,
+    PmuDebugOrPreflight = 23,
+    PmuResetFailed = 24,
+    PmuBindFailed = 25,
+    PmuBootFailed = 26,
+    PmuTeardownUnverified = 27,
 }
 
 impl AcrStageError {
@@ -163,7 +223,12 @@ impl AcrStageError {
             | Self::StageUnloadFailed
             | Self::Wpr1StillActive
             | Self::Sec2ShutdownUnverified
-            | Self::WindowRestoreFailed => -116,
+            | Self::WindowRestoreFailed
+            | Self::PmuDebugOrPreflight
+            | Self::PmuResetFailed
+            | Self::PmuBindFailed
+            | Self::PmuBootFailed
+            | Self::PmuTeardownUnverified => -116,
         }
     }
 }
@@ -285,7 +350,13 @@ pub struct AcrTrialReport {
     pub wpr2_clear: bool,
     pub unload_attempted: bool,
     pub unload_halted: bool,
+    pub unload_protocol: AcrUnloadProtocol,
+    pub pmu_reset_ok: bool,
+    pub pmu_started: bool,
+    pub pmu_teardown_ok: bool,
+    pub pmu_cpuctl_after: u32,
     pub unload_mailbox0: u32,
+    pub unload_mailbox1: u32,
     pub wpr1_after_unload: [u32; 2],
     pub wpr1_released_after_unload: bool,
     pub sec2_pmc_after: u32,
@@ -311,7 +382,13 @@ impl AcrTrialReport {
             wpr2_clear: false,
             unload_attempted: false,
             unload_halted: false,
+            unload_protocol: AcrUnloadProtocol::None,
+            pmu_reset_ok: false,
+            pmu_started: false,
+            pmu_teardown_ok: false,
+            pmu_cpuctl_after: 0,
             unload_mailbox0: 0,
+            unload_mailbox1: 0,
             wpr1_after_unload: [0; 2],
             wpr1_released_after_unload: false,
             sec2_pmc_after: 0,
@@ -334,7 +411,7 @@ impl AcrTrialReport {
     }
 
     pub const fn pmu_touched(&self) -> bool {
-        false
+        self.pmu_started || self.pmu_reset_ok
     }
 
     pub const fn runtime_activated(&self) -> bool {
@@ -664,6 +741,266 @@ fn run_sec2_hs_once(
     Ok((mb_status == NvStatus::OK, mailbox.first, mailbox.second))
 }
 
+struct PmuRelIo<'a, I>(&'a mut I);
+
+impl<I: AcrIo> RegisterIo for PmuRelIo<'_, I> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let val = self.0.read32(PMU_BASE + offset)?;
+        if is_pri_error(val) {
+            return Err(crate::rmapi::status::INVALID_STATE);
+        }
+        Ok(val)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.0.write32(PMU_BASE + offset, value)
+    }
+}
+
+#[inline(never)]
+fn pmu_wait_scrub(io: &mut impl AcrIo) -> Result<(), AcrStageError> {
+    // Matches Nouveau `gm200_flcn_reset_wait_mem_scrubbing` and `gp106_sec2_control::scrub`:
+    // read/write MAILBOX0 before polling DMACTL bits 1|2 clear.
+    let mb0 = io
+        .read32(PMU_MAILBOX0)
+        .map_err(|_| AcrStageError::RegisterFault)?;
+    if is_pri_error(mb0) {
+        return Err(AcrStageError::RegisterFault);
+    }
+    io.write32(PMU_MAILBOX0, mb0)
+        .map_err(|_| AcrStageError::RegisterFault)?;
+    let deadline = io.monotonic_ns().saturating_add(PMU_HANDSHAKE_TIMEOUT_NS);
+    loop {
+        let word = io
+            .read32(PMU_DMACTL)
+            .map_err(|_| AcrStageError::RegisterFault)?;
+        if is_pri_error(word) {
+            return Err(AcrStageError::RegisterFault);
+        }
+        if word & 0x6 == 0 {
+            return Ok(());
+        }
+        if io.monotonic_ns() >= deadline {
+            return Err(AcrStageError::PmuResetFailed);
+        }
+        io.delay_us(10);
+    }
+}
+
+#[inline(never)]
+fn pmu_reset_eng(io: &mut impl AcrIo) -> Result<(), AcrStageError> {
+    // Matches Nouveau `gp102_flcn_reset_eng`: toggle 0x10a3c0 bit 0 (10 us), wait scrub.
+    let cur = io
+        .read32(PMU_ENGINE_RESET)
+        .map_err(|_| AcrStageError::RegisterFault)?;
+    if is_pri_error(cur) {
+        return Err(AcrStageError::RegisterFault);
+    }
+    io.write32(PMU_ENGINE_RESET, cur | 1)
+        .map_err(|_| AcrStageError::PmuResetFailed)?;
+    io.delay_us(10);
+    io.write32(PMU_ENGINE_RESET, cur & !1)
+        .map_err(|_| AcrStageError::PmuResetFailed)?;
+    pmu_wait_scrub(io)
+}
+
+#[inline(never)]
+fn pmu_disable_and_verify(io: &mut impl AcrIo) -> (bool, u32) {
+    // Matches Nouveau `gm200_flcn_disable` for `gp102_pmu_flcn` (reset_pmc = false).
+    let itfen_ok = io
+        .read32(PMU_ITFEN)
+        .ok()
+        .filter(|v| !is_pri_error(*v))
+        .is_some_and(|v| io.write32(PMU_ITFEN, v & !3).is_ok());
+    let mask_ok = io.write32(PMU_IRQMCLR, u32::MAX).is_ok();
+    let reset_ok = pmu_reset_eng(io).is_ok();
+    let cpuctl = io.read32(PMU_CPUCTL).unwrap_or(u32::MAX);
+    let ok = itfen_ok && mask_ok && reset_ok && !is_pri_error(cpuctl) && (cpuctl & 0x2 == 0);
+    (ok, cpuctl)
+}
+
+#[inline(never)]
+fn pmu_enable(io: &mut impl AcrIo, boot0: u32) -> Result<(), AcrStageError> {
+    // Matches Nouveau `gm200_flcn_enable` for `gp102_pmu_flcn`.
+    pmu_reset_eng(io)?;
+    io.write32(PMU_HWCFG_BOOT0, boot0)
+        .map_err(|_| AcrStageError::PmuResetFailed)
+}
+
+#[inline(never)]
+fn pmu_bind_stat(io: &mut impl AcrIo) -> Result<u32, AcrStageError> {
+    // Matches Nouveau `gp102_pmu_flcn.bind_stat = gm200_flcn_bind_stat` (`bind_intr = false`):
+    // read (0x10a0dc & 0x7000) >> 12.
+    let stat = io
+        .read32(PMU_BIND_STAT)
+        .map_err(|_| AcrStageError::PmuBindFailed)?;
+    if is_pri_error(stat) {
+        return Err(AcrStageError::RegisterFault);
+    }
+    Ok((stat & 0x7000) >> 12)
+}
+
+#[inline(never)]
+fn pmu_bind_vid_instance(io: &mut impl AcrIo, instance_addr: u64) -> Result<(), AcrStageError> {
+    // Matches Nouveau `gm200_flcn_fw_load` + `gm200_pmu_flcn_bind_inst` (target 0 = VRAM).
+    let itfen = io
+        .read32(PMU_ITFEN)
+        .map_err(|_| AcrStageError::PmuBindFailed)?;
+    if is_pri_error(itfen) {
+        return Err(AcrStageError::RegisterFault);
+    }
+    io.write32(PMU_ITFEN, itfen | 1)
+        .map_err(|_| AcrStageError::PmuBindFailed)?;
+    for (idx, val) in [4u32, 0, 4, 5, 6].into_iter().enumerate() {
+        io.write32(PMU_TRANSCFG_BASE + idx as u32 * 4, val)
+            .map_err(|_| AcrStageError::PmuBindFailed)?;
+    }
+    let fbif = io
+        .read32(PMU_FBIF_CTL)
+        .map_err(|_| AcrStageError::PmuBindFailed)?;
+    if is_pri_error(fbif) {
+        return Err(AcrStageError::RegisterFault);
+    }
+    io.write32(PMU_FBIF_CTL, fbif | 0x0001_0000)
+        .map_err(|_| AcrStageError::PmuBindFailed)?;
+    io.write32(PMU_INST_BIND, (1u32 << 30) | ((instance_addr >> 12) as u32))
+        .map_err(|_| AcrStageError::PmuBindFailed)?;
+
+    let deadline = io.monotonic_ns().saturating_add(PMU_HANDSHAKE_TIMEOUT_NS);
+    while pmu_bind_stat(io)? != 5 {
+        if io.monotonic_ns() >= deadline {
+            return Err(AcrStageError::PmuBindFailed);
+        }
+        io.delay_us(10);
+    }
+    // W1C interrupt clear for bind ack (bit 3 = 0x8).
+    io.write32(PMU_IRQSCLR, 8)
+        .map_err(|_| AcrStageError::PmuBindFailed)?;
+    let ctx = io
+        .read32(PMU_CONTEXT_CTRL)
+        .map_err(|_| AcrStageError::PmuBindFailed)?;
+    if is_pri_error(ctx) {
+        return Err(AcrStageError::RegisterFault);
+    }
+    io.write32(PMU_CONTEXT_CTRL, ctx | 2)
+        .map_err(|_| AcrStageError::PmuBindFailed)?;
+    while pmu_bind_stat(io)? != 0 {
+        if io.monotonic_ns() >= deadline {
+            return Err(AcrStageError::PmuBindFailed);
+        }
+        io.delay_us(10);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_pmu_hs_unload_once(
+    io: &mut impl AcrIo,
+    boot0: u32,
+    placement: Placement,
+    bl_code: &[u8],
+    entry_page: u32,
+    desc: &[u8; 0x4c],
+    report: &mut AcrTrialReport,
+) -> Result<(), AcrStageError> {
+    // Reject debug-fused PMU because only production-signed linux-firmware images are allowed.
+    let debug_word = io
+        .read32(PMU_DEBUG_REG)
+        .map_err(|_| AcrStageError::PmuDebugOrPreflight)?;
+    if is_pri_error(debug_word) || (debug_word & (1 << 20)) != 0 {
+        return Err(AcrStageError::PmuDebugOrPreflight);
+    }
+    flush_fb_and_invalidate_tlb(io, placement.instance)?;
+    // Reset & enable PMU per gp102_pmu_flcn (`gm200_flcn_reset`).
+    let (dis_ok, _) = pmu_disable_and_verify(io);
+    if !dis_ok {
+        return Err(AcrStageError::PmuResetFailed);
+    }
+    pmu_enable(io, boot0)?;
+    report.pmu_reset_ok = true;
+
+    pmu_bind_vid_instance(io, placement.instance)?;
+
+    // Upload v1 bootloader to top of PMU IMEM (based on live HWCFG).
+    let hwcfg = io
+        .read32(PMU_HWCFG)
+        .map_err(|_| AcrStageError::PmuBootFailed)?;
+    if is_pri_error(hwcfg) {
+        return Err(AcrStageError::RegisterFault);
+    }
+    let bl_bytes = u32::try_from(bl_code.len()).map_err(|_| AcrStageError::PmuBootFailed)?;
+    let mut metadata = [0u8; 16];
+    metadata[..4].copy_from_slice(&entry_page.to_le_bytes());
+    metadata[12..16].copy_from_slice(&bl_bytes.to_le_bytes());
+    let (transfer, entry) = super::falcon_imem::bootloader_transfer(&metadata, bl_code, hwcfg)
+        .map_err(|_| AcrStageError::PmuBootFailed)?;
+    super::falcon_imem::load(&mut PmuRelIo(io), bl_code, transfer, MAX_BL_WORDS)
+        .map_err(|_| AcrStageError::PmuBootFailed)?;
+
+    // Upload 0x4c-byte v1 DMEM boot descriptor (gm200_acr_hsfw_load_bld).
+    io.write32(PMU_DMEMC, 0x0100_0000)
+        .map_err(|_| AcrStageError::PmuBootFailed)?;
+    for word in desc.as_chunks::<4>().0 {
+        io.write32(PMU_DMEMD, u32::from_le_bytes(*word))
+            .map_err(|_| AcrStageError::PmuBootFailed)?;
+    }
+
+    // Boot HS unload per Nouveau `gm200_flcn_fw_boot` with sentinel 0xcafebeef.
+    io.write32(PMU_MAILBOX0, LINUX_FW_UNLOAD_SENTINEL)
+        .map_err(|_| AcrStageError::PmuBootFailed)?;
+    io.write32(PMU_BOOTVEC, entry)
+        .map_err(|_| AcrStageError::PmuBootFailed)?;
+    let cpuctl = io
+        .read32(PMU_CPUCTL)
+        .map_err(|_| AcrStageError::PmuBootFailed)?;
+    if is_pri_error(cpuctl) {
+        return Err(AcrStageError::RegisterFault);
+    }
+    let start_reg = if cpuctl & 0x40 != 0 {
+        PMU_CPUCTL_ALIAS
+    } else {
+        PMU_CPUCTL
+    };
+    io.write32(start_reg, 2)
+        .map_err(|_| AcrStageError::PmuBootFailed)?;
+    report.pmu_started = true;
+
+    let deadline = io.monotonic_ns().saturating_add(SEC2_TIMEOUT_NS);
+    let halted = loop {
+        let state = io
+            .read32(PMU_CPUCTL)
+            .map_err(|_| AcrStageError::RegisterFault)?;
+        if is_pri_error(state) {
+            return Err(AcrStageError::RegisterFault);
+        }
+        if state & 0x10 != 0 {
+            break true;
+        }
+        if io.monotonic_ns() >= deadline {
+            break false;
+        }
+        io.sleep_ms(1);
+    };
+    let mb0 = io
+        .read32(PMU_MAILBOX0)
+        .map_err(|_| AcrStageError::RegisterFault)?;
+    let mb1 = io
+        .read32(PMU_MAILBOX1)
+        .map_err(|_| AcrStageError::RegisterFault)?;
+    report.unload_mailbox0 = mb0;
+    report.unload_mailbox1 = mb1;
+    // Clear halt IRQ (W1C, gp102_acr_unload_fwif.intr_clear = 0x10).
+    let _ = io.write32(PMU_IRQSCLR, LINUX_FW_UNLOAD_IRQSCLR);
+    if !halted {
+        return Err(AcrStageError::UnloadTimeout);
+    }
+    report.unload_halted = true;
+    if mb0 != LINUX_FW_UNLOAD_MBOX0_OK {
+        return Err(AcrStageError::UnloadMailbox);
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn restore_bar0_window(io: &mut impl AcrIo, saved: u32) -> bool {
     if io.write32(BAR0_WINDOW_REG, saved).is_err() {
@@ -900,7 +1237,9 @@ pub fn run_acr_load_unload_trial(
         return report;
     }
 
-    // Mandatory ACR unload sequence (even if WPR1 verification failed after load).
+    // Mandatory linux-firmware ACR unload on PMU (0x10a000, gp102_acr_unload_fwif:
+    // NVKM_ACR_HSF_PMU, boot_mbox0 = 0x1d). Distinct from stock 580 mode 6.
+    report.unload_protocol = AcrUnloadProtocol::LinuxFirmwarePmu1d;
     report.unload_attempted = true;
     let prep_unload = acr_unload_parsed.prepare_unload(false, &mut workspace.code[..unload_len]);
     if prep_unload.is_err()
@@ -926,35 +1265,34 @@ pub fn run_acr_load_unload_trial(
         return report;
     }
 
-    match run_sec2_hs_once(
+    if let Err(e) = run_pmu_hs_unload_once(
         io,
         boot0,
-        &mut fields,
         placement,
         acr_unload_parsed.bootloader,
         unload_entry_page,
         &workspace.unload_desc,
-        true,
+        &mut report,
     ) {
-        Ok((mb_ok, mb0, _)) => {
-            report.unload_halted = true;
-            report.unload_mailbox0 = mb0;
-            if !mb_ok && report.stage_err == AcrStageError::None {
-                report.stage_err = AcrStageError::UnloadMailbox;
-            }
-        }
-        Err(e) => {
-            if report.stage_err == AcrStageError::None {
-                report.stage_err = e;
-            }
+        if report.stage_err == AcrStageError::None {
+            report.stage_err = e;
         }
     }
 
-    // Verify WPR1 is released after unload and WPR2 stays inactive.
+    // Always disable/reset PMU after any PMU reset/boot attempt.
+    let (pmu_ok, pmu_cpuctl) = pmu_disable_and_verify(io);
+    report.pmu_teardown_ok = pmu_ok;
+    report.pmu_cpuctl_after = pmu_cpuctl;
+    if !pmu_ok && report.stage_err == AcrStageError::None {
+        report.stage_err = AcrStageError::PmuTeardownUnverified;
+    }
+
+    // Independently verify WPR1 is released after unload (reversed bounds AND cleared mask).
     if let Ok((obs_end, wpr1_bounds_end, raw_wpr1_end)) = read_wpr_observations(io, capacity) {
         report.wpr1_after_unload = raw_wpr1_end;
-        report.wpr1_released_after_unload =
-            wpr1_bounds_end.is_none() && obs_end.regions[0].fourth != 0xc;
+        report.wpr1_released_after_unload = wpr1_bounds_end.is_none()
+            && obs_end.regions[0].third == 0
+            && obs_end.regions[0].fourth == 0;
         if !report.wpr1_released_after_unload && report.stage_err == AcrStageError::None {
             report.stage_err = AcrStageError::Wpr1StillActive;
         }
@@ -972,17 +1310,20 @@ pub fn run_acr_load_unload_trial(
         && restore_bar0_window(io, saved_win);
     report.window_restored = win_ok;
 
-    // Strict quarantine: any unverified unload, WPR1 release, PMC return, or window restore
-    // forbids resuming the 7 FIFO runlists.
+    // Strict quarantine: require PMU halt with boot_mbox0 == 0x1d, WPR1 released,
+    // PMU teardown verified, SEC2 PMC restored, and BAR0_WINDOW restored.
     if !report.unload_halted
-        || report.unload_mailbox0 != 0
+        || report.unload_mailbox0 != LINUX_FW_UNLOAD_MBOX0_OK
         || !report.wpr1_released_after_unload
+        || !report.pmu_teardown_ok
         || !report.sec2_pmc_restored
         || !report.window_restored
     {
         report.quarantined = true;
         if report.stage_err == AcrStageError::None {
-            report.stage_err = if !report.sec2_pmc_restored {
+            report.stage_err = if !report.pmu_teardown_ok {
+                AcrStageError::PmuTeardownUnverified
+            } else if !report.sec2_pmc_restored {
                 AcrStageError::Sec2ShutdownUnverified
             } else if !report.window_restored {
                 AcrStageError::WindowRestoreFailed
@@ -1032,6 +1373,20 @@ mod tests {
         keep_wpr1_after_unload: bool,
         stick_sec2_pmc_off: bool,
         pmu_touched: bool,
+        pmu_debug_word: u32,
+        pmu_cpuctl: u32,
+        pmu_mbox0: u32,
+        pmu_mbox1: u32,
+        pmu_bind_state: u32,
+        pmu_dmactl: u32,
+        pmu_reset_reg: u32,
+        pmu_irqsclr: u32,
+        pmu_transcfg: [u32; 5],
+        pmu_runs: u32,
+        pmu_stick_start: bool,
+        pmu_bind_timeout: bool,
+        pmu_sentinel_seen: Option<u32>,
+        pmu_irqsclr_after_boot: u32,
         fecs_touched: bool,
         last_shadow: u64,
         last_protected: u64,
@@ -1063,10 +1418,24 @@ mod tests {
                 bad_wpr1_mask: false,
                 unexpected_wpr2: false,
                 unload_timeout: false,
-                unload_mbox0: 0,
+                unload_mbox0: LINUX_FW_UNLOAD_MBOX0_OK,
                 keep_wpr1_after_unload: false,
                 stick_sec2_pmc_off: false,
                 pmu_touched: false,
+                pmu_debug_word: 0,
+                pmu_cpuctl: 0x20,
+                pmu_mbox0: 0,
+                pmu_mbox1: 0,
+                pmu_bind_state: 0,
+                pmu_dmactl: 0,
+                pmu_reset_reg: 0,
+                pmu_irqsclr: 0,
+                pmu_transcfg: [0; 5],
+                pmu_runs: 0,
+                pmu_stick_start: false,
+                pmu_bind_timeout: false,
+                pmu_sentinel_seen: None,
+                pmu_irqsclr_after_boot: 0,
                 fecs_touched: false,
                 last_shadow: 0x1_fee4_0000,
                 last_protected: 0x1_fee8_0000,
@@ -1135,6 +1504,15 @@ mod tests {
                 o if o == SEC2_BASE + 0x100 => self.sec2_cpuctl,
                 o if o == SEC2_BASE + 0x040 => self.sec2_mbox0,
                 o if o == SEC2_BASE + 0x044 => self.sec2_mbox1,
+                PMU_DEBUG_REG => self.pmu_debug_word,
+                PMU_HWCFG => 0x400e_0100,
+                PMU_DMACTL => self.pmu_dmactl,
+                PMU_CPUCTL => self.pmu_cpuctl,
+                PMU_MAILBOX0 => self.pmu_mbox0,
+                PMU_MAILBOX1 => self.pmu_mbox1,
+                PMU_ENGINE_RESET => self.pmu_reset_reg,
+                PMU_IRQSCLR => self.pmu_irqsclr,
+                PMU_BIND_STAT => self.pmu_bind_state,
                 _ => 0,
             })
         }
@@ -1177,39 +1555,74 @@ mod tests {
                 o if o == SEC2_BASE + 0x1c4 => self.sec2_dmem_addr += 4,
                 o if o == SEC2_BASE + 0x100 && value == 2 => {
                     self.run_count += 1;
-                    if self.run_count == 1 {
-                        // Load phase.
-                        if self.load_timeout {
-                            self.sec2_cpuctl = 0;
-                        } else {
-                            self.sec2_cpuctl = 0x10;
-                            self.sec2_mbox0 = self.load_mbox0;
-                            if self.load_mbox0 == 0 {
-                                let lo = (self.last_protected >> 12) as u32;
-                                let hi =
-                                    ((self.last_protected + REGION - 1 - 0x1_ffff) >> 12) as u32;
-                                let mask = if self.bad_wpr1_mask { 0xf } else { 0xc };
-                                let wpr2_attr = if self.unexpected_wpr2 { 0x5 } else { 0x0 };
-                                self.wpr_attr = [0x0000_0000, (((wpr2_attr << 4) | mask) << 4) | 1];
-                                self.wpr1 = [(lo << 4) | 2, (hi << 4) | 3];
-                                self.wpr2 = if self.unexpected_wpr2 {
-                                    [0x001d_3004, 0x01ef_fe05]
-                                } else {
-                                    [0x1fff_fe04, 0x0000_0005]
-                                };
-                            }
-                        }
+                    // Load phase only on SEC2. Unload must never run on SEC2 under linux-firmware.
+                    assert_eq!(
+                        self.run_count, 1,
+                        "linux-firmware unload must run on PMU, not SEC2"
+                    );
+                    if self.load_timeout {
+                        self.sec2_cpuctl = 0;
                     } else {
-                        // Unload phase.
-                        if self.unload_timeout {
-                            self.sec2_cpuctl = 0;
+                        self.sec2_cpuctl = 0x10;
+                        self.sec2_mbox0 = self.load_mbox0;
+                        if self.load_mbox0 == 0 {
+                            let lo = (self.last_protected >> 12) as u32;
+                            let hi = ((self.last_protected + REGION - 1 - 0x1_ffff) >> 12) as u32;
+                            let mask = if self.bad_wpr1_mask { 0xf } else { 0xc };
+                            let wpr2_attr = if self.unexpected_wpr2 { 0x5 } else { 0x0 };
+                            self.wpr_attr = [0x0000_0000, (((wpr2_attr << 4) | mask) << 4) | 1];
+                            self.wpr1 = [(lo << 4) | 2, (hi << 4) | 3];
+                            self.wpr2 = if self.unexpected_wpr2 {
+                                [0x001d_3004, 0x01ef_fe05]
+                            } else {
+                                [0x1fff_fe04, 0x0000_0005]
+                            };
+                        }
+                    }
+                }
+                PMU_ENGINE_RESET => {
+                    self.pmu_reset_reg = value;
+                    if value & 1 == 0 {
+                        self.pmu_dmactl = 0;
+                        self.pmu_cpuctl = if self.pmu_stick_start && self.pmu_runs > 0 {
+                            0x02
                         } else {
-                            self.sec2_cpuctl = 0x10;
-                            self.sec2_mbox0 = self.unload_mbox0;
-                            if self.unload_mbox0 == 0 && !self.keep_wpr1_after_unload {
-                                self.wpr_attr = [0x0800_0000, 0x0800_0001];
-                                self.wpr1 = [0x1fff_fe02, 0x0000_0003];
-                            }
+                            0x00
+                        };
+                    }
+                }
+                PMU_MAILBOX0 => self.pmu_mbox0 = value,
+                PMU_TRANSCFG_BASE..=0x10_ae10 if (offset - PMU_TRANSCFG_BASE).is_multiple_of(4) => {
+                    self.pmu_transcfg[((offset - PMU_TRANSCFG_BASE) / 4) as usize] = value;
+                }
+                PMU_INST_BIND if value & (1 << 30) != 0 => {
+                    if !self.pmu_bind_timeout {
+                        self.pmu_bind_state = 5 << 12;
+                    }
+                }
+                PMU_IRQSCLR => {
+                    self.pmu_irqsclr = value;
+                    if self.pmu_runs > 0 {
+                        self.pmu_irqsclr_after_boot = value;
+                    }
+                }
+                PMU_CONTEXT_CTRL if value & 2 != 0 => {
+                    self.pmu_bind_state = 0;
+                }
+                PMU_CPUCTL if value == 2 => {
+                    self.pmu_runs += 1;
+                    self.pmu_sentinel_seen = Some(self.pmu_mbox0);
+                    if self.unload_timeout {
+                        self.pmu_cpuctl = 0;
+                    } else {
+                        self.pmu_cpuctl = 0x10;
+                        self.pmu_mbox0 = self.unload_mbox0;
+                        self.pmu_mbox1 = 0x0;
+                        if self.unload_mbox0 == LINUX_FW_UNLOAD_MBOX0_OK
+                            && !self.keep_wpr1_after_unload
+                        {
+                            self.wpr_attr = [0x0800_0000, 0x0800_0001];
+                            self.wpr1 = [0x1fff_fe02, 0x0000_0003];
                         }
                     }
                 }
@@ -1355,17 +1768,26 @@ mod tests {
         let mut ws = std::boxed::Box::new(AcrWorkspace::zeroed());
         let generation = NonZeroU64::new(1).unwrap();
 
-        // 1. Happy path with real host 15-file linux-firmware set.
+        // 1. Happy path with real host 15-file linux-firmware set:
+        //    SEC2 load (mb0=0) -> PMU unload (gp102_acr_unload_fwif, sentinel 0xcafebeef, mb0=0x1d).
         let mut sim = AcrSim::new();
         let ok = run_acr_load_unload_trial(&mut sim, total, snap, &fw, &mut ws, generation);
         assert_eq!(ok.stage_err, AcrStageError::None);
         assert!(ok.load_halted && ok.wpr1_verified && ok.wpr2_clear);
+        assert_eq!(ok.unload_protocol, AcrUnloadProtocol::LinuxFirmwarePmu1d);
         assert!(ok.unload_attempted && ok.unload_halted && ok.wpr1_released_after_unload);
+        assert!(ok.pmu_reset_ok && ok.pmu_started && ok.pmu_teardown_ok);
+        assert_eq!(ok.unload_mailbox0, LINUX_FW_UNLOAD_MBOX0_OK);
+        assert_eq!(sim.pmu_sentinel_seen, Some(LINUX_FW_UNLOAD_SENTINEL));
+        assert_eq!(sim.pmu_transcfg, [4, 0, 4, 5, 6]);
+        assert_ne!(sim.pmu_irqsclr_after_boot & LINUX_FW_UNLOAD_IRQSCLR, 0);
         assert!(ok.sec2_pmc_restored && ok.window_restored && !ok.quarantined);
         assert_eq!(ok.wpr1_fourth, 0xc);
         assert!(!ok.grants_vram_ownership() && !ok.grants_runlist_ownership());
-        assert!(!ok.fecs_started() && !ok.pmu_touched() && !ok.runtime_activated());
-        assert!(!sim.pmu_touched && !sim.fecs_touched);
+        assert!(!ok.fecs_started() && ok.pmu_touched() && !ok.runtime_activated());
+        assert!(sim.pmu_touched && !sim.fecs_touched);
+        assert_eq!(sim.run_count, 1);
+        assert_eq!(sim.pmu_runs, 1);
         assert_eq!(sim.pmc, PMC_OFF);
         assert_eq!(sim.bar0_window, 0x42);
 
@@ -1407,13 +1829,20 @@ mod tests {
         assert!(!w2.wpr2_clear && w2.unload_attempted && !w2.quarantined);
 
         // 7. Unload failure scenarios ALL latch strict quarantine.
-        for case in 0..4 {
+        //    Under linux-firmware (gp102_acr_unload_fwif), mb0 == 0, 0xfe, or 0xcafebeef
+        //    MUST ALL fail and quarantine (only 0x1d is accepted).
+        for case in 0..9 {
             let mut sim = AcrSim::new();
             match case {
                 0 => sim.unload_timeout = true,
-                1 => sim.unload_mbox0 = 0x11,
-                2 => sim.keep_wpr1_after_unload = true,
-                _ => sim.stick_sec2_pmc_off = true,
+                1 => sim.unload_mbox0 = 0x0,
+                2 => sim.unload_mbox0 = 0xfe,
+                3 => sim.unload_mbox0 = LINUX_FW_UNLOAD_SENTINEL,
+                4 => sim.keep_wpr1_after_unload = true,
+                5 => sim.stick_sec2_pmc_off = true,
+                6 => sim.pmu_debug_word = 1 << 20,
+                7 => sim.pmu_bind_timeout = true,
+                _ => sim.pmu_stick_start = true,
             }
             let r = run_acr_load_unload_trial(&mut sim, total, snap, &fw, &mut ws, generation);
             assert!(r.quarantined, "case {case} must quarantine");

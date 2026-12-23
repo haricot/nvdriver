@@ -171,9 +171,9 @@ confirm_local() {
             token=CAPACITE
             if [[ $mode == gp104-acr-check ]]; then
                 token=ACR
-                echo "Exécution bornée du scrubber signé, staging PRAMIN 3 clients, load ACR sur SEC2, lecture WPR1/WPR2, unload ACR."
-                echo "L'enveloppe +ca8 reste exclue ; PMU, FECS, GPCCS et GR ne sont pas démarrés."
-                echo "En cas d'unload, retrait SEC2 ou restauration BAR0_WINDOW non vérifiés : quarantaine stricte."
+                echo "Exécution bornée du scrubber signé, staging PRAMIN 3 clients, load ACR sur SEC2, lecture WPR1/WPR2, unload ACR sur PMU (0x10a000, mbox0=0x1d)."
+                echo "L'enveloppe +ca8 reste exclue ; horloges, tensions, FECS, GPCCS et GR ne sont pas modifiés ni démarrés."
+                echo "En cas d'unload PMU (mbox0!=0x1d), WPR1 active, retrait PMU/SEC2 ou restauration BAR0_WINDOW non vérifiés : quarantaine stricte."
             elif [[ $mode == gp104-vram-check ]]; then
                 token=VRAM
                 echo "Exécution bornée du scrubber signé, relevé FwSec +ca8 avant/après, puis test PRAMIN 64 o."
