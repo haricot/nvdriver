@@ -89,6 +89,7 @@ pub mod gm107_p0_boost;
 pub mod gmmu_fault_buffer_size;
 pub mod gp100_inforom;
 pub mod gp104_acr;
+pub mod gp104_acr_lifecycle;
 pub mod gp104_fifo_observe;
 pub mod gp104_framebuffer;
 pub mod gp104_nonstall;
