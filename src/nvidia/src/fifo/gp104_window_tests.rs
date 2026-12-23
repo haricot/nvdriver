@@ -1538,6 +1538,12 @@ impl ScrubIo for ScrubSim {
         self.now_ns
     }
     fn scrub_read32(&mut self, reg: u32) -> Result<u32, i32> {
+        if self.acr_mode
+            && ((0x8_7000..=0x8_7fff).contains(&reg) || (0x10_a000..=0x10_afff).contains(&reg))
+            && !crate::gpu::gp104_acr_lifecycle::acr_reg_allowed(reg, false)
+        {
+            return Err(-22);
+        }
         Ok(match reg {
             0 => 0x1340_00a1,
             0x200 => self.scrub_pmc,
@@ -1623,7 +1629,7 @@ impl ScrubIo for ScrubSim {
             0x10_a3c0 if self.acr_mode => self.acr_pmu_reset_reg,
             0x10_a004 if self.acr_mode => self.acr_pmu_irqsclr,
             0x10_a0dc if self.acr_mode => self.acr_pmu_bind_state,
-            0x10_a000..=0x10_afff if self.acr_mode => 0,
+            0x10_a000..=0x10_afff if self.acr_mode => 0, // already gated by acr_reg_allowed above
             0x70_0000..=0x7f_fffc if self.acr_mode && (reg - 0x70_0000).is_multiple_of(4) => {
                 let phys =
                     (u64::from(self.bar0_window & 0x00ff_ffff) << 16) + u64::from(reg - 0x70_0000);
@@ -1642,6 +1648,12 @@ impl ScrubIo for ScrubSim {
         })
     }
     fn scrub_write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
+        if self.acr_mode
+            && ((0x8_7000..=0x8_7fff).contains(&reg) || (0x10_a000..=0x10_afff).contains(&reg))
+            && !crate::gpu::gp104_acr_lifecycle::acr_reg_allowed(reg, true)
+        {
+            return Err(-22);
+        }
         match reg {
             0x200 => {
                 if self.stick_pmc_on_disable && value & (1 << 15) == 0 {

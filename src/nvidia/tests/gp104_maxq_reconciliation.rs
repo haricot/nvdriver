@@ -606,3 +606,20 @@ fn run_zn2m45il_sec2_load_wpr1_and_unload_0xfe_quarantine_regression() {
     assert_eq!(AcrStageError::UnloadMailbox as u32, 18);
     assert_eq!(AcrStageError::Wpr1StillActive.errno(), -116);
 }
+
+#[test]
+fn run_etyxewrz_pmu_allowlist_regression() {
+    use nv_rs_core::gpu::gp104_acr_lifecycle::{acr_reg_allowed, AcrStageError};
+
+    // run-etYXeWRz hit stage 23 (PmuDebugOrPreflight) and PMU_CPUCTL_APRES=ffffffff
+    // because the kernel MMIO allowlist lacked PMU registers (0x10_ac08, 0x10_a100, ...).
+    assert_eq!(AcrStageError::PmuDebugOrPreflight as u32, 23);
+    assert!(acr_reg_allowed(0x10_ac08, false));
+    assert!(!acr_reg_allowed(0x10_ac08, true));
+    assert!(acr_reg_allowed(0x10_a100, false));
+    assert!(acr_reg_allowed(0x10_a100, true));
+    assert!(acr_reg_allowed(0x10_a0dc, false));
+    assert!(!acr_reg_allowed(0x10_a0dc, true));
+    assert!(!acr_reg_allowed(0x10_a200, false));
+    assert!(!acr_reg_allowed(0x10_a20c, false));
+}

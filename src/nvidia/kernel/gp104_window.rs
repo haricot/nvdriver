@@ -285,47 +285,6 @@ fn vram_reg_allowed(reg: u32) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn acr_reg_allowed(reg: u32) -> bool {
-    if reg == 0x1700 || ((0x70_0000..0x80_0000).contains(&reg) && reg & 3 == 0) {
-        return true;
-    }
-    matches!(
-        reg,
-        0x70000
-            | 0x10_0c80
-            | 0x10_0cb8
-            | 0x10_0cbc
-            | 0x10_0cec
-            | 0x8_7004
-            | 0x8_7008
-            | 0x8_7014
-            | 0x8_7040
-            | 0x8_7044
-            | 0x8_7048
-            | 0x8_7054
-            | 0x8_7058
-            | 0x8_7084
-            | 0x8_7090
-            | 0x8_70a4
-            | 0x8_70dc
-            | 0x8_7100
-            | 0x8_7104
-            | 0x8_7108
-            | 0x8_710c
-            | 0x8_712c
-            | 0x8_7130
-            | 0x8_7180
-            | 0x8_7184
-            | 0x8_7188
-            | 0x8_71c0
-            | 0x8_71c4
-            | 0x8_7240
-            | 0x8_73c0
-            | 0x8_7604
-    )
-}
-
-#[cfg(not(nv_rs_edu_guest))]
 impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
     fn delay_us(&mut self, microseconds: u32) {
         unsafe { nv_rs_os_busy_us(microseconds) };
@@ -345,7 +304,8 @@ impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
         }
         if !scrub_reg_allowed(reg, false)
             && !(self.vram_check && vram_reg_allowed(reg))
-            && !(self.acr_check && acr_reg_allowed(reg))
+            && !(self.acr_check
+                && nv_rs_core::gpu::gp104_acr_lifecycle::acr_reg_allowed(reg, false))
         {
             return Err(-22);
         }
@@ -358,7 +318,7 @@ impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
     fn scrub_write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
         if !scrub_reg_allowed(reg, true)
             && !(self.vram_check && vram_reg_allowed(reg))
-            && !(self.acr_check && acr_reg_allowed(reg))
+            && !(self.acr_check && nv_rs_core::gpu::gp104_acr_lifecycle::acr_reg_allowed(reg, true))
         {
             return Err(-22);
         }

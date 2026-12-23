@@ -120,6 +120,84 @@ pub enum AcrUnloadProtocol {
     Stock580Mode6 = 2,
 }
 
+/// Shared MMIO allowlist for the bounded 3-client `linux-firmware` ACR window
+/// (PRAMIN/BAR0_WINDOW, FB_FLUSH/MMU TLB, SEC2 `0x87000` load, PMU `0x10a000` unload).
+///
+/// Reused by both the kernel module (`src/nvidia/kernel/gp104_window.rs`) and unit
+/// test simulators (`ScrubSim`) so allowlist drift cannot recur (cf. `run-etYXeWRz`).
+/// Explicitly excludes clocks, MCLK, Boost, voltages, fans, FECS, GPCCS, and GR.
+pub const fn acr_reg_allowed(reg: u32, write: bool) -> bool {
+    if reg == BAR0_WINDOW_REG || (reg >= 0x70_0000 && reg < 0x80_0000 && (reg & 3) == 0) {
+        return true;
+    }
+    if !write
+        && matches!(
+            reg,
+            PMU_DEBUG_REG | PMU_BIND_STAT | PMU_HWCFG | PMU_DMACTL | PMU_MAILBOX1
+        )
+    {
+        return true;
+    }
+    matches!(
+        reg,
+        FB_FLUSH_REG
+            | MMU_CTRL
+            | MMU_INVALIDATE_PDB
+            | MMU_INVALIDATE
+            | MMU_INVALIDATE_PDB_HI
+            // SEC2 (load phase)
+            | 0x8_7004
+            | 0x8_7008
+            | 0x8_7014
+            | 0x8_7040
+            | 0x8_7044
+            | 0x8_7048
+            | 0x8_7054
+            | 0x8_7058
+            | 0x8_7084
+            | 0x8_7090
+            | 0x8_70a4
+            | 0x8_70dc
+            | 0x8_7100
+            | 0x8_7104
+            | 0x8_7108
+            | 0x8_710c
+            | 0x8_712c
+            | 0x8_7130
+            | 0x8_7180
+            | 0x8_7184
+            | 0x8_7188
+            | 0x8_71c0
+            | 0x8_71c4
+            | 0x8_7240
+            | 0x8_73c0
+            | 0x8_7604
+            // PMU (linux-firmware unload phase, gp102_pmu_flcn / gm200_flcn_fw_boot)
+            | PMU_IRQSCLR
+            | PMU_IRQMCLR
+            | PMU_MAILBOX0
+            | PMU_ITFEN
+            | PMU_CONTEXT_CTRL
+            | PMU_HWCFG_BOOT0
+            | PMU_FBIF_CTL
+            | PMU_CPUCTL
+            | PMU_BOOTVEC
+            | PMU_CPUCTL_ALIAS
+            | 0x10_a180
+            | 0x10_a184
+            | 0x10_a188
+            | PMU_DMEMC
+            | PMU_DMEMD
+            | PMU_ENGINE_RESET
+            | PMU_INST_BIND
+            | 0x10_ae00
+            | 0x10_ae04
+            | 0x10_ae08
+            | 0x10_ae0c
+            | 0x10_ae10
+    )
+}
+
 /// Caller-owned heap storage (`~344 KiB`). Never placed on a kernel stack.
 #[repr(C)]
 pub struct AcrWorkspace {
@@ -1888,5 +1966,76 @@ mod tests {
             residency.reserve_pmu_capture(projection, g3).err(),
             Some(super::super::gp10x_secure_transport::residency::Error::Busy)
         );
+    }
+
+    #[test]
+    fn acr_reg_allowlist_scopes_pmu_ro_rw_and_blocks_clocks_and_gr() {
+        // Read-only PMU registers must accept reads and reject writes.
+        for ro in [
+            PMU_DEBUG_REG,
+            PMU_BIND_STAT,
+            PMU_HWCFG,
+            PMU_DMACTL,
+            PMU_MAILBOX1,
+        ] {
+            assert!(acr_reg_allowed(ro, false), "expected RO read for {ro:#x}");
+            assert!(
+                !acr_reg_allowed(ro, true),
+                "expected RO deny write for {ro:#x}"
+            );
+        }
+        // Required PMU R/W registers for gp102_pmu_flcn unload.
+        for rw in [
+            PMU_IRQSCLR,
+            PMU_IRQMCLR,
+            PMU_MAILBOX0,
+            PMU_ITFEN,
+            PMU_CONTEXT_CTRL,
+            PMU_HWCFG_BOOT0,
+            PMU_FBIF_CTL,
+            PMU_CPUCTL,
+            PMU_BOOTVEC,
+            PMU_CPUCTL_ALIAS,
+            0x10_a180,
+            0x10_a184,
+            0x10_a188,
+            PMU_DMEMC,
+            PMU_DMEMD,
+            PMU_ENGINE_RESET,
+            PMU_INST_BIND,
+            0x10_ae00,
+            0x10_ae04,
+            0x10_ae08,
+            0x10_ae0c,
+            0x10_ae10,
+        ] {
+            assert!(acr_reg_allowed(rw, false), "expected read for {rw:#x}");
+            assert!(acr_reg_allowed(rw, true), "expected write for {rw:#x}");
+        }
+        // Unrelated engines, clocks, MCLK/Boost/voltage, FECS, GPCCS, GR, and PMU cmdq/msgq stay blocked.
+        for denied in [
+            0x00_2000, // FIFO
+            0x10_a200, // Maxwell-only PMU bind_sel (GP104 uses 0x10a0dc)
+            0x10_a20c, // Maxwell-only PMU bind_stat
+            0x10_a4a0, // PMU CMDQ
+            0x10_a4c8, // PMU MSGQ
+            0x10_ae14, // beyond TRANSCFG[4]
+            0x13_7000, // clocks / MCLK
+            0x13_0000, // Boost / PLL
+            0x40_9000, // FECS
+            0x41_9a00, // GPCCS
+            0x40_0000, // GR
+            0x61_0000, // display
+            0x70_0001, // unaligned PRAMIN
+        ] {
+            assert!(
+                !acr_reg_allowed(denied, false),
+                "unexpected read for {denied:#x}"
+            );
+            assert!(
+                !acr_reg_allowed(denied, true),
+                "unexpected write for {denied:#x}"
+            );
+        }
     }
 }
