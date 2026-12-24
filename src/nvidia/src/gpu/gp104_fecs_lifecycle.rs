@@ -401,9 +401,9 @@ impl Topology {
             t.tpcs[gpc] = tpcs as u8;
             t.tpc_total += tpcs as u8;
             t.tpc_max = t.tpc_max.max(tpcs as u8);
-            for ppc in 0..GR_PPC_NR {
+            for (ppc, slot) in t.ppc_masks[gpc].iter_mut().enumerate().take(GR_PPC_NR) {
                 let mask = rd(io, gpc_reg(gpc, 0x0c30 + ppc as u32 * 4))? & 0xff;
-                t.ppc_masks[gpc][ppc] = mask as u8;
+                *slot = mask as u8;
             }
             let combined = t.tpc_mask(gpc);
             if combined.count_ones() != tpcs || combined & !((1u32 << GR_TPC_NR) - 1) != 0 {
