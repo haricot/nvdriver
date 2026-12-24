@@ -12,9 +12,12 @@ use nv_rs_core::{
         gp10x_secure_transport::residency,
         gp10x_vpr_scrub::{ProtectionSnapshot, FWSEC_SCRATCH_BASE, FWSEC_SCRATCH_END},
         legacy_hal::mmu_v2_pascal::Bar1VramSpan as Bar1,
+        timeout::GpuId,
     },
     le,
     mmu::{
+        engine_cache::EngineCache,
+        engine_discovery::Topology,
         gp10x_geometry::{GeometryRequest, ReservationInventory},
         gp10x_reservations::{
             maxq, CaptureId, Evidence::Confirmed, OwnershipReport, ProtectionEvidence,
@@ -33,6 +36,7 @@ use nv_rs_core::{
 };
 
 include!("../tests/gp104/fecs_fixture.rs");
+include!("../tests/gp104/fifo_fixture.rs");
 mod fixture {
     include!("../tests/gp104/compute_fixture.rs");
 }
@@ -224,6 +228,7 @@ fn rm_ok(status: NvStatus) -> Result<(), NvStatus> {
 struct Model {
     mock: MockPraminGuard,
     owner: Owner,
+    cache: EngineCache<10>,
     layout: Layout,
     grants: Cell<Grants>,
     engine: LiveEngine,
@@ -239,18 +244,24 @@ impl Model {
         let id = maxq_id(1);
         let snap = snap_after_scrub();
         let layout = compute_layout(id, snap, 32 << 20).unwrap();
+        let mut cache = EngineCache::<10>::new(GpuId(GPU)).unwrap();
+        cache
+            .construct_gp104(cache.owner(), &gp104_fifo_topology())
+            .unwrap();
         let mock = MockPraminGuard::install();
         mock.with(|m| {
             let [size, base] = snap.fwsec_scratch.unwrap();
             m.plain_regs.insert(u64::from(FWSEC_SCRATCH_BASE), size);
             m.plain_regs.insert(u64::from(FWSEC_SCRATCH_END), base);
             m.plain_regs.insert(0x200, 0x4000_2121 | 0x1000);
+            m.plain_regs.insert(0x2008, 4096);
             m.bar1_bytes = Some(256 << 20);
             m.userd_fixture = Some((layout.userd(), false));
         });
         Self {
             mock,
             owner: Owner::new(GPU),
+            cache,
             layout,
             grants: Cell::new(modeled_grants(id)),
             engine: LiveEngine::new(),
@@ -290,8 +301,11 @@ impl Model {
             self.layout.tables().start,
             plan.binding().projection.internal().end
         );
+        let reported = engine
+            .read_pri_register(0x2008)
+            .ok_or(status::INVALID_STATE)?;
         self.owner
-            .verify_runtime_memory(
+            .bind_runtime_memory(
                 plan,
                 self.grants.get(),
                 gp104_compute::EngineMemory {
@@ -300,13 +314,25 @@ impl Model {
                         end: pool.data + pool.bytes,
                     },
                     dummy: engine.dummy_page,
-                    runlists: &engine.runlist_bufs,
+                    runlists: &mut engine.runlist_bufs,
                     main: engine.gr_ctx_vram,
                     main_bytes: engine.gr_ctx_sizes[0].size,
                     cursor: engine.vram_cursor,
                 },
+                &self
+                    .cache
+                    .published(self.cache.owner())
+                    .map_err(|_| status::INVALID_STATE)?,
+                reported,
             )
             .map_err(|_| status::INVALID_STATE)
+    }
+
+    fn fifo_matches(&self) -> bool {
+        self.cache.published(self.cache.owner()).is_ok_and(|cache| {
+            self.owner
+                .fifo_matches(self.grants.get(), &cache, &self.engine.runlist_bufs)
+        })
     }
 
     fn prepare_resident_gr(&mut self, plan: &Plan) -> Result<(), NvStatus> {
@@ -473,6 +499,9 @@ impl activation::Backend for Model {
             Step::PrepareEngines => self.prepare_resident_gr(plan),
             Step::StageConsumers => self.open_compute_channel(plan),
             Step::Publish => {
+                if !self.fifo_matches() {
+                    return Err(status::INVALID_STATE);
+                }
                 rm_ok(self.channels.schedule(
                     &mut self.engine,
                     &DefaultSpace,
@@ -536,6 +565,27 @@ fn gp104_resident_sm61_channel() {
     assert!(m.engine.present(GPU));
     assert_eq!(m.engine.used_runlists, 1);
     assert_eq!(m.engine.runlist_entries, 2);
+    assert!(m.fifo_matches());
+    // _nv040400rm requests two 64 KiB GR buffers and twelve 32 KiB
+    // buffers. GP104 _nv043691rm places each on a distinct 64 KiB page.
+    let mut ceiling = m.engine.dummy_page & !0xffff;
+    for list in [0, 5, 1, 3, 2, 4, 6] {
+        for base in m.engine.runlist_bufs[list] {
+            ceiling -= 0x10000;
+            assert_eq!(base, ceiling);
+        }
+    }
+    assert!(ceiling >= m.engine.gr_ctx_vram + 0xec000);
+    assert_eq!(m.engine.runlist_bufs[7..], [[0; 2]; 9]);
+    let cache = m.cache.published(m.cache.owner()).unwrap();
+    for index in 0..m.engine.runlist_bufs.len() {
+        let mut changed = m.engine.runlist_bufs;
+        changed[index][1] ^= 0x1000;
+        assert!(!m.owner.fifo_matches(m.grants.get(), &cache, &changed));
+    }
+    assert!(m.mock.with(|io| io.reg_writes.iter().any(|&(reg, value)| {
+        reg == RUNLIST_BASE_REG && value == (m.engine.runlist_bufs[0][0] >> 12) as u32
+    })));
     assert_eq!(m.engine.runlist_write_pos, 16);
     assert_eq!(m.engine.runlist_pending[0], [false; 2]);
     tx.retire().unwrap();
@@ -645,6 +695,35 @@ fn gp104_resident_requires_fresh_exclusive_grants_and_complete_protections() {
 }
 
 #[test]
+fn gp104_resident_rejects_foreign_cache_or_changed_fifo_capacity() {
+    for case in 0..3 {
+        let mut model = Model::maxq();
+        if case == 0 {
+            let mut foreign = EngineCache::<10>::new(GpuId(GPU + 1)).unwrap();
+            foreign
+                .construct_gp104(foreign.owner(), &gp104_fifo_topology())
+                .unwrap();
+            model.cache = foreign;
+        } else {
+            model.mock.with(|m| {
+                m.plain_regs
+                    .insert(0x2008, if case == 1 { 2048 } else { u32::MAX });
+            });
+        }
+        let mut tx = model.transaction();
+        assert!(matches!(
+            tx.activate(),
+            Err(activation::ActivationError::Failed {
+                step: Step::InitializeInternal,
+                cleanup: None,
+                ..
+            })
+        ));
+        assert!(!tx.backend().published && !tx.backend().owner.occupied());
+    }
+}
+
+#[test]
 fn gp104_resident_rejects_an_aliased_fifo_pair_before_scheduling() {
     let mut model = Model::maxq();
     model.wrong_buffer = true;
@@ -712,6 +791,7 @@ fn retry_failed_drain(tx: &mut Transaction<Model>) {
     assert_eq!(tx.pending_cleanup(), Some(Undo::QuiesceHardware));
     assert!(!tx.backend().published && tx.backend().owner.occupied());
     assert!(tx.backend().engine.pt_quiescence_unconfirmed());
+    assert!(tx.backend().fifo_matches());
     tx.backend().mock.with(|io| {
         io.fail_sched_restore_write = false;
         io.fail_runlist_write = None;
@@ -730,6 +810,7 @@ fn mapped_page(tx: &Transaction<Model>, va: u64) -> Result<(u64, u64), NvStatus>
     if !tx.is_active()
         || !m.published
         || !m.owner.occupied()
+        || !m.fifo_matches()
         || e.live_pascal_userd().is_none()
         || !matches!(va, INPUT | OUTPUT)
     {

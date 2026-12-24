@@ -15,13 +15,16 @@ use super::{
     },
 };
 use crate::{
+    fifo::{init, load::gp104::Stop},
     mmu::{
+        engine_cache,
         gp10x_geometry::GeometryRequest,
         gp10x_reservations::{
             self as reservations, maxq, CaptureId, OwnershipReport, ProtectionEvidence,
             ReservationSnapshot,
         },
         gp10x_vram::Gp10xCapacity,
+        placement::InternalHeap,
         pramin,
         vram::{LegacyVramLayout, Range},
     },
@@ -52,6 +55,7 @@ pub enum Error {
     Context,
     Binding,
     AllocationMismatch,
+    Fifo,
     Busy,
 }
 
@@ -219,10 +223,23 @@ pub struct Buffers {
 pub struct EngineMemory<'a> {
     pub userd: Range,
     pub dummy: u64,
-    pub runlists: &'a [[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+    pub runlists: &'a mut [[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
     pub main: u64,
     pub main_bytes: u64,
     pub cursor: u64,
+}
+
+struct Fifo {
+    owner: engine_cache::Owner,
+    spans: [[Range; RUNLIST_BUFFERS]; 7],
+}
+
+impl Fifo {
+    fn addresses(&self, index: usize) -> [u64; RUNLIST_BUFFERS] {
+        self.spans
+            .get(index)
+            .map_or([0; RUNLIST_BUFFERS], |p| p.map(|r| r.start))
+    }
 }
 
 /// Retained in the serialized, per-device model across activation and cleanup
@@ -232,6 +249,7 @@ pub struct Owner {
     gpu_id: u32,
     residency: residency::Residency,
     current: Option<(Layout, residency::Claim)>,
+    fifo: Option<Fifo>,
 }
 
 impl Owner {
@@ -240,6 +258,7 @@ impl Owner {
             gpu_id,
             residency: residency::Residency::new(),
             current: None,
+            fifo: None,
         }
     }
 
@@ -268,14 +287,23 @@ impl Owner {
         claim.legacy_layout()
     }
 
-    /// Match every allocation before placing a resident image. A successful
-    /// legacy activation alone may still be missing a dummy or MAIN page.
-    pub fn verify_runtime_memory(
-        &self,
+    /// Check all the legacy allocations before the first consumer. The
+    /// generic allocator has reserved a contiguous arena, but its 4 KiB
+    /// alignment is insufficient for the GP104 scheduler. Keep that whole
+    /// arena private. Place all 14 buffers inside it in first-engine order
+    /// using the same GP104 requests and heap as the empty-list owner.
+    /// No registers are written and no inherited scheduler is stopped here.
+    pub fn bind_runtime_memory(
+        &mut self,
         plan: &Plan,
         grants: Grants,
         actual: EngineMemory<'_>,
+        cache: &engine_cache::Published<'_>,
+        channels: u32,
     ) -> Result<(), Error> {
+        if self.fifo.is_some() {
+            return Err(Error::Busy);
+        }
         let (held, _) = self.current.as_ref().ok_or(Error::Binding)?;
         if plan.binding() != held.binding || !grants.covers(held.binding.id) {
             return Err(Error::Binding);
@@ -295,7 +323,43 @@ impl Owner {
         {
             return Err(Error::AllocationMismatch);
         }
+        if cache.owner().gpu().0 != self.gpu_id || channels != 4096 {
+            return Err(Error::Fifo);
+        }
+        let capacity = init::capacity(channels, None).map_err(|_| Error::Fifo)?;
+        let mut heap = InternalHeap::new(expected.main_context().end, expected.dummy().start)
+            .map_err(|_| Error::Fifo)?;
+        let mut fifo = Fifo {
+            owner: cache.owner(),
+            spans: [[Range { start: 0, end: 0 }; RUNLIST_BUFFERS]; 7],
+        };
+        let _placement =
+            Stop::reserve(cache, capacity, &mut heap, &mut fifo.spans).map_err(|_| Error::Fifo)?;
+        // No partially placed pair is visible on any failure. The scheduler
+        // has exactly seven physical lists. All remaining slots stay unused.
+        for (index, pair) in actual.runlists.iter_mut().enumerate() {
+            *pair = fifo.addresses(index);
+        }
+        self.fifo = Some(fifo);
         Ok(())
+    }
+
+    /// Revalidate the retained assignments before publication and data I/O.
+    pub fn fifo_matches(
+        &self,
+        grants: Grants,
+        cache: &engine_cache::Published<'_>,
+        actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+    ) -> bool {
+        let (Some((held, _)), Some(fifo)) = (&self.current, &self.fifo) else {
+            return false;
+        };
+        grants.covers(held.binding.id)
+            && cache.owner() == fifo.owner
+            && actual
+                .iter()
+                .enumerate()
+                .all(|(i, pair)| *pair == fifo.addresses(i))
     }
 
     /// Only after closing clients, quiescing DMA and retiring the secure tail.
@@ -315,6 +379,7 @@ impl Owner {
         self.residency
             .retire_after_quiescence(claim, io)
             .map_err(Error::Residency)?;
+        self.fifo = None;
         self.current = None;
         Ok(())
     }

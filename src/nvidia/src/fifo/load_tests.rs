@@ -1026,6 +1026,9 @@ fn gp104_test_heap(bytes: u64) -> crate::rmapi::gp10x_layout::Projection {
     Projection::new(geometry).unwrap()
 }
 
+use crate::mmu::engine_discovery::Topology;
+include!("../../tests/gp104/fifo_fixture.rs");
+
 #[test]
 fn gp104_stop_with_shared_list_and_late_faults() {
     use crate::{
@@ -1034,31 +1037,10 @@ fn gp104_stop_with_shared_list_and_late_faults() {
     };
     use crate::{
         gpu::{gp104_nvdec_ownership::TopologyScratch, timeout::GpuId},
-        mmu::{engine_cache::EngineCache, engine_discovery::Topology, placement::InternalHeap},
+        mmu::{engine_cache::EngineCache, placement::InternalHeap},
     };
     use gp104::{Error, Stop};
-    let mut topo = Topology::EMPTY;
-    topo.pbdma_count = 4;
-    topo.runlist_masks[..4].copy_from_slice(&[1, 1, 0x26, 0x58]);
-    let engines = [
-        (0, 0, 0),
-        (7, 19, 0),
-        (8, 19, 1),
-        (5, 19, 2),
-        (1, 16, 0),
-        (3, 13, 0),
-        (2, 14, 0),
-        (4, 14, 1),
-        (6, 19, 3),
-    ];
-    for (i, (tag, kind, instance)) in engines.into_iter().enumerate() {
-        let list = if tag < 7 { tag } else { 0 };
-        topo.device_words[3 * i..3 * i + 3].copy_from_slice(&[
-            0x8000003e | tag << 26 | list << 21,
-            0x80000003 | kind << 2,
-            5 | instance << 26 | if tag == 1 { 0x84010 } else { 0 },
-        ]);
-    }
+    let topo = gp104_fifo_topology();
     let mut cache = EngineCache::<10>::new(GpuId(1)).unwrap();
     let owner = cache.owner();
     cache.construct_gp104(owner, &topo).unwrap();
