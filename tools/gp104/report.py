@@ -1374,6 +1374,7 @@ def fecs_check_findings(notes, result, read):
         and (flags & 0x7ff) == 0x7ff
         and f_values[0x07] == 1
         and f_values[0x08] >= 0x1000
+        and (f_values[0x08] & 0xff) == 0
         and not _pri_bad(f_values[0x08])
         and f_values[0x0c] == 0x40006121
         and f_values[0x0d] == 0

@@ -794,8 +794,11 @@ fn start_fecs_and_discover(
     report.fecs_context_bytes = ctx_bytes;
     if is_pri_error(ctx_bytes)
         || ctx_bytes < 0x1000
-        || !ctx_bytes.is_multiple_of(0x1000)
-        || u64::from(ctx_bytes) > internal_span_bytes
+        || !ctx_bytes.is_multiple_of(0x100)
+        || u64::from(ctx_bytes)
+            .div_ceil(0x1000)
+            .saturating_mul(0x1000)
+            > internal_span_bytes
     {
         return Err(FecsStageError::FecsDiscoverInvalid);
     }
@@ -1884,8 +1887,27 @@ mod tests {
         assert_eq!(r.fecs_err, FecsStageError::NoGrEngine);
         assert_eq!(sim.writes, 0);
 
+        // Real Max-Q silicon context size `0xeb100` (256B-aligned, rounded to `0xec000`) passes.
+        let mut sim = FecsSim::new();
+        sim.fecs_ctx_bytes = 0xeb100;
+        let r = run_acr_fecs_bootstrap_trial(
+            &mut sim,
+            8 << 30,
+            FecsSim::snap_after_scrub(),
+            &fw,
+            &pack.gr_nonctx,
+            &mut ws,
+            generation,
+        );
+        assert_eq!(r.fecs_err, FecsStageError::None);
+        assert_eq!(r.errno(), 0);
+        assert_eq!(r.fecs_context_bytes, 0xeb100);
+        assert_eq!(r.flags, FLAGS_ALL_OK);
+        assert!(!r.quarantined);
+        assert_eq!(sim.pmc, PMC_OFF);
+
         // 3. Failure matrix with clean reverse teardown (NO quarantine).
-        let cases: [(&str, fn(&mut FecsSim), FecsStageError); 6] = [
+        let cases: [(&str, fn(&mut FecsSim), FecsStageError); 7] = [
             (
                 "gr_idle_timeout",
                 |s| s.gr_status_stuck = true,
@@ -1914,6 +1936,11 @@ mod tests {
             (
                 "fecs_ctx_invalid",
                 |s| s.fecs_ctx_bytes = 0x100,
+                FecsStageError::FecsDiscoverInvalid,
+            ),
+            (
+                "fecs_ctx_unaligned_256b",
+                |s| s.fecs_ctx_bytes = 0xeb104,
                 FecsStageError::FecsDiscoverInvalid,
             ),
         ];

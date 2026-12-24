@@ -779,6 +779,7 @@ class Laboratory(unittest.TestCase):
             fecs_notes(rc=-110, err=14, flags=0x73f, ready=0, ctx=0),
             fecs_notes(ready=2),
             fecs_notes(ctx=0x100),
+            fecs_notes(ctx=0xeb104),
             fecs_notes(flags=0x5ff),
             fecs_notes(pmc_gr=0x40007121, q=1),
             fecs_notes(q=1),
@@ -844,6 +845,45 @@ class Laboratory(unittest.TestCase):
             ("NVDEC_FALCON_AUTH", "NON_DEMONTREE_PAR_HALT"),
         ):
             self.assertEqual(data[neg], val)
+
+        # run-kkyJzqeb (build 85c2a5b8): real-silicon replay where FECS returned
+        # 256B-aligned 0xeb100 and the old 4 KiB check rejected it with -22 / stage 17.
+        fecs_kkyjzqeb = [
+            (0x0e50, 0xffffffea), (0x0e51, 17), (0x0e52, 0x77f),
+            (0x0e53, 4 | (20 << 8) | (8 << 16)), (0x0e54, 312),
+            (0x0e55, 0x00800000), (0x0e56, 0x00800080),
+            (0x0e57, 1), (0x0e58, 0xeb100),
+            (0x0e59, 0x40), (0x0e5a, 0x40), (0x0e5b, 0x50),
+            (0x0e5c, 0x40006121), (0x0e5d, 0),
+        ]
+        tail_kkyjzqeb = [
+            (0x0d50, 0x3f), (0x0d51, 0x2f), (0x0d52, 0x2b), (0x0d53, 0x23),
+            (0x0d54, 0x21), (0x0d55, 0x01), (0x0d56, 0x00), (0x0d57, 0x00),
+            (0x0d58, 0xffffffea), (0x0d59, 0x00), (0x0d5a, 0x00), (0x0dff, 0xffffffea),
+        ]
+        data, ok = self.run_report(
+            base_dma + wkp + acr_ok + fecs_kkyjzqeb + tail_kkyjzqeb,
+            "gp104-fecs-check",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(data["FECS_READY"], "PASS")
+        self.assertEqual(data["FECS_CONTEXT_BYTES"], "0xeb100")
+        self.assertEqual(data["FECS_CHECK_RC"], -22)
+        self.assertEqual(data["FECS_STAGE_ERR"], 17)
+        self.assertEqual(data["ACR_UNLOAD"], "PASS")
+        self.assertEqual(data["LISTES_RESTITUEES"], "7/7")
+        self.assertEqual(data["NVDEC_QUARANTAINE"], "AUCUNE")
+        self.assertEqual(data["ETAT_FINAL"], "PROGRAMMATION_RETABLIE")
+
+        # Real Max-Q context size 0xeb100 passes when flags == 0x7ff and rc == 0.
+        data, ok = self.run_report(
+            base_dma + wkp + acr_ok + fecs_notes(ctx=0xeb100) + tail_ok,
+            "gp104-fecs-check",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(data["FECS_CONTEXT_BYTES"], "0xeb100")
+        self.assertEqual(data["GOLDEN_CONTEXT"], "NON_ATTEINT")
+        self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
 
     def test_reject_partial_duplicate_bad_selector_or_pri_fault(self):
         self.check_resources()

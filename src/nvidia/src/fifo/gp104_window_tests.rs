@@ -1833,7 +1833,7 @@ impl ScrubIo for ScrubSim {
             0x40_9500 if self.fecs_mode => self.fecs_method_data = value,
             0x40_9504 if self.fecs_mode && value == 0x10 => {
                 if self.fecs_started && self.fecs_method_data == 0 {
-                    self.fecs_mbox0 = 0x18_0000;
+                    self.fecs_mbox0 = 0xeb100;
                 }
             }
             0x41_a130 if self.fecs_mode && value == 2 => self.gpccs_cpuctl = 0,
@@ -2222,7 +2222,7 @@ fn fecs_check_trial_success_clean_failure_and_quarantine() {
         .run_fecs_check_trial(&mut ok_sim, &blob, &fw, &gr_nonctx, &mut ws)
         .unwrap();
     assert_eq!(rep.fecs.fecs_ready_word, 1);
-    assert_eq!(rep.fecs.fecs_context_bytes, 0x18_0000);
+    assert_eq!(rep.fecs.fecs_context_bytes, 0xeb100);
     assert!(ok_sim.fecs_sec2_ls_unload);
     assert!(!rep.grants_vram_ownership());
     assert!(!rep.grants_runlist_ownership());
