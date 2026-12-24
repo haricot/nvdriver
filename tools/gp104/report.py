@@ -1083,6 +1083,10 @@ def scrub_trial_findings(notes, result, read):
         # Cleanly restored runlists despite a non-passing scrub result.
         if 0x76 not in d_values:
             result["ETAT_FINAL"] = "PROGRAMMATION_RETABLIE"
+            if (all(k in d_values for k in range(0x50, 0x57))
+                    and d_values.get(0x56) == 0
+                    and d_values.get(0x57) == 0):
+                result["LISTES_RESTITUEES"] = "7/7"
     return ok
 
 

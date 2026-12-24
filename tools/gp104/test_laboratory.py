@@ -797,6 +797,54 @@ class Laboratory(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(data["NVDEC_QUARANTAINE"], "ACTIVE")
 
+        # run-9oeg2DEV (build cdc4af59): real-silicon replay where FECS_READY=PASS,
+        # discovery timed out (-110, stage 16, flags=0x77f) due to swapped
+        # FECS_METHOD_DATA/FECS_METHOD_PUSH, and full reverse teardown restored 7/7 lists.
+        fecs_9oeg2dev = [
+            (0x0e50, 0xffffff92), (0x0e51, 16), (0x0e52, 0x77f),
+            (0x0e53, 4 | (20 << 8) | (8 << 16)), (0x0e54, 312),
+            (0x0e55, 0x00800000), (0x0e56, 0x00800080),
+            (0x0e57, 1), (0x0e58, 0),
+            (0x0e59, 0x40), (0x0e5a, 0x40), (0x0e5b, 0x50),
+            (0x0e5c, 0x40006121), (0x0e5d, 0),
+        ]
+        tail_9oeg2dev = [
+            (0x0d50, 0x3f), (0x0d51, 0x2f), (0x0d52, 0x2b), (0x0d53, 0x23),
+            (0x0d54, 0x21), (0x0d55, 0x01), (0x0d56, 0x00), (0x0d57, 0x00),
+            (0x0d58, 0xffffff92), (0x0d59, 0x00), (0x0d5a, 0x00), (0x0dff, 0xffffff92),
+        ]
+        data, ok = self.run_report(
+            base_dma + wkp + acr_ok + fecs_9oeg2dev + tail_9oeg2dev,
+            "gp104-fecs-check",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(data["FECS_READY"], "PASS")
+        self.assertEqual(data["FECS_READY_WORD"], "00000001")
+        self.assertEqual(data["FECS_CONTEXT_BYTES"], "NON_ATTEINT")
+        self.assertEqual(data["FECS_CHECK_RC"], -110)
+        self.assertEqual(data["FECS_STAGE_ERR"], 16)
+        self.assertEqual(data["GR_TOPOLOGY"], "GPC=4 TPC=20 ROP=8")
+        self.assertEqual(data["GR_NONCTX_ROWS"], 312)
+        self.assertEqual(data["SEC2_LS_INIT"], "PASS")
+        self.assertEqual(data["FECS_BOOTSTRAP"], "PASS")
+        self.assertEqual(data["GPCCS_BOOTSTRAP"], "PASS")
+        self.assertEqual(data["GR_DISABLE_RETOUR"], "CONFIRME")
+        self.assertEqual(data["SEC2_LS_UNLOAD"], "CONFIRME")
+        self.assertEqual(data["ACR_UNLOAD"], "PASS")
+        self.assertEqual(data["NVDEC_QUARANTAINE"], "AUCUNE")
+        self.assertEqual(data["ETAT_FINAL"], "PROGRAMMATION_RETABLIE")
+        self.assertEqual(data["LISTES_RESTITUEES"], "7/7")
+        for neg, val in (
+            ("GOLDEN_CONTEXT", "NON_ATTEINT"),
+            ("VRAM_OWNERSHIP", "NON_ETABLIE"),
+            ("VRAM_REUSE", "REFUSEE"),
+            ("RUNLIST_OWNERSHIP", "NON_ETABLIE"),
+            ("RM_RUNTIME_ACTIVATION", "NON_ATTEINT"),
+            ("FIRMWARE_AUTH", "NON_ATTEINT"),
+            ("NVDEC_FALCON_AUTH", "NON_DEMONTREE_PAR_HALT"),
+        ):
+            self.assertEqual(data[neg], val)
+
     def test_reject_partial_duplicate_bad_selector_or_pri_fault(self):
         self.check_resources()
         for notes in [self.notes[:-1], self.notes + [(0x310, 0)], self.notes * 2,

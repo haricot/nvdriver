@@ -58,10 +58,8 @@ pub const GR_RESET_BIT: u32 = 1 << 12;
 /// FECS and GPCCS Falcon bases.
 pub const FECS_BASE: u32 = 0x40_9000;
 pub const GPCCS_BASE: u32 = 0x41_a000;
-/// FECS method / mailbox registers.
-pub const FECS_METHOD_PUSH: u32 = 0x40_9500;
-pub const FECS_METHOD_DATA: u32 = 0x40_9504;
-pub const FECS_MAILBOX0: u32 = 0x40_9800;
+/// FECS method / mailbox registers (single source of truth from `gr_golden`).
+pub use super::gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH};
 pub const FECS_METHOD_DISCOVER_IMAGE_SIZE: u32 = 0x10;
 
 const FIFO_ACCESS: u32 = 0x40_0500;
@@ -1327,8 +1325,10 @@ mod tests {
         fecs_method_data: u32,
         fecs_ready_word: u32,
         fecs_ready_timeout: bool,
+        fecs_discover_timeout: bool,
         fecs_ctx_bytes: u32,
         fecs_started: bool,
+        fecs_method_writes: Vec<(u32, u32)>,
         unload_mbox0: u32,
         keep_wpr1_after_unload: bool,
         stick_win_restore: bool,
@@ -1384,8 +1384,10 @@ mod tests {
                 fecs_method_data: 0,
                 fecs_ready_word: 1,
                 fecs_ready_timeout: false,
+                fecs_discover_timeout: false,
                 fecs_ctx_bytes: 0x18_0000,
                 fecs_started: false,
+                fecs_method_writes: Vec::new(),
                 unload_mbox0: LINUX_FW_UNLOAD_MBOX0_OK,
                 keep_wpr1_after_unload: false,
                 stick_win_restore: false,
@@ -1485,7 +1487,7 @@ mod tests {
                 // FECS & GPCCS
                 o if o == FECS_BASE + 0x100 => self.fecs_cpuctl,
                 o if o == GPCCS_BASE + 0x100 => self.gpccs_cpuctl,
-                FECS_MAILBOX0 => self.fecs_mbox0,
+                0x40_9800 => self.fecs_mbox0,
                 // SEC2
                 o if o == SEC2_BASE + 0x108 => 0x2042_0100,
                 o if o == SEC2_BASE + 0x12c => 0x30,
@@ -1624,10 +1626,18 @@ mod tests {
                     }
                     self.sec2_cmd_head = value;
                 }
-                FECS_MAILBOX0 => self.fecs_mbox0 = value,
-                FECS_METHOD_DATA => self.fecs_method_data = value,
-                FECS_METHOD_PUSH if value == FECS_METHOD_DISCOVER_IMAGE_SIZE => {
-                    if self.fecs_started && self.fecs_method_data == 0 {
+                0x40_9800 => self.fecs_mbox0 = value,
+                0x40_9500 => {
+                    self.fecs_method_data = value;
+                    self.fecs_method_writes.push((0x40_9500, value));
+                }
+                0x40_9504 => {
+                    self.fecs_method_writes.push((0x40_9504, value));
+                    if value == FECS_METHOD_DISCOVER_IMAGE_SIZE
+                        && self.fecs_started
+                        && self.fecs_method_data == 0
+                        && !self.fecs_discover_timeout
+                    {
                         self.fecs_mbox0 = self.fecs_ctx_bytes;
                     }
                 }
@@ -1765,8 +1775,14 @@ mod tests {
             assert!(fecs_reg_allowed(reg, false));
             assert!(fecs_reg_allowed(reg, true));
         }
+        assert_eq!(FECS_METHOD_DATA, 0x40_9500);
+        assert_eq!(FECS_METHOD_PUSH, 0x40_9504);
+        assert_eq!(FECS_MAILBOX0, 0x40_9800);
+        assert_eq!(FECS_METHOD_DATA, crate::gpu::gr_golden::FECS_METHOD_DATA);
+        assert_eq!(FECS_METHOD_PUSH, crate::gpu::gr_golden::FECS_METHOD_PUSH);
+        assert_eq!(FECS_MAILBOX0, crate::gpu::gr_golden::FECS_MAILBOX0);
         for reg in [
-            0x40_0500, 0x40_9500, 0x40_9800, 0x41_a100, 0x50_2608, 0x52_fffc,
+            0x40_0500, 0x40_9500, 0x40_9504, 0x40_9800, 0x41_a100, 0x50_2608, 0x52_fffc,
         ] {
             assert!(fecs_reg_allowed(reg, false));
             assert!(fecs_reg_allowed(reg, true));
@@ -1818,6 +1834,10 @@ mod tests {
         assert_eq!(r.gr_nonctx_rows, 312);
         assert_eq!(r.fecs_ready_word, 1);
         assert_eq!(r.fecs_context_bytes, 0x18_0000);
+        assert_eq!(
+            sim.fecs_method_writes.as_slice(),
+            &[(0x40_9500, 0), (0x40_9504, FECS_METHOD_DISCOVER_IMAGE_SIZE)]
+        );
         assert_eq!(r.pmc_after_gr_disable, PMC_OFF | SEC2_RESET_BIT);
         assert!(sim.sec2_ls_started && sim.sec2_ls_unload_seen);
         assert_eq!(sim.pmc, PMC_OFF);
@@ -1918,6 +1938,35 @@ mod tests {
             assert!(r.acr.wpr1_released_after_unload, "case {name} WPR1");
             assert!(r.acr.window_restored, "case {name} window");
         }
+
+        // Exact run-9oeg2DEV replay: FECS_READY=1, discover timeout (-110, stage 16),
+        // flags=0x77f, clean reverse teardown and PMU ACR unload (0x1d), zero quarantine.
+        let mut sim = FecsSim::new();
+        sim.fecs_discover_timeout = true;
+        let r = run_acr_fecs_bootstrap_trial(
+            &mut sim,
+            8 << 30,
+            FecsSim::snap_after_scrub(),
+            &fw,
+            &pack.gr_nonctx,
+            &mut ws,
+            generation,
+        );
+        assert_eq!(r.fecs_err, FecsStageError::FecsDiscoverTimeout);
+        assert_eq!(r.errno(), -110);
+        assert_eq!(r.flags, FLAGS_ALL_OK & !FLAG_FECS_CTX_SIZE_OK);
+        assert_eq!(r.flags, 0x77f);
+        assert_eq!(r.fecs_ready_word, 1);
+        assert_eq!(r.fecs_context_bytes, 0);
+        assert!(!r.quarantined);
+        assert_eq!(r.pmc_after_gr_disable, PMC_OFF | SEC2_RESET_BIT);
+        assert_eq!(r.acr.unload_mailbox0, LINUX_FW_UNLOAD_MBOX0_OK);
+        assert!(r.acr.wpr1_released_after_unload);
+        assert_eq!(sim.pmc, PMC_OFF);
+        assert_eq!(
+            sim.fecs_method_writes.as_slice(),
+            &[(0x40_9500, 0), (0x40_9504, FECS_METHOD_DISCOVER_IMAGE_SIZE)]
+        );
 
         // 4. Strict quarantine matrix (MUST latch quarantined == true and errno == -116).
         let q_cases: [(&str, fn(&mut FecsSim)); 4] = [
