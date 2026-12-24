@@ -16,7 +16,7 @@
 //! Safety boundaries:
 //! - Never touches clocks, MCLK, Boost, voltages, fans, FECS, GPCCS, or GR context.
 //! - Reserves the full 600 KiB `Placement` + 168 KiB alignment tail
-//!   (`[0x1_fee4_0000, 0x1_fef0_0000)`, 768 KiB total) through `Residency::reserve_capture`
+//!   (`[0x1_fee4_0000, 0x1_fef0_0000)`, 768 KiB total) through a bounded boot claim
 //!   and checks disjointness from `[0, 32 MiB)`, `ProtectionEnvelope` (including FwSec `+ca8`),
 //!   display/BOOTFB exclusions, and the top 17 MiB firmware/staging guard.
 //! - Always attempts PMU ACR `unload`, PMU disable/reset, SEC2 shutdown, and `BAR0_WINDOW`
@@ -37,7 +37,7 @@ use super::gp104_wpr::{self, GraphicsFirmware, Sec2Firmware};
 use super::gp106_acr_verify::check_mailbox;
 use super::gp106_sec2_boot::{self, Loader, BASE as SEC2_BASE};
 use super::gp106_sec2_control::{self, ResetFields, ResetInputs, TIMEOUT};
-use super::gp10x_secure_transport::residency::{Claim, Residency};
+use super::gp10x_secure_transport::residency::{BootClaim, Residency};
 use super::gp10x_secure_transport::{
     verify_wpr_readback, Image, Placement, CODE_BYTES, CODE_VA, INSTANCE_BYTES, REGION,
 };
@@ -311,8 +311,8 @@ impl AcrStageError {
     }
 }
 
-/// Verified exclusive Max-Q 8 GiB reservation covering the 600 KiB `Placement`
-/// plus its 168 KiB alignment tail (`768 KiB` total).
+/// Max-Q 8 GiB geometry for the 600 KiB `Placement` and 168 KiB alignment
+/// tail. The caller must independently own the interval throughout use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaxqAcrReservation {
     pub placement: Placement,
@@ -322,9 +322,37 @@ pub struct MaxqAcrReservation {
 }
 
 impl MaxqAcrReservation {
-    /// Plans and validates the 600 KiB + 168 KiB descending tail reservation against
-    /// every conservative exclusion (low 32 MiB VGA/VBIOS/display, `ProtectionEnvelope`
-    /// including FwSec `+ca8`, caller exclusions, and top 17 MiB firmware/staging guard).
+    /// Original budget for the complete bounded GR and ACR trial.
+    pub(crate) const BOOT_BYTES: u64 = 8 << 20;
+
+    /// Place only the ACR tail inside the bounded boot interval. Neither
+    /// the protected envelope nor the rest of VRAM is treated as free.
+    pub(crate) fn boot_span(
+        total_vram_bytes: u64,
+        envelope: &ProtectionEnvelope,
+    ) -> Result<(Placement, Range), AcrStageError> {
+        let capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x208)
+            .map_err(|_| AcrStageError::ReservationRefused)?;
+        if capacity.addressable_bytes() != total_vram_bytes
+            || envelope.total_vram_bytes != total_vram_bytes
+            || GP104_STAGE_BASE >= total_vram_bytes
+        {
+            return Err(AcrStageError::ReservationRefused);
+        }
+        let floor = GP104_STAGE_BASE - Self::BOOT_BYTES;
+        let placement =
+            Placement::place(floor, GP104_STAGE_BASE).ok_or(AcrStageError::ReservationRefused)?;
+        let span = Range {
+            start: placement.shadow,
+            end: GP104_STAGE_BASE,
+        };
+        Self::check_tail(placement, span, envelope, &[])?;
+        Ok((placement, span))
+    }
+
+    /// Compatibility calculation for offline tests. The synthetic user
+    /// heap assumes empty reservation lists. Its projection cannot prove
+    /// physical ownership or authorize boot, runtime activation or reuse.
     pub fn check_bounds(
         total_vram_bytes: u64,
         envelope: &ProtectionEnvelope,
@@ -369,6 +397,23 @@ impl MaxqAcrReservation {
             start: placement.shadow,
             end: projection.internal().end,
         };
+        Self::check_tail(placement, reserved_span, envelope, extra_exclusions)?;
+        // Downstream legacy allocator must strictly exclude the entire reserved tail.
+        let legacy = LegacyVramLayout::from_gp104_projection(graphics)
+            .ok_or(AcrStageError::ReservationRefused)?;
+        if graphics.internal().end > placement.shadow || legacy.internal_cursor() > placement.shadow
+        {
+            return Err(AcrStageError::ReservationRefused);
+        }
+        Ok((projection, placement, reserved_span))
+    }
+
+    fn check_tail(
+        placement: Placement,
+        reserved_span: Range,
+        envelope: &ProtectionEnvelope,
+        extra_exclusions: &[VramExclusion],
+    ) -> Result<(), AcrStageError> {
         let span_bytes = reserved_span
             .end
             .checked_sub(reserved_span.start)
@@ -376,7 +421,7 @@ impl MaxqAcrReservation {
         if span_bytes < PLACEMENT_SPAN_BYTES
             || placement.protected.checked_add(REGION) != Some(placement.code)
             || placement.shadow & (REGION - 1) != 0
-            || graphics.internal().end > placement.shadow
+            || placement.end > reserved_span.end
             || reserved_span.end > GP104_STAGE_BASE
         {
             return Err(AcrStageError::ReservationRefused);
@@ -401,13 +446,7 @@ impl MaxqAcrReservation {
         {
             return Err(AcrStageError::ReservationRefused);
         }
-        // Downstream legacy allocator must strictly exclude the entire reserved tail.
-        let legacy = LegacyVramLayout::from_gp104_projection(graphics)
-            .ok_or(AcrStageError::ReservationRefused)?;
-        if legacy.internal_cursor() > placement.shadow {
-            return Err(AcrStageError::ReservationRefused);
-        }
-        Ok((projection, placement, reserved_span))
+        Ok(())
     }
 }
 
@@ -1109,7 +1148,7 @@ pub(crate) fn reserve_and_preflight(
     generation: NonZeroU64,
     residency: &mut Residency,
     report: &mut AcrTrialReport,
-) -> Option<(u32, u32, Gp10xCapacity, Placement, Claim)> {
+) -> Option<(u32, u32, Gp10xCapacity, Placement, BootClaim)> {
     let saved_win = match io.read32(BAR0_WINDOW_REG) {
         Ok(v) if !is_pri_error(v) => v,
         _ => {
@@ -1125,18 +1164,17 @@ pub(crate) fn reserve_and_preflight(
         }
     };
     let env = snap_after_scrub.protection_envelope(total_vram_bytes);
-    let (projection, placement, _span) =
-        match MaxqAcrReservation::check_bounds(total_vram_bytes, &env, &[]) {
-            Ok(v) => v,
-            Err(e) => {
-                report.stage_err = e;
-                return None;
-            }
-        };
+    let (placement, span) = match MaxqAcrReservation::boot_span(total_vram_bytes, &env) {
+        Ok(v) => v,
+        Err(e) => {
+            report.stage_err = e;
+            return None;
+        }
+    };
     report.placement_shadow = placement.shadow;
     report.placement_protected = placement.protected;
 
-    let claim = match residency.reserve_capture(projection, generation) {
+    let claim = match residency.reserve_boot(span, generation) {
         Ok(c) => c,
         Err(_) => {
             report.stage_err = AcrStageError::ReservationRefused;
@@ -1800,6 +1838,73 @@ mod tests {
                 acr_unload_bl: &self.acr_unload_bl,
             }
         }
+    }
+
+    #[test]
+    fn bounded_boot_matches_original_tail_and_checks_alignment_padding() {
+        let total = 8 << 30;
+        let mut env = snap_after_scrub().protection_envelope(total);
+        let (projection, p, span) = MaxqAcrReservation::check_bounds(total, &env, &[]).unwrap();
+        let internal = projection.internal();
+        assert_eq!(
+            internal.end - internal.start,
+            MaxqAcrReservation::BOOT_BYTES
+        );
+        assert_eq!(MaxqAcrReservation::boot_span(total, &env), Ok((p, span)));
+        assert_eq!(
+            MaxqAcrReservation::boot_span(total - 1, &env),
+            Err(AcrStageError::ReservationRefused)
+        );
+        for (start, end, conflicts) in [
+            (span.start - 1, span.start, false),
+            (span.start, span.start + 1, true),
+            (p.end, p.end + 1, true),
+            (span.end - 1, span.end, true),
+            (span.end, span.end + 1, false),
+        ] {
+            env.conservative_protected_range = Some((start, end));
+            let old = MaxqAcrReservation::check_bounds(total, &env, &[]).map(|(_, p, s)| (p, s));
+            let boot = MaxqAcrReservation::boot_span(total, &env);
+            assert_eq!(boot, old);
+            assert_eq!(boot.is_err(), conflicts);
+        }
+    }
+
+    #[test]
+    fn bounded_boot_excludes_runtime_and_consumes_the_capture_until_retirement() {
+        use super::super::gp10x_secure_transport::residency::Error;
+        let total = 8 << 30;
+        let snap = snap_after_scrub();
+        let env = snap.protection_envelope(total);
+        let (projection, placement, span) =
+            MaxqAcrReservation::check_bounds(total, &env, &[]).unwrap();
+        let mut residency = Residency::new();
+        let g1 = NonZeroU64::new(1).unwrap();
+        let g2 = NonZeroU64::new(2).unwrap();
+        let mut sim = AcrSim::new();
+        let mut report = AcrTrialReport::empty();
+        let (_, _, _, staged, claim) =
+            reserve_and_preflight(&mut sim, total, snap, g1, &mut residency, &mut report).unwrap();
+        let boot: BootClaim = claim;
+        assert_eq!(staged, placement);
+        assert_eq!(boot.placement(), placement);
+        assert_eq!(residency.occupied(), Some(span));
+        assert_eq!(
+            residency.reserve_capture(projection, g2).err(),
+            Some(Error::Busy)
+        );
+        residency
+            .retire_after_quiescence(&boot, &mut PraminBus(&mut sim))
+            .unwrap();
+        assert_eq!(residency.occupied(), None);
+        assert_eq!(
+            residency.reserve_boot(span, g1).err(),
+            Some(Error::StaleCapture)
+        );
+        let runtime = residency.reserve_capture(projection, g2).unwrap();
+        assert_eq!(residency.check_load(&boot), Err(Error::Foreign));
+        assert_eq!(runtime.graphics().internal().end, placement.shadow);
+        assert!(sim.vram.is_empty());
     }
 
     #[test]

@@ -152,7 +152,7 @@ finish() {
     fi
     if "$attempted"; then
         capture || rc=1
-        python3 -IB tools/gp104/report.py "$out" "$mode" > "$out/verdict" || rc=1
+        python3 -IB tools/gp104/report.py "$out" "$mode" --live > "$out/verdict" || rc=1
     fi
     sync -f "$out" || rc=1
     {
@@ -337,7 +337,7 @@ echo verified > "$out/identity"
 capture
 probe_mode=handoff
 if [[ $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then probe_mode=$mode; fi
-python3 -IB tools/gp104/report.py "$out" "$probe_mode" > "$out/probe.verdict" || {
+python3 -IB tools/gp104/report.py "$out" "$probe_mode" --live > "$out/probe.verdict" || {
     if [[ $mode == @(window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then
         fail "Contrôle des listes refusé ou incomplet. Conserver le bilan sans relancer."
     fi

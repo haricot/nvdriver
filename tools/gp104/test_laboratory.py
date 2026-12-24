@@ -570,6 +570,93 @@ class Laboratory(unittest.TestCase):
         self.assertEqual(data["FIRMWARE_AUTH"], "NON_ATTEINT")
         self.assertEqual(data["ETAT_FINAL"], "PROGRAMMATION_RETABLIE")
 
+    def check_boot_inventory(self, legacy):
+        """Exercise the inventory extension against the unchanged residency transcript."""
+        mode = "gp104-residency-check"
+        block = [
+            (0xe90, 1), (0xe91, 5), (0xe92, 1), (0xe93, 0x208),
+            (0xe94, 0x001d3000), (0xe95, 0x01eff001),
+            (0xe96, 0x00fffe02), (0xe97, 3), (0xe98, 9), (0xe99, 0x20e09),
+            (0xe9a, 0x1fea02), (0xe9b, 0x1fea05), (0xe9c, 0x1fea25),
+            (0xe9d, 0x1fee35), (0xe9e, 0x1fef00), (0xe9f, 0xc01fee35),
+        ]
+        start = legacy.index((0xd7e, 1))
+        notes = legacy[:start] + block + [(0xd7e, 1), (0xe76, 2)] + legacy[-2:]
+        data, ok = self.run_report(notes, mode)
+        self.assertTrue(ok, data)
+        self.assertEqual(report.verdict(self.directory, mode, live=True), (data, True))
+        self.assertEqual({k: v for k, v in data.items() if k.startswith("INVENTAIRE_")}, {
+            "INVENTAIRE_VRAM": "PARTIEL", "INVENTAIRE_VERSION": 1,
+            "INVENTAIRE_GENERATION_FIFO": (1 << 32) + 5, "INVENTAIRE_CAPACITE_BRUTE": "00000208",
+            "INVENTAIRE_VPR_APRES_SCRUB": "001d3000 01eff001 0000002a",
+            "INVENTAIRE_WPR1_APRES_SCRUB": "00fffe02 00000003",
+            "INVENTAIRE_WPR2_APRES_SCRUB": "1ffffe04 00000005",
+            "INVENTAIRE_ECRAN_TRAVAIL_BRUT": "00000009 00020e09",
+            "INVENTAIRE_FWSEC": "[0x1d300000,0x1fd300000)",
+            "INVENTAIRE_GR": "[0x1fe916000,0x1fee40000)",
+            "INVENTAIRE_BUNDLE": "0x1fea02000", "INVENTAIRE_PAGEPOOL": "0x1fea05000",
+            "INVENTAIRE_ATTRIBUTS": "0x1fea25000", "INVENTAIRE_INSTANCE_GR": "0x1fee35000",
+            "INVENTAIRE_ACR": "[0x1fee40000,0x1fef00000)",
+            "INVENTAIRE_WPR1_ACR": "[0x1fee80000,0x1feec0000)",
+            "INVENTAIRE_GR_CUR_CTX_APRES_SAVE": "c01fee35", "INVENTAIRE_GR_APRES_SAVE": "LIE",
+        })
+        previous, ok = self.run_report(legacy, mode)
+        self.assertTrue(ok)
+        self.assertFalse(report.verdict(self.directory, mode, live=True)[1])
+        self.assertEqual(previous, {k: v for k, v in data.items() if not k.startswith("INVENTAIRE_")})
+        self.assertFalse(self.run_report(notes, "gp104-golden-check")[1])
+
+        def changed(values):
+            return [(k, values.get(k, v)) for k, v in notes]
+
+        # A low-only or high-only generation is nonzero. When valid is
+        # clear, the other CUR_CTX bits are not a live channel identity.
+        for generation in (1, 1 << 32):
+            sample = changed({0xe91: generation & 0xffffffff, 0xe92: generation >> 32,
+                              0xe94: 0, 0xe95: 1, 0xe9f: 0x1234})
+            data, ok = self.run_report(sample, mode)
+            self.assertTrue(ok)
+            self.assertEqual(data["INVENTAIRE_GENERATION_FIFO"], generation)
+            self.assertEqual(data["INVENTAIRE_GR_APRES_SAVE"], "RETIRE")
+            self.assertEqual(data["GR_RESIDENCE_DURABLE"], "NON_ETABLIE")
+
+        def reject(sample):
+            data, ok = self.run_report(sample, mode)
+            self.assertFalse(ok)
+            self.assertFalse(any(k.startswith("INVENTAIRE_") for k in data))
+            self.assertNotEqual(data.get("VISIBILITE_FECS_PRAMIN"), "PASS")
+
+        reject(notes[:start] + notes[start+len(block):])
+        reject(legacy[:start] + block + legacy[start:])
+        reject(notes[:start-1] + block + notes[start-1:start] + notes[start+len(block):])
+        # A self-consistent wider layout would extend below the 8 MiB
+        # boot interval, even though it still clears the FwSec exclusion.
+        reject(changed({0xe68: 0x70f800, 0xe74: 0x1fe615, 0xe66: 0xfe615000,
+                        0xe9a: 0x1fe701, 0xe9b: 0x1fe704, 0xe9c: 0x1fe724, 0xe9d: 0x1fee34,
+                        0xe79: 0x801fee34, 0xe9f: 0xc01fee34, 0xe7c: 0x1fee34}))
+        for i in range(start, start + len(block)):
+            with self.subTest(key=hex(notes[i][0])):
+                reject(notes[:i] + notes[i+1:])
+                reject(notes[:i] + notes[i:i+1] + notes[i:])
+                reject(notes[:i] + notes[i:i+2][::-1] + notes[i+2:])
+                reject(notes[:i] + [(0xea0, 1)] + notes[i:])
+
+        for edits in (
+            {0xe76: 3}, {0xe90: 2}, {0xe91: 0, 0xe92: 0}, {0xe93: 0x108},
+            {0xe94: 0xbad00000}, {0xe95: 0xbad00001}, {0xe94: 1}, {0xe95: 0}, {0xe08: 0x28},
+            {0xe96: 0xbad00002}, {0xe97: 0xbad00003}, {0xe96: 0x00fffe04}, {0xe97: 5},
+            {0xe96: 2}, {0xe97: 0x00fffe03}, {0xe09: 0x1ffffe02}, {0xe0a: 3},
+            {0xe98: 1}, {0xe99: 0x20e08}, {0xe9a: 0x1fea03}, {0xe9b: 0x1fea06},
+            {0xe9c: 0x1fea24}, {0xe9d: 0x1fee34}, {0xe9e: 0x1feed6},
+            {0xe9f: 0xffffffff}, {0xe9f: 0xbad00000}, {0xe9f: 0x801fee36},
+            {0xe9f: 0x901fee35}, {0xe9f: 0xa01fee35}, {0xe9f: 0xb01fee35},
+            {0xe0d: 0xbad01e00}, {0xe10: 0xbad001d3}, {0xe0d: 0x1d00}, {0xe0e: 0x206001d4},
+            {0xe0d: 0, 0xe0f: 0}, {0xe0d: 0x1e20, 0xe0f: 0x1e20},
+            {0xe33: 0xfee81000}, {0xe34: 0}, {0xe39: 0xfee81000}, {0xe3a: 0xfeec0000},
+        ):
+            with self.subTest(edits=edits):
+                reject(changed(edits))
+
     def test_acr_check_report_distinguishes_pass_wpr_mismatch_and_quarantine(self):
         from test_dma import fixture
         self.write("detached", report.BDF)
@@ -943,6 +1030,7 @@ class Laboratory(unittest.TestCase):
         for key in ["VRAM_OWNERSHIP", "RUNLIST_OWNERSHIP", "GR_RESIDENCE_DURABLE"]:
             self.assertEqual(data[key], "NON_ETABLIE")
         self.assertEqual(data["COHERENCE_CUDA"], "NON_MESUREE")
+        self.check_boot_inventory(measured)
         self.assertFalse(self.run_report(measured, "gp104-golden-check")[1])
         for key, bad in [
                 (0xe70, 63), (0xe74, 0x1fe917), (0xe75, 0x1fee41), (0xe77, 2),

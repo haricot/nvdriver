@@ -4,8 +4,8 @@
 //! foreign. Only the CPU copy may outlive this bracket.
 
 use super::{
-    empty_channels, parked_with_pmc, Owner, ScrubAdapter, ScrubIo, Topology, TopologyScratch,
-    PMC_OFF,
+    boot_inventory::BootInventory, empty_channels, parked_with_pmc, Owner, ScrubAdapter, ScrubIo,
+    Topology, TopologyScratch, PMC_OFF,
 };
 use crate::gpu::{
     gp104_acr_lifecycle::SEC2_RESET_BIT,
@@ -22,7 +22,9 @@ pub(super) struct Capture<'a> {
     scratch: &'a mut TopologyScratch,
     topology: &'a Topology,
     dst: &'a mut [u8],
-    span: Option<Range>,
+    inventory: &'a mut BootInventory,
+    raw: u32,
+    before: [u32; 2],
     lost: bool,
 }
 
@@ -32,13 +34,18 @@ impl<'a> Capture<'a> {
         scratch: &'a mut TopologyScratch,
         topology: &'a Topology,
         dst: &'a mut [u8],
+        inventory: &'a mut BootInventory,
+        raw: u32,
+        before: [u32; 2],
     ) -> Self {
         Self {
             owner,
             scratch,
             topology,
             dst,
-            span: None,
+            inventory,
+            raw,
+            before,
             lost: false,
         }
     }
@@ -58,7 +65,8 @@ impl<'a> Capture<'a> {
         if io.fifo_owner() != Some(self.owner) {
             return Err(-116);
         }
-        parked_with_pmc(io, self.scratch, self.topology, pmc)?;
+        let surfaces = parked_with_pmc(io, self.scratch, self.topology, pmc)?;
+        self.inventory.observe_surfaces(surfaces)?;
         empty_channels(io, 0x7f)?;
         io.owned()?;
         if io.fifo_owner() != Some(self.owner) {
@@ -66,6 +74,18 @@ impl<'a> Capture<'a> {
         }
         self.lost = false;
         Ok(())
+    }
+
+    pub(super) fn reserve_acr(&mut self, snap: &ProtectionSnapshot, total: u64) -> Result<(), i32> {
+        self.inventory
+            .reserve_acr(self.owner, self.raw, total, self.before, snap)
+    }
+
+    pub(super) fn retire(
+        &mut self,
+        report: &crate::gpu::gp104_fecs_lifecycle::GoldenTrialReport,
+    ) -> bool {
+        self.inventory.retire(report)
     }
 
     /// One scratch allocation for the lifetime of this PCI bracket. The
@@ -81,18 +101,17 @@ impl<'a> Capture<'a> {
     ) -> Option<&mut Self> {
         self.verify_parked_scope(io, ACTIVE).ok()?;
         let size = span.end.checked_sub(span.start)?;
-        if self.span.is_some()
-            || size == 0
+        if size == 0
             || total != maxq::TOP
             || span.start < maxq::WORK.end
             || span.end > crate::gpu::gp104_vram_check::GP104_STAGE_BASE
             || snap
                 .protection_envelope(total)
                 .interval_conflicts(span.start, size)
+            || !self.inventory.reserve_gr(span)
         {
             return None;
         }
-        self.span = Some(span);
         io.scrub_note(0x74, (span.start >> 12) as u32);
         io.scrub_note(0x75, (span.end >> 12) as u32);
         Some(self)
@@ -116,6 +135,10 @@ impl<'a> Capture<'a> {
                 0x80
             }
             GoldenObservation::Bound { current } => {
+                if !self.inventory.bind(current) {
+                    self.lost = true;
+                    return Err(GoldenBorrowError::Consumer(INVALID_STATE));
+                }
                 io.scrub_note(0x79, current);
                 0x82
             }
@@ -143,7 +166,12 @@ impl<'a> Capture<'a> {
         self.verify_parked_scope(image.io().io, ACTIVE)
             .map_err(|_| stale)?;
         if Some(image.generation()) != self.owner.cache_generation()
-            || self.span != Some(image.scratch())
+            || !self.inventory.image(
+                image.scratch(),
+                image.main(),
+                image.globals(),
+                image.post_save_current(),
+            )
         {
             self.lost = true;
             return Err(stale);

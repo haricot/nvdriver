@@ -20,6 +20,8 @@ mod cursors;
 use cursors::Cursors;
 #[path = "gp104_nvdec_binding.rs"]
 mod binding;
+#[path = "gp104_boot_inventory.rs"]
+mod boot_inventory;
 #[path = "gp104_handoff.rs"]
 pub mod handoff;
 #[path = "gp104_lsfm.rs"]
@@ -295,6 +297,11 @@ fn run_golden_phase(
         if capture.verify_parked_scope(io, PMC_OFF).is_err() {
             return (-116, true);
         }
+        // The firmware console, PCI lock and FIFO cache are still held.
+        // Reject inconsistent exclusions before touching the SEC2 tail.
+        if let Err(rc) = capture.reserve_acr(&snap, total_vram_bytes) {
+            return (rc, false);
+        }
         io.scrub_note(0x70, 0x7f);
         let copied = gp104_fecs_lifecycle::run_acr_golden_context_with_residency(
             &mut ScrubAdapter { io },
@@ -324,7 +331,7 @@ fn run_golden_phase(
             || capture.verify_parked_scope(io, PMC_OFF).is_err();
         image_rc = if lost {
             -116
-        } else if copied.is_err() {
+        } else if copied.is_err() || !capture.retire(report) {
             -5
         } else {
             0
@@ -609,6 +616,7 @@ pub struct Storage {
     provider: lsfm::Slot,
     complete: bool,
     image_bytes: u32,
+    inventory: boot_inventory::BootInventory,
 }
 
 fn read(io: &mut impl Io, offset: u32) -> Result<u32, i32> {
@@ -635,24 +643,24 @@ fn expect(io: &mut impl Io, offset: u32, wanted: u32) -> Result<u32, i32> {
 }
 
 fn identity(io: &mut impl Io) -> Result<(), i32> {
-    identity_with_pmc(io, PMC_OFF)
+    identity_with_pmc(io, PMC_OFF).map(|_| ())
 }
 
-fn identity_with_pmc(io: &mut impl Io, pmc: u32) -> Result<(), i32> {
+fn identity_with_pmc(io: &mut impl Io, pmc: u32) -> Result<[u32; 2], i32> {
     io.owned()?;
     for (r, v) in [
         (0, 0x134000a1),
         (0xa00, 0x134a1000),
         (0x200, pmc),
         (0x100ce0, 0x208),
-        (0x619f00, 9),
-        (0x619f04, 0x20e09),
-        (0x6194e8, 0x803),
-        (0x610490, 0x48070088),
     ] {
         expect(io, r, v)?;
     }
-    Ok(())
+    let screen = expect(io, 0x619f00, 9)?;
+    let work = expect(io, 0x619f04, 0x20e09)?;
+    expect(io, 0x6194e8, 0x803)?;
+    expect(io, 0x610490, 0x48070088)?;
+    Ok([screen, work])
 }
 
 // _nv040255rm: descriptor -> MC engine -> reset bit. _nv043618rm
@@ -814,7 +822,7 @@ fn unchanged(scratch: &TopologyScratch, topo: &Topology) -> bool {
 }
 
 fn parked(io: &mut impl Io, scratch: &mut TopologyScratch, topo: &Topology) -> Result<(), i32> {
-    parked_with_pmc(io, scratch, topo, PMC_OFF)
+    parked_with_pmc(io, scratch, topo, PMC_OFF).map(|_| ())
 }
 
 fn parked_with_pmc(
@@ -822,13 +830,13 @@ fn parked_with_pmc(
     scratch: &mut TopologyScratch,
     topo: &Topology,
     pmc: u32,
-) -> Result<(), i32> {
-    identity_with_pmc(io, pmc)?;
+) -> Result<[u32; 2], i32> {
+    let surfaces = identity_with_pmc(io, pmc)?;
     fifo::check_parked(scratch, |r| read(io, r))?;
     if !unchanged(scratch, topo) {
         return Err(-116);
     }
-    Ok(())
+    Ok(surfaces)
 }
 
 // The RMW in _nv028277rm with its last argument zero (private, no LPWR
@@ -998,6 +1006,7 @@ impl Storage {
     /// power reference, console and both files for the entire borrow.
     pub fn provider_retained(&self) -> bool {
         self.complete
+            && (self.image_bytes == 0 || self.inventory.retired(self.cache.owner()))
             && self.attempted == 0
             && !self.power.pending
             && !self.power.lost
@@ -1340,6 +1349,7 @@ impl Storage {
         if shadow.is_some() {
             self.image_bytes = out.fecs.fecs_context_bytes;
             io.scrub_note(0x73, self.image_bytes);
+            self.inventory.publish(io);
         }
         Ok(scrub)
     }
@@ -1595,6 +1605,9 @@ impl Storage {
                             &mut self.scratch,
                             &self.topology,
                             dst,
+                            &mut self.inventory,
+                            raw,
+                            fwsec_before,
                         )
                     }),
                 );

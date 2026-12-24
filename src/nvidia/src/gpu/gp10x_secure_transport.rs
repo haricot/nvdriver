@@ -143,7 +143,9 @@ impl Placement {
         Some((placement, projection.below(placement.shadow)?))
     }
 
-    fn place(floor: u64, cursor: u64) -> Option<Self> {
+    // The bounded Max-Q trial uses the same descending placement without
+    // constructing a user heap or a runtime allocator projection.
+    pub(super) fn place(floor: u64, cursor: u64) -> Option<Self> {
         if cursor > 1 << 40 {
             return None;
         }

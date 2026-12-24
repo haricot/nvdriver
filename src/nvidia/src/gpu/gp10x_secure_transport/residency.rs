@@ -1,4 +1,4 @@
-//! Driver-local ownership of the secure tail of an already granted GP104 heap.
+//! Driver-local tracking of the GP104 secure tail for runtime or bounded boot.
 pub mod display;
 pub mod pmu;
 
@@ -35,16 +35,22 @@ enum Phase {
 
 /// A key to a particular reservation. Dropping it does not free VRAM.
 #[must_use]
-pub struct Claim {
+pub struct Claim<G = Projection> {
     id: u64,
     placement: Placement,
-    graphics: Projection,
+    graphics: G,
 }
 
-impl Claim {
+/// A bounded boot trial has no graphics heap or user allocation capability.
+pub(crate) type BootClaim = Claim<()>;
+
+impl<G> Claim<G> {
     pub fn placement(&self) -> Placement {
         self.placement
     }
+}
+
+impl Claim<Projection> {
     pub fn graphics(&self) -> Projection {
         self.graphics
     }
@@ -151,7 +157,27 @@ impl Residency {
         })
     }
 
-    fn active(&mut self, claim: &Claim) -> Result<&mut Active, Error> {
+    /// The caller checks exclusions and owns the exact half-open span,
+    /// including alignment padding. Never project the rest of VRAM.
+    pub(in crate::gpu) fn reserve_boot(
+        &mut self,
+        span: Range,
+        generation: core::num::NonZeroU64,
+    ) -> Result<BootClaim, Error> {
+        self.check_generation(generation)?;
+        let placement = Placement::place(span.start, span.end)
+            .filter(|p| p.shadow == span.start)
+            .ok_or(Error::Geometry)?;
+        let id = self.reserve_span(span)?;
+        self.last_generation = generation.get();
+        Ok(Claim {
+            id,
+            placement,
+            graphics: (),
+        })
+    }
+
+    fn active<G>(&mut self, claim: &Claim<G>) -> Result<&mut Active, Error> {
         self.active
             .as_mut()
             .filter(|a| a.id == claim.id)
@@ -159,9 +185,9 @@ impl Residency {
     }
 
     /// The caller verifies engine quiescence before reusing the shared code VA.
-    pub fn stage(
+    pub fn stage<G>(
         &mut self,
-        claim: &Claim,
+        claim: &Claim<G>,
         image: Image<'_>,
         tables: &mut [u8],
         io: &mut impl pramin::Registers,
@@ -179,7 +205,7 @@ impl Residency {
     }
 
     /// Confirms image staging only. Authentication must be observed separately.
-    pub fn check_load(&mut self, claim: &Claim) -> Result<(), Error> {
+    pub fn check_load<G>(&mut self, claim: &Claim<G>) -> Result<(), Error> {
         if self.active(claim)?.phase != Phase::LoadStaged {
             return Err(Error::Sequence);
         }
@@ -188,9 +214,9 @@ impl Residency {
 
     /// Caller supplies hardware retirement, WPR teardown and allocator exclusion.
     /// Keep the claim on a failed selector restore so the same owner can retry.
-    pub fn retire_after_quiescence(
+    pub fn retire_after_quiescence<G>(
         &mut self,
-        claim: &Claim,
+        claim: &Claim<G>,
         io: &mut impl pramin::Registers,
     ) -> Result<(), Error> {
         self.active(claim)?;

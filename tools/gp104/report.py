@@ -1472,6 +1472,80 @@ def golden_check_findings(notes, result, read):
     return False
 
 
+BOOT_INVENTORY = range(0xe90, 0xea0)
+
+
+def _boot_inventory(w, layout_pages):
+    """Cross-check a single parked window. No inference about unobserved VRAM."""
+    generation = w[0xe91] | w[0xe92] << 32
+    if (w[0xe90] != 1 or not generation or w[0xe93] != 0x208 or w[0xe93] != w.get(0x407)
+            or (w[0xe98], w[0xe99]) != (9, 0x20e09)):
+        return None
+
+    # Post-scrub ProtectionSnapshot. Inverted WPR bounds do not certify
+    # the absence of reservations. Preserve all selector words verbatim.
+    vpr = w[0xe94], w[0xe95], w[0xe08]
+    wpr1 = w[0xe96], w[0xe97]
+    wpr2 = w[0xe09], w[0xe0a]
+    if (any(_pri_bad(raw) for raw in (*vpr, *wpr1, *wpr2))
+            or tuple(raw & 3 for raw in vpr) != (0, 1, 2)
+            or tuple(raw & 15 for raw in (*wpr1, *wpr2)) != (2, 3, 4, 5)
+            or any((lo >> 4) <= (hi >> 4) for lo, hi in (wpr1, wpr2))):
+        return None
+
+    # FwSec +ca8 flags can change without moving the exclusion. Compare
+    # the decoded half-open ranges against one another and the GR floor.
+    def fwsec(size, base):
+        start = (base & 0xfffff) << 20
+        return start, start + ((size & 0xffff) << 20)
+
+    main = w[0xe74] << 12
+    start, end = fwsec(w[0xe0f], w[0xe10])
+    if (any(_pri_bad(w[k]) for k in range(0xe0d, 0xe11))
+            or (start, end) != fwsec(w[0xe0d], w[0xe0e]) or not start < end <= main):
+        return None
+
+    # MaxqAcrReservation includes the alignment gap above the SEC2
+    # instance. Placement uses 64-bit addresses. Only the two WPR1
+    # readback notes truncate the start and inclusive end to 32 bits.
+    acr_end = w[0xe9e] << 12
+    region = 0x40000
+    shadow = (acr_end - (2 * region + 0x10000 + 0x6000)) & -region
+    protected = shadow + region
+    code = protected + region
+    if (acr_end != 0x1fef00000 or main < acr_end - (8 << 20)
+            or shadow != (w[0xe31] | w[0xe32] << 32)
+            or protected != (w[0xe33] | w[0xe34] << 32)
+            or w[0xe39] != (protected & 0xffffffff) or w[0xe3a] != ((code - 1) & 0xffffffff)
+            or tuple(w[k] for k in range(0xe9a, 0xe9e)) != layout_pages):
+        return None
+
+    # GR_CUR_CTX bit 30 is not part of the FECS instance operand.
+    # The first save can already have retired the binding.
+    after_save = w[0xe9f]
+    bound = bool(after_save & 0x80000000)
+    expected = 0x80000000 | layout_pages[-1]
+    if _pri_bad(after_save) or (bound and (after_save & 0xbfffffff) != expected):
+        return None
+
+    def raw(words):
+        return " ".join(f"{word:08x}" for word in words)
+
+    bundle, pool, attrib, instance = (page << 12 for page in layout_pages)
+    return dict(INVENTAIRE_VRAM="PARTIEL", INVENTAIRE_VERSION=w[0xe90],
+                INVENTAIRE_GENERATION_FIFO=generation, INVENTAIRE_CAPACITE_BRUTE=f"{w[0xe93]:08x}",
+                INVENTAIRE_VPR_APRES_SCRUB=raw(vpr), INVENTAIRE_WPR1_APRES_SCRUB=raw(wpr1),
+                INVENTAIRE_WPR2_APRES_SCRUB=raw(wpr2),
+                INVENTAIRE_ECRAN_TRAVAIL_BRUT=raw((w[0xe98], w[0xe99])),
+                INVENTAIRE_FWSEC=f"[{start:#x},{end:#x})", INVENTAIRE_GR=f"[{main:#x},{shadow:#x})",
+                INVENTAIRE_BUNDLE=f"{bundle:#x}", INVENTAIRE_PAGEPOOL=f"{pool:#x}",
+                INVENTAIRE_ATTRIBUTS=f"{attrib:#x}", INVENTAIRE_INSTANCE_GR=f"{instance:#x}",
+                INVENTAIRE_ACR=f"[{shadow:#x},{acr_end:#x})",
+                INVENTAIRE_WPR1_ACR=f"[{protected:#x},{code:#x})",
+                INVENTAIRE_GR_CUR_CTX_APRES_SAVE=f"{after_save:08x}",
+                INVENTAIRE_GR_APRES_SAVE="LIE" if bound else "RETIRE")
+
+
 def residency_check_findings(notes, result, read):
     """Verify one FECS producer and CPU consumer inside a single PCI window."""
     result.update(GR_LIAISON="NON_VERIFIEE", VISIBILITE_FECS_PRAMIN="NON_VERIFIEE",
@@ -1485,14 +1559,20 @@ def residency_check_findings(notes, result, read):
               0xe79, 0xe82, 0xe83, 0xe7a, 0xe7b, 0xe84, 0xe85,
               0xe7c, 0xe86, 0xe87, 0xe71, 0xe72]
     keys = [k for k, _ in notes]
-    if [k for k in keys if 0xe70 <= k < 0xf00] != events + [0xe73, 0xe76]:
+    w = dict(notes)
+    # The commit marker selects the exact transcript. Never fall back to
+    # the original format when a version 2 inventory is missing or damaged.
+    if w.get(0xe76) not in (1, 2):
+        return False
+    extra = BOOT_INVENTORY if w[0xe76] == 2 else ()
+    if [k for k in keys if 0xe70 <= k < 0xf00] != [*events, 0xe73, *extra, 0xe76]:
         return False
     start = keys.index(0xe70)
+    tail = [0xd5b, 0xe73, *extra, 0xd7e, 0xe76, 0xd60, 0xdff]
     if (not start or keys[start - 1:start + len(events) + 1] != [0xe10, *events, 0xe30]
             or keys.index(0xe6b) >= keys.index(0xd58)
-            or keys[-6:] != [0xd5b, 0xe73, 0xd7e, 0xe76, 0xd60, 0xdff]):
+            or keys[-len(tail):] != tail):
         return False
-    w = dict(notes)
     size, attrib = w[0xe58], w[0xe68]
     if not (0x1000 <= size <= 0x200000 and size % 256 == 0
             and 0 < attrib <= 0x800000 and attrib % 128 == 0):
@@ -1500,7 +1580,10 @@ def residency_check_findings(notes, result, read):
     # GoldenScratchLayout places MAIN, bundle, page pool, attributes,
     # instance and V2 tables in ascending physical page order.
     page = w[0xe74]
-    instance = page + (size + 4095) // 4096 + 3 + 32 + (attrib + 4095) // 4096
+    bundle = page + (size + 4095) // 4096
+    pool = bundle + 3
+    attributes = pool + 32
+    instance = attributes + (attrib + 4095) // 4096
     ceiling = instance + 8 + (attrib + 0x1fffff) // 0x200000
     words = size // 4
     # golden_readback_ctx hashes words. Baseline is zero except MAIN+0x1c.
@@ -1508,7 +1591,7 @@ def residency_check_findings(notes, result, read):
     initial = ((0x811c9dc5 * pow(prime, 7, modulus)) ^ 1) * pow(prime, words - 7, modulus)
     times = [w[k] | (w[k + 1] << 32) for k in range(0xe80, 0xe88, 2)]
     if (w[0xe70] != 0x7f or w[0xe71] != 0x7f or w[0xe72] or w[0xe73] != size
-            or w[0xe76] != 1 or w[0xe6b] != 0x3f or not 0 < page < ceiling <= 0x200000
+            or w[0xe6b] != 0x3f or not 0 < page < ceiling <= 0x200000
             or w[0xe75] != ceiling or page << 12 != (w[0xe66] | w[0xe67] << 32)
             or ceiling << 12 != (w[0xe31] | w[0xe32] << 32)
             or w[0xe77] != 1 or w[0xe78] != initial % modulus
@@ -1517,6 +1600,11 @@ def residency_check_findings(notes, result, read):
             or not 64 <= w[0xe7a] <= words or w[0xe69] > words
             or any(t >= u for t, u in zip(times, times[1:]))):
         return False
+    if extra:
+        inventory = _boot_inventory(w, (bundle, pool, attributes, instance))
+        if inventory is None:
+            return False
+        result.update(inventory)
     # The second save may legitimately change MAIN. Compare the host copy
     # against the final image in the kernel, never against a historical hash.
     result.update(GR_LIAISON="VERIFIEE_PUIS_RETIREE", VISIBILITE_FECS_PRAMIN="PASS",
@@ -1793,7 +1881,7 @@ def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify
     return True
 
 
-def verdict(directory, mode):
+def verdict(directory, mode, *, live=False):
     def read(name):
         path = directory / name
         return path.read_text(errors="replace").strip() if path.is_file() else ""
@@ -1846,7 +1934,13 @@ def verdict(directory, mode):
         if (not claimed or (directory / "first-open.errno").exists() or
                 any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
             return result, False
+        if mode != "gp104-residency-check" and any(k in BOOT_INVENTORY for k, _ in notes):
+            return result, False
         if mode == "gp104-residency-check":
+            # Keep version 1 for archived logs only. A truncated current
+            # report cannot qualify by falling back to an old transcript.
+            if live and dict(notes).get(0xe76) != 2:
+                return result, False
             ok = residency_check_findings(notes, result, read)
         elif mode == "gp104-golden-check":
             ok = golden_check_findings(notes, result, read)
@@ -1944,7 +2038,9 @@ def verdict(directory, mode):
 
 
 if __name__ == "__main__":
-    report, ok = verdict(Path(sys.argv[1]), sys.argv[2])
+    if len(sys.argv) < 3 or sys.argv[3:] not in ([], ["--live"]):
+        sys.exit("usage: report.py DIRECTORY MODE [--live]")
+    report, ok = verdict(Path(sys.argv[1]), sys.argv[2], live=bool(sys.argv[3:]))
     for key, value in report.items():
         print(f"{key}={value}")
     sys.exit(0 if ok else 1)

@@ -732,7 +732,7 @@ static int window_run(struct nv_rs_retained *p, void *memory, struct gp104_image
         if (!rc) {
             nv_rs_bringup_note(p->lease, 0x4c470d7e, 1);
             if (gp104_residency_check)
-                nv_rs_bringup_note(p->lease, 0x4c470e76, 1);
+                nv_rs_bringup_note(p->lease, 0x4c470e76, 2);
         }
     }
 out:

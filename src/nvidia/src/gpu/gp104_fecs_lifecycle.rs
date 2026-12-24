@@ -14,8 +14,8 @@
 //! 4. Start SEC2 LS RTOS, parse INIT message via EMEM, send `ACR_BOOTSTRAP_FALCON`
 //!    for FECS (`id=2`) and GPCCS (`id=3`).
 //! 5. Start GPCCS and FECS, poll `FECS_MAILBOX0 (0x409800) == 1` (`FECS_READY`),
-//!    submit method `0x10` (`DISCOVER_IMAGE_SIZE`), validate `FECS_CONTEXT_BYTES` via
-//!    `Projection::preflight`.
+//!    submit method `0x10` (`DISCOVER_IMAGE_SIZE`) and bound the aligned image
+//!    size by the boot reservation budget. No RM user heap is created here.
 //! 6. Unconditional reverse teardown: disable GR (`PMC_ENABLE &= !0x1000`), send
 //!    `NV_SEC2_UNIT_UNLOAD` and wait for SEC2 LS halt, disable SEC2, run `linux-firmware`
 //!    PMU ACR unload (`0x10a000`, `boot_mbox0 == 0x1d`), verify PMU teardown, verify WPR1
@@ -152,6 +152,9 @@ pub struct GoldenTrialReport {
     pub outcome_status: u32,
     pub outcome_mb0: u32,
     pub outcome_gr_status: u32,
+    /// Validated CUR_CTX after the first FECS save, before the next bind.
+    /// A valid instance is not guaranteed to survive this save.
+    pub post_save_current: Option<u32>,
     pub ctx_phys: u64,
     pub attrib_bytes: u32,
     pub nonzero_dwords: u32,
@@ -168,6 +171,7 @@ impl GoldenTrialReport {
             outcome_status: 0,
             outcome_mb0: 0,
             outcome_gr_status: 0,
+            post_save_current: None,
             ctx_phys: 0,
             attrib_bytes: 0,
             nonzero_dwords: 0,
@@ -183,6 +187,7 @@ impl GoldenTrialReport {
         self.outcome_status = 0;
         self.outcome_mb0 = 0;
         self.outcome_gr_status = 0;
+        self.post_save_current = None;
         self.ctx_phys = 0;
         self.attrib_bytes = 0;
         self.nonzero_dwords = 0;
@@ -1116,7 +1121,7 @@ fn fecs_teardown_and_unload(
     capacity: crate::mmu::gp10x_vram::Gp10xCapacity,
     placement: super::gp10x_secure_transport::Placement,
     residency: &mut Residency,
-    claim: &super::gp10x_secure_transport::residency::Claim,
+    claim: &super::gp10x_secure_transport::residency::BootClaim,
     fields: &mut ResetFields,
     queues: Option<&Queues>,
     acr_unload_fw: &AcrFirmware<'_>,
@@ -1285,12 +1290,7 @@ pub fn run_acr_fecs_bootstrap_trial_into(
         return;
     };
 
-    let Some(internal_span_bytes) = checked_internal_span(total_vram_bytes, snap_after_scrub)
-    else {
-        report.acr.stage_err = AcrStageError::ReservationRefused;
-        report.fecs_err = FecsStageError::AcrLoadFailed;
-        return;
-    };
+    let internal_span_bytes = MaxqAcrReservation::BOOT_BYTES;
 
     let gr_ok = matches!(
         top_engine(io, TOP_GR),
@@ -1453,16 +1453,6 @@ fn validate_golden_fw(golden: &GoldenFirmwareSet<'_>) -> Result<(), GoldenStageE
         }
     }
     Ok(())
-}
-
-// Keep the reservation projection off the kernel stack frames containing
-// the firmware parser and the lifecycle's callback state.
-#[inline(never)]
-fn checked_internal_span(total: u64, snap: ProtectionSnapshot) -> Option<u64> {
-    let env = snap.protection_envelope(total);
-    let (projection, _, _) = MaxqAcrReservation::check_bounds(total, &env, &[]).ok()?;
-    let span = projection.internal();
-    Some(span.end.saturating_sub(span.start))
 }
 
 impl Topology {
@@ -1940,7 +1930,14 @@ fn golden_execute_phase<I: AcrIo, T>(
             &pascal_topo,
             &global_cbs,
             |gr, point| match &mut observe {
-                Some(check) => layout.observe_save(gr, bytes, point, &mut ticket, check),
+                Some(check) => layout.observe_save(
+                    gr,
+                    bytes,
+                    point,
+                    &mut ticket,
+                    check,
+                    &mut report.post_save_current,
+                ),
                 None => NvStatus::OK,
             },
         );
@@ -2085,12 +2082,7 @@ fn run_golden<I: AcrIo, T>(
         return;
     };
 
-    let Some(internal_span_bytes) = checked_internal_span(total_vram_bytes, snap_after_scrub)
-    else {
-        report.fecs.acr.stage_err = AcrStageError::ReservationRefused;
-        report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
-        return;
-    };
+    let internal_span_bytes = MaxqAcrReservation::BOOT_BYTES;
 
     let gr_ok = matches!(
         top_engine(io, TOP_GR),

@@ -115,6 +115,7 @@ impl Model {
             provider: lsfm::Slot::Empty,
             complete: false,
             image_bytes: 0,
+            inventory: Default::default(),
         }
     }
     fn run(&mut self) -> Result<(), i32> {
@@ -2495,6 +2496,32 @@ fn golden_check_trial_success_sparse_and_quarantine() {
         Err(-22)
     );
     assert_eq!(invalid.used, 0);
+    // The WPR1 end returned a stale selector. Refuse even a numerically
+    // inverted region, before the first ACR write or SEC2 launch.
+    let mut conflict = ScrubSim::new();
+    conflict.acr_mode = true;
+    conflict.fecs_mode = true;
+    conflict.acr_wpr1 = [0x1fff_fe02, 7];
+    let mut rejected = Model::storage();
+    assert_eq!(
+        rejected.run_residency_check_trial_into(
+            &mut conflict,
+            &blob,
+            &fw,
+            &gr_nonctx,
+            &golden,
+            &mut ws,
+            &mut rep,
+            Some(&mut shadow)
+        ),
+        Err(-16)
+    );
+    assert!(conflict.acr_vram.is_empty());
+    assert_eq!(conflict.acr_runs, 0);
+    assert!(!rejected.provider_retained());
+    assert!(shadow.iter().all(|&b| b == 0));
+    assert_eq!(conflict.inner.scheduler, 0);
+    assert!(!conflict.scrub_notes.iter().any(|&(n, _)| n >= 0x90));
     for fault in [
         None,
         Some(ImageFault::ChannelAtBind),
@@ -2521,6 +2548,9 @@ fn golden_check_trial_success_sparse_and_quarantine() {
             Some(&mut shadow),
         );
         let current = slot.cache.owner().cache_generation().unwrap();
+        if fault.is_some() {
+            assert!(!sim.scrub_notes.iter().any(|&(n, _)| n >= 0x90));
+        }
         assert_ne!(prior, current);
         prior = current;
         if matches!(
@@ -2584,7 +2614,8 @@ fn golden_check_trial_success_sparse_and_quarantine() {
                 observed.iter().map(|&(k, _)| k).collect::<Vec<_>>(),
                 [
                     0x70, 0x74, 0x75, 0x77, 0x78, 0x80, 0x81, 0x79, 0x82, 0x83, 0x7a, 0x7b, 0x84,
-                    0x85, 0x7c, 0x86, 0x87, 0x71, 0x72, 0x73
+                    0x85, 0x7c, 0x86, 0x87, 0x71, 0x72, 0x73, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95,
+                    0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f,
                 ]
             );
             assert_eq!(observed[3].1, 1);
@@ -2600,7 +2631,29 @@ fn golden_check_trial_success_sparse_and_quarantine() {
             assert!(sim
                 .scrub_notes
                 .contains(&(0x75, (rep.fecs.acr.placement_shadow >> 12) as u32)));
-            assert!(sim.scrub_notes.ends_with(&[(0x73, 0xeb100)]));
+            let bundle = (rep.ctx_phys >> 12) as u32 + rep.fecs.fecs_context_bytes.div_ceil(4096);
+            assert_eq!(observed[19], (0x73, 0xeb100));
+            assert_eq!(
+                &observed[20..],
+                &[
+                    (0x90, 1),
+                    (0x91, current.get() as u32),
+                    (0x92, (current.get() >> 32) as u32),
+                    (0x93, 0x208),
+                    (0x94, 0x001d_3000),
+                    (0x95, 0x01ef_f001),
+                    (0x96, 0x1fff_fe02),
+                    (0x97, 3),
+                    (0x98, 9),
+                    (0x99, 0x20e09),
+                    (0x9a, bundle),
+                    (0x9b, bundle + 3),
+                    (0x9c, bundle + 35),
+                    (0x9d, instance),
+                    (0x9e, 0x1fef00),
+                    (0x9f, 0x8000_0000 | instance)
+                ]
+            );
             assert_eq!(crate::le::idx::u32(&shadow, 0x1c), 1);
             for i in 0..128 {
                 assert_eq!(

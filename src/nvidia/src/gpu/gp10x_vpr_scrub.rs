@@ -183,7 +183,8 @@ impl ProtectionSnapshot {
         } else {
             Some(WprBounds {
                 start,
-                end: last_base + 0xf_ffff,
+                // 580.178.04 _nv044833rm selects the last byte of the containing MiB.
+                end: last_base | 0xf_ffff,
             })
         }
     }
@@ -940,6 +941,30 @@ mod tests {
             put(0x130 + index * 4, 0xaaaa_0000 + index as u32);
         }
         out
+    }
+
+    #[test]
+    fn indexed_vpr_end_stays_in_the_last_mib_and_preserves_raw_order() {
+        let mut snapshot = ProtectionSnapshot::read_with_fwsec(&mut Device::new(), false).unwrap();
+        // All 256 page offsets in the last MiB have the same inclusive end.
+        for page in 0..256 {
+            snapshot.vpr_end_word = 0x01ef_f001 | (page << 4);
+            assert_eq!(
+                snapshot.vpr_bounds(),
+                Some(WprBounds {
+                    start: 0x1d30_0000,
+                    end: 0x1_efff_ffff,
+                }),
+                "page {page}"
+            );
+        }
+        snapshot.vpr_info &= !0x10;
+        assert_eq!(snapshot.vpr_bounds(), None);
+        snapshot.vpr_info |= 0x10;
+        // Rounding first would hide a reversed pair within the same MiB.
+        snapshot.vpr_start_word = 0x001d_3010;
+        snapshot.vpr_end_word = 0x001d_3001;
+        assert_eq!(snapshot.vpr_bounds(), None);
     }
 
     #[test]

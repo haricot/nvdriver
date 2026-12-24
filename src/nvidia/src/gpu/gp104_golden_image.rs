@@ -57,6 +57,10 @@ impl<I: AcrIo> GoldenImage<'_, I> {
         self.report.checksum
     }
 
+    pub(crate) fn post_save_current(&self) -> Option<u32> {
+        self.report.post_save_current
+    }
+
     /// Page-rounded backing of MAIN. Only the first `ctx_bytes()` bytes are data.
     pub fn main(&self) -> Range {
         Range {
@@ -140,6 +144,7 @@ impl GoldenScratchLayout {
         point: gr_golden::SavePoint,
         ticket: &mut T,
         check: &mut impl FnMut(&mut T, &mut I, GoldenObservation) -> Result<(), GoldenBorrowError>,
+        post_save_current: &mut Option<u32>,
     ) -> NvStatus {
         use gr_golden::{bound_video_instance, context_retired, SavePoint, GENERIC, GR_CUR_CTX};
         if gr.failed {
@@ -168,6 +173,9 @@ impl GoldenScratchLayout {
         if bound_video_instance(current, self.inst_phys)
             || (matches!(point, SavePoint::After) && context_retired(current))
         {
+            if matches!(point, SavePoint::After) {
+                *post_save_current = Some(current);
+            }
             NvStatus::OK
         } else {
             GENERIC
