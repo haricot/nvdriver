@@ -252,6 +252,53 @@ impl FecsTrialReport {
     pub const fn hardware_auth_verified(&self) -> bool {
         false
     }
+
+    pub fn reset(&mut self) {
+        let a = &mut self.acr;
+        a.placement_shadow = 0;
+        a.placement_protected = 0;
+        a.stage_err = AcrStageError::None;
+        a.wpr_readback_err = 0;
+        a.load_mailbox0 = 0;
+        a.load_mailbox1 = 0;
+        a.load_halted = false;
+        a.wpr1_verified = false;
+        a.wpr1_start = 0;
+        a.wpr1_end = 0;
+        a.wpr1_fourth = 0;
+        a.wpr2_clear = false;
+        a.unload_attempted = false;
+        a.unload_halted = false;
+        a.unload_protocol = AcrUnloadProtocol::None;
+        a.pmu_reset_ok = false;
+        a.pmu_started = false;
+        a.pmu_teardown_ok = false;
+        a.pmu_cpuctl_after = 0;
+        a.unload_mailbox0 = 0;
+        a.unload_mailbox1 = 0;
+        a.wpr1_after_unload[0] = 0;
+        a.wpr1_after_unload[1] = 0;
+        a.wpr1_released_after_unload = false;
+        a.sec2_pmc_after = 0;
+        a.sec2_pmc_restored = false;
+        a.window_restored = false;
+        a.quarantined = false;
+        self.fecs_err = FecsStageError::None;
+        self.flags = 0;
+        self.gr_gpcs = 0;
+        self.gr_tpc_total = 0;
+        self.gr_rops = 0;
+        self.gr_nonctx_rows = 0;
+        self.sec2_cmdq_bounds = 0;
+        self.sec2_msgq_bounds = 0;
+        self.fecs_ready_word = 0;
+        self.fecs_context_bytes = 0;
+        self.fecs_cpuctl_after_start = 0;
+        self.gpccs_cpuctl_after_start = 0;
+        self.sec2_cpuctl_after_ls_unload = 0;
+        self.pmc_after_gr_disable = 0;
+        self.quarantined = false;
+    }
 }
 
 struct PriBus<'a, I>(&'a mut I);
@@ -707,7 +754,7 @@ fn poll_fecs_mailbox(
 #[inline(never)]
 fn start_fecs_and_discover(
     io: &mut impl AcrIo,
-    projection: crate::rmapi::gp10x_layout::Projection,
+    internal_span_bytes: u64,
     report: &mut FecsTrialReport,
 ) -> Result<(), FecsStageError> {
     io.write32(FECS_MAILBOX0, 0)
@@ -747,9 +794,13 @@ fn start_fecs_and_discover(
         .map_err(|_| FecsStageError::FecsDiscoverInvalid)?;
     let ctx_bytes = poll_fecs_mailbox(io, deadline, FecsStageError::FecsDiscoverTimeout)?;
     report.fecs_context_bytes = ctx_bytes;
-    projection
-        .preflight(ctx_bytes)
-        .map_err(|_| FecsStageError::FecsDiscoverInvalid)?;
+    if is_pri_error(ctx_bytes)
+        || ctx_bytes < 0x1000
+        || !ctx_bytes.is_multiple_of(0x1000)
+        || u64::from(ctx_bytes) > internal_span_bytes
+    {
+        return Err(FecsStageError::FecsDiscoverInvalid);
+    }
     report.flags |= FLAG_FECS_CTX_SIZE_OK;
     Ok(())
 }
@@ -831,120 +882,39 @@ pub fn run_acr_fecs_bootstrap_trial(
     generation: NonZeroU64,
 ) -> FecsTrialReport {
     let mut report = FecsTrialReport::empty();
-    if validate_nonctx(gr_nonctx).is_err() {
-        report.fecs_err = FecsStageError::InvalidGrNonctx;
-        return report;
-    }
-
-    let mut residency = Residency::new();
-    let Some((saved_win, boot0, capacity, placement, claim)) = reserve_and_preflight(
+    run_acr_fecs_bootstrap_trial_into(
         io,
         total_vram_bytes,
         snap_after_scrub,
+        fw,
+        gr_nonctx,
+        workspace,
         generation,
-        &mut residency,
-        &mut report.acr,
-    ) else {
-        report.fecs_err = FecsStageError::AcrLoadFailed;
-        return report;
-    };
-
-    let env = snap_after_scrub.protection_envelope(total_vram_bytes);
-    let Ok((projection, _, _)) = MaxqAcrReservation::check_bounds(total_vram_bytes, &env, &[])
-    else {
-        report.acr.stage_err = AcrStageError::ReservationRefused;
-        report.fecs_err = FecsStageError::AcrLoadFailed;
-        return report;
-    };
-
-    // Confirm GR PTOP entry before any MMIO write.
-    let gr_ok = matches!(
-        top_engine(io, TOP_GR),
-        Ok(Some(e)) if e.base == GR_BASE && e.reset == GR_RESET_BIT
+        &mut report,
     );
-    if !gr_ok {
-        report.fecs_err = FecsStageError::NoGrEngine;
-        report.acr.sec2_pmc_after = PMC_OFF;
-        report.acr.sec2_pmc_restored = true;
-        report.acr.window_restored = true;
-        return report;
-    }
+    report
+}
 
-    let (load_entry_page, unload_entry_page, load_len, unload_len) =
-        match prepare_acr_images(fw, placement, workspace) {
-            Ok(v) => v,
-            Err(e) => {
-                report.acr.stage_err = e;
-                report.acr.sec2_pmc_restored = true;
-                report.acr.sec2_pmc_after = PMC_OFF;
-                report.acr.window_restored = true;
-                report.fecs_err = FecsStageError::AcrLoadFailed;
-                return report;
-            }
-        };
-
-    // Stage WPR shadow + ACR load code + page tables via double-verified PRAMIN.
-    if let Err(err) = residency.stage(
-        &claim,
-        Image::Load {
-            shadow: &workspace.shadow,
-            code: &workspace.code[..load_len],
-        },
-        &mut workspace.tables,
-        &mut PraminBus(io),
-    ) {
-        let win_ok = residency
-            .retire_after_quiescence(&claim, &mut PraminBus(io))
-            .is_ok()
-            && restore_bar0_window(io, saved_win);
-        report.acr.window_restored = win_ok;
-        report.acr.sec2_pmc_after = io.read32(0x200).unwrap_or(u32::MAX);
-        report.acr.sec2_pmc_restored = report.acr.sec2_pmc_after == PMC_OFF;
-        report.acr.stage_err = match err {
-            super::gp10x_secure_transport::residency::Error::Transfer(
-                super::gp10x_secure_transport::StageError::Mismatch { .. },
-            ) => AcrStageError::StageLoadMismatch,
-            _ => AcrStageError::StageLoadWindow,
-        };
-        report.fecs_err = FecsStageError::AcrLoadFailed;
-        report.acr.quarantined = !win_ok;
-        report.quarantined = !win_ok;
-        return report;
-    }
-
-    let acr_load_bl = match AcrFirmware::parse(fw.acr_load, fw.acr_bl) {
-        Ok(a) => a.bootloader,
-        Err(_) => {
-            report.acr.stage_err = AcrStageError::FirmwareParse;
-            report.fecs_err = FecsStageError::AcrLoadFailed;
-            report.acr.window_restored = restore_bar0_window(io, saved_win);
-            report.acr.quarantined = !report.acr.window_restored;
-            report.quarantined = report.acr.quarantined;
-            return report;
-        }
-    };
-    let acr_unload_parsed = match AcrFirmware::parse(fw.acr_unload, fw.acr_unload_bl) {
-        Ok(a) => a,
-        Err(_) => {
-            report.acr.stage_err = AcrStageError::FirmwareParse;
-            report.fecs_err = FecsStageError::AcrLoadFailed;
-            report.acr.window_restored = restore_bar0_window(io, saved_win);
-            report.acr.quarantined = !report.acr.window_restored;
-            report.quarantined = report.acr.quarantined;
-            return report;
-        }
-    };
-
-    // Execute ACR load on SEC2. From this point onward, reverse teardown is mandatory.
-    let mut fields = ResetFields::default();
+#[inline(never)]
+fn fecs_load_and_verify_wpr1(
+    io: &mut impl AcrIo,
+    boot0: u32,
+    capacity: crate::mmu::gp10x_vram::Gp10xCapacity,
+    placement: super::gp10x_secure_transport::Placement,
+    fields: &mut ResetFields,
+    acr_load_bl: &[u8],
+    load_entry_page: u32,
+    load_desc: &[u8; 0x4c],
+    report: &mut FecsTrialReport,
+) {
     match run_sec2_hs_once(
         io,
         boot0,
-        &mut fields,
+        fields,
         placement,
         acr_load_bl,
         load_entry_page,
-        &workspace.load_desc,
+        load_desc,
         false,
     ) {
         Ok((mb_ok, mb0, mb1)) => {
@@ -959,7 +929,6 @@ pub fn run_acr_fecs_bootstrap_trial(
             report.acr.stage_err = e;
         }
     }
-
     if report.acr.load_halted {
         if let Ok((obs, wpr1_bounds, _)) = read_wpr_observations(io, capacity) {
             if let Some(b) = wpr1_bounds {
@@ -984,45 +953,38 @@ pub fn run_acr_fecs_bootstrap_trial(
             report.acr.stage_err = AcrStageError::RegisterFault;
         }
     }
+}
 
-    // Bounded GR + SEC2 LS + FECS/GPCCS phase (ONLY when ACR load + WPR1 passed).
-    // Do NOT disable SEC2 before this phase because ACR loaded SEC2 LS RTOS into it.
-    let mut queues: Option<Queues> = None;
-    let acr_load_ok =
-        report.acr.load_halted && report.acr.load_mailbox0 == 0 && report.acr.wpr1_verified;
-    if acr_load_ok {
-        let phase_res = (|| -> Result<(), FecsStageError> {
-            enable_gr(io, &mut report)?;
-            init_gr_nonctx(io, gr_nonctx, &mut report)?;
-            let q = sec2_ls_and_bootstrap(io, &mut report)?;
-            queues = Some(q);
-            start_fecs_and_discover(io, projection, &mut report)
-        })();
-        if let Err(e) = phase_res {
-            report.fecs_err = e;
-        }
-    } else {
-        report.fecs_err = FecsStageError::AcrLoadFailed;
-    }
-
-    // UNCONDITIONAL REVERSE TEARDOWN:
-    // 1. Disable GR if it was enabled.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fecs_teardown_and_unload(
+    io: &mut impl AcrIo,
+    boot0: u32,
+    saved_win: u32,
+    capacity: crate::mmu::gp10x_vram::Gp10xCapacity,
+    placement: super::gp10x_secure_transport::Placement,
+    residency: &mut Residency,
+    claim: &super::gp10x_secure_transport::residency::Claim,
+    fields: &mut ResetFields,
+    queues: Option<&Queues>,
+    acr_unload_fw: &AcrFirmware<'_>,
+    unload_entry_page: u32,
+    unload_len: usize,
+    workspace: &mut AcrWorkspace,
+    report: &mut FecsTrialReport,
+) {
     let gr_disabled_ok = if (report.flags & FLAG_GR_ENABLED) != 0 {
-        disable_gr_and_verify(io, &mut report)
+        disable_gr_and_verify(io, report)
     } else {
         true
     };
     if !gr_disabled_ok && report.fecs_err == FecsStageError::None {
         report.fecs_err = FecsStageError::GrDisableUnverified;
     }
-
-    // 2. Request clean SEC2 LS unload if queues were initialized.
-    if let Some(ref q) = queues {
-        unload_sec2_ls(io, q, &mut report);
+    if let Some(q) = queues {
+        unload_sec2_ls(io, q, report);
     }
-
-    // 3. Disable SEC2 and verify PMC_ENABLE == PMC_OFF before PMU ACR unload.
-    let (pre_unload_off, pre_unload_pmc) = sec2_disable_and_verify(io, boot0, &mut fields);
+    let (pre_unload_off, pre_unload_pmc) = sec2_disable_and_verify(io, boot0, fields);
     if !pre_unload_off || !report.acr.load_halted {
         report.acr.sec2_pmc_after = pre_unload_pmc;
         report.acr.sec2_pmc_restored = pre_unload_off;
@@ -1035,17 +997,15 @@ pub fn run_acr_fecs_bootstrap_trial(
         if report.fecs_err == FecsStageError::None {
             report.fecs_err = FecsStageError::AcrUnloadOrTeardownFailed;
         }
-        return report;
+        return;
     }
-
-    // 4. Mandatory linux-firmware ACR unload on PMU (0x10a000, boot_mbox0 == 0x1d).
     report.acr.unload_protocol = AcrUnloadProtocol::LinuxFirmwarePmu1d;
     report.acr.unload_attempted = true;
-    let prep_unload = acr_unload_parsed.prepare_unload(false, &mut workspace.code[..unload_len]);
+    let prep_unload = acr_unload_fw.prepare_unload(false, &mut workspace.code[..unload_len]);
     if prep_unload.is_err()
         || residency
             .stage(
-                &claim,
+                claim,
                 Image::Unload {
                     code: &workspace.code[..unload_len],
                 },
@@ -1057,7 +1017,7 @@ pub fn run_acr_fecs_bootstrap_trial(
         if report.acr.stage_err == AcrStageError::None {
             report.acr.stage_err = AcrStageError::StageUnloadFailed;
         }
-        let (off_ok, pmc_end) = sec2_disable_and_verify(io, boot0, &mut fields);
+        let (off_ok, pmc_end) = sec2_disable_and_verify(io, boot0, fields);
         report.acr.sec2_pmc_after = pmc_end;
         report.acr.sec2_pmc_restored = off_ok;
         report.acr.window_restored = restore_bar0_window(io, saved_win);
@@ -1066,14 +1026,13 @@ pub fn run_acr_fecs_bootstrap_trial(
         if report.fecs_err == FecsStageError::None {
             report.fecs_err = FecsStageError::AcrUnloadOrTeardownFailed;
         }
-        return report;
+        return;
     }
-
     if let Err(e) = run_pmu_hs_unload_once(
         io,
         boot0,
         placement,
-        acr_unload_parsed.bootloader,
+        acr_unload_fw.bootloader,
         unload_entry_page,
         &workspace.unload_desc,
         &mut report.acr,
@@ -1082,14 +1041,12 @@ pub fn run_acr_fecs_bootstrap_trial(
             report.acr.stage_err = e;
         }
     }
-
     let (pmu_ok, pmu_cpuctl) = pmu_disable_and_verify(io);
     report.acr.pmu_teardown_ok = pmu_ok;
     report.acr.pmu_cpuctl_after = pmu_cpuctl;
     if !pmu_ok && report.acr.stage_err == AcrStageError::None {
         report.acr.stage_err = AcrStageError::PmuTeardownUnverified;
     }
-
     if let Ok((obs_end, wpr1_bounds_end, raw_wpr1_end)) = read_wpr_observations(io, capacity) {
         report.acr.wpr1_after_unload = raw_wpr1_end;
         report.acr.wpr1_released_after_unload = wpr1_bounds_end.is_none()
@@ -1101,17 +1058,14 @@ pub fn run_acr_fecs_bootstrap_trial(
     } else if report.acr.stage_err == AcrStageError::None {
         report.acr.stage_err = AcrStageError::RegisterFault;
     }
-
-    let (pmc_ok, pmc_after) = sec2_disable_and_verify(io, boot0, &mut fields);
+    let (pmc_ok, pmc_after) = sec2_disable_and_verify(io, boot0, fields);
     report.acr.sec2_pmc_after = pmc_after;
     report.acr.sec2_pmc_restored = pmc_ok;
     let win_ok = residency
-        .retire_after_quiescence(&claim, &mut PraminBus(io))
+        .retire_after_quiescence(claim, &mut PraminBus(io))
         .is_ok()
         && restore_bar0_window(io, saved_win);
     report.acr.window_restored = win_ok;
-
-    // 5. Strict quarantine check.
     if !gr_disabled_ok
         || !report.acr.unload_halted
         || report.acr.unload_mailbox0 != LINUX_FW_UNLOAD_MBOX0_OK
@@ -1146,7 +1100,176 @@ pub fn run_acr_fecs_bootstrap_trial(
             };
         }
     }
-    report
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_acr_fecs_bootstrap_trial_into(
+    io: &mut impl AcrIo,
+    total_vram_bytes: u64,
+    snap_after_scrub: ProtectionSnapshot,
+    fw: &AcrFirmwareSet<'_>,
+    gr_nonctx: &[u8],
+    workspace: &mut AcrWorkspace,
+    generation: NonZeroU64,
+    report: &mut FecsTrialReport,
+) {
+    report.reset();
+    if validate_nonctx(gr_nonctx).is_err() {
+        report.fecs_err = FecsStageError::InvalidGrNonctx;
+        return;
+    }
+
+    let mut residency = Residency::new();
+    let Some((saved_win, boot0, capacity, placement, claim)) = reserve_and_preflight(
+        io,
+        total_vram_bytes,
+        snap_after_scrub,
+        generation,
+        &mut residency,
+        &mut report.acr,
+    ) else {
+        report.fecs_err = FecsStageError::AcrLoadFailed;
+        return;
+    };
+
+    let internal_span_bytes = {
+        let env = snap_after_scrub.protection_envelope(total_vram_bytes);
+        let Ok((projection, _, _)) = MaxqAcrReservation::check_bounds(total_vram_bytes, &env, &[])
+        else {
+            report.acr.stage_err = AcrStageError::ReservationRefused;
+            report.fecs_err = FecsStageError::AcrLoadFailed;
+            return;
+        };
+        projection
+            .internal()
+            .end
+            .saturating_sub(projection.internal().start)
+    };
+
+    let gr_ok = matches!(
+        top_engine(io, TOP_GR),
+        Ok(Some(e)) if e.base == GR_BASE && e.reset == GR_RESET_BIT
+    );
+    if !gr_ok {
+        report.fecs_err = FecsStageError::NoGrEngine;
+        report.acr.sec2_pmc_after = PMC_OFF;
+        report.acr.sec2_pmc_restored = true;
+        report.acr.window_restored = true;
+        return;
+    }
+
+    let (load_entry_page, unload_entry_page, load_len, unload_len) =
+        match prepare_acr_images(fw, placement, workspace) {
+            Ok(v) => v,
+            Err(e) => {
+                report.acr.stage_err = e;
+                report.acr.sec2_pmc_restored = true;
+                report.acr.sec2_pmc_after = PMC_OFF;
+                report.acr.window_restored = true;
+                report.fecs_err = FecsStageError::AcrLoadFailed;
+                return;
+            }
+        };
+
+    if let Err(err) = residency.stage(
+        &claim,
+        Image::Load {
+            shadow: &workspace.shadow,
+            code: &workspace.code[..load_len],
+        },
+        &mut workspace.tables,
+        &mut PraminBus(io),
+    ) {
+        let win_ok = residency
+            .retire_after_quiescence(&claim, &mut PraminBus(io))
+            .is_ok()
+            && restore_bar0_window(io, saved_win);
+        report.acr.window_restored = win_ok;
+        report.acr.sec2_pmc_after = io.read32(0x200).unwrap_or(u32::MAX);
+        report.acr.sec2_pmc_restored = report.acr.sec2_pmc_after == PMC_OFF;
+        report.acr.stage_err = match err {
+            super::gp10x_secure_transport::residency::Error::Transfer(
+                super::gp10x_secure_transport::StageError::Mismatch { .. },
+            ) => AcrStageError::StageLoadMismatch,
+            _ => AcrStageError::StageLoadWindow,
+        };
+        report.fecs_err = FecsStageError::AcrLoadFailed;
+        report.acr.quarantined = !win_ok;
+        report.quarantined = !win_ok;
+        return;
+    }
+
+    let acr_load_bl = match AcrFirmware::parse(fw.acr_load, fw.acr_bl) {
+        Ok(a) => a.bootloader,
+        Err(_) => {
+            report.acr.stage_err = AcrStageError::FirmwareParse;
+            report.fecs_err = FecsStageError::AcrLoadFailed;
+            report.acr.window_restored = restore_bar0_window(io, saved_win);
+            report.acr.quarantined = !report.acr.window_restored;
+            report.quarantined = report.acr.quarantined;
+            return;
+        }
+    };
+    let acr_unload_parsed = match AcrFirmware::parse(fw.acr_unload, fw.acr_unload_bl) {
+        Ok(a) => a,
+        Err(_) => {
+            report.acr.stage_err = AcrStageError::FirmwareParse;
+            report.fecs_err = FecsStageError::AcrLoadFailed;
+            report.acr.window_restored = restore_bar0_window(io, saved_win);
+            report.acr.quarantined = !report.acr.window_restored;
+            report.quarantined = report.acr.quarantined;
+            return;
+        }
+    };
+
+    let mut fields = ResetFields::default();
+    fecs_load_and_verify_wpr1(
+        io,
+        boot0,
+        capacity,
+        placement,
+        &mut fields,
+        acr_load_bl,
+        load_entry_page,
+        &workspace.load_desc,
+        report,
+    );
+
+    let mut queues: Option<Queues> = None;
+    let acr_load_ok =
+        report.acr.load_halted && report.acr.load_mailbox0 == 0 && report.acr.wpr1_verified;
+    if acr_load_ok {
+        let phase_res = (|| -> Result<(), FecsStageError> {
+            enable_gr(io, report)?;
+            init_gr_nonctx(io, gr_nonctx, report)?;
+            let q = sec2_ls_and_bootstrap(io, report)?;
+            queues = Some(q);
+            start_fecs_and_discover(io, internal_span_bytes, report)
+        })();
+        if let Err(e) = phase_res {
+            report.fecs_err = e;
+        }
+    } else {
+        report.fecs_err = FecsStageError::AcrLoadFailed;
+    }
+
+    fecs_teardown_and_unload(
+        io,
+        boot0,
+        saved_win,
+        capacity,
+        placement,
+        &mut residency,
+        &claim,
+        &mut fields,
+        queues.as_ref(),
+        &acr_unload_parsed,
+        unload_entry_page,
+        unload_len,
+        workspace,
+        report,
+    );
 }
 
 #[cfg(test)]

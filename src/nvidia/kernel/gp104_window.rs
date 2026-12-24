@@ -642,8 +642,9 @@ pub unsafe extern "C" fn nv_rs_gp104_fecs_check_window(
     let blob = unsafe { core::slice::from_raw_parts(scrubber, scrubber_len) };
     let nonctx = unsafe { core::slice::from_raw_parts(gr_nonctx, gr_nonctx_len) };
     let ws = unsafe { &mut *workspace.cast::<AcrWorkspace>() };
+    let mut fecs_report = nv_rs_core::gpu::gp104_fecs_lifecycle::FecsTrialReport::empty();
     slot.storage
-        .run_fecs_check_trial(&mut window, blob, &acr_fw, nonctx, ws)
+        .run_fecs_check_trial_into(&mut window, blob, &acr_fw, nonctx, ws, &mut fecs_report)
         .map(|_| 0)
         .unwrap_or_else(|e| e)
 }
