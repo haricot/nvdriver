@@ -674,6 +674,31 @@ mod gp104_video {
     ) -> Result<(), i32> = Table::cancel;
 }
 
+// Keep the full GP104 PCI-to-allocator transfer in the offline object.
+// The operation is supplied by the owner, never a successful fake client.
+#[cfg(not(nv_rs_edu_guest))]
+mod gp104_transfer {
+    use crate::{
+        gpu::LockedGpuRegisters,
+        gp104_residency::compute::{physical::Physical, Inventory, Provider, Storage},
+    };
+    use nv_rs_core::gpu::gp104_compute::{Error, Grants, Retained};
+
+    type Client = fn(&mut Retained<'_, Provider<'_, Physical>>) -> Result<(), i32>;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_TRANSFER: unsafe fn(
+        &mut Storage<'static, Physical>,
+        &mut LockedGpuRegisters,
+        &Grants,
+        Inventory<'_>,
+        Client,
+    ) -> Result<(), i32> = Storage::with_transfer::<()>;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_RELEASE: fn(
+        &mut Retained<'static, Provider<'static, Physical>>,
+    ) -> Result<(), Error> = Retained::release_after_quiescence;
+}
+
 // Retain the joint Max-Q allocation without supplying a timer, scheduler
 // services or any path into a running PCI probe.
 #[unsafe(no_mangle)]

@@ -108,7 +108,9 @@ impl Residency {
         Ok(claim)
     }
 
-    fn check_generation(&self, generation: core::num::NonZeroU64) -> Result<(), Error> {
+    /// Reject a replay before an external scheduler owner begins transfer.
+    /// This does not consume the generation. Reservation checks it again.
+    pub fn check_generation(&self, generation: core::num::NonZeroU64) -> Result<(), Error> {
         if self.occupied().is_some() || self.display_return_pending() {
             return Err(Error::Busy);
         }

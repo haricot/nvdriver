@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MIT
 //! Registered GPU only. A single compute claim covers the complete layout.
-//! The scheduler must already be parked and independently excluded. No
-//! inherited scheduler is stopped here and no probe path issues these grants.
+//! Exclusively owned empty lists can be transferred by the dedicated PCI
+//! owner. A parked diagnostic window can never issue these grants.
 use super::*;
+#[path = "inventory.rs"]
+mod inventory;
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "physical.rs"]
+pub(crate) mod physical;
 use core::mem::ManuallyDrop;
 use nv_rs_core::{
     gpu::{
@@ -24,11 +29,19 @@ use nv_rs_core::{
 /// Refuse if continuity, recovery state or inventory coverage is uncertain.
 /// Drain must be idempotent and leave all exclusions held. The caller keeps
 /// the operation mutex throughout. No recursive locking or sleeping here.
-/// Dropping the owner releases the exclusions. Forgetting it must retain
-/// them, including through loss of the operation guard on abandonment.
+/// Finish releases exclusions only after successful retirement. Abandonment
+/// must retain them even after loss of the operation guard. Finish may take
+/// a sleepable PCI lock after all client borrows have ended.
 pub(crate) unsafe trait Exclusion: 'static {
     fn current(&mut self, lease: &GpuLease) -> Observation<Coverage>;
-    fn drain(&mut self, lease: &GpuLease) -> Observation<Quiescence>;
+    fn drain(&mut self, lease: &GpuLease, io: &mut GpuRegisters) -> Observation<Quiescence>;
+    fn finish(
+        &mut self,
+        lease: &GpuLease,
+        io: &mut GpuRegisters,
+        scratch: &mut TopologyScratch,
+        topology: &Topology,
+    ) -> Result<(), i32>;
 }
 
 pub(crate) struct Inventory<'a> {
@@ -59,6 +72,7 @@ impl Inventory<'_> {
         .map_err(|_| -22)?;
         require_clear_wpr(&self.snapshot, self.protections)?;
         validate_regions(self.regions, &self.snapshot, capacity.addressable_bytes())?;
+        self.verify_allocations()?;
         let span = layout.grant_range();
         let old = self
             .regions
@@ -96,7 +110,7 @@ pub(crate) struct Provider<'a, E> {
     lease: &'a GpuLease,
     io: &'a mut GpuRegisters,
     token: Owner,
-    layout: Layout,
+    layout: &'a Layout,
     snapshot: &'a ReservationSnapshot<'a>,
     fwsec: [u32; 2],
     topology: &'a Topology,
@@ -107,24 +121,24 @@ fn live_exclusion(
     owner: &mut impl Exclusion,
     lease: &GpuLease,
     token: Owner,
-    layout: Layout,
-) -> Result<Observation<Coverage>, i32> {
+    layout: &Layout,
+) -> Result<(), i32> {
     let id = layout.binding().id;
     if lease.device()? != 0x1be0 || lease.pci_identity()?.gpu_id() != id.gpu_id {
         return Err(-19);
     }
     let current = owner.current(lease);
-    Coverage::attested_grants(current, token, layout).map_err(|_| -116)?;
-    Ok(current)
+    Coverage::attested_grants(&current, token, layout).map_err(|_| -116)?;
+    Ok(())
 }
 
 impl<E: Exclusion> Provider<'_, E> {
-    fn check(&mut self) -> Result<Observation<Coverage>, i32> {
+    fn check(&mut self) -> Result<(), i32> {
         live_exclusion(self.owner, self.lease, self.token, self.layout)
     }
 
     #[inline(never)]
-    fn check_scheduler(&mut self) -> Result<Observation<Coverage>, i32> {
+    fn check_scheduler(&mut self) -> Result<(), i32> {
         self.check()?;
         fifo::observe_scheduler(
             self.io,
@@ -149,20 +163,25 @@ impl<E: Exclusion> Provider<'_, E> {
         {
             return Err(-116);
         }
-        self.check()
+        Ok(())
     }
 }
 
 impl<E: Exclusion> RetainedProvider for Provider<'_, E> {
     fn current_exclusion(&mut self) -> Observation<Coverage> {
-        self.check_scheduler().unwrap_or(Observation::Refused)
+        if self.check_scheduler().is_err() {
+            return Observation::Refused;
+        }
+        // Retained validates this second observation against the pinned
+        // GPU, generation and cache before handing anything to the client.
+        self.owner.current(self.lease)
     }
 
     fn drain_compute(&mut self) -> Observation<Quiescence> {
         if self.check().is_err() {
             return Observation::Refused;
         }
-        self.owner.drain(self.lease)
+        self.owner.drain(self.lease, self.io)
     }
 }
 
@@ -198,6 +217,18 @@ impl<'a, E: Exclusion> Storage<'a, E> {
         self.token
     }
 
+    fn preflight(&self, guard: &LockedGpuRegisters) -> Result<(), i32> {
+        if self.held.is_some() {
+            return Err(-16);
+        }
+        if !guard.matches_gpu(self.lease) {
+            return Err(-19);
+        }
+        Ok(())
+    }
+
+    /// Test a provider that already owns parked lists. Production uses the
+    /// dedicated PCI transfer and never accepts a caller's parked assertion.
     /// # Safety
     /// The inventory and selectors belong to this uninterrupted capture.
     /// The allocator's authoritative table is borrowed exclusively. Keep
@@ -205,6 +236,7 @@ impl<'a, E: Exclusion> Storage<'a, E> {
     /// The operation must explicitly release after quiescence. It may retry
     /// drainage in scope. Returning while occupied permanently quarantines
     /// the device slot, region, GPU reference and independent exclusions.
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) unsafe fn with_compute<T>(
         &mut self,
@@ -213,40 +245,66 @@ impl<'a, E: Exclusion> Storage<'a, E> {
         mut owner: E,
         operation: impl FnOnce(&mut Retained<'_, Provider<'_, E>>) -> Result<T, i32>,
     ) -> Result<T, i32> {
-        if self.held.is_some() {
-            return Err(-16);
-        }
-        if !guard.matches_gpu(self.lease) {
-            return Err(-19);
-        }
+        self.preflight(guard)?;
         let layout = inventory.stage_regions()?;
-        live_exclusion(&mut owner, self.lease, self.token, layout)?;
-        if checked_capacity(self.lease, guard, inventory.owner)? != inventory.snapshot.capacity {
+        live_exclusion(&mut owner, self.lease, self.token, &layout)?;
+        let fwsec = inventory.registers.fwsec_scratch.ok_or(-22)?;
+        self.capture_scheduler(guard, &inventory, fifo::State::Parked { fwsec })?;
+        self.held = Some(ManuallyDrop::new((self.lease.try_clone()?, owner)));
+        let result = self.run_parked(guard, &mut inventory, layout, operation);
+        if guard.gp104_residency_io().0.occupied().is_none() {
+            self.unpin();
+        }
+        result?
+    }
+
+    #[inline(never)]
+    fn capture_scheduler(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        inventory: &Inventory<'_>,
+        state: fifo::State,
+    ) -> Result<nv_rs_core::mmu::gp10x_vram::Gp10xCapacity, i32> {
+        let capacity = checked_capacity(self.lease, guard, inventory.owner)?;
+        if capacity != inventory.snapshot.capacity {
             return Err(-116);
         }
-        let (slot, io) = guard.gp104_residency_io();
+        let io = guard.gp104_residency_io().1;
         scanout::check_ranges(io, &inventory.snapshot)?;
-        let fwsec = inventory.registers.fwsec_scratch.ok_or(-22)?;
         let scheduler = &mut *self.scheduler;
-        fifo::observe_scheduler(
-            io,
-            &mut scheduler.scratch,
-            &inventory.snapshot,
-            fifo::State::Parked { fwsec },
-        )?;
+        fifo::observe_scheduler(io, &mut scheduler.scratch, &inventory.snapshot, state)?;
         fifo::record_topology(&mut scheduler.topology, &scheduler.scratch);
-        let published =
-            fifo::publish_scheduler(&mut scheduler.cache, self.token, &scheduler.topology)?;
-        let pin = self
-            .held
-            .insert(ManuallyDrop::new((self.lease.try_clone()?, owner)));
-        let (lease, owner) = &mut **pin;
+        fifo::publish_scheduler(&mut scheduler.cache, self.token, &scheduler.topology)?;
+        Ok(capacity)
+    }
+
+    fn unpin(&mut self) {
+        if let Some(pin) = self.held.take() {
+            drop(ManuallyDrop::into_inner(pin));
+        }
+    }
+
+    // Keep an operation error separate from a failed retirement. Only the
+    // former can return after releasing all resources.
+    #[inline(never)]
+    fn run_parked<T>(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        inventory: &mut Inventory<'_>,
+        layout: Layout,
+        operation: impl FnOnce(&mut Retained<'_, Provider<'_, E>>) -> Result<T, i32>,
+    ) -> Result<Result<T, i32>, i32> {
+        let fwsec = inventory.registers.fwsec_scratch.ok_or(-22)?;
+        let (slot, io) = guard.gp104_residency_io();
+        let scheduler = &mut *self.scheduler;
+        let published = scheduler.cache.published(self.token).map_err(|_| -116)?;
+        let (lease, owner) = &mut **self.held.as_mut().ok_or(-16)?;
         let mut provider = Provider {
             owner,
             lease,
             io,
             token: self.token,
-            layout,
+            layout: &layout,
             snapshot: &inventory.snapshot,
             fwsec,
             topology: &scheduler.topology,
@@ -255,23 +313,23 @@ impl<'a, E: Exclusion> Storage<'a, E> {
         // One slot only. Retained revalidates the parked hardware and the
         // physical owner before reserving it. Publish the entire narrowed
         // table before exposing the first consumer under the same lock.
-        let result = match Retained::acquire(slot, &mut provider, published, layout) {
+        let state = scheduler.compute.write(Default::default());
+        match Retained::acquire(state, slot, &mut provider, published, &layout) {
             Ok(mut held) => {
                 inventory.regions.exchange_regions(inventory.scratch);
                 let result = operation(&mut held);
                 if slot.occupied().is_some() {
                     return Err(-16);
                 }
+                provider
+                    .owner
+                    .finish(lease, provider.io, provider.scratch, provider.topology)?;
                 inventory.regions.exchange_regions(inventory.scratch);
-                result
+                Ok(result)
             }
             Err(nv_rs_core::gpu::gp104_compute::Error::Residency(e)) => Err(reservation_errno(e)),
             Err(_) => Err(-116),
-        };
-        if let Some(pin) = self.held.take() {
-            drop(ManuallyDrop::into_inner(pin));
         }
-        result
     }
 }
 

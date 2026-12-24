@@ -79,6 +79,13 @@ static inline void device_unlock(struct device *d)
 { assert(d->locked); d->locked = false; }
 struct pci_driver {const char *name;};
 #ifdef NV_RS_PCI_TEST_REBAR
+#define PCI_BASE_ADDRESS_0 0x10
+#define PCI_BASE_ADDRESS_SPACE 0x01
+#define PCI_BASE_ADDRESS_SPACE_MEMORY 0
+#define PCI_BASE_ADDRESS_MEM_TYPE_MASK 0x06
+#define PCI_BASE_ADDRESS_MEM_TYPE_32 0
+#define PCI_BASE_ADDRESS_MEM_TYPE_64 0x04
+#define PCI_BASE_ADDRESS_MEM_MASK (~0x0fUL)
 struct resource {struct resource *child; resource_size_t start,end; unsigned long flags;};
 static inline resource_size_t resource_size(const struct resource *r){return r->end-r->start+1;}
 struct pci_host_bridge {bool preserve_config;};
@@ -112,6 +119,9 @@ u16 device_status;
 struct resource resource[6];
 unsigned int device, subsystem_vendor, subsystem_device;
 bool is_virtfn;
+int current_state;
+bool offline, cfg_held;
+u32 config_bars[6];
 #endif
 };
 static int fail_at,allocations,warnings;
@@ -156,12 +166,63 @@ static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,un
  lookup_gets++;return pci_dev_get(lookup_device);
 }
 static int pci_read_config_dword(struct pci_dev*p,unsigned int offset,u32*value){
+#ifdef NV_RS_PCI_TEST_REBAR
+ if (p->cfg_held && offset >= PCI_BASE_ADDRESS_0 &&
+     offset < PCI_BASE_ADDRESS_0 + sizeof(p->config_bars)) {
+    assert(!(offset & 3));
+    *value = p->config_bars[(offset - PCI_BASE_ADDRESS_0) / 4];
+    return config_read_error;
+ }
+#endif
  assert(p==lookup_device&&offset<=0xffc&&!(offset&3));config_reads++;
  *value=config_read_error?UINT32_MAX:config_space[offset/4];return config_read_error;
 }
 #ifdef NV_RS_PCI_TEST_REBAR
+#define PCI_D0 0
+static unsigned int mock_pm_pins;
+static bool mock_pm_inactive;
+static bool mock_access_busy;
+static inline bool mutex_trylock(struct mutex *lock)
+{
+    if (mock_access_busy) return false;
+    mutex_lock(lock);
+    return true;
+}
+static bool pci_channel_offline(struct pci_dev *p) { return p->offline; }
+static bool pci_is_enabled(struct pci_dev *p) { return p->enables != 0; }
+static bool pm_runtime_active(struct device *d)
+{
+    assert(d == &current->dev);
+    return !mock_pm_inactive;
+}
+static void pm_runtime_get_noresume(struct device *d)
+{
+    assert(d == &current->dev);
+    mock_pm_pins++;
+}
+static void pm_runtime_put_noidle(struct device *d)
+{
+    assert(d == &current->dev && mock_pm_pins > 0);
+    mock_pm_pins--;
+}
+static bool pci_cfg_access_trylock(struct pci_dev *p)
+{
+    if (p->cfg_held) return false;
+    p->cfg_held = true;
+    return true;
+}
+static void pci_cfg_access_unlock(struct pci_dev *p)
+{
+    assert(p->cfg_held);
+    p->cfg_held = false;
+}
 static unsigned long pci_resource_flags(struct pci_dev*p,int bar){return bar==0?p->flags:p->resource[bar].flags;}
 static resource_size_t pci_resource_start(struct pci_dev*p,int bar){return bar==0?p->start:p->resource[bar].start;}
+static u64 pci_bus_address(struct pci_dev *p, int bar)
+{
+    /* A nonzero translation distinguishes config space from the host map. */
+    return pci_resource_start(p, bar) - 0x1000;
+}
 /* As in Linux: a resource whose end is 0 has no length. */
 static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:(p->resource[bar].end?resource_size(&p->resource[bar]):0);}
 static unsigned long rebar_possible_sizes;
@@ -358,7 +419,14 @@ static void dma_set_max_seg_size(struct device*d,unsigned int size){(void)d;(voi
 static u64 dma_get_mask(struct device*d){return d->stream;}
 static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
 static void pci_set_master(struct pci_dev*p){if(!p->ignore_set_master)p->master=true;}
-static void pci_clear_master(struct pci_dev*p){p->master=false;p->master_clears++;}
+static void pci_clear_master(struct pci_dev *p)
+{
+    p->master = false;
+    p->master_clears++;
+#ifdef NV_RS_PCI_TEST_REBAR
+    rebar_pci_cmd &= ~PCI_COMMAND_MASTER;
+#endif
+}
 static int pci_save_state(struct pci_dev *p)
 {
     p->saved_config_space[PCI_COMMAND / 4] =

@@ -13,6 +13,23 @@ struct nv_rs_pci;
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
 /* Private Max-Q qualification only. No fallback to a shared BAR0 claim. */
 int nv_rs_pci_open_gp104_exclusive(struct pci_dev *pdev, struct nv_rs_pci **out);
+bool nv_rs_pci_gp104_maxq(struct pci_dev *pdev);
+/* Dedicated compute probe only. Caller excludes earlier userspace mappings and
+ * display users independently. Never promote a console/observation lease.
+ * The host apertures and active-power pin last through the final PCI put. */
+int nv_rs_pci_open_gp104_compute(struct pci_dev *pdev, struct nv_rs_pci **out);
+/* One registered GPU operation, process context. Keep that operation mutex
+ * and this PCI lease on the same task from begin through end or abandon.
+ * Begin drains inherited mastering. Current/drain do not wait for access.
+ * End is legal only after GPU retirement. On any failure after begin the
+ * caller must abandon, retaining the PCI and power pins in quarantine.
+ * None of these calls attests GPU-local memory, engines or scheduler state. */
+int nv_rs_pci_gp104_compute_begin(struct nv_rs_pci *pci, u64 *token);
+int nv_rs_pci_gp104_compute_current(struct nv_rs_pci *pci, u64 token);
+int nv_rs_pci_gp104_compute_drain(struct nv_rs_pci *pci, u64 token);
+int nv_rs_pci_gp104_compute_end(struct nv_rs_pci *pci, u64 token);
+int nv_rs_pci_gp104_compute_abandon(struct nv_rs_pci *pci, u64 token);
+void nv_rs_pci_gp104_compute_revoke(struct nv_rs_pci *pci);
 /* Linux resource index of GPU BAR0 (0), BAR1 (1) or BAR3 (2); see pci_adapter.c. */
 int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
 /* enable_resizable_bar: whether probe resizes BAR1 (false in builds without the ReBAR path). */

@@ -95,6 +95,21 @@ pub(super) struct Cursors {
 pub(super) struct Readback([u32; 10]);
 
 impl Readback {
+    pub(super) fn snapshot(
+        &self,
+        fwsec_scratch: [u32; 2],
+    ) -> crate::gpu::gp10x_vpr_scrub::ProtectionSnapshot {
+        let [_, _, a, b, c, d, start, end, info, _] = self.0;
+        crate::gpu::gp10x_vpr_scrub::ProtectionSnapshot {
+            wpr1: [a, b],
+            wpr2: [c, d],
+            vpr_start_word: start,
+            vpr_end_word: end,
+            vpr_info: info,
+            fwsec_scratch: Some(fwsec_scratch),
+        }
+    }
+
     pub(super) fn report(&self, io: &mut impl Io, base: u32) {
         for (i, &raw) in self.0.iter().enumerate() {
             io.note(base + i as u32, raw);
@@ -103,6 +118,13 @@ impl Readback {
 }
 
 impl Cursors {
+    pub(super) fn positions(&self) -> [u8; 2] {
+        [
+            (self.wpr.words[0] & Cursor::<16>::MASK) as u8,
+            (self.vpr.words[0] & INDEXED_VPR_SELECTOR_MASK) as u8,
+        ]
+    }
+
     pub(super) fn full_cycles(&self) -> bool {
         self.wpr.period == self.wpr.words.len() && self.vpr.period == self.vpr.words.len()
     }

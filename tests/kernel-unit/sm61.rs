@@ -180,15 +180,22 @@ fn gp104_resident_cubin_sm61() {
         .into_iter()
         .enumerate()
     {
-        let mut packet = Packet::new(threads as u32, i as u32 + 1, delta);
+        let trial = Challenge::new(
+            tx.backend().layout.binding().id,
+            FIFO_VA,
+            threads as u32,
+            i as u32 + 1,
+            delta,
+        )
+        .unwrap();
+        let mut input = [0; Bar1::PAGE as usize];
+        let mut output = [0; Bar1::PAGE as usize];
+        trial.prepare_pages(&mut input, &mut output);
+        let guards = output;
+        let mut packet = Packet::encode(Request::Add(trial));
         if let Some(bytes) = &vectors {
             packet.compare_original(&bytes[i * 624..(i + 1) * 624]);
         }
-        let mut input = [0; Bar1::PAGE as usize];
-        for i in 0..threads {
-            le::idx::put_u32(&mut input, i * 4, u32::MAX.wrapping_sub(i as u32 * 0x10203));
-        }
-        let mut output = [0xa5; Bar1::PAGE as usize];
         copy_page(&tx, INPUT, &mut input, true).unwrap();
         copy_page(&tx, OUTPUT, &mut output, true).unwrap();
         let slot = packet.submit(&tx, &mut code).unwrap();
@@ -204,13 +211,21 @@ fn gp104_resident_cubin_sm61() {
             .engine
             .pramin_write32_checked(signal, fetched.payload)
             .unwrap();
-        assert!(packet.completed(&tx).unwrap());
+        assert_eq!(
+            packet.completion(&tx).unwrap(),
+            Some(Completion::Add {
+                id: tx.backend().layout.binding().id,
+                payload: fetched.payload,
+                threads: fetched.threads,
+            })
+        );
+        assert!(!packet.completed(&tx).unwrap());
         copy_page(&tx, OUTPUT, &mut output, false).unwrap();
         for i in 0..threads {
             let expected = le::idx::u32(&input, i * 4).wrapping_add(delta);
             assert_eq!(le::idx::u32(&output, i * 4), expected, "thread {i}");
         }
-        assert!(output[4 * threads..].iter().all(|&b| b == 0xa5));
+        assert_eq!(output[4 * threads..], guards[4 * threads..]);
         copy_page(&tx, INPUT, &mut output, false).unwrap();
         assert_eq!(input, output);
         assert_eq!(tx.backend().engine.runtime_gen, generation);

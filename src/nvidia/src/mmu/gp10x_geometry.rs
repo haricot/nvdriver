@@ -58,9 +58,12 @@ fn known(kind: ReservationKind, ranges: Option<&[Range]>) -> Result<&[Range], Ge
 }
 
 impl<'a> ReservationInventory<'a> {
-    fn groups(self) -> Result<[(ReservationKind, &'a [Range]); 6], GeometryError> {
+    fn validated_groups(
+        self,
+        limit: u64,
+    ) -> Result<[(ReservationKind, &'a [Range]); 6], GeometryError> {
         use ReservationKind::*;
-        Ok([
+        let groups = [
             (Wpr, known(Wpr, self.wpr)?),
             (Vpr, known(Vpr, self.vpr)?),
             (Firmware, known(Firmware, self.firmware)?),
@@ -70,8 +73,71 @@ impl<'a> ReservationInventory<'a> {
                 known(ExistingAllocations, self.existing_allocations)?,
             ),
             (Other, known(Other, self.other)?),
-        ])
+        ];
+        let mut count = 0;
+        for (kind, ranges) in &groups {
+            if ranges.len() > MAX_RESERVATIONS - count {
+                return Err(GeometryError::TooManyReservations);
+            }
+            count += ranges.len();
+            for (index, &range) in ranges.iter().enumerate() {
+                if range.start >= range.end || range.end > limit {
+                    return Err(GeometryError::InvalidReservation {
+                        kind: *kind,
+                        index,
+                        range,
+                    });
+                }
+            }
+        }
+        Ok(groups)
     }
+
+    /// Check an independent allocator's nonempty half-open claims against
+    /// all six categories, including bytes outside the selected heap.
+    /// Coverage may span adjacent entries and overlapping categories.
+    pub fn covers_claims(
+        self,
+        capacity: Gp10xCapacity,
+        claims: impl IntoIterator<Item = Range>,
+    ) -> Result<bool, GeometryError> {
+        let limit = capacity.addressable_bytes();
+        let groups = self.validated_groups(limit)?;
+        for claim in claims {
+            if claim.start >= claim.end || claim.end > limit {
+                return Ok(false);
+            }
+            let mut cursor = claim.start;
+            while cursor < claim.end {
+                let (covered_until, _) = union_at(&groups, cursor, limit);
+                if covered_until == cursor {
+                    return Ok(false);
+                }
+                cursor = covered_until;
+            }
+        }
+        Ok(true)
+    }
+}
+
+// Each successful step advances to a reservation boundary. When the
+// cursor is free, the next start (or limit) ends the current gap.
+fn union_at(groups: &[(ReservationKind, &[Range])], cursor: u64, limit: u64) -> (u64, u64) {
+    let mut covered_until = cursor;
+    let mut next_reserved = limit;
+    for (_, ranges) in groups {
+        for range in *ranges {
+            if range.end <= cursor {
+                continue;
+            }
+            if range.start <= cursor {
+                covered_until = covered_until.max(range.end);
+            } else {
+                next_reserved = next_reserved.min(range.start);
+            }
+        }
+    }
+    (covered_until, next_reserved)
 }
 
 /// Both ranges are half-open, aligned and nonempty. They are contiguous
@@ -131,23 +197,7 @@ impl Gp10xGeometry {
             .checked_add(request.min_user_bytes)
             .ok_or(GeometryError::RequestOverflow)?;
 
-        let groups = reservations.groups()?;
-        let mut count = 0;
-        for (kind, ranges) in &groups {
-            if ranges.len() > MAX_RESERVATIONS - count {
-                return Err(GeometryError::TooManyReservations);
-            }
-            count += ranges.len();
-            for (index, &range) in ranges.iter().enumerate() {
-                if range.start >= range.end || range.end > limit {
-                    return Err(GeometryError::InvalidReservation {
-                        kind: *kind,
-                        index,
-                        range,
-                    });
-                }
-            }
-        }
+        let groups = reservations.validated_groups(limit)?;
         if required > limit {
             return Err(GeometryError::NoSpace);
         }
@@ -158,20 +208,7 @@ impl Gp10xGeometry {
         let mut cursor = 0;
         let mut best: Option<Range> = None;
         while cursor < limit {
-            let mut covered_until = cursor;
-            let mut next_reserved = limit;
-            for (_, ranges) in &groups {
-                for range in *ranges {
-                    if range.end <= cursor {
-                        continue;
-                    }
-                    if range.start <= cursor {
-                        covered_until = covered_until.max(range.end);
-                    } else {
-                        next_reserved = next_reserved.min(range.start);
-                    }
-                }
-            }
+            let (covered_until, next_reserved) = union_at(&groups, cursor, limit);
             if covered_until > cursor {
                 cursor = covered_until;
                 continue;

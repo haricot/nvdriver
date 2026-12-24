@@ -1,9 +1,10 @@
 //! Unwired GP10x reservation observation adapter to the real GPU lease.
 //! This is not a full reservation supplier or a runtime activation gate.
+use crate::gp10x_reservation_audit::ReservationAudit;
 use crate::gpu::{GpuLease, LockedGpuRegisters};
 use nv_rs_core::{
     gpu::{
-        gp10x_vpr_scrub::{ProtectionEnvelope, ProtectionSnapshot},
+        gp10x_vpr_scrub::ProtectionSnapshot,
         legacy_hal::chip::{profile_for_arch_impl, ChipId},
     },
     mmu::{
@@ -20,16 +21,6 @@ pub(crate) enum QuarantineState {
     UnverifiedEngineStop,
     UnconfirmedPmcReturn,
     LeaseLost,
-}
-
-/// Read-only reservation audit snapshot including the conservative VPR/WPR2/+ca8 envelope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ReservationAudit {
-    pub(crate) capacity: Gp10xCapacity,
-    pub(crate) snapshot: ProtectionSnapshot,
-    pub(crate) envelope: ProtectionEnvelope,
-    pub(crate) vpr_locked: bool,
-    pub(crate) wpr2_active: bool,
 }
 
 /// Holds the actual owner's lease and borrows its already-held operation
@@ -129,14 +120,7 @@ impl<'a> ReservationProvider<'a> {
                 self.quarantine(QuarantineState::SelectorRecoveryPending);
                 -116
             })?;
-        let envelope = snapshot.protection_envelope(capacity.addressable_bytes());
-        Ok(ReservationAudit {
-            capacity,
-            snapshot,
-            envelope,
-            vpr_locked: snapshot.vpr_locked(),
-            wpr2_active: snapshot.wpr2_active(),
-        })
+        Ok(ReservationAudit::from_snapshot(capacity, snapshot))
     }
 
     /// Diagnostic data only. It is not a transferable ownership capability.

@@ -4,18 +4,10 @@
 use nv_rs_core::{
     compute::pascal,
     fifo::{USERD_GP_GET, USERD_GP_PUT},
+    gpu::gp104_compute::roundtrip::{self, Challenge, Completion, Request},
 };
 
-const PAGES: pascal::Bindings = pascal::Bindings {
-    fifo: FIFO_VA,
-    input: INPUT,
-    output: OUTPUT,
-    program: FIFO_VA + 4 * Bar1::PAGE,
-    constants: FIFO_VA + 5 * Bar1::PAGE,
-    qmd: FIFO_VA + 6 * Bar1::PAGE,
-    completion: FIFO_VA + 7 * Bar1::PAGE,
-    push: FIFO_VA + 8 * Bar1::PAGE,
-};
+const PAGES: pascal::Bindings = roundtrip::bindings(FIFO_VA).unwrap();
 
 fn userd(tx: &Transaction<Model>, field: u64, write: Option<u32>) -> Result<u32, NvStatus> {
     let m = tx.backend();
@@ -65,7 +57,7 @@ fn slot_phys(tx: &Transaction<Model>, index: u32) -> Result<u64, NvStatus> {
 
 fn queue_access<T>(
     tx: &Transaction<Model>,
-    op: impl FnOnce(&pascal::LaunchQueue, u32, u32, u32) -> T,
+    op: impl FnOnce(&mut roundtrip::Channel<'_>, u32, u32, u32) -> T,
 ) -> Result<T, NvStatus> {
     let m = tx.backend();
     let get = userd(tx, USERD_GP_GET, None)?;
@@ -79,7 +71,7 @@ fn queue_access<T>(
 }
 
 struct Packet {
-    launch: pascal::Launch,
+    request: Request,
     push: [u8; pascal::PUSH_BYTES],
     qmd: [u8; pascal::QMD_BYTES],
     cb: [u8; pascal::CB0_BYTES],
@@ -87,23 +79,35 @@ struct Packet {
 
 impl Packet {
     fn new(threads: u32, sequence: u32, delta: u32) -> Self {
-        let launch = PAGES.launch(threads, sequence, delta).unwrap();
+        Self::encode(Request::Transport(
+            PAGES.launch(threads, sequence, delta).unwrap(),
+        ))
+    }
+
+    fn encode(request: Request) -> Self {
         let mut packet = Self {
-            launch,
+            request,
             push: [0; pascal::PUSH_BYTES],
             qmd: [0; pascal::QMD_BYTES],
             cb: [0; pascal::CB0_BYTES],
         };
-        packet.launch.write_qmd(&mut packet.qmd);
-        packet.launch.write_push(&mut packet.push).unwrap();
-        packet.launch.write_constants(&mut packet.cb);
+        packet.request.launch().write_qmd(&mut packet.qmd);
+        packet
+            .request
+            .launch()
+            .write_push(&mut packet.push)
+            .unwrap();
+        packet.request.launch().write_constants(&mut packet.cb);
         packet
     }
 
     fn compare_original(&self, vector: &[u8]) {
         assert_eq!(self.qmd, vector[..256]);
         assert_eq!(self.push, vector[256..296]);
-        assert_eq!(self.launch.entry().to_le_bytes(), vector[296..304]);
+        assert_eq!(
+            self.request.launch().entry().to_le_bytes(),
+            vector[296..304]
+        );
         assert_eq!(self.cb[..0x140], vector[304..]);
     }
 
@@ -135,10 +139,8 @@ impl Packet {
         let e = &tx.backend().engine;
         queue_access(tx, |q, get, put, signal| {
             q.issue_slot(
-                &self.launch,
-                get,
-                put,
-                signal,
+                &self.request,
+                (get, put, signal),
                 |slot| {
                     let addr = slot_phys(tx, slot)?;
                     transfer_page(tx, PAGES.program, code, true)?;
@@ -150,7 +152,7 @@ impl Packet {
                     ] {
                         transfer_page(tx, page, &mut bytes.to_vec(), true)?;
                     }
-                    e.pramin_write64_checked(addr, self.launch.entry().0)
+                    e.pramin_write64_checked(addr, self.request.launch().entry().0)
                         .map_err(|e| e.0)?;
                     after_stage();
                     // PRAMIN transport in the fixture. The WC aperture and
@@ -160,8 +162,9 @@ impl Packet {
                     for va in [PAGES.fifo, PAGES.fifo + Bar1::PAGE] {
                         mapped_page(tx, va)?;
                     }
-                    queue_access(tx, |_, get, put, signal| (get, put, signal))
+                    Ok(())
                 },
+                || queue_access(tx, |_, get, put, signal| (get, put, signal)),
                 |next| {
                     // Model the two ordering points around the one USERD
                     // write (libcuda 0x460af0). The emulator checks SFENCE.
@@ -202,7 +205,7 @@ impl Packet {
             .backend()
             .engine
             .pramin_read64_checked(slot_phys(tx, slot)?)?;
-        if entry != self.launch.entry().0 {
+        if entry != self.request.launch().entry().0 {
             return Err(status::INVALID_STATE);
         }
         let mut push = [0; pascal::PUSH_BYTES];
@@ -238,10 +241,16 @@ impl Packet {
         })
     }
 
-    fn completed(&self, tx: &Transaction<Model>) -> Result<bool, NvStatus> {
+    fn completion(&self, tx: &Transaction<Model>) -> Result<Option<Completion>, NvStatus> {
         queue_access(tx, |q, get, put, signal| {
-            q.observe_release(&self.launch, get, put, signal)
+            q.observe_release(&self.request, (get, put, signal), || {
+                tx.backend().engine.flush_pascal_bar1().is_ok()
+            })
         })
+    }
+
+    fn completed(&self, tx: &Transaction<Model>) -> Result<bool, NvStatus> {
+        self.completion(tx).map(|result| result.is_some())
     }
 
     fn assert_unpublished(&mut self, tx: &Transaction<Model>, code: &mut [u8]) {
@@ -290,7 +299,7 @@ fn gp104_resident_pascal_ring_guards_and_wrap() {
     userd(&tx, USERD_GP_GET, Some(last)).unwrap();
     let e = &tx.backend().engine;
     let signal = mapped_page(&tx, PAGES.completion).unwrap().0;
-    e.pramin_write32_checked(signal, packet.launch.payload())
+    e.pramin_write32_checked(signal, packet.request.launch().payload())
         .unwrap();
     assert!(packet.submit(&tx, &mut code).is_err());
     assert_eq!(userd(&tx, USERD_GP_PUT, None).unwrap(), last);
@@ -516,6 +525,95 @@ fn gp104_resident_posted_packet_visibility() {
         }
         m.mock
             .with(|io| assert!(io.posted.take().unwrap().pending.is_empty()));
+        tx.retire().unwrap();
+    }
+}
+
+fn staged_challenge(tx: &Transaction<Model>, id: CaptureId, fifo: u64) -> Packet {
+    let trial = Challenge::new(id, fifo, 32, 1, 7).unwrap();
+    let mut input = [0; Bar1::PAGE as usize];
+    let mut output = [0; Bar1::PAGE as usize];
+    trial.prepare_pages(&mut input, &mut output);
+    copy_page(tx, INPUT, &mut input, true).unwrap();
+    copy_page(tx, OUTPUT, &mut output, true).unwrap();
+    Packet::encode(Request::Add(trial))
+}
+
+#[test]
+fn gp104_resident_challenge_checks_staged_data_and_link_before_put() {
+    assert!(roundtrip::bindings(u64::MAX - Bar1::PAGE + 1).is_none());
+    for case in 0..4 {
+        let (mut tx, _, mut code) = transport_packet();
+        tx.activate().unwrap();
+        let id = maxq_id(if case == 0 { 2 } else { 1 });
+        let fifo = if case == 1 {
+            FIFO_VA + Bar1::PAGE
+        } else {
+            FIFO_VA
+        };
+        let mut packet = staged_challenge(&tx, id, fifo);
+        let e = &tx.backend().engine;
+        let page = if case == 2 { INPUT } else { OUTPUT };
+        let address = mapped_page(&tx, page).unwrap().0 + Bar1::PAGE - 4;
+        let original = e.pramin_read32_checked(address).unwrap();
+        let mut staged = false;
+        let result = packet.submit_checked(&tx, &mut code, || {
+            staged = true;
+            e.pramin_write32_checked(address, original ^ 1).unwrap();
+        });
+        assert!(result.is_err());
+        assert_eq!(staged, case >= 2);
+        assert_eq!(userd(&tx, USERD_GP_PUT, None).unwrap(), 0);
+        e.pramin_write32_checked(address, original).unwrap();
+        assert!(queue_access(&tx, |_, _, _, _| ()).is_err());
+        tx.retire().unwrap();
+    }
+}
+
+#[test]
+fn gp104_resident_challenge_release_alone_never_confirms_data() {
+    // Fault injections on the memory model. Only the cubin test interprets
+    // real SM61 instructions. Do not treat these synthetic stores as GPU I/O.
+    for case in 0..5 {
+        let (mut tx, _, mut code) = transport_packet();
+        tx.activate().unwrap();
+        let mut packet = staged_challenge(&tx, maxq_id(1), FIFO_VA);
+        let slot = packet.submit(&tx, &mut code).unwrap();
+        let fetched = packet.fetch(&tx, slot, &code).unwrap();
+        let m = tx.backend();
+        let e = &m.engine;
+        let input = mapped_page(&tx, INPUT).unwrap().0;
+        let output = mapped_page(&tx, OUTPUT).unwrap().0;
+        for lane in 0..32 {
+            let at = lane * 4;
+            let source = e.pramin_read32_checked(input + at).unwrap();
+            e.pramin_write32_checked(output + at, source.wrapping_add(7))
+                .unwrap();
+        }
+        let signal = mapped_page(&tx, fetched.release).unwrap().0;
+        e.pramin_write32_checked(signal, fetched.payload).unwrap();
+        // An identical transport packet cannot consume a measured launch.
+        assert!(!Packet::new(32, 1, 7).completed(&tx).unwrap());
+        let addr = match case {
+            0 => output + 31 * 4,
+            1 => output + Bar1::PAGE - 4,
+            2 => input,
+            3 => mapped_page(&tx, PAGES.constants).unwrap().1,
+            _ => {
+                m.mock
+                    .with(|io| io.fail_bus_flush_after = Some(io.bus_flushes));
+                signal
+            }
+        };
+        let original = e.pramin_read32_checked(addr).unwrap();
+        if case < 4 {
+            e.pramin_write32_checked(addr, original ^ 1).unwrap();
+        }
+        assert!(packet.completion(&tx).is_err(), "case {case}");
+        e.pramin_write32_checked(addr, original).unwrap();
+        m.mock.with(|io| io.fail_bus_flush_after = None);
+        assert!(packet.completion(&tx).is_err());
+        assert!(m.owner.occupied());
         tx.retire().unwrap();
     }
 }

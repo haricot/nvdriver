@@ -751,6 +751,23 @@ static int window_run(struct nv_rs_retained *p, void *memory,
                       struct gp104_images *fw) { return -EOPNOTSUPP; }
 #endif
 
+/* Called before PCI removal, power transitions, shutdown and AER. A
+ * registered compute lease never shares the private console provider. */
+static void gp104_revoke(struct pci_dev *pdev)
+{
+    gp104_provider_revoke(pdev);
+#ifndef NV_RS_PCI_TEST_EDU
+    if (nv_rs_pci_gp104_maxq(pdev)) {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(pci_get_drvdata(pdev));
+
+        if (lease) {
+            nv_rs_pci_gp104_compute_revoke(lease);
+            nv_rs_pci_put(lease);
+        }
+    }
+#endif
+}
+
 static bool gp104_dma_observe;
 module_param(gp104_dma_observe, bool, 0400);
 MODULE_PARM_DESC(gp104_dma_observe, "Laboratory only: drain GP104 PCI DMA and sample FIFO without runtime ownership");
@@ -1225,7 +1242,7 @@ static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    gp104_provider_revoke(pdev);
+    gp104_revoke(pdev);
     if (!owner) return;
 #ifdef CONFIG_PCI_IOV
     if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
@@ -1524,7 +1541,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     int decision, error;
     bool diagnostic_locked, lost;
 
-    gp104_provider_revoke(pdev);
+    gp104_revoke(pdev);
     if (!owner)
         return 0;
     nv_rs_pm_flush_runtime_err_recovery(owner);
@@ -1653,7 +1670,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     bool was_revoked = false;
     int decision, error;
 
-    gp104_provider_revoke(pdev);
+    gp104_revoke(pdev);
     if (!owner)
         return 0;
     nv_rs_pm_flush_runtime_err_recovery(owner);
@@ -1791,13 +1808,13 @@ static int nv_rs_pmops_freeze(struct device *dev)
 
 static int nv_rs_pmops_thaw(struct device *dev)
 {
-    gp104_provider_revoke(to_pci_dev(dev));
+    gp104_revoke(to_pci_dev(dev));
     return 0;
 }
 
 static int nv_rs_pmops_poweroff(struct device *dev)
 {
-    gp104_provider_revoke(to_pci_dev(dev));
+    gp104_revoke(to_pci_dev(dev));
     return 0;
 }
 
@@ -1816,7 +1833,7 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     u32 gpu_id;
     int decision, error = 0;
 
-    gp104_provider_revoke(pdev);
+    gp104_revoke(pdev);
     if (!owner)
         return 0;
     if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner))
@@ -1851,7 +1868,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     u32 quarantine_state;
     int decision, error;
 
-    gp104_provider_revoke(pdev);
+    gp104_revoke(pdev);
     if (!owner)
         return 0;
     gpu_id = nv_rs_pdev_gpu_id(pdev);
@@ -1959,7 +1976,7 @@ extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    gp104_provider_revoke(pdev);
+    gp104_revoke(pdev);
     if (owner) {
         /* shutdown does not wait for modeset opens: stock nv_pci_shutdown calls nv_pci_remove_helper with
          * block_if_gpu_in_use = false (615.71.09 nv-pci.c:2739, 2985) */
@@ -1975,7 +1992,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     bool worker_stopped = true;
-    gp104_provider_revoke(pdev);
+    gp104_revoke(pdev);
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
     /* Contain DMA immediately before waiting on the runtime worker, bound the
      * wait so PCIe AER receives the recovery decision promptly, and reassert
@@ -2021,7 +2038,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
 
-    gp104_provider_revoke(pdev);
+    gp104_revoke(pdev);
     if (gp104_dma_observe)
         return PCI_ERS_RESULT_DISCONNECT;
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
@@ -2144,7 +2161,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 static void nv_rs_aer_resume(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    gp104_provider_revoke(pdev);
+    gp104_revoke(pdev);
     if (owner) {
         /* Reclaim any runtime worker whose stop timed out during error_detected
          * and retired while the PCIe slot was being reset. */

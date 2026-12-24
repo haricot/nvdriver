@@ -41,6 +41,79 @@ fn gp104() -> Gp10xCapacity {
     capacity(ChipId::Gp104, 0x208)
 }
 
+#[test]
+fn allocation_coverage_matches_byte_map_across_adjacent_and_overlapping_claims() {
+    // Enumerate every pattern of holes, present the spans in reverse order
+    // and add an overlapping, differently classified exclusion.
+    for mask in 0u32..256 {
+        let spans: Vec<_> = (0..8)
+            .rev()
+            .filter(|&bit| mask & (1 << bit) != 0)
+            .map(|start| Range {
+                start,
+                end: start + 1,
+            })
+            .collect();
+        let inventory = ReservationInventory {
+            existing_allocations: Some(&spans),
+            display: Some(&[Range { start: 3, end: 5 }]),
+            ..empty()
+        };
+        for start in 0..8 {
+            for end in start + 1..=8 {
+                let expected = (start..end).all(|i| (mask | 0x18) & (1 << i) != 0);
+                assert_eq!(
+                    inventory.covers_claims(gp104(), [Range { start, end }]),
+                    Ok(expected),
+                    "{mask:#x} [{start}, {end})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn allocation_coverage_refuses_unknown_invalid_and_excess_evidence_even_with_no_claims() {
+    let c = gp104();
+    let top = c.addressable_bytes();
+    let full = Range { start: 0, end: top };
+    let excess = [full; MAX_RESERVATIONS + 1];
+    let unknown = ReservationInventory {
+        other: None,
+        ..empty()
+    };
+    let invalid = ReservationInventory {
+        other: Some(&[Range { start: 0, end: 0 }]),
+        ..empty()
+    };
+    let too_many = ReservationInventory {
+        other: Some(&excess),
+        ..empty()
+    };
+    for inventory in [unknown, invalid, too_many] {
+        assert_eq!(
+            inventory.covers_claims(c, []).unwrap_err(),
+            Gp10xGeometry::plan(c, inventory, req(PAGE, PAGE)).unwrap_err()
+        );
+    }
+    let ranges = [full];
+    let inventory = ReservationInventory {
+        firmware: Some(&ranges),
+        ..empty()
+    };
+    assert_eq!(inventory.covers_claims(c, [full]), Ok(true));
+    for claim in [
+        Range { start: 1, end: 1 },
+        Range { start: 1, end: 0 },
+        Range {
+            start: top - 1,
+            end: top + 1,
+        },
+    ] {
+        assert_eq!(inventory.covers_claims(c, [full, claim]), Ok(false));
+    }
+}
+
 fn overlaps(a: Range, b: Range) -> bool {
     a.start < b.end && b.start < a.end
 }

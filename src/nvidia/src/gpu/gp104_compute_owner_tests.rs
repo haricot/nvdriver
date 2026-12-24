@@ -169,14 +169,16 @@ fn retained_refuses_diagnostics_even_with_a_successful_golden_report() {
     let cache = cache();
     let mut provider = Provider::new(layout, cache.owner());
     let mut slot = residency::Residency::new();
+    let mut state = DeviceState::default();
     for origin in [Origin::Synthetic, Origin::PhysicalDiagnostic] {
         provider.origin = origin;
         assert_eq!(
             Retained::acquire(
+                &mut state,
                 &mut slot,
                 &mut provider,
                 cache.published(cache.owner()).unwrap(),
-                layout
+                &layout
             )
             .err(),
             Some(Error::Grants)
@@ -190,6 +192,7 @@ fn retained_requires_full_exclusion_same_cache_and_current_generation() {
     let first = layout(1);
     let c = cache();
     let mut slot = residency::Residency::new();
+    let mut state = DeviceState::default();
     let view = || c.published(c.owner()).unwrap();
     for case in 0..10 {
         let mut provider = Provider::new(first, c.owner());
@@ -206,34 +209,35 @@ fn retained_requires_full_exclusion_same_cache_and_current_generation() {
             _ => provider.coverage.grants.vram = Some(layout(2).binding.id),
         }
         assert_eq!(
-            Retained::acquire(&mut slot, &mut provider, view(), first).err(),
+            Retained::acquire(&mut state, &mut slot, &mut provider, view(), &first).err(),
             Some(Error::Grants)
         );
         assert!(slot.occupied().is_none());
     }
     let mut p = Provider::new(first, c.owner());
     {
-        let mut held = Retained::acquire(&mut slot, &mut p, view(), first).unwrap();
+        let mut held = Retained::acquire(&mut state, &mut slot, &mut p, view(), &first).unwrap();
         assert!(held.bound_layout().is_some());
         held.release_after_quiescence().unwrap();
         assert_eq!(held.release_after_quiescence(), Err(Error::Binding));
     }
     assert_eq!(p.drains, 1);
     assert_eq!(
-        Retained::acquire(&mut slot, &mut p, view(), first).err(),
+        Retained::acquire(&mut state, &mut slot, &mut p, view(), &first).err(),
         Some(Error::Residency(residency::Error::StaleCapture))
     );
     let fresh = layout(2);
     let mut p = Provider::new(fresh, c.owner());
     {
-        let _lost = Retained::acquire(&mut slot, &mut p, view(), fresh).unwrap();
+        let _lost = Retained::acquire(&mut state, &mut slot, &mut p, view(), &fresh).unwrap();
     }
     assert!(slot.occupied().is_some());
     assert_eq!(p.drains, 0);
+    let mut state = DeviceState::default();
     let next = layout(3);
     let mut p = Provider::new(next, c.owner());
     assert_eq!(
-        Retained::acquire(&mut slot, &mut p, view(), next).err(),
+        Retained::acquire(&mut state, &mut slot, &mut p, view(), &next).err(),
         Some(Error::Residency(residency::Error::Busy))
     );
 }
@@ -244,9 +248,16 @@ fn retained_keeps_all_claims_until_complete_drain_and_revalidation() {
     let c = cache();
     let mut p = Provider::new(layout, c.owner());
     let mut slot = residency::Residency::new();
+    let mut state = DeviceState::default();
     let ready = p.drain;
-    let mut held =
-        Retained::acquire(&mut slot, &mut p, c.published(c.owner()).unwrap(), layout).unwrap();
+    let mut held = Retained::acquire(
+        &mut state,
+        &mut slot,
+        &mut p,
+        c.published(c.owner()).unwrap(),
+        &layout,
+    )
+    .unwrap();
     for case in 0..6 {
         let mut q = ready;
         match case {
@@ -272,24 +283,13 @@ fn retained_keeps_all_claims_until_complete_drain_and_revalidation() {
     assert!(slot.occupied().is_none());
 }
 
-#[test]
-fn retained_rechecks_the_provider_before_each_fifo_use_and_latches_loss() {
-    let layout = layout(1);
-    let c = cache();
-    let mut provider = Provider::new(layout, c.owner());
-    let mut slot = residency::Residency::new();
+fn bind_test_fifo(held: &mut Retained<'_, Provider>) -> [[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT] {
+    let layout = held.layout;
     let binding = layout.binding;
     let (d, e) = fixture::discovery(binding, 0xeb100);
     let plan = Plan::new(binding, d, e).unwrap();
     let a = plan.allocations();
     let mut bases = a.runlists().map(|pair| pair.map(|r| r.start));
-    let mut held = Retained::acquire(
-        &mut slot,
-        &mut provider,
-        c.published(c.owner()).unwrap(),
-        layout,
-    )
-    .unwrap();
     held.bind_runtime_memory(
         &plan,
         EngineMemory {
@@ -303,14 +303,91 @@ fn retained_rechecks_the_provider_before_each_fifo_use_and_latches_loss() {
         4096,
     )
     .unwrap();
+    bases
+}
+
+#[test]
+fn retained_rechecks_the_provider_before_each_fifo_use_and_latches_loss() {
+    let layout = layout(1);
+    let c = cache();
+    let mut provider = Provider::new(layout, c.owner());
+    let mut slot = residency::Residency::new();
+    let mut state = DeviceState::default();
+    let mut held = Retained::acquire(
+        &mut state,
+        &mut slot,
+        &mut provider,
+        c.published(c.owner()).unwrap(),
+        &layout,
+    )
+    .unwrap();
+    let bases = bind_test_fifo(&mut held);
     assert!(held.fifo_matches(&bases));
     held.provider.coverage.grants.fifo[0] = None;
     assert!(!held.fifo_matches(&bases));
     assert_eq!(held.release_after_quiescence(), Err(Error::Grants));
     assert_eq!(held.provider.drains, 0);
-    held.provider.coverage.grants.fifo[0] = Some(binding.id);
+    held.provider.coverage.grants.fifo[0] = Some(layout.binding.id);
     assert!(!held.fifo_matches(&bases));
-    assert!(held.owner.fifo.is_some());
+    assert!(held.owner.state.fifo.is_some());
     held.release_after_quiescence().unwrap();
     assert!(slot.occupied().is_none());
+}
+
+#[test]
+fn retained_closes_producers_and_waits_for_the_published_release() {
+    use roundtrip::{Completion, Request};
+    let layout = layout(1);
+    let c = cache();
+    let pages = roundtrip::bindings(0x2_0040_0000).unwrap();
+    let packet = Request::Transport(pages.launch(32, 1, 7).unwrap());
+    for (stage, publish) in [(Err(()), Ok(())), (Ok(()), Err(())), (Ok(()), Ok(()))] {
+        let mut provider = Provider::new(layout, c.owner());
+        let mut slot = residency::Residency::new();
+        let mut state = DeviceState::default();
+        let mut held = Retained::acquire(
+            &mut state,
+            &mut slot,
+            &mut provider,
+            c.published(c.owner()).unwrap(),
+            &layout,
+        )
+        .unwrap();
+        bind_test_fifo(&mut held);
+        let sample = (0, 0, 0);
+        let fifo = held.owner.state.fifo.as_ref().unwrap();
+        let result = fifo.issue(&packet, sample, |_| stage.map(|_| sample), |_| publish);
+        assert_eq!(result, stage.and(publish).map(|()| Some(0)));
+        if stage.is_err() {
+            // No PUT was attempted. The reservation alone cannot own DMA.
+            held.release_after_quiescence().unwrap();
+            assert_eq!(held.provider.drains, 1);
+            continue;
+        }
+        assert_eq!(held.release_after_quiescence(), Err(Error::Busy));
+        assert!(held.bound_layout().is_none() && held.owner.occupied());
+        assert_eq!(held.provider.drains, 0);
+        let fifo = held.owner.state.fifo.as_ref().unwrap();
+        let consume = |signal| fifo.consume(&packet, (1, 1, signal), |_, _| unreachable!());
+        assert_eq!(consume(0), None);
+        let completed = consume(packet.launch().payload());
+        if publish.is_err() {
+            // Even a matching word cannot retire uncertain publication.
+            assert_eq!(completed, None);
+            assert_eq!(held.release_after_quiescence(), Err(Error::Busy));
+            assert!(held.owner.occupied());
+            assert_eq!(held.provider.drains, 0);
+            continue;
+        }
+        assert_eq!(completed, Some(Completion::Transport));
+        let next = Request::Transport(pages.launch(32, 2, 7).unwrap());
+        let ready = (1, 1, packet.launch().payload());
+        assert_eq!(
+            fifo.issue::<()>(&next, ready, |_| unreachable!(), |_| unreachable!()),
+            Ok(None)
+        );
+        held.release_after_quiescence().unwrap();
+        assert_eq!(held.provider.drains, 1);
+        assert!(!held.owner.occupied());
+    }
 }

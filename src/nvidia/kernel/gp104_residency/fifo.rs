@@ -19,6 +19,7 @@ pub(crate) struct Storage {
     pub(super) scratch: TopologyScratch,
     pub(super) topology: Topology,
     spans: [[Range; 2]; 7],
+    pub(super) compute: core::mem::MaybeUninit<nv_rs_core::gpu::gp104_compute::DeviceState>,
 }
 
 #[must_use = "retain through firmware and FIFO retirement"]

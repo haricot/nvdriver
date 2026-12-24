@@ -72,6 +72,8 @@ mod gsp_bringup;
 #[cfg(not(nv_rs_edu_guest))]
 mod gsp_route;
 #[allow(dead_code)]
+mod gp10x_reservation_audit;
+#[allow(dead_code)]
 mod gp10x_reservation_provider;
 mod gv11b_platform;
 #[allow(dead_code)]

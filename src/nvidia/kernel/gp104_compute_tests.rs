@@ -286,7 +286,7 @@ impl Model {
     fn stage_engine(&mut self, plan: &Plan) -> Result<(), NvStatus> {
         let layout = self
             .owner
-            .bound_layout(self.layout, self.grants.get())
+            .bound_layout(&self.layout, self.grants.get())
             .ok_or(status::INVALID_STATE)?;
         let a = plan.allocations();
         let engine = &mut self.engine;
@@ -512,7 +512,10 @@ impl Model {
         }
     }
 
-    fn gp104_queue<T>(&self, op: impl FnOnce(&pascal::LaunchQueue) -> T) -> Result<T, NvStatus> {
+    fn gp104_queue<T>(
+        &self,
+        op: impl FnOnce(&mut roundtrip::Channel<'_>) -> T,
+    ) -> Result<T, NvStatus> {
         let cache = self
             .cache
             .published(self.cache.owner())
@@ -588,7 +591,7 @@ impl activation::Backend for Model {
                 self.mock
                     .with(|m| {
                         self.owner.release_after_quiescence(
-                            self.layout,
+                            &self.layout,
                             self.grants.get(),
                             self.quiesced,
                             m,
@@ -714,19 +717,19 @@ fn gp104_resident_requires_fresh_exclusive_grants_and_complete_protections() {
         m.owner.acquire(next, modeled_grants(maxq_id(2))),
         Err(Error::Residency(residency::Error::Busy))
     );
-    assert!(m.owner.bound_layout(next, grants).is_none());
+    assert!(m.owner.bound_layout(&next, grants).is_none());
     m.mock.with(|io| {
         assert_eq!(
-            m.owner.release_after_quiescence(layout, grants, false, io),
+            m.owner.release_after_quiescence(&layout, grants, false, io),
             Err(Error::Busy)
         );
         assert_eq!(
-            m.owner.release_after_quiescence(layout, missing, true, io),
+            m.owner.release_after_quiescence(&layout, missing, true, io),
             Err(Error::Binding)
         );
         assert!(m.owner.occupied());
         m.owner
-            .release_after_quiescence(layout, grants, true, io)
+            .release_after_quiescence(&layout, grants, true, io)
             .unwrap();
         assert_eq!(
             m.owner.acquire(layout, grants),
@@ -735,7 +738,7 @@ fn gp104_resident_requires_fresh_exclusive_grants_and_complete_protections() {
         let fresh = modeled_grants(maxq_id(2));
         m.owner.acquire(next, fresh).unwrap();
         m.owner
-            .release_after_quiescence(next, fresh, true, io)
+            .release_after_quiescence(&next, fresh, true, io)
             .unwrap();
     });
 }
@@ -849,8 +852,8 @@ fn retry_failed_drain(tx: &mut Transaction<Model>) {
     assert!(!tx.backend().owner.occupied());
 }
 
-const INPUT: u64 = FIFO_VA + 2 * Bar1::PAGE;
-const OUTPUT: u64 = INPUT + Bar1::PAGE;
+const INPUT: u64 = PAGES.input;
+const OUTPUT: u64 = PAGES.output;
 
 fn mapped_page(tx: &Transaction<Model>, va: u64) -> Result<(u64, u64), NvStatus> {
     let m = tx.backend();

@@ -50,7 +50,7 @@ impl RegisterIo for Probe {
     }
 }
 
-fn status(rc: i32) -> Result<(), i32> {
+pub(super) fn status(rc: i32) -> Result<(), i32> {
     if rc == 0 {
         Ok(())
     } else {

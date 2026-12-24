@@ -20,6 +20,8 @@ mod cursors;
 use cursors::Cursors;
 #[path = "gp104_nvdec_binding.rs"]
 mod binding;
+#[path = "gp104_handoff.rs"]
+pub mod handoff;
 #[path = "gp104_lsfm.rs"]
 mod lsfm;
 #[path = "gp104_nvdec_observe.rs"]
@@ -878,6 +880,77 @@ fn restore(
     Ok(())
 }
 
+fn scheduling_order(records: &[EngineRecord]) -> Result<([u32; 7], u32), i32> {
+    validate_records(records).map_err(|_| -71)?;
+    let mut masks = [0; 7];
+    let mut mask = 0u32;
+    for i in 0..9 {
+        let (list, _, _) = row(records, i).map_err(|_| -71)?;
+        let n = mask.count_ones() as usize;
+        if mask & (1 << list) == 0 {
+            mask |= 1 << list;
+            masks[n] = mask;
+        }
+    }
+    if mask != 127 {
+        return Err(-71);
+    }
+    let engines = disabled_mask(records)?;
+    Ok((masks, engines))
+}
+
+#[inline(never)]
+fn enabled_baseline(
+    io: &mut impl Io,
+    scratch: &mut TopologyScratch,
+    topo: &Topology,
+    engines: u32,
+) -> Result<[u32; 12], i32> {
+    let initial = sample(io, 1, engines)?;
+    let capacity = init::capacity(initial[0], None).map_err(|_| -22)?;
+    for (code, gr) in [(0xd, true), (0xe, false)] {
+        let size = request(capacity, gr).map_err(|_| -22)?.size;
+        io.note(code, u32::try_from(size).map_err(|_| -22)?);
+    }
+    empty(io, 0, 0x0f)?;
+    fifo::check_enabled(scratch, |r| read(io, r))?;
+    if !unchanged(scratch, topo) {
+        return Err(-116);
+    }
+    // Recheck the post-scan state before touching the scheduler.
+    // From here on all twelve words must match bit for bit.
+    let baseline = sample(io, 0x80, engines)?;
+    if !preflight(initial, &baseline) || !matches(&sample(io, 0xa0, engines)?, &baseline) {
+        return Err(-116);
+    }
+    Ok(baseline)
+}
+
+#[inline(never)]
+fn park_lists(
+    io: &mut impl Io,
+    masks: &[u32; 7],
+    attempted: &mut u32,
+    uncertain: &mut bool,
+    scratch: &mut TopologyScratch,
+    topo: &Topology,
+) -> Result<(), i32> {
+    let mut current = 0;
+    for (i, &next) in masks.iter().enumerate() {
+        change(io, current, next, || {
+            *attempted = i as u32 + 1;
+            *uncertain = true;
+        })?;
+        *uncertain = false;
+        current = next;
+        io.note(0x10 + i as u32, current);
+    }
+    parked(io, scratch, topo)?;
+    io.note(0x17, 127);
+    empty(io, 127, 0x1a)?;
+    Ok(())
+}
+
 impl Storage {
     #[inline(never)]
     fn prepare(&mut self, io: &mut impl Io) -> Result<([u32; 7], u32), i32> {
@@ -902,21 +975,7 @@ impl Storage {
             .construct_gp104(owner, &self.topology)
             .map_err(|_| -71)?;
         let cache = self.cache.published(owner).map_err(|_| -71)?;
-        validate_records(cache.records()).map_err(|_| -71)?;
-        let mut masks = [0; 7];
-        let mut mask = 0u32;
-        for i in 0..9 {
-            let (list, _, _) = row(cache.records(), i).map_err(|_| -71)?;
-            let n = mask.count_ones() as usize;
-            if mask & (1 << list) == 0 {
-                mask |= 1 << list;
-                masks[n] = mask;
-            }
-        }
-        if mask != 127 {
-            return Err(-71);
-        }
-        let engines = disabled_mask(cache.records())?;
+        let (masks, engines) = scheduling_order(cache.records())?;
         if io.nvdec_capacity() {
             if !io.nvdec_observe() {
                 return Err(-22);
@@ -964,23 +1023,7 @@ impl Storage {
         let (masks, engines) = self.prepare(io)?;
         let cache = self.cache.published(self.cache.owner()).map_err(|_| -116)?;
         let io = &mut binding::Bound::new(io, &cache, qualify)?;
-        let initial = sample(io, 1, engines)?;
-        let capacity = init::capacity(initial[0], None).map_err(|_| -22)?;
-        for (code, gr) in [(0xd, true), (0xe, false)] {
-            let size = request(capacity, gr).map_err(|_| -22)?.size;
-            io.note(code, u32::try_from(size).map_err(|_| -22)?);
-        }
-        empty(io, 0, 0x0f)?;
-        fifo::check_enabled(&mut self.scratch, |r| read(io, r))?;
-        if !unchanged(&self.scratch, &self.topology) {
-            return Err(-116);
-        }
-        // Recheck the post-scan state before touching the scheduler.
-        // From here on all twelve words must match bit for bit.
-        let baseline = sample(io, 0x80, engines)?;
-        if !preflight(initial, &baseline) || !matches(&sample(io, 0xa0, engines)?, &baseline) {
-            return Err(-116);
-        }
+        let baseline = enabled_baseline(io, &mut self.scratch, &self.topology, engines)?;
         if io.nvdec_qualify() {
             use crate::gpu::gp104_nvdec_signature::Signature;
             if Signature::from_pmu(baseline[7]) != Signature::Production {
@@ -995,19 +1038,14 @@ impl Storage {
         let mut nvdec = io.nvdec_observe().then(nvdec::Inputs::default);
         let mut uncertain = false;
         let op = (|| {
-            let mut current = 0;
-            for (i, &next) in masks.iter().enumerate() {
-                change(io, current, next, || {
-                    self.attempted = i as u32 + 1;
-                    uncertain = true;
-                })?;
-                uncertain = false;
-                current = next;
-                io.note(0x10 + i as u32, current);
-            }
-            parked(io, &mut self.scratch, &self.topology)?;
-            io.note(0x17, 127);
-            empty(io, 127, 0x1a)?;
+            park_lists(
+                io,
+                &masks,
+                &mut self.attempted,
+                &mut uncertain,
+                &mut self.scratch,
+                &self.topology,
+            )?;
             if let Some(inputs) = &mut nvdec {
                 io.note(0xf0, 1);
                 inputs.before(io, false)?;
@@ -1357,21 +1395,7 @@ impl Storage {
         let (masks, engines) = self.prepare(io)?;
         let cache = self.cache.published(self.cache.owner()).map_err(|_| -116)?;
         let io = &mut binding::Bound::new(io, &cache, true)?;
-        let initial = sample(io, 1, engines)?;
-        let capacity = init::capacity(initial[0], None).map_err(|_| -22)?;
-        for (code, gr) in [(0xd, true), (0xe, false)] {
-            let size = request(capacity, gr).map_err(|_| -22)?.size;
-            io.note(code, u32::try_from(size).map_err(|_| -22)?);
-        }
-        empty(io, 0, 0x0f)?;
-        fifo::check_enabled(&mut self.scratch, |r| read(io, r))?;
-        if !unchanged(&self.scratch, &self.topology) {
-            return Err(-116);
-        }
-        let baseline = sample(io, 0x80, engines)?;
-        if !preflight(initial, &baseline) || !matches(&sample(io, 0xa0, engines)?, &baseline) {
-            return Err(-116);
-        }
+        let baseline = enabled_baseline(io, &mut self.scratch, &self.topology, engines)?;
         {
             use crate::gpu::gp104_nvdec_signature::Signature;
             if Signature::from_pmu(baseline[7]) != Signature::Production {
@@ -1395,19 +1419,14 @@ impl Storage {
             ),
             i32,
         > = (|| {
-            let mut current = 0;
-            for (i, &next) in masks.iter().enumerate() {
-                change(io, current, next, || {
-                    self.attempted = i as u32 + 1;
-                    uncertain = true;
-                })?;
-                uncertain = false;
-                current = next;
-                io.note(0x10 + i as u32, current);
-            }
-            parked(io, &mut self.scratch, &self.topology)?;
-            io.note(0x17, 127);
-            empty(io, 127, 0x1a)?;
+            park_lists(
+                io,
+                &masks,
+                &mut self.attempted,
+                &mut uncertain,
+                &mut self.scratch,
+                &self.topology,
+            )?;
             io.note(0xf0, 1);
             nvdec.before(io, false)?;
             let first = protections(io, probe, &saved, 0x20)?;

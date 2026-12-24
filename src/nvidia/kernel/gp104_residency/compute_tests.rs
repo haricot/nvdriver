@@ -33,6 +33,12 @@ unsafe extern "C" {
     fn fixture_mmio_writes() -> u32;
     fn fixture_register_accesses() -> u32;
     fn fixture_module_pins() -> u32;
+    fn fixture_transfer_init(wpr: *const u32, vpr: *const u32, ignore: u32);
+    fn fixture_transfer_revoke();
+    fn fixture_transfer_rotate(wpr: u32, vpr: u32);
+    fn fixture_mmio_fail_read(offset: u64);
+    fn fixture_transfer_result(out: *mut u32) -> u32;
+    fn fixture_set_dma_pending(pending: bool);
 }
 
 fn set(reg: u32, value: u32) {
@@ -41,6 +47,10 @@ fn set(reg: u32, value: u32) {
 }
 
 fn board(f: impl FnOnce(&GpuLease, &mut LockedGpuRegisters)) {
+    board_with_writes(0, f)
+}
+
+fn board_with_writes(expected: u32, f: impl FnOnce(&GpuLease, &mut LockedGpuRegisters)) {
     unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
         0
     }
@@ -108,7 +118,7 @@ fn board(f: impl FnOnce(&GpuLease, &mut LockedGpuRegisters)) {
         let pins = fixture_module_pins();
         f(&lease, &mut guard);
         assert_eq!(fixture_module_pins(), pins);
-        assert_eq!(fixture_mmio_writes(), 0);
+        assert_eq!(fixture_mmio_writes(), expected);
         drop(guard);
         drop(lease);
         gpu::nv_rs_gpu_release_driver(raw);
@@ -254,7 +264,16 @@ unsafe impl Exclusion for Mock {
             value: self.coverage,
         }
     }
-    fn drain(&mut self, _: &GpuLease) -> Observation<Quiescence> {
+    fn finish(
+        &mut self,
+        _: &GpuLease,
+        _: &mut GpuRegisters,
+        _: &mut TopologyScratch,
+        _: &Topology,
+    ) -> Result<(), i32> {
+        Ok(())
+    }
+    fn drain(&mut self, _: &GpuLease, _: &mut GpuRegisters) -> Observation<Quiescence> {
         Observation::Supplied {
             id: self.id,
             origin: self.origin,
@@ -427,6 +446,105 @@ fn allocator_and_inventory_must_independently_exclude_live_regions() {
     });
 }
 
+mod inventory_checks {
+    use super::*;
+    use crate::gp10x_reservation_audit::ReservationAudit;
+
+    #[test]
+    fn even_one_unreported_allocator_byte_outside_the_grant_refuses_staging() {
+        let start = maxq::SCREEN.end;
+        let end = start + 4096;
+        let firmware = [
+            Range {
+                start: 0,
+                end: start,
+            },
+            Range {
+                start: end,
+                end: maxq::WORK.end,
+            },
+            Range {
+                start: HIGH,
+                end: maxq::TOP,
+            },
+        ];
+        let partial = [Range {
+            start,
+            end: end - 1,
+        }];
+        let complete = [Range { start, end }];
+        for protected in [false, true] {
+            let mut regions = table();
+            regions
+                .insert(Region {
+                    base: start,
+                    limit: end - 1,
+                    protected,
+                    reserved: !protected,
+                    ..Region::default()
+                })
+                .unwrap();
+            let old = regions;
+            let mut scratch = RegionTable::new();
+            let mut input = inventory(&mut regions, &mut scratch);
+            input.snapshot.inventory.firmware = Some(&firmware);
+            input.snapshot.inventory.existing_allocations = Some(&partial);
+            // The grant still fits, and all known exclusions avoid free
+            // memory. Only the reverse check can detect the missing byte.
+            assert_eq!(
+                validate_regions(input.regions, &input.snapshot, maxq::TOP),
+                Ok(())
+            );
+            assert_eq!(input.stage_regions(), Err(-16));
+            assert!(input.scratch.regions().is_empty());
+            input.snapshot.inventory.existing_allocations = Some(&complete);
+            assert!(input.stage_regions().is_ok());
+            assert_eq!(regions, old);
+        }
+    }
+
+    #[test]
+    fn audit_checks_raw_words_even_if_capacity_or_protection_bounds_are_identical() {
+        let mut regions = table();
+        let mut scratch = RegionTable::new();
+        let input = inventory(&mut regions, &mut scratch);
+        let snapshot = snap_after_scrub();
+        let audit = ReservationAudit {
+            capacity: input.snapshot.capacity,
+            snapshot,
+            envelope: snapshot.protection_envelope(maxq::TOP),
+            vpr_locked: false,
+            wpr2_active: false,
+        };
+        assert_eq!(input.verify_audit(&audit), Ok(()));
+        for case in 0..10 {
+            let mut stale = audit;
+            match case {
+                0 => {
+                    stale.capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x109).unwrap();
+                    assert_eq!(stale.capacity.addressable_bytes(), maxq::TOP);
+                }
+                1 => {
+                    stale.snapshot.fwsec_scratch = Some([0x1e00, 0x2060_01d3]);
+                    assert_eq!(
+                        stale.snapshot.protection_envelope(maxq::TOP),
+                        audit.envelope
+                    );
+                }
+                2 => stale.snapshot.fwsec_scratch = None,
+                3 => stale.snapshot.vpr_start_word ^= 0x10,
+                4 => stale.snapshot.vpr_end_word ^= 0x10,
+                5 => stale.snapshot.wpr1[0] ^= 0x10,
+                6 => stale.snapshot.wpr2[1] ^= 0x10,
+                7 => stale.vpr_locked = true,
+                8 => stale.wpr2_active = true,
+                _ => stale.envelope.ca8 = None,
+            }
+            assert_eq!(input.verify_audit(&stale), Err(-116), "case {case}");
+        }
+    }
+}
+
 #[test]
 fn rechecks_parked_routes_and_scratch_while_held() {
     for case in 0..4 {
@@ -467,3 +585,7 @@ fn rechecks_parked_routes_and_scratch_while_held() {
         });
     }
 }
+
+
+#[path = "physical_tests.rs"]
+mod transfer;

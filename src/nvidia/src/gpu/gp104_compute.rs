@@ -34,6 +34,8 @@ use crate::{
 };
 use core::{borrow::BorrowMut, cell::Cell};
 
+pub mod roundtrip;
+
 /// Seven physical lists on this board. The 16 double buffers reserved by
 /// the legacy RM allocator describe storage only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +45,7 @@ pub struct Grants {
 }
 
 impl Grants {
-    pub fn covers(self, id: CaptureId) -> bool {
+    pub fn covers(&self, id: CaptureId) -> bool {
         self.vram == Some(id) && self.fifo.iter().all(|list| *list == Some(id))
     }
 }
@@ -238,6 +240,8 @@ pub struct GrLink {
     pub gpu: u32,
     pub cid: u32,
     pub tsg: u32,
+    pub gpfifo: u64,
+    pub entries: u32,
     pub instance: u64,
     pub root: u64,
     pub main: u64,
@@ -279,7 +283,12 @@ impl ResidentGr {
         nonzero >= gr::GOLDEN_MIN_NONZERO_DWORDS
     }
 
-    fn check_resident_gr(&self, io: &impl GrReadback) -> bool {
+    fn page_matches(&self, io: &(impl GrReadback + ?Sized), va: u64, phys: u64) -> bool {
+        let expected = crate::mmu::v2_map::encode_v2_pte(phys, 0, 0, false, false);
+        io.gr_pte(self.link.root, self.tables, va) == Some(expected)
+    }
+
+    fn check_resident_gr(&self, io: &(impl GrReadback + ?Sized)) -> bool {
         use crate::rmapi::{channel::PageDir, channel_image::PdbWords};
         let link = self.link;
         let base = PdbWords::new(
@@ -312,8 +321,7 @@ impl ResidentGr {
         {
             let mut phys = span.start;
             while phys < span.end {
-                let expected = crate::mmu::v2_map::encode_v2_pte(phys, 0, 0, false, false);
-                if io.gr_pte(link.root, self.tables, va + (phys - span.start)) != Some(expected) {
+                if !self.page_matches(io, va + (phys - span.start), phys) {
                     return false;
                 }
                 phys += Bar1::PAGE;
@@ -336,6 +344,8 @@ pub struct EngineMemory<'a> {
 
 struct Fifo {
     queue: LaunchQueue,
+    pending: Cell<Option<roundtrip::Flight>>,
+    retiring: bool,
     owner: engine_cache::Owner,
     main_bytes: u32,
     spans: [[Range; RUNLIST_BUFFERS]; 7],
@@ -351,34 +361,36 @@ impl Fifo {
     }
 }
 
-/// Retained in the serialized, per-device model across activation and cleanup
-/// retries. The claim is never handed out and the high-water mark survives
-/// release. Losing any grant closes admission without freeing the buffers.
-pub struct Owner<S = residency::Residency> {
-    gpu_id: u32,
-    residency: S,
+/// The fourteen list spans, launch and context state reside with the
+/// adapter. A kernel caller initializes this in preallocated storage.
+#[derive(Default)]
+pub struct DeviceState {
     current: Option<(Layout, residency::Claim)>,
     fifo: Option<Fifo>,
+}
+
+pub struct Owner<S = residency::Residency, D = DeviceState> {
+    gpu_id: u32,
+    residency: S,
+    state: D,
 }
 
 impl Owner {
     /// Standalone simulation only. This private slot cannot coordinate with a
     /// probe's display or firmware owners. Retained uses the device slot.
     pub const fn new(gpu_id: u32) -> Self {
-        Self::with_residency(gpu_id, residency::Residency::new())
+        Self {
+            gpu_id,
+            residency: residency::Residency::new(),
+            state: DeviceState {
+                current: None,
+                fifo: None,
+            },
+        }
     }
 }
 
-impl<S: BorrowMut<residency::Residency>> Owner<S> {
-    const fn with_residency(gpu_id: u32, residency: S) -> Self {
-        Self {
-            gpu_id,
-            residency,
-            current: None,
-            fifo: None,
-        }
-    }
-
+impl<S: BorrowMut<residency::Residency>, D: BorrowMut<DeviceState>> Owner<S, D> {
     pub fn acquire(&mut self, layout: Layout, grants: Grants) -> Result<(), Error> {
         let id = layout.binding.id;
         if id.gpu_id != self.gpu_id || !grants.covers(id) {
@@ -389,17 +401,23 @@ impl<S: BorrowMut<residency::Residency>> Owner<S> {
             .borrow_mut()
             .reserve_capture(layout.heap, id.generation)
             .map_err(Error::Residency)?;
-        self.current = Some((layout, claim));
+        // Keep the heap and the narrowed binding as separate stores. One
+        // aggregate layout copy becomes a forbidden kernel memcpy libcall.
+        let stored = Layout {
+            heap: core::hint::black_box(layout.heap),
+            ..layout
+        };
+        self.state.borrow_mut().current = Some((stored, claim));
         Ok(())
     }
 
     pub fn occupied(&self) -> bool {
-        self.current.is_some()
+        self.state.borrow().current.is_some()
     }
 
-    pub fn bound_layout(&self, layout: Layout, grants: Grants) -> Option<LegacyVramLayout> {
-        let (held, claim) = self.current.as_ref()?;
-        if *held != layout || !grants.covers(held.binding.id) {
+    pub fn bound_layout(&self, layout: &Layout, grants: Grants) -> Option<LegacyVramLayout> {
+        let (held, claim) = self.state.borrow().current.as_ref()?;
+        if held != layout || !grants.covers(held.binding.id) {
             return None;
         }
         claim.legacy_layout()
@@ -419,10 +437,10 @@ impl<S: BorrowMut<residency::Residency>> Owner<S> {
         cache: &engine_cache::Published<'_>,
         channels: u32,
     ) -> Result<(), Error> {
-        if self.fifo.is_some() {
+        if self.state.borrow().fifo.is_some() {
             return Err(Error::Busy);
         }
-        let (held, _) = self.current.as_ref().ok_or(Error::Binding)?;
+        let (held, _) = self.state.borrow().current.as_ref().ok_or(Error::Binding)?;
         if plan.binding() != held.binding || !grants.covers(held.binding.id) {
             return Err(Error::Binding);
         }
@@ -449,6 +467,8 @@ impl<S: BorrowMut<residency::Residency>> Owner<S> {
             .map_err(|_| Error::Fifo)?;
         let mut fifo = Fifo {
             queue: LaunchQueue::default(),
+            pending: Cell::new(None),
+            retiring: false,
             owner: cache.owner(),
             main_bytes: expected.main_context_word(),
             spans: [[Range { start: 0, end: 0 }; RUNLIST_BUFFERS]; 7],
@@ -462,7 +482,7 @@ impl<S: BorrowMut<residency::Residency>> Owner<S> {
         for (index, pair) in actual.runlists.iter_mut().enumerate() {
             *pair = fifo.addresses(index);
         }
-        self.fifo = Some(fifo);
+        self.state.borrow_mut().fifo = Some(fifo);
         Ok(())
     }
 
@@ -473,7 +493,9 @@ impl<S: BorrowMut<residency::Residency>> Owner<S> {
         cache: &engine_cache::Published<'_>,
         actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
     ) -> bool {
-        let (Some((held, _)), Some(fifo)) = (&self.current, &self.fifo) else {
+        let (Some((held, _)), Some(fifo)) =
+            (&self.state.borrow().current, &self.state.borrow().fifo)
+        else {
             return false;
         };
         grants.covers(held.binding.id)
@@ -499,11 +521,12 @@ impl<S: BorrowMut<residency::Residency>> Owner<S> {
         if !self.fifo_matches(grants, cache, actual) {
             return Err(Error::Fifo);
         }
-        let fifo = self.fifo.as_mut().ok_or(Error::Fifo)?;
+        let state = self.state.borrow_mut();
+        let fifo = state.fifo.as_mut().ok_or(Error::Fifo)?;
         if fifo.gr.is_some() || fifo.lost.replace(true) {
             return Err(Error::Busy);
         }
-        let (held, _) = self.current.as_ref().ok_or(Error::Binding)?;
+        let (held, _) = state.current.as_ref().ok_or(Error::Binding)?;
         let buffers = held.resident_buffers(plan, attrib_bytes)?;
         let a = plan.allocations();
         let link = io.gr_link().ok_or(Error::Context)?;
@@ -546,23 +569,52 @@ impl<S: BorrowMut<residency::Residency>> Owner<S> {
         cache: &engine_cache::Published<'_>,
         actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
         io: &impl GrReadback,
-        f: impl FnOnce(&LaunchQueue) -> T,
+        f: impl FnOnce(&mut roundtrip::Channel<'_>) -> T,
     ) -> Option<T> {
-        let fifo = self.fifo.as_ref()?;
+        self.with_checked_channel(
+            grants,
+            cache,
+            actual,
+            io,
+            &mut || self.fifo_matches(grants, cache, actual),
+            f,
+        )
+    }
+
+    fn with_checked_channel<T>(
+        &self,
+        grants: Grants,
+        cache: &engine_cache::Published<'_>,
+        actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+        io: &impl GrReadback,
+        current: &mut dyn FnMut() -> bool,
+        f: impl FnOnce(&mut roundtrip::Channel<'_>) -> T,
+    ) -> Option<T> {
+        let fifo = self.state.borrow().fifo.as_ref()?;
         let gr = fifo.gr.as_ref()?;
         if fifo.lost.get() || !self.fifo_matches(grants, cache, actual) || !gr.check_resident_gr(io)
         {
             fifo.lost.set(true);
             return None;
         }
-        Some(f(&fifo.queue))
+        let mut channel = roundtrip::Channel {
+            fifo,
+            gr,
+            io,
+            current,
+            layout: &self.state.borrow().current.as_ref()?.0,
+        };
+        channel
+            .admit()
+            .then(|| f(&mut channel))
+            .filter(|_| !fifo.lost.get())
     }
 
     /// Only after closing clients, quiescing DMA and retiring the secure tail.
     /// No grant, clock or firmware status is inferred from a successful return.
     pub fn release_after_quiescence(
         &mut self,
-        layout: Layout,
+        layout: &Layout,
         grants: Grants,
         retired: bool,
         io: &mut impl pramin::Registers,
@@ -571,13 +623,13 @@ impl<S: BorrowMut<residency::Residency>> Owner<S> {
             return Err(Error::Busy);
         }
         self.bound_layout(layout, grants).ok_or(Error::Binding)?;
-        let (_, claim) = self.current.as_ref().ok_or(Error::Binding)?;
+        let (_, claim) = self.state.borrow().current.as_ref().ok_or(Error::Binding)?;
         self.residency
             .borrow_mut()
             .retire_after_quiescence(claim, io)
             .map_err(Error::Residency)?;
-        self.fifo = None;
-        self.current = None;
+        self.state.borrow_mut().fifo = None;
+        self.state.borrow_mut().current = None;
         Ok(())
     }
 }
@@ -597,9 +649,9 @@ pub struct Coverage {
 
 impl Coverage {
     pub fn attested_grants(
-        observed: Observation<Self>,
+        observed: &Observation<Self>,
         cache: engine_cache::Owner,
-        layout: Layout,
+        layout: &Layout,
     ) -> Result<Grants, Error> {
         let current = owner_attested(layout.binding.id, observed)?;
         current
@@ -608,7 +660,7 @@ impl Coverage {
             .ok_or(Error::Grants)
     }
 
-    fn covers(&self, cache: engine_cache::Owner, layout: Layout) -> bool {
+    fn covers(&self, cache: engine_cache::Owner, layout: &Layout) -> bool {
         self.cache == cache
             && self.vram == layout.grant_range()
             && self.grants.covers(layout.binding.id)
@@ -642,13 +694,13 @@ pub trait RetainedProvider: pramin::Registers {
     fn drain_compute(&mut self) -> Observation<Quiescence>;
 }
 
-fn owner_attested<T>(id: CaptureId, observed: Observation<T>) -> Result<T, Error> {
+fn owner_attested<T>(id: CaptureId, observed: &Observation<T>) -> Result<&T, Error> {
     match observed {
         Observation::Supplied {
             id: actual,
             origin: Origin::OwnerAssertion,
             value,
-        } if actual == id => Ok(value),
+        } if *actual == id => Ok(value),
         _ => Err(Error::Grants),
     }
 }
@@ -659,10 +711,10 @@ fn owner_attested<T>(id: CaptureId, observed: Observation<T>) -> Result<T, Error
 /// of the provider. No Drop I/O and no reconstruction from historical grants.
 #[must_use = "retain through explicit quiescence and successful retirement"]
 pub struct Retained<'a, P> {
-    owner: Owner<&'a mut residency::Residency>,
+    owner: Owner<&'a mut residency::Residency, &'a mut DeviceState>,
     provider: &'a mut P,
     cache: engine_cache::Published<'a>,
-    layout: Layout,
+    layout: &'a Layout,
     closing: bool,
 }
 
@@ -670,26 +722,34 @@ impl<'a, P: RetainedProvider> Retained<'a, P> {
     /// Supply the slot and cache of this exact device under the same lock.
     /// The slot's generation watermark survives replacement of the wrapper.
     pub fn acquire(
+        state: &'a mut DeviceState,
         slot: &'a mut residency::Residency,
         provider: &'a mut P,
         cache: engine_cache::Published<'a>,
-        layout: Layout,
+        layout: &'a Layout,
     ) -> Result<Self, Error> {
+        if state.current.is_some() || state.fifo.is_some() {
+            return Err(Error::Busy);
+        }
         let mut held = Self {
-            owner: Owner::with_residency(cache.owner().gpu().0, slot),
+            owner: Owner {
+                gpu_id: cache.owner().gpu().0,
+                residency: slot,
+                state,
+            },
             provider,
             cache,
             layout,
             closing: false,
         };
         let grants = held.pinned_grants()?;
-        held.owner.acquire(layout, grants)?;
+        held.owner.acquire(*layout, grants)?;
         Ok(held)
     }
 
     fn pinned_grants(&mut self) -> Result<Grants, Error> {
         Coverage::attested_grants(
-            self.provider.current_exclusion(),
+            &self.provider.current_exclusion(),
             self.cache.owner(),
             self.layout,
         )
@@ -697,13 +757,26 @@ impl<'a, P: RetainedProvider> Retained<'a, P> {
 
     // Admission loss is sticky. A subsequent matching observation permits
     // cleanup only, even when the original capture label reappears.
-    fn admitted(&mut self) -> Result<Grants, Error> {
+    fn channel_grants(&mut self) -> Result<Grants, Error> {
         if self.closing {
             return Err(Error::Busy);
         }
         let grants = self.pinned_grants();
         self.closing = grants.is_err();
         grants
+    }
+
+    fn admitted(&mut self) -> Result<Grants, Error> {
+        if self
+            .owner
+            .state
+            .fifo
+            .as_ref()
+            .is_some_and(|fifo| fifo.retiring)
+        {
+            return Err(Error::Busy);
+        }
+        self.channel_grants()
     }
 
     pub fn bound_layout(&mut self) -> Option<LegacyVramLayout> {
@@ -750,34 +823,49 @@ impl<'a, P: RetainedProvider> Retained<'a, P> {
         &mut self,
         actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
         io: &impl GrReadback,
-        f: impl FnOnce(&LaunchQueue) -> T,
+        f: impl FnOnce(&mut roundtrip::Channel<'_>) -> T,
     ) -> Option<T> {
-        let grants = self.admitted().ok()?;
+        // Retirement still needs this path to observe its pending release.
+        // FIFO admission independently refuses every new producer.
+        let grants = self.channel_grants().ok()?;
         // The channel walk reads many table entries. Recheck the live
         // provider after it, immediately before admitting the consumer.
-        let result = self
-            .owner
-            .with_launch_queue(grants, &self.cache, actual, io, |q| {
+        let result = self.owner.with_checked_channel(
+            grants,
+            &self.cache,
+            actual,
+            io,
+            &mut || {
                 Coverage::attested_grants(
-                    self.provider.current_exclusion(),
+                    &self.provider.current_exclusion(),
                     self.cache.owner(),
                     self.layout,
                 )
-                .ok()
-                .map(|_| f(q))
-            })
-            .flatten();
+                .is_ok()
+            },
+            f,
+        );
         self.closing = result.is_none();
         result
     }
 
+    /// Stop producers before testing the in-flight slot. A pending launch
+    /// keeps its GR image and all FIFO buffers pinned, even if an external
+    /// provider would report an idle device. Only completion may still run.
     pub fn release_after_quiescence(&mut self) -> Result<(), Error> {
+        if let Some(fifo) = self.owner.state.fifo.as_mut() {
+            fifo.retiring = true;
+            if fifo.pending.get().is_some() {
+                return Err(Error::Busy);
+            }
+        }
         self.closing = true;
         if !self.owner.occupied() {
             return Err(Error::Binding);
         }
         self.pinned_grants()?;
-        let q = owner_attested(self.layout.binding.id, self.provider.drain_compute())?;
+        let observation = self.provider.drain_compute();
+        let q = owner_attested(self.layout.binding.id, &observation)?;
         if q.cache != self.cache.owner()
             || q.clients_drained != Evidence::Confirmed
             || q.lists_parked != Evidence::Confirmed

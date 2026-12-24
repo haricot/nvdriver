@@ -16,9 +16,11 @@ fn gp104_fifo_topology() -> Topology {
         (6, 19, 3),
     ];
     for (i, (tag, kind, instance)) in engines.into_iter().enumerate() {
+        // The transfer guard verifies the MC reset bit of every engine.
+        let bit = [12, 15, 18, 14, 19, 21, 22, 6, 7][tag as usize];
         let list = if tag < 7 { tag } else { 0 };
         topo.device_words[3 * i..3 * i + 3].copy_from_slice(&[
-            0x8000003e | tag << 26 | list << 21,
+            0x8000003e | tag << 26 | list << 21 | bit << 9,
             0x80000003 | kind << 2,
             5 | instance << 26 | if tag == 1 { 0x84010 } else { 0 },
         ]);

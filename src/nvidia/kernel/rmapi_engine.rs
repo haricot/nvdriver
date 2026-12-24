@@ -13869,6 +13869,8 @@ impl<A: nv_rs_core::rmapi::slab::RmAlloc> nv_rs_core::gpu::gp104_compute::GrRead
             gpu: e.gpu_id,
             cid: ch.cid,
             tsg: group.unique_id,
+            gpfifo: ch.gpfifo,
+            entries: ch.entries,
             instance: ch.instance.address,
             root: e.rm_default_pdb,
             main: e.gr_ctx_vram,

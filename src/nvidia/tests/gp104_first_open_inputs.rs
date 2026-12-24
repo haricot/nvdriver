@@ -13,6 +13,8 @@ mod firmware_pack;
 mod gp104_gr;
 #[path = "../kernel/gp104_residency.rs"]
 mod gp104_residency;
+#[path = "../kernel/gp10x_reservation_audit.rs"]
+mod gp10x_reservation_audit;
 #[path = "../kernel/gp10x_secure.rs"]
 mod gp10x_secure;
 #[path = "../kernel/irq_callbacks.rs"]
@@ -86,10 +88,20 @@ mod gpu {
             self.0
         }
         pub fn pci_identity(&self) -> Result<Identity, i32> {
-            Ok(Identity { is_virtfn: false })
+            Ok(Identity {
+                domain: 0,
+                bus: 1,
+                slot: 0,
+                function: 0,
+                is_virtfn: false,
+            })
         }
     }
     pub struct Identity {
+        pub domain: u32,
+        pub bus: u8,
+        pub slot: u8,
+        pub function: u8,
         pub is_virtfn: bool,
     }
     impl Identity {
