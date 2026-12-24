@@ -1830,8 +1830,8 @@ impl ScrubIo for ScrubSim {
                 self.fecs_cmd_head = value;
             }
             0x40_9800 if self.fecs_mode => self.fecs_mbox0 = value,
-            0x40_9504 if self.fecs_mode => self.fecs_method_data = value,
-            0x40_9500 if self.fecs_mode && value == 0x10 => {
+            0x40_9500 if self.fecs_mode => self.fecs_method_data = value,
+            0x40_9504 if self.fecs_mode && value == 0x10 => {
                 if self.fecs_started && self.fecs_method_data == 0 {
                     self.fecs_mbox0 = 0x18_0000;
                 }
