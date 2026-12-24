@@ -296,7 +296,8 @@ class GuestModuleBuildTests(unittest.TestCase):
             result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             out = external_target / "vm-module"
-            for name in ("acpi_power_adapter.c", "acpi_power_adapter.h"):
+            # The production RM node also builds the BAR0 identity check in EDU.
+            for name in ("acpi_power_adapter.c", "acpi_power_adapter.h", "gp104_rm_attach.h"):
                 self.assertTrue((out / name).is_file(), f"{name} was not staged")
             makefile = (out / "Makefile").read_text(encoding="utf-8")
             objects = next(line for line in makefile.splitlines()
