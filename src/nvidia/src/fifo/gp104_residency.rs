@@ -9,7 +9,7 @@ use super::{
 };
 use crate::gpu::{
     gp104_acr_lifecycle::SEC2_RESET_BIT,
-    gp104_fecs_lifecycle::{GoldenBorrowError, GoldenImage, GR_RESET_BIT},
+    gp104_fecs_lifecycle::{GoldenBorrowError, GoldenImage, GoldenObservation, GR_RESET_BIT},
     gp10x_vpr_scrub::ProtectionSnapshot,
 };
 use crate::mmu::{gp10x_reservations::maxq, vram::Range};
@@ -96,6 +96,42 @@ impl<'a> Capture<'a> {
         io.scrub_note(0x74, (span.start >> 12) as u32);
         io.scrub_note(0x75, (span.end >> 12) as u32);
         Some(self)
+    }
+
+    /// Sample before scanning all 4096 channels. Deltas include the previous
+    /// scan and readback work and are not estimates of FB flush latency.
+    #[inline(never)]
+    pub(super) fn observe_golden(
+        &mut self,
+        io: &mut impl ScrubIo,
+        observation: GoldenObservation,
+    ) -> Result<(), GoldenBorrowError> {
+        let now = io.monotonic_ns();
+        self.verify_parked_scope(io, ACTIVE)
+            .map_err(|_| GoldenBorrowError::Consumer(INVALID_STATE))?;
+        let time_key = match observation {
+            GoldenObservation::Baseline { nonzero, checksum } => {
+                io.scrub_note(0x77, nonzero);
+                io.scrub_note(0x78, checksum);
+                0x80
+            }
+            GoldenObservation::Bound { current } => {
+                io.scrub_note(0x79, current);
+                0x82
+            }
+            GoldenObservation::Saved { nonzero, checksum } => {
+                io.scrub_note(0x7a, nonzero);
+                io.scrub_note(0x7b, checksum);
+                0x84
+            }
+            GoldenObservation::Retired { current } => {
+                io.scrub_note(0x7c, current);
+                0x86
+            }
+        };
+        io.scrub_note(time_key, now as u32);
+        io.scrub_note(time_key + 1, (now >> 32) as u32);
+        Ok(())
     }
 
     #[inline(never)]

@@ -15,9 +15,9 @@ use nv_rs_core::{
 /// zeroed device storage, never by constructing an engine cache on the stack.
 /// All fields admit zero, as specified by EngineCache and Topology::EMPTY.
 pub(crate) struct Storage {
-    cache: EngineCache<10>,
-    scratch: TopologyScratch,
-    topology: Topology,
+    pub(super) cache: EngineCache<10>,
+    pub(super) scratch: TopologyScratch,
+    pub(super) topology: Topology,
     spans: [[Range; 2]; 7],
 }
 
@@ -47,6 +47,58 @@ fn check_range(raw: RangeRegisters, snapshot: &ReservationSnapshot<'_>) -> Resul
     Ok(())
 }
 
+pub(super) enum State {
+    Enabled,
+    Parked { fwsec: [u32; 2] },
+}
+
+#[inline(never)]
+pub(super) fn observe_scheduler(
+    io: &mut GpuRegisters,
+    scratch: &mut TopologyScratch,
+    snapshot: &ReservationSnapshot<'_>,
+    state: State,
+) -> Result<init::Capacity, i32> {
+    let before = read_range(io)?;
+    if let State::Parked { fwsec } = state {
+        if before.raw() != (fwsec[0], Some(fwsec[1])) {
+            return Err(-116);
+        }
+    }
+    check_range(before, snapshot)?;
+    let capacity = init::read_capacity(io, None).map_err(|_| -5)?;
+    if capacity.channels != 4096 {
+        return Err(-116);
+    }
+    let read = |r| RegisterIo::read32(io, r).map_err(|_| -5);
+    match state {
+        State::Enabled => gp104_fifo_observe::check_enabled(scratch, read)?,
+        State::Parked { .. } => gp104_fifo_observe::check_parked(scratch, read)?,
+    }
+    if init::read_capacity(io, None).map_err(|_| -5)? != capacity || read_range(io)? != before {
+        return Err(-116);
+    }
+    scanout::check_bases(io).map_err(|_| -116)?;
+    Ok(capacity)
+}
+
+pub(super) fn record_topology(topology: &mut Topology, scratch: &TopologyScratch) {
+    topology.pbdma_count = 4;
+    topology.runlist_masks = scratch.masks;
+    for (dst, word) in topology.device_words.iter_mut().zip(&scratch.words) {
+        *dst = core::hint::black_box(*word);
+    }
+}
+
+pub(super) fn publish_scheduler<'a>(
+    cache: &'a mut EngineCache<10>,
+    token: nv_rs_core::mmu::engine_cache::Owner,
+    topology: &Topology,
+) -> Result<nv_rs_core::mmu::engine_cache::Published<'a>, i32> {
+    cache.construct_gp104(token, topology).map_err(|_| -71)?;
+    cache.published(token).map_err(|_| -71)
+}
+
 #[inline(never)]
 fn capture<'a>(
     io: &mut GpuRegisters,
@@ -55,25 +107,10 @@ fn capture<'a>(
     topology: &mut Topology,
     snapshot: &ReservationSnapshot<'_>,
 ) -> Result<(nv_rs_core::mmu::engine_cache::Published<'a>, init::Capacity), i32> {
-    let before = read_range(io)?;
-    check_range(before, snapshot)?;
-    let capacity = init::read_capacity(io, None).map_err(|_| -5)?;
-    if capacity.channels != 4096 {
-        return Err(-116);
-    }
-    gp104_fifo_observe::check_enabled(scratch, |r| RegisterIo::read32(io, r).map_err(|_| -5))?;
-    if init::read_capacity(io, None).map_err(|_| -5)? != capacity || read_range(io)? != before {
-        return Err(-116);
-    }
-    scanout::check_bases(io).map_err(|_| -116)?;
-    topology.pbdma_count = 4;
-    topology.runlist_masks = scratch.masks;
-    for (dst, word) in topology.device_words.iter_mut().zip(&scratch.words) {
-        *dst = core::hint::black_box(*word);
-    }
+    let capacity = observe_scheduler(io, scratch, snapshot, State::Enabled)?;
+    record_topology(topology, scratch);
     let token = cache.adopt(GpuId(snapshot.id.gpu_id)).map_err(|_| -16)?;
-    cache.construct_gp104(token, topology).map_err(|_| -71)?;
-    Ok((cache.published(token).map_err(|_| -71)?, capacity))
+    Ok((publish_scheduler(cache, token, topology)?, capacity))
 }
 
 impl<'a> Scheduler<'a> {

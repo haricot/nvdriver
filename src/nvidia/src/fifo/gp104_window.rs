@@ -294,7 +294,7 @@ fn run_golden_phase(
             return (-116, true);
         }
         io.scrub_note(0x70, 0x7f);
-        let copied = gp104_fecs_lifecycle::run_acr_golden_context_with_image(
+        let copied = gp104_fecs_lifecycle::run_acr_golden_context_with_residency(
             &mut ScrubAdapter { io },
             total_vram_bytes,
             snap,
@@ -307,6 +307,7 @@ fn run_golden_phase(
             |adapter, span| {
                 capture.reserve_golden_scratch(adapter.io, span, snap, total_vram_bytes)
             },
+            |ticket, adapter, observation| ticket.observe_golden(adapter.io, observation),
             |ticket, image| ticket.retain_main_image(image),
         );
         use gp104_fecs_lifecycle::{

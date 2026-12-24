@@ -145,7 +145,7 @@ impl pramin::Registers for Provider {
 }
 
 impl RetainedProvider for Provider {
-    fn current_exclusion(&self) -> Observation<Coverage> {
+    fn current_exclusion(&mut self) -> Observation<Coverage> {
         self.observe(self.coverage)
     }
     fn drain_compute(&mut self) -> Observation<Quiescence> {

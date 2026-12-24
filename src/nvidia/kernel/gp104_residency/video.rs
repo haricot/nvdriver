@@ -42,53 +42,6 @@ pub(crate) struct Video<'a> {
 }
 
 impl Plan<'_> {
-    // Every free region of the allocator must also be free in the
-    // independent inventory. A valid placement alone cannot prove this.
-    fn validate(&self, top: u64) -> Result<(), i32> {
-        let i = self.snapshot.inventory;
-        if i.display.is_none_or(|d| d.is_empty()) {
-            return Err(-22);
-        }
-        let mut next = 0;
-        for r in self.regions.regions() {
-            if r.base != next
-                || r.limit < r.base
-                || r.limit >= top
-                || r.internal_heap
-                || r.reserved_bytes > r.limit + 1 - r.base
-            {
-                return Err(-22);
-            }
-            next = r.limit + 1;
-            if r.reserved || r.protected {
-                continue;
-            }
-            if r.reserved_bytes != 0 {
-                return Err(-16);
-            }
-            for group in [
-                i.wpr,
-                i.vpr,
-                i.firmware,
-                i.display,
-                i.existing_allocations,
-                i.other,
-            ] {
-                if group
-                    .ok_or(-22)?
-                    .iter()
-                    .any(|a| a.start <= r.limit && r.base < a.end)
-                {
-                    return Err(-16);
-                }
-            }
-        }
-        if next != top {
-            return Err(-22);
-        }
-        Ok(())
-    }
-
     #[inline(never)]
     fn placement(&mut self, guard: &mut LockedGpuRegisters) -> Result<(Range, u64), i32> {
         if self.flags >> 14 & 3 != 0
@@ -114,7 +67,11 @@ impl Plan<'_> {
             self.request,
         )
         .map_err(|_| -22)?;
-        self.validate(capacity.addressable_bytes())?;
+        crate::gp104_residency::validate_regions(
+            self.regions,
+            &self.snapshot,
+            capacity.addressable_bytes(),
+        )?;
         scanout::check_ranges(guard.gp104_residency_io().1, &self.snapshot)?;
         // _nv044065rm includes the optional 64 KiB prefix. Reserve the
         // whole allocation, never just the 32 KiB view at its beginning.

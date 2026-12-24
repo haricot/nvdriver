@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Offline GP104 Max-Q compute ownership and layout. The provider must supply
+//! GP104 Max-Q compute ownership and layout. The provider must supply
 //! independent, current grants. A diagnostic report cannot issue them. No
 //! register writes, scheduling, native publication or implicit release here.
 use super::{
@@ -32,7 +32,7 @@ use crate::{
     },
     rmapi::gp10x_layout::{self, reserve, Projection, Resource, RUNLIST_BUFFERS, RUNLIST_COUNT},
 };
-use core::borrow::BorrowMut;
+use core::{borrow::BorrowMut, cell::Cell};
 
 /// Seven physical lists on this board. The 16 double buffers reserved by
 /// the legacy RM allocator describe storage only.
@@ -231,6 +231,98 @@ pub struct Buffers {
     pub group: (u64, Range),
 }
 
+/// Identity of a promoted channel under its device lock. Software IDs and
+/// physical addresses are both needed (channel slots can be recycled).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct GrLink {
+    pub gpu: u32,
+    pub cid: u32,
+    pub tsg: u32,
+    pub instance: u64,
+    pub root: u64,
+    pub main: u64,
+    pub bytes: u64,
+    pub copy: u64,
+}
+
+/// Read from the live channel table and checked PRAMIN transport. Never
+/// translate through a pointer obtained from a diagnostic transcript.
+pub trait GrReadback {
+    fn gr_link(&self) -> Option<GrLink>;
+    fn gr_word(&self, address: u64) -> Option<u32>;
+    fn gr_pte(&self, root: u64, tables: Range, va: u64) -> Option<u64>;
+}
+
+struct ResidentGr {
+    buffers: Buffers,
+    link: GrLink,
+    tables: Range,
+}
+
+impl ResidentGr {
+    /// Validate the promoted copy once before scheduling. A context save
+    /// can subsequently change it, so do not equate it with static MAIN
+    /// on the running channel. Never touch the last page's padding.
+    fn verify_group_copy(&self, io: &impl GrReadback) -> bool {
+        let mut nonzero = 0;
+        let mut offset = 0;
+        while offset < self.link.bytes {
+            let Some(word) = io.gr_word(self.link.main + offset) else {
+                return false;
+            };
+            if io.gr_word(self.link.copy + offset) != Some(word) {
+                return false;
+            }
+            nonzero += u32::from(word != 0);
+            offset += 4;
+        }
+        nonzero >= gr::GOLDEN_MIN_NONZERO_DWORDS
+    }
+
+    fn check_resident_gr(&self, io: &impl GrReadback) -> bool {
+        use crate::rmapi::{channel::PageDir, channel_image::PdbWords};
+        let link = self.link;
+        let base = PdbWords::new(
+            &PageDir {
+                address: link.root,
+                entries: 0,
+                sysmem: false,
+            },
+            false,
+        );
+        // _nv027693rm encodes the virtual WFI pointer. _nv028292rm
+        // enables the GR target in RAMFC after promotion.
+        let va = self.buffers.group.0;
+        if io.gr_link() != Some(link)
+            || io.gr_word(link.instance + 0x200) != Some(base.lo)
+            || io.gr_word(link.instance + 0x204) != Some(base.hi)
+            || io.gr_word(link.instance + 0x210) != Some(va as u32 | 4)
+            || io.gr_word(link.instance + 0x214) != Some((va >> 32) as u32)
+            || !io
+                .gr_word(link.instance + 0xac)
+                .is_some_and(|v| !is_pri_fault_word(v) && v & 0x10000 != 0)
+        {
+            return false;
+        }
+        for &(va, span) in self
+            .buffers
+            .globals
+            .iter()
+            .chain(core::iter::once(&self.buffers.group))
+        {
+            let mut phys = span.start;
+            while phys < span.end {
+                let expected = crate::mmu::v2_map::encode_v2_pte(phys, 0, 0, false, false);
+                if io.gr_pte(link.root, self.tables, va + (phys - span.start)) != Some(expected) {
+                    return false;
+                }
+                phys += Bar1::PAGE;
+            }
+        }
+        io.gr_link() == Some(link)
+    }
+}
+
 /// LiveEngine's private allocations immediately after activate_legacy, before
 /// the first channel. A fallback without BAR1 USERD is not a usable channel.
 pub struct EngineMemory<'a> {
@@ -245,7 +337,10 @@ pub struct EngineMemory<'a> {
 struct Fifo {
     queue: LaunchQueue,
     owner: engine_cache::Owner,
+    main_bytes: u32,
     spans: [[Range; RUNLIST_BUFFERS]; 7],
+    gr: Option<ResidentGr>,
+    lost: Cell<bool>,
 }
 
 impl Fifo {
@@ -355,7 +450,10 @@ impl<S: BorrowMut<residency::Residency>> Owner<S> {
         let mut fifo = Fifo {
             queue: LaunchQueue::default(),
             owner: cache.owner(),
+            main_bytes: expected.main_context_word(),
             spans: [[Range { start: 0, end: 0 }; RUNLIST_BUFFERS]; 7],
+            gr: None,
+            lost: Cell::new(false),
         };
         let _placement =
             Stop::reserve(cache, capacity, &mut heap, &mut fifo.spans).map_err(|_| Error::Fifo)?;
@@ -386,6 +484,60 @@ impl<S: BorrowMut<residency::Residency>> Owner<S> {
                 .all(|(i, pair)| *pair == fifo.addresses(i))
     }
 
+    /// Pin the four mappings of the first promoted TSG under the same
+    /// reservation as all fourteen FIFO buffers. No second promotion or
+    /// migration is admitted until teardown and a fresh acquisition.
+    pub fn pin_resident_gr(
+        &mut self,
+        plan: &Plan,
+        attrib_bytes: u32,
+        grants: Grants,
+        cache: &engine_cache::Published<'_>,
+        actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+        io: &impl GrReadback,
+    ) -> Result<(), Error> {
+        if !self.fifo_matches(grants, cache, actual) {
+            return Err(Error::Fifo);
+        }
+        let fifo = self.fifo.as_mut().ok_or(Error::Fifo)?;
+        if fifo.gr.is_some() || fifo.lost.replace(true) {
+            return Err(Error::Busy);
+        }
+        let (held, _) = self.current.as_ref().ok_or(Error::Binding)?;
+        let buffers = held.resident_buffers(plan, attrib_bytes)?;
+        let a = plan.allocations();
+        let link = io.gr_link().ok_or(Error::Context)?;
+        // Only the remaining private arena below the TSG copy can
+        // contain these two independent page-aligned allocations.
+        let tables = Range {
+            start: a.remaining().start,
+            end: buffers.group.1.start,
+        };
+        if a.main_context_word() != fifo.main_bytes
+            || link.gpu != self.gpu_id
+            || link.main != a.main_context().start
+            || link.bytes != u64::from(a.main_context_word())
+            || link.copy != buffers.group.1.start
+            || link.instance == link.root
+            || [link.instance, link.root]
+                .iter()
+                .any(|&p| p < tables.start || p >= tables.end || !p.is_multiple_of(Bar1::PAGE))
+        {
+            return Err(Error::AllocationMismatch);
+        }
+        let gr = ResidentGr {
+            buffers,
+            link,
+            tables,
+        };
+        if !gr.verify_group_copy(io) || !gr.check_resident_gr(io) {
+            return Err(Error::Context);
+        }
+        fifo.gr = Some(gr);
+        fifo.lost.set(false);
+        Ok(())
+    }
+
     /// Recheck every assignment on both producer and completion paths.
     /// The callback cannot take the queue out of its FIFO residency.
     pub fn with_launch_queue<T>(
@@ -393,12 +545,17 @@ impl<S: BorrowMut<residency::Residency>> Owner<S> {
         grants: Grants,
         cache: &engine_cache::Published<'_>,
         actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+        io: &impl GrReadback,
         f: impl FnOnce(&LaunchQueue) -> T,
     ) -> Option<T> {
-        if !self.fifo_matches(grants, cache, actual) {
+        let fifo = self.fifo.as_ref()?;
+        let gr = fifo.gr.as_ref()?;
+        if fifo.lost.get() || !self.fifo_matches(grants, cache, actual) || !gr.check_resident_gr(io)
+        {
+            fifo.lost.set(true);
             return None;
         }
-        Some(f(&self.fifo.as_ref()?.queue))
+        Some(f(&fifo.queue))
     }
 
     /// Only after closing clients, quiescing DMA and retiring the secure tail.
@@ -438,6 +595,30 @@ pub struct Coverage {
     pub recovery_clear: Evidence,
 }
 
+impl Coverage {
+    pub fn attested_grants(
+        observed: Observation<Self>,
+        cache: engine_cache::Owner,
+        layout: Layout,
+    ) -> Result<Grants, Error> {
+        let current = owner_attested(layout.binding.id, observed)?;
+        current
+            .covers(cache, layout)
+            .then_some(current.grants)
+            .ok_or(Error::Grants)
+    }
+
+    fn covers(&self, cache: engine_cache::Owner, layout: Layout) -> bool {
+        self.cache == cache
+            && self.vram == layout.grant_range()
+            && self.grants.covers(layout.binding.id)
+            && self.exclusive_pci == Evidence::Confirmed
+            && self.d0_pinned == Evidence::Confirmed
+            && self.serialized == Evidence::Confirmed
+            && self.recovery_clear == Evidence::Confirmed
+    }
+}
+
 /// A stopped list alone cannot prove that a stale DMA transfer has finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quiescence {
@@ -449,14 +630,14 @@ pub struct Quiescence {
     pub wpr_released: Evidence,
 }
 
-/// Offline interface to an independently retained lease. There is no native
-/// implementation here. The provider must own the PCI and power references,
+/// Interface to an independently retained lease. The registered-GPU adapter
+/// requires a separate PCI owner. It must own the PCI and power references,
 /// the device operation lock and all exclusions until successful release,
 /// including on abandoned work. It must observe current state on every call.
 /// A diagnostic report, a BDF, a successful BAR read or a GoldenTrialReport
 /// is never a source of owner assertions.
 pub trait RetainedProvider: pramin::Registers {
-    fn current_exclusion(&self) -> Observation<Coverage>;
+    fn current_exclusion(&mut self) -> Observation<Coverage>;
     /// Called only after admission closes. Retry must be idempotent.
     fn drain_compute(&mut self) -> Observation<Quiescence>;
 }
@@ -506,20 +687,12 @@ impl<'a, P: RetainedProvider> Retained<'a, P> {
         Ok(held)
     }
 
-    fn pinned_grants(&self) -> Result<Grants, Error> {
-        let id = self.layout.binding.id;
-        let c = owner_attested(id, self.provider.current_exclusion())?;
-        if c.cache != self.cache.owner()
-            || c.vram != self.layout.grant_range()
-            || !c.grants.covers(id)
-            || c.exclusive_pci != Evidence::Confirmed
-            || c.d0_pinned != Evidence::Confirmed
-            || c.serialized != Evidence::Confirmed
-            || c.recovery_clear != Evidence::Confirmed
-        {
-            return Err(Error::Grants);
-        }
-        Ok(c.grants)
+    fn pinned_grants(&mut self) -> Result<Grants, Error> {
+        Coverage::attested_grants(
+            self.provider.current_exclusion(),
+            self.cache.owner(),
+            self.layout,
+        )
     }
 
     // Admission loss is sticky. A subsequent matching observation permits
@@ -550,16 +723,50 @@ impl<'a, P: RetainedProvider> Retained<'a, P> {
     }
 
     pub fn fifo_matches(&mut self, actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT]) -> bool {
-        self.with_launch_queue(actual, |_| ()).is_some()
+        let Ok(grants) = self.admitted() else {
+            return false;
+        };
+        self.closing = !self.owner.fifo_matches(grants, &self.cache, actual);
+        !self.closing
+    }
+
+    pub fn pin_resident_gr(
+        &mut self,
+        plan: &Plan,
+        attrib_bytes: u32,
+        actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+        io: &impl GrReadback,
+    ) -> Result<(), Error> {
+        let grants = self.admitted()?;
+        let result =
+            self.owner
+                .pin_resident_gr(plan, attrib_bytes, grants, &self.cache, actual, io);
+        self.closing = result.is_err();
+        result?;
+        self.admitted().map(|_| ())
     }
 
     pub fn with_launch_queue<T>(
         &mut self,
         actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+        io: &impl GrReadback,
         f: impl FnOnce(&LaunchQueue) -> T,
     ) -> Option<T> {
         let grants = self.admitted().ok()?;
-        let result = self.owner.with_launch_queue(grants, &self.cache, actual, f);
+        // The channel walk reads many table entries. Recheck the live
+        // provider after it, immediately before admitting the consumer.
+        let result = self
+            .owner
+            .with_launch_queue(grants, &self.cache, actual, io, |q| {
+                Coverage::attested_grants(
+                    self.provider.current_exclusion(),
+                    self.cache.owner(),
+                    self.layout,
+                )
+                .ok()
+                .map(|_| f(q))
+            })
+            .flatten();
         self.closing = result.is_none();
         result
     }

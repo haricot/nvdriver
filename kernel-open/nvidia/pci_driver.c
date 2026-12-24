@@ -130,7 +130,7 @@ MODULE_PARM_DESC(gp104_golden_check,
 static bool gp104_residency_check;
 module_param(gp104_residency_check, bool, 0400);
 MODULE_PARM_DESC(gp104_residency_check,
-    "Laboratory only: retain a private host copy from a fresh GP104 golden check without submission");
+    "Laboratory only: measure GP104 FECS to PRAMIN visibility and retain a private host copy without submission");
 
 /* The exact 580.178.04 GP104 +450 image after _nv016965rm, production
  * signature, including the entire data segment. No hash supplied by the

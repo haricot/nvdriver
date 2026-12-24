@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 #[path = "gp104_residency/channel.rs"]
 pub(crate) mod channel;
+#[path = "gp104_residency/compute.rs"]
+pub(crate) mod compute;
 #[path = "gp104_residency/console.rs"]
 pub(crate) mod console;
 #[path = "gp104_residency/fifo.rs"]
@@ -94,17 +96,62 @@ fn check_maxq_engines(io: &mut GpuRegisters) -> Result<(), i32> {
     scanout::check_bases(io).map_err(|_| -116)
 }
 
-// Keep physical ownership, WPR/VPR coverage and all display interlocks
-// identical across both firmware profiles. No allocator choice by size.
-#[inline(never)]
-fn checked_inventory(
+// Every free region of the allocator must also be free in the
+// independent inventory. A valid placement alone cannot prove this.
+fn validate_regions(
+    regions: &nv_rs_core::mmu::placement::RegionTable,
+    snapshot: &ReservationSnapshot<'_>,
+    top: u64,
+) -> Result<(), i32> {
+    let i = snapshot.inventory;
+    if i.display.is_none_or(|d| d.is_empty()) {
+        return Err(-22);
+    }
+    let mut next = 0;
+    for r in regions.regions() {
+        if r.base != next
+            || r.limit < r.base
+            || r.limit >= top
+            || r.internal_heap
+            || r.reserved_bytes > r.limit + 1 - r.base
+        {
+            return Err(-22);
+        }
+        next = r.limit + 1;
+        if r.reserved || r.protected {
+            continue;
+        }
+        if r.reserved_bytes != 0 {
+            return Err(-16);
+        }
+        for group in [
+            i.wpr,
+            i.vpr,
+            i.firmware,
+            i.display,
+            i.existing_allocations,
+            i.other,
+        ] {
+            if group
+                .ok_or(-22)?
+                .iter()
+                .any(|a| a.start <= r.limit && r.base < a.end)
+            {
+                return Err(-16);
+            }
+        }
+    }
+    if next != top {
+        return Err(-22);
+    }
+    Ok(())
+}
+
+fn checked_capacity(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
     owner: OwnershipReport,
-    snapshot: ReservationSnapshot<'_>,
-    protections: ProtectionEvidence<'_>,
-    request: GeometryRequest,
-) -> Result<Projection, i32> {
+) -> Result<nv_rs_core::mmu::gp10x_vram::Gp10xCapacity, i32> {
     if !guard.matches_gpu(lease) {
         return Err(-19);
     }
@@ -128,7 +175,36 @@ fn checked_inventory(
     }
     // Read capacity under the same retained device lock. Refuse stale,
     // incomplete or uncovered protection data before recording a grant.
-    let capacity = guard.gp104_posted_capacity()?;
+    guard.gp104_posted_capacity()
+}
+
+fn require_clear_wpr(
+    snapshot: &ReservationSnapshot<'_>,
+    protections: ProtectionEvidence<'_>,
+) -> Result<(), i32> {
+    // A free span beside an existing WPR does not grant authority to
+    // replace it. This loader programs WPR1 and expects WPR2 unused.
+    if snapshot.wpr1 != gp10x_reservations::Wpr1Observation::DisabledVerified
+        || !matches!(protections.additional_wpr, Some([]))
+        || !matches!(snapshot.inventory.wpr, Some([]))
+    {
+        return Err(-16);
+    }
+    Ok(())
+}
+
+// Keep physical ownership, WPR/VPR coverage and all display interlocks
+// identical across both firmware profiles. No allocator choice by size.
+#[inline(never)]
+fn checked_inventory(
+    lease: &GpuLease,
+    guard: &mut LockedGpuRegisters,
+    owner: OwnershipReport,
+    snapshot: ReservationSnapshot<'_>,
+    protections: ProtectionEvidence<'_>,
+    request: GeometryRequest,
+) -> Result<Projection, i32> {
+    let capacity = checked_capacity(lease, guard, owner)?;
     let geometry = gp10x_reservations::plan_from_protection_evidence(
         owner,
         capacity,
@@ -137,14 +213,7 @@ fn checked_inventory(
         request,
     )
     .map_err(|_| -22)?;
-    // A free span beside an existing WPR does not grant authority to
-    // replace it. This loader programs WPR1 and expects WPR2 unused.
-    if snapshot.wpr1 != gp10x_reservations::Wpr1Observation::DisabledVerified
-        || protections.additional_wpr != Some(&[][..])
-        || snapshot.inventory.wpr != Some(&[][..])
-    {
-        return Err(-16);
-    }
+    require_clear_wpr(&snapshot, protections)?;
     let heap = Projection::new(geometry).map_err(|_| -22)?;
     if lease.device()? == 0x1be0 {
         // Removing the firmware framebuffer does not release the scanout

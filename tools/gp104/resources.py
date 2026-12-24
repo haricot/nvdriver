@@ -114,9 +114,9 @@ if __name__ == "__main__":
                                         ["nvdec-capacity"], ["nvdec-qualification"],
                                         ["nvdec-scrub-trial"], ["gp104-vram-check"],
                                         ["gp104-acr-check"], ["gp104-fecs-check"],
-                                        ["gp104-golden-check"]),
+                                        ["gp104-golden-check"], ["gp104-residency-check"]),
               qualify=sys.argv[3:] in (["nvdec-qualification"], ["nvdec-scrub-trial"],
                                        ["gp104-vram-check"], ["gp104-acr-check"],
-                                       ["gp104-fecs-check"], ["gp104-golden-check"]))
+                                       ["gp104-fecs-check"], ["gp104-golden-check"], ["gp104-residency-check"]))
     except (OSError, ValueError, IndexError) as error:
         sys.exit(str(error))

@@ -920,6 +920,44 @@ class Laboratory(unittest.TestCase):
         ):
             self.assertEqual(data[neg], val)
 
+        # A single bounded measurement. The second FECS save may change
+        # MAIN and the 32-bit low half of the clock may roll over.
+        observed = [
+            (0xe70, 127), (0xe74, 0x1fe916), (0xe75, 0x1fee40),
+            (0xe77, 1), (0xe78, 0xf9e09192), (0xe80, 0xfffffffe), (0xe81, 1),
+            (0xe79, 0x801fee35), (0xe82, 5), (0xe83, 2),
+            (0xe7a, 127), (0xe7b, 0xbeef), (0xe84, 40), (0xe85, 2),
+            (0xe7c, 0x1fee35), (0xe86, 51), (0xe87, 2), (0xe71, 127), (0xe72, 0),
+        ]
+        measured = (base_dma + wkp + observed + acr_ok + fecs_ok_maxq
+                    + golden_notes(ctx_phys=0x1fe916000, attrib=0x40f800)
+                    + tail_ok[:4] + [(0xe73, 0xeb100), (0xd7e, 1), (0xe76, 1)] + tail_ok[-2:])
+        mode = "gp104-residency-check"
+        data, ok = self.run_report(measured, mode)
+        self.assertTrue(ok, data)
+        self.assertEqual(data["VISIBILITE_FECS_PRAMIN"], "PASS")
+        self.assertEqual(data["GR_LIAISON"], "VERIFIEE_PUIS_RETIREE")
+        self.assertEqual(data["MAIN_OCTETS_VERIFIES"], 0xeb100)
+        self.assertEqual(data["INTERVALLE_LIAISON_SAVE_NS"], 35)
+        self.assertEqual(data["INTERVALLE_MESURE_GR_NS"], 53)
+        for key in ["VRAM_OWNERSHIP", "RUNLIST_OWNERSHIP", "GR_RESIDENCE_DURABLE"]:
+            self.assertEqual(data[key], "NON_ETABLIE")
+        self.assertEqual(data["COHERENCE_CUDA"], "NON_MESUREE")
+        self.assertFalse(self.run_report(measured, "gp104-golden-check")[1])
+        for key, bad in [
+                (0xe70, 63), (0xe74, 0x1fe917), (0xe75, 0x1fee41), (0xe77, 2),
+                (0xe78, 0), (0xe79, 0x801fee34), (0xe79, 0x901fee35), (0xe79, 0x1fee35),
+                (0xe7a, 63), (0xe7a, 0xffffffff), (0xe84, 4), (0xe7c, 0x801fee35),
+                (0xe71, 126), (0xe72, 1), (0xe73, 0xec000), (0xe76, 0), (0xd59, 1),
+                (0xe68, 0x408000), (0xe66, 0xfe915000), (0xe5d, 1)]:
+            data, ok = self.run_report([(k, bad if k == key else v) for k, v in measured], mode)
+            self.assertFalse(ok, hex(key))
+            self.assertNotEqual(data.get("VISIBILITE_FECS_PRAMIN"), "PASS")
+        for i, (k, _) in enumerate(measured):
+            if 0xe70 <= k < 0xf00:
+                for replacement in ([], measured[i:i+1] * 2, measured[i+1:i+2]):
+                    self.assertFalse(self.run_report(measured[:i] + replacement + measured[i+1:], mode)[1])
+
         # Negative golden cases must all fail closed.
         for bad_g in (
             golden_notes(rc=-5, err=6, nonzero=5, flags=0x2f),  # sparse readback < 64

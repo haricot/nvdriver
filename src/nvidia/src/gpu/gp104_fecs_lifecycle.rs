@@ -51,7 +51,10 @@ use super::registers::RegisterIo;
 
 #[path = "gp104_golden_image.rs"]
 mod golden_image;
-pub use golden_image::{run_acr_golden_context_with_image, GoldenBorrowError, GoldenImage};
+pub use golden_image::{
+    run_acr_golden_context_with_image, run_acr_golden_context_with_residency, GoldenBorrowError,
+    GoldenImage, GoldenObservation,
+};
 
 /// GR PTOP engine kind verified on real GP104 Max-Q (`run-KbKtIptZ` `FIFO_PTOP`).
 pub const TOP_GR: u32 = 0x00;
@@ -1282,18 +1285,11 @@ pub fn run_acr_fecs_bootstrap_trial_into(
         return;
     };
 
-    let internal_span_bytes = {
-        let env = snap_after_scrub.protection_envelope(total_vram_bytes);
-        let Ok((projection, _, _)) = MaxqAcrReservation::check_bounds(total_vram_bytes, &env, &[])
-        else {
-            report.acr.stage_err = AcrStageError::ReservationRefused;
-            report.fecs_err = FecsStageError::AcrLoadFailed;
-            return;
-        };
-        projection
-            .internal()
-            .end
-            .saturating_sub(projection.internal().start)
+    let Some(internal_span_bytes) = checked_internal_span(total_vram_bytes, snap_after_scrub)
+    else {
+        report.acr.stage_err = AcrStageError::ReservationRefused;
+        report.fecs_err = FecsStageError::AcrLoadFailed;
+        return;
     };
 
     let gr_ok = matches!(
@@ -1457,6 +1453,16 @@ fn validate_golden_fw(golden: &GoldenFirmwareSet<'_>) -> Result<(), GoldenStageE
         }
     }
     Ok(())
+}
+
+// Keep the reservation projection off the kernel stack frames containing
+// the firmware parser and the lifecycle's callback state.
+#[inline(never)]
+fn checked_internal_span(total: u64, snap: ProtectionSnapshot) -> Option<u64> {
+    let env = snap.protection_envelope(total);
+    let (projection, _, _) = MaxqAcrReservation::check_bounds(total, &env, &[]).ok()?;
+    let span = projection.internal();
+    Some(span.end.saturating_sub(span.start))
 }
 
 impl Topology {
@@ -1740,19 +1746,38 @@ fn golden_v2_entries<E>(
     entry(layout.inst_phys + 0x210, GOLDEN_CTX_VA | 4)
 }
 
-struct GrGoldenIo<'a, I>(&'a mut I);
+struct GrGoldenIo<'a, I> {
+    io: &'a mut I,
+    guarded_inst: Option<u64>,
+    failed: bool,
+}
 
 impl<I: AcrIo> gr_golden::Io for GrGoldenIo<'_, I> {
     fn read32(&mut self, offset: u32) -> u32 {
-        self.0.read32(offset).unwrap_or(u32::MAX)
+        let word = self.io.read32(offset).unwrap_or(u32::MAX);
+        if let Some(inst) = self.guarded_inst {
+            // In particular, never mask away the valid bit on a foreign
+            // context in the ordinary FECS unload sequence.
+            if is_pri_error(word)
+                || (offset == gr_golden::GR_CUR_CTX
+                    && !gr_golden::context_retired(word)
+                    && !gr_golden::bound_video_instance(word, inst))
+            {
+                self.failed = true;
+                return u32::MAX;
+            }
+        }
+        word
     }
 
     fn write32(&mut self, offset: u32, value: u32) {
-        let _ = self.0.write32(offset, value);
+        if self.guarded_inst.is_none() || !self.failed {
+            self.failed |= self.io.write32(offset, value).is_err();
+        }
     }
 
     fn delay_us(&mut self, microseconds: u32) {
-        self.0.delay_us(microseconds);
+        self.io.delay_us(microseconds);
     }
 }
 
@@ -1792,6 +1817,18 @@ fn golden_scrub_scratch(
     flush_fb_only(io).map_err(|_| GoldenStageError::ScrubFailed)
 }
 
+fn quarantine_golden(report: &mut GoldenTrialReport) {
+    // Neither idle nor a masked write proves the instance is retired.
+    // Leave the scratch intact while the outer owner shuts GR down.
+    report.flags |= GOLDEN_FLAG_UNLOAD_FAILED;
+    report.fecs.quarantined = true;
+    report.golden_err = GoldenStageError::CreateGoldenFailed;
+}
+
+fn gr_is_retired(io: &mut impl AcrIo) -> bool {
+    gr_golden::context_retired(io.read32(gr_golden::GR_CUR_CTX).unwrap_or(u32::MAX))
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn golden_execute_phase<I: AcrIo, T>(
@@ -1803,7 +1840,10 @@ fn golden_execute_phase<I: AcrIo, T>(
     golden: &GoldenFirmwareSet<'_>,
     report: &mut GoldenTrialReport,
     reserve: impl FnOnce(&mut I, crate::mmu::vram::Range) -> Option<T>,
-    consume: impl FnOnce(&mut I, &GoldenScratchLayout, &GoldenTrialReport, T),
+    mut observe: Option<
+        impl FnMut(&mut T, &mut I, GoldenObservation) -> Result<(), GoldenBorrowError>,
+    >,
+    consume: impl FnOnce(&mut I, &GoldenScratchLayout, &GoldenTrialReport, T) -> bool,
 ) {
     let (pascal_topo, gpc_tpc_counts, attrib_bytes_raw) = match topo.pascal_topology() {
         Ok(v) => v,
@@ -1826,7 +1866,7 @@ fn golden_execute_phase<I: AcrIo, T>(
             return;
         }
     };
-    let Some(ticket) = reserve(
+    let Some(mut ticket) = reserve(
         io,
         crate::mmu::vram::Range {
             start: layout.ctx_phys,
@@ -1840,6 +1880,10 @@ fn golden_execute_phase<I: AcrIo, T>(
     };
     report.ctx_phys = layout.ctx_phys;
     report.flags |= GOLDEN_FLAG_SCRATCH_PLACED;
+    if observe.is_some() && !gr_is_retired(io) {
+        quarantine_golden(report);
+        return;
+    }
 
     if let Err(e) = golden_setup_v2_and_instance(io, &layout) {
         report.golden_err = e;
@@ -1852,6 +1896,20 @@ fn golden_execute_phase<I: AcrIo, T>(
         return;
     }
     report.flags |= GOLDEN_FLAG_V2_MAPPED_TLB;
+
+    let bytes = report.fecs.fecs_context_bytes;
+    if let Some(check) = &mut observe {
+        let baseline = layout.sample_main(io, bytes, true);
+        if baseline
+            .and_then(|sample| check(&mut ticket, io, sample))
+            .is_err()
+            || layout.check_mappings(io).is_err()
+            || !gr_is_retired(io)
+        {
+            quarantine_golden(report);
+            return;
+        }
+    }
 
     let regions = GoldenRegions {
         sw_bundle_init: golden.sw_bundle_init,
@@ -1869,15 +1927,24 @@ fn golden_execute_phase<I: AcrIo, T>(
         attrib_cb_va: GOLDEN_ATTRIB_VA,
         attrib_cb_size: layout.attrib_bytes_raw,
     };
-    let out = {
-        let mut gr_io = GrGoldenIo(io);
-        gr_golden::create_golden_diag_gp10x(
+    let (out, failed) = {
+        let mut gr_io = GrGoldenIo {
+            io,
+            guarded_inst: observe.is_some().then_some(layout.inst_phys),
+            failed: false,
+        };
+        let out = gr_golden::create_golden_diag_gp10x_observed(
             &mut gr_io,
             layout.inst_phys,
             &regions,
             &pascal_topo,
             &global_cbs,
-        )
+            |gr, point| match &mut observe {
+                Some(check) => layout.observe_save(gr, bytes, point, &mut ticket, check),
+                None => NvStatus::OK,
+            },
+        );
+        (out, gr_io.failed)
     };
     report.outcome_step = out.step;
     report.outcome_status = out.status.0;
@@ -1885,6 +1952,21 @@ fn golden_execute_phase<I: AcrIo, T>(
     report.outcome_gr_status = out.gr_status;
     if out.unload_failed {
         report.flags |= GOLDEN_FLAG_UNLOAD_FAILED;
+    }
+    if let Some(check) = &mut observe {
+        let current = io.read32(gr_golden::GR_CUR_CTX).unwrap_or(u32::MAX);
+        if out.unload_failed || failed || !gr_golden::context_retired(current) {
+            quarantine_golden(report);
+            return;
+        }
+        if out.status == NvStatus::OK
+            && out.step == 7
+            && (check(&mut ticket, io, GoldenObservation::Retired { current }).is_err()
+                || !gr_is_retired(io))
+        {
+            quarantine_golden(report);
+            return;
+        }
     }
     if out.status == NvStatus::OK && out.step == 7 && !out.unload_failed {
         report.flags |= GOLDEN_FLAG_CREATE_OK;
@@ -1899,7 +1981,11 @@ fn golden_execute_phase<I: AcrIo, T>(
                 report.checksum = checksum;
                 if nonzero >= GOLDEN_MIN_NONZERO_DWORDS {
                     report.flags |= GOLDEN_FLAG_READBACK_OK;
-                    consume(io, &layout, report, ticket);
+                    let can_scrub = consume(io, &layout, report, ticket);
+                    if observe.is_some() && (!can_scrub || !gr_is_retired(io)) {
+                        quarantine_golden(report);
+                        return;
+                    }
                 } else {
                     report.golden_err = GoldenStageError::ReadbackTooSparse;
                 }
@@ -1954,7 +2040,8 @@ pub fn run_acr_golden_context_trial_into(
         generation,
         report,
         |_, _| Some(()),
-        |_, _, _, _| {},
+        None::<golden_image::Observer<_, ()>>,
+        |_, _, _, _| true,
     );
 }
 
@@ -1971,7 +2058,8 @@ fn run_golden<I: AcrIo, T>(
     generation: NonZeroU64,
     report: &mut GoldenTrialReport,
     reserve: impl FnOnce(&mut I, crate::mmu::vram::Range) -> Option<T>,
-    consume: impl FnOnce(&mut I, &GoldenScratchLayout, &GoldenTrialReport, T),
+    observe: Option<impl FnMut(&mut T, &mut I, GoldenObservation) -> Result<(), GoldenBorrowError>>,
+    consume: impl FnOnce(&mut I, &GoldenScratchLayout, &GoldenTrialReport, T) -> bool,
 ) {
     report.reset();
     if validate_nonctx(gr_nonctx).is_err() {
@@ -1997,18 +2085,11 @@ fn run_golden<I: AcrIo, T>(
         return;
     };
 
-    let internal_span_bytes = {
-        let env = snap_after_scrub.protection_envelope(total_vram_bytes);
-        let Ok((projection, _, _)) = MaxqAcrReservation::check_bounds(total_vram_bytes, &env, &[])
-        else {
-            report.fecs.acr.stage_err = AcrStageError::ReservationRefused;
-            report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
-            return;
-        };
-        projection
-            .internal()
-            .end
-            .saturating_sub(projection.internal().start)
+    let Some(internal_span_bytes) = checked_internal_span(total_vram_bytes, snap_after_scrub)
+    else {
+        report.fecs.acr.stage_err = AcrStageError::ReservationRefused;
+        report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
+        return;
     };
 
     let gr_ok = matches!(
@@ -2126,6 +2207,7 @@ fn run_golden<I: AcrIo, T>(
                         golden,
                         report,
                         reserve,
+                        observe,
                         consume,
                     );
                 }
@@ -2170,6 +2252,15 @@ mod tests {
 
     const EMEM_BASE: u32 = 0x100_0000;
     const PMU_BASE: u32 = 0x10_a000;
+
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum GoldenBehavior {
+        Normal,
+        MissingCurrent,
+        SaveChangesMain,
+        SwitchedAtSave,
+        StuckValid,
+    }
 
     struct FecsSim {
         now_ns: u64,
@@ -2226,6 +2317,9 @@ mod tests {
         golden_save_seen: bool,
         golden_unload_seen: bool,
         golden_last_saved_phys: u64,
+        golden_behavior: GoldenBehavior,
+        fb_flushes: u32,
+        dirty_read: Option<u64>,
         corrupt_on_second_read: Option<u64>,
         unload_mbox0: u32,
         keep_wpr1_after_unload: bool,
@@ -2296,6 +2390,9 @@ mod tests {
                 golden_save_seen: false,
                 golden_unload_seen: false,
                 golden_last_saved_phys: 0,
+                golden_behavior: GoldenBehavior::Normal,
+                fb_flushes: 0,
+                dirty_read: None,
                 corrupt_on_second_read: None,
                 unload_mbox0: LINUX_FW_UNLOAD_MBOX0_OK,
                 keep_wpr1_after_unload: false,
@@ -2377,6 +2474,10 @@ mod tests {
                     let phys = (u64::from(self.bar0_window & 0x00ff_ffff) << 16)
                         + u64::from(offset - 0x70_0000);
                     let word = *self.vram.get(&phys).unwrap_or(&0);
+                    if self.dirty_read == Some(phys) {
+                        self.dirty_read = None;
+                        return Ok(word ^ 1);
+                    }
                     if self.corrupt_on_second_read == Some(phys) {
                         self.vram.insert(phys, word ^ 1);
                         self.corrupt_on_second_read = None;
@@ -2448,6 +2549,12 @@ mod tests {
             );
             self.writes += 1;
             match offset {
+                0x7_0000 if value == 1 => self.fb_flushes += 1,
+                0x40_9b00 => {
+                    if self.golden_behavior != GoldenBehavior::StuckValid {
+                        self.gr_cur_ctx = value;
+                    }
+                }
                 0x200 => {
                     if self.gr_disable_stuck
                         && (self.pmc & GR_RESET_BIT) != 0
@@ -2563,7 +2670,9 @@ mod tests {
                             } else {
                                 self.fecs_bind_inst =
                                     u64::from(self.fecs_method_data & 0x0fff_ffff) << 12;
-                                self.gr_cur_ctx = self.fecs_method_data;
+                                if self.golden_behavior != GoldenBehavior::MissingCurrent {
+                                    self.gr_cur_ctx = self.fecs_method_data;
+                                }
                                 self.fecs_mbox0 = 0x10;
                             }
                         }
@@ -2603,7 +2712,14 @@ mod tests {
                         }
                         gr_golden::FECS_METHOD_SAVE => {
                             self.golden_unload_seen = true;
-                            self.gr_cur_ctx &= 0x7fff_ffff;
+                            match self.golden_behavior {
+                                GoldenBehavior::SaveChangesMain => {
+                                    self.vram
+                                        .insert(self.golden_last_saved_phys + 0x1000, 0x1234);
+                                }
+                                GoldenBehavior::SwitchedAtSave => self.gr_cur_ctx ^= 1,
+                                _ => {}
+                            }
                             self.fecs_mbox0 = 0x01;
                         }
                         _ => {}
@@ -2995,6 +3111,177 @@ mod tests {
             );
             assert!(r.quarantined, "case {name} must quarantine");
             assert_eq!(r.errno(), -116, "case {name} errno");
+        }
+    }
+
+    #[test]
+    fn golden_residency_checks_the_parked_scope_across_both_save_methods() {
+        use GoldenBehavior::*;
+        use GoldenObservation::*;
+        let Some(pack) = HostPack::load() else {
+            return;
+        };
+        let mut ws = std::boxed::Box::new(AcrWorkspace::zeroed());
+        // Case, behavior, expected observations, expected success.
+        for (case, behavior, count, ok) in [
+            ("ok", Normal, 4, true),
+            ("ordinary save updates MAIN", SaveChangesMain, 4, true),
+            ("dirty baseline", Normal, 0, false),
+            ("active before bind", Normal, 0, false),
+            ("lost at baseline", Normal, 1, false),
+            ("no valid instance", MissingCurrent, 1, false),
+            ("wrong instance", Normal, 2, false),
+            ("remapped globals", Normal, 2, false),
+            ("lost while bound", Normal, 2, false),
+            ("sparse", Normal, 2, false),
+            ("lost after save", Normal, 3, false),
+            ("PRI after save", Normal, 3, false),
+            ("unretired", StuckValid, 3, false),
+            ("switched at save", SwitchedAtSave, 3, false),
+            ("lost after unload", Normal, 4, false),
+            ("copy skipped", Normal, 4, false),
+            ("unstable copy", Normal, 4, false),
+            ("unstable and remapped", Normal, 4, false),
+        ] {
+            let mut sim = FecsSim::new();
+            sim.fecs_ctx_bytes = 0x2100;
+            sim.golden_behavior = behavior;
+            sim.golden_sparse_readback = case == "sparse";
+            let mut report = GoldenTrialReport::empty();
+            let mut dst = std::vec![0xa5; sim.fecs_ctx_bytes as usize];
+            let mut events = Vec::new();
+            let mut copied = false;
+            let result = run_acr_golden_context_with_residency(
+                &mut sim,
+                8 << 30,
+                snap_after_scrub(),
+                &pack.as_set(),
+                &pack.gr_nonctx,
+                &pack.golden_set(),
+                &mut ws,
+                NonZeroU64::MIN,
+                &mut report,
+                |io, span| {
+                    if case == "dirty baseline" {
+                        io.dirty_read = Some(span.start + 0x1000);
+                    }
+                    if case == "active before bind" {
+                        io.gr_cur_ctx = 0x8000_0001;
+                    }
+                    Some((span, io.fb_flushes))
+                },
+                |(span, flushes), io, event| {
+                    assert_eq!(io.pmc, PMC_OFF | SEC2_RESET_BIT | GR_RESET_BIT);
+                    assert!(!io.sec2_ls_unload_seen);
+                    assert!(io.fb_flushes > *flushes, "{case} {event:?}");
+                    *flushes = io.fb_flushes;
+                    let lost = match event {
+                        Baseline { nonzero, .. } => {
+                            assert_eq!((events.len(), nonzero), (0, 1));
+                            assert!(!io.golden_bind_seen);
+                            case == "lost at baseline"
+                        }
+                        Bound { current } => {
+                            assert_eq!(events.len(), 1);
+                            assert!(io.golden_bind_seen && !io.golden_save_seen);
+                            assert_eq!(
+                                current,
+                                gr_golden::inst_block_word_vidmem(io.fecs_bind_inst)
+                            );
+                            if case == "wrong instance" {
+                                io.gr_cur_ctx ^= 1;
+                            }
+                            if case == "remapped globals" {
+                                *io.vram.get_mut(&(span.end - 4096)).unwrap() ^= 0x100;
+                            }
+                            case == "lost while bound"
+                        }
+                        Saved { nonzero, .. } => {
+                            assert_eq!((events.len(), nonzero), (2, 129));
+                            assert!(io.golden_save_seen && !io.golden_unload_seen);
+                            assert_eq!(span.start, io.golden_last_saved_phys);
+                            if case == "PRI after save" {
+                                io.gr_cur_ctx = 0xbad0_0001;
+                            }
+                            case == "lost after save"
+                        }
+                        Retired { current } => {
+                            assert_eq!(events.len(), 3);
+                            assert!(io.golden_unload_seen);
+                            assert_eq!(current, (io.fecs_bind_inst >> 12) as u32);
+                            case == "lost after unload"
+                        }
+                    };
+                    events.push(event);
+                    if lost {
+                        return Err(GoldenBorrowError::Consumer(gr_golden::GENERIC));
+                    }
+                    Ok(())
+                },
+                |(span, flushes), image| {
+                    assert_eq!(image.scratch(), span);
+                    assert!(image.io().fb_flushes > flushes);
+                    if matches!(case, "unstable copy" | "unstable and remapped") {
+                        image.io().corrupt_on_second_read = Some(span.start + 0x20);
+                        let error = image.copy_main(&mut dst);
+                        assert_eq!(error, Err(GoldenBorrowError::Readback));
+                        assert!(dst.iter().all(|&b| b == 0));
+                        if case == "unstable and remapped" {
+                            *image.io().vram.get_mut(&(span.end - 4096)).unwrap() ^= 0x100;
+                        }
+                        return error;
+                    }
+                    if case != "copy skipped" {
+                        image.copy_main(&mut dst)?;
+                        copied = true;
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(events.len(), count, "{case}");
+            assert_eq!(copied, ok, "{case}");
+            assert_eq!(result.is_ok(), ok, "{case} {result:?}");
+            let safe = ok || case == "unstable copy";
+            assert_eq!(report.fecs.quarantined, !safe, "{case}");
+            assert_eq!(report.flags & GOLDEN_FLAG_SCRUBBED != 0, safe, "{case}");
+            if ok {
+                let changed = behavior == SaveChangesMain;
+                assert_eq!(report.nonzero_dwords, 129 + u32::from(changed));
+                assert_eq!(
+                    crate::le::idx::u32(&dst, 0x1000),
+                    if changed { 0x1234 } else { 0 }
+                );
+                let Saved { checksum, .. } = events[2] else {
+                    unreachable!()
+                };
+                assert_eq!(checksum != report.checksum, changed);
+            } else if safe {
+                assert_eq!(result, Err(GoldenBorrowError::Readback));
+                assert_eq!(sim.vram[&(report.ctx_phys + 0x1c)], 0);
+            } else {
+                assert_eq!(report.errno(), -116, "{case}");
+                assert_eq!(
+                    sim.golden_save_seen,
+                    count >= 3 || case == "sparse",
+                    "{case}"
+                );
+                assert_eq!(
+                    sim.golden_unload_seen,
+                    count == 4 || matches!(behavior, StuckValid | SwitchedAtSave),
+                    "{case}"
+                );
+                if sim.golden_bind_seen {
+                    assert_eq!(sim.vram[&(report.ctx_phys + 0x1c)], 1, "{case}");
+                }
+                if behavior == SwitchedAtSave {
+                    assert_eq!(
+                        sim.gr_cur_ctx,
+                        gr_golden::inst_block_word_vidmem(sim.fecs_bind_inst) ^ 1
+                    );
+                }
+            }
+            assert!(sim.sec2_ls_unload_seen && report.fecs.acr.wpr1_released_after_unload);
+            assert_eq!((sim.pmc, sim.bar0_window), (PMC_OFF, 0x42), "{case}");
         }
     }
 

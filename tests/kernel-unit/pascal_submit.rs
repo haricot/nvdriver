@@ -75,15 +75,7 @@ fn queue_access<T>(
         .engine
         .pramin_read32_checked(addr)
         .ok_or(status::INVALID_STATE)?;
-    let cache = m
-        .cache
-        .published(m.cache.owner())
-        .map_err(|_| status::INVALID_STATE)?;
-    m.owner
-        .with_launch_queue(m.grants.get(), &cache, &m.engine.runlist_bufs, |q| {
-            op(q, get, put, signal)
-        })
-        .ok_or(status::INVALID_STATE)
+    m.gp104_queue(|q| op(q, get, put, signal))
 }
 
 struct Packet {
@@ -251,6 +243,13 @@ impl Packet {
             q.observe_release(&self.launch, get, put, signal)
         })
     }
+
+    fn assert_unpublished(&mut self, tx: &Transaction<Model>, code: &mut [u8]) {
+        assert_eq!(userd(tx, USERD_GP_PUT, None).unwrap(), 0);
+        assert_eq!(userd(tx, USERD_GP_GET, None).unwrap(), 0);
+        assert!(self.submit(tx, code).is_err());
+        assert!(!self.completed(tx).unwrap());
+    }
 }
 
 struct Fetched {
@@ -260,11 +259,29 @@ struct Fetched {
     payload: u32,
 }
 
+fn transport_packet() -> (Transaction<Model>, Packet, [u8; 16]) {
+    // Transport-only canary, never interpreted.
+    (
+        Model::maxq().transaction(),
+        Packet::new(32, 1, 7),
+        [0x71; 16],
+    )
+}
+
+// One nonzero word per upload, in the order followed by verify_packet.
+fn packet_words(tx: &Transaction<Model>, slot: u32) -> [u64; 5] {
+    [
+        slot_phys(tx, slot).unwrap() + 4,
+        mapped_page(tx, PAGES.push).unwrap().0 + 28,
+        mapped_page(tx, PAGES.qmd).unwrap().0 + 72,
+        mapped_page(tx, PAGES.constants).unwrap().0 + 0x148,
+        mapped_page(tx, PAGES.program).unwrap().0,
+    ]
+}
+
 #[test]
 fn gp104_resident_pascal_ring_guards_and_wrap() {
-    let mut tx = Model::maxq().transaction();
-    let mut packet = Packet::new(32, 1, 7);
-    let mut code = [0x71; 16]; // transport-only canary, never interpreted
+    let (mut tx, mut packet, mut code) = transport_packet();
     assert!(packet.submit(&tx, &mut code).is_err());
     tx.activate().unwrap();
     let last = pascal::ENTRIES - 1;
@@ -282,13 +299,7 @@ fn gp104_resident_pascal_ring_guards_and_wrap() {
     assert_eq!(slot, last);
     assert_eq!(userd(&tx, USERD_GP_PUT, None).unwrap(), 0);
     assert!(packet.submit(&tx, &mut code).is_err());
-    for addr in [
-        slot_phys(&tx, slot).unwrap() + 4,
-        mapped_page(&tx, PAGES.push).unwrap().0 + 28,
-        mapped_page(&tx, PAGES.qmd).unwrap().0 + 72,
-        mapped_page(&tx, PAGES.constants).unwrap().0 + 0x148,
-        mapped_page(&tx, PAGES.program).unwrap().0,
-    ] {
+    for addr in packet_words(&tx, slot) {
         let value = e.pramin_read32_checked(addr).unwrap();
         e.pramin_write32_checked(addr, value ^ 1).unwrap();
         assert!(packet.fetch(&tx, slot, &code).is_err());
@@ -318,50 +329,193 @@ fn gp104_resident_pascal_ring_guards_and_wrap() {
 #[test]
 fn gp104_resident_prepublication_rechecks_every_reference() {
     // All mutations occur after the packet writes, before the FB flush.
-    for case in 0..10 {
-        let mut tx = Model::maxq().transaction();
+    for case in 0..8 {
+        let (mut tx, mut packet, mut code) = transport_packet();
         tx.activate().unwrap();
         let m = tx.backend();
-        let mut packet = Packet::new(32, 1, 7);
-        let mut code = [0x71; 16];
         let before = m.mock.with(|io| io.bus_flushes);
-        let changed = match case {
-            0 => Some(slot_phys(&tx, 0).unwrap() + 4),
-            1 => Some(mapped_page(&tx, PAGES.push).unwrap().0 + 28),
-            2 => Some(mapped_page(&tx, PAGES.qmd).unwrap().0 + 72),
-            3 => Some(mapped_page(&tx, PAGES.constants).unwrap().0 + 0x148),
-            4 => Some(mapped_page(&tx, PAGES.program).unwrap().0),
-            5 => Some(mapped_page(&tx, PAGES.completion).unwrap().0),
-            6 => Some(mapped_page(&tx, INPUT).unwrap().1),
-            7 => Some(mapped_page(&tx, PAGES.fifo + Bar1::PAGE).unwrap().1),
-            _ => None,
+        let addr = match case {
+            5 => mapped_page(&tx, PAGES.completion).unwrap().0,
+            6 => mapped_page(&tx, INPUT).unwrap().1,
+            7 => mapped_page(&tx, PAGES.fifo + Bar1::PAGE).unwrap().1,
+            _ => packet_words(&tx, 0)[case],
         };
         let mut saved = None;
         let result = packet.submit_checked(&tx, &mut code, || {
-            if let Some(addr) = changed {
-                let value = m.engine.pramin_read32_checked(addr).unwrap();
-                saved = Some((addr, value));
-                m.engine.pramin_write32_checked(addr, value ^ 1).unwrap();
-            } else if case == 8 {
-                m.mock.with(|io| io.fail_bus_flush_after = Some(before));
-            } else {
-                m.mock
-                    .with(|io| io.bus_flush_readback_after_first = Some(0xbad0_0000));
-            }
+            let value = m.engine.pramin_read32_checked(addr).unwrap();
+            saved = Some(value);
+            m.engine.pramin_write32_checked(addr, value ^ 1).unwrap();
         });
         assert!(result.is_err(), "case {case}");
-        m.mock.with(|io| {
-            assert_eq!(io.bus_flushes, before + usize::from(case != 8));
-            io.fail_bus_flush_after = None;
-            io.bus_flush_readback_after_first = None;
+        m.mock.with(|io| assert_eq!(io.bus_flushes, before + 1));
+        m.engine
+            .pramin_write32_checked(addr, saved.unwrap())
+            .unwrap();
+        packet.assert_unpublished(&tx, &mut code);
+        tx.retire().unwrap();
+    }
+}
+
+#[test]
+fn gp104_resident_rejects_lost_gr_even_after_repair() {
+    // Alter the last mapped page of each live buffer, both halves of
+    // WFI, the PDB and the RAMFC target after staging and before GP_PUT.
+    for case in 0..8 {
+        let (mut tx, mut packet, mut code) = transport_packet();
+        tx.activate().unwrap();
+        let m = tx.backend();
+        let e = &m.engine;
+        let instance = m
+            .channels
+            .channel(CLIENT, CHANNEL)
+            .unwrap()
+            .instance
+            .address;
+        let buffers = m
+            .layout
+            .resident_buffers(&compute_plan(m.layout, MAIN), ATTRIB)
+            .unwrap();
+        let (addr, mask) = match case {
+            4 => (instance + 0x210, 4),
+            5 => (instance + 0x214, 1),
+            6 => (instance + 0x200, 0x1000),
+            7 => (instance + 0xac, 0x10000),
+            _ => {
+                let (base, span) = buffers.globals.get(case).copied().unwrap_or(buffers.group);
+                let va = base + (span.end - span.start) - Bar1::PAGE;
+                let (table, index, _) = e.unmap_leaf_checked(e.rm_default_pdb, 0, va).unwrap();
+                (table + 8 * index, 0x100)
+            }
+        };
+        let original = e.pramin_read32_checked(addr).unwrap();
+        let result = packet.submit_checked(&tx, &mut code, || {
+            e.pramin_write32_checked(addr, original ^ mask).unwrap();
         });
-        if let Some((addr, value)) = saved {
-            m.engine.pramin_write32_checked(addr, value).unwrap();
-        }
+        assert!(result.is_err(), "case {case}");
+        assert_eq!(e.pramin_read32_checked(addr), Some(original ^ mask));
         assert_eq!(userd(&tx, USERD_GP_PUT, None).unwrap(), 0);
         assert_eq!(userd(&tx, USERD_GP_GET, None).unwrap(), 0);
-        assert!(packet.submit(&tx, &mut code).is_err());
-        assert!(!packet.completed(&tx).unwrap());
+        e.pramin_write32_checked(addr, original).unwrap();
+        assert!(m.owner.occupied());
+        assert!(queue_access(&tx, |_, _, _, _| ()).is_err());
+        tx.retire().unwrap();
+        assert!(!tx.backend().owner.occupied());
+    }
+}
+
+#[test]
+fn gp104_resident_posted_write_boundaries() {
+    let mut io = MockPramin::new();
+    io.posted = Some(PostedWrites {
+        pages: 0..4,
+        ..Default::default()
+    });
+    io.pci_write32(PRAMIN_BASE, 7).unwrap();
+    io.pci_write32(PRAMIN_BASE + 4, 9).unwrap();
+    assert_eq!(io.pci_read32(BUS_FLUSH_REG), Ok(0)); // No trigger yet.
+    assert_eq!(io.pci_read32(PRAMIN_BASE), Ok(0));
+    assert_eq!(io.pci_read32(PRAMIN_BASE + 4), Ok(9));
+    io.read_seq.insert(BUS_FLUSH_REG, [1, 2, 3].into());
+    io.pci_write32(BUS_FLUSH_REG, 1).unwrap();
+    for busy in 1..=3 {
+        assert_eq!(io.pci_read32(BUS_FLUSH_REG), Ok(busy));
+        assert_eq!(io.pci_read32(PRAMIN_BASE), Ok(0));
+    }
+    // A later store to the same word needs a second flush.
+    io.pci_write32(PRAMIN_BASE, 0).unwrap();
+    assert_eq!(io.pci_read32(BUS_FLUSH_REG), Ok(0));
+    assert_eq!(io.pci_read32(PRAMIN_BASE), Ok(7));
+    io.pci_write32(BUS_FLUSH_REG, 1).unwrap();
+    assert_eq!(io.pci_read32(BUS_FLUSH_REG), Ok(0));
+    assert!(!io.vram.contains_key(&0));
+}
+
+#[test]
+fn gp104_resident_posted_packet_visibility() {
+    use Flush::*;
+    #[derive(Debug, Copy, Clone)]
+    enum Flush {
+        BusyThenIdle,
+        Rejected,
+        Fault,
+        Timeout,
+        HoldWord(usize),
+    }
+    for case in [BusyThenIdle, Rejected, Fault, Timeout]
+        .into_iter()
+        .chain((0..5).map(HoldWord))
+    {
+        let (mut tx, mut packet, mut code) = transport_packet();
+        tx.activate().unwrap();
+        let m = tx.backend();
+        let count = (code.len() + packet.cb.len() + packet.qmd.len() + packet.push.len() + 8) / 4;
+        let words = packet_words(&tx, 0);
+        let pages = mapped_page(&tx, FIFO_VA).unwrap().0
+            ..mapped_page(&tx, PAGES.push).unwrap().0 + Bar1::PAGE;
+        let before = m.mock.with(|io| {
+            io.posted = Some(PostedWrites {
+                pages,
+                ..Default::default()
+            });
+            io.bus_flushes
+        });
+        let result = packet.submit_checked(&tx, &mut code, || {
+            m.mock.with(|io| {
+                let posted = io.posted.as_mut().unwrap();
+                assert_eq!(posted.pending.len(), count);
+                for addr in words {
+                    assert!(posted.pending.iter().any(|&(a, v)| a == addr && v != 0));
+                    assert!(!io.vram.contains_key(&addr));
+                }
+                match case {
+                    BusyThenIdle => io.bus_flush_pending_reads = 2,
+                    Rejected => io.fail_bus_flush_after = Some(before),
+                    Fault => io.bus_flush_readback_after_first = Some(0xbad0_0000),
+                    Timeout => io.bus_flush_pending_reads = 10_000,
+                    HoldWord(i) => posted.hold = Some(words[i]),
+                }
+            });
+        });
+        m.mock.with(|io| {
+            let posted = io.posted.as_mut().unwrap();
+            assert_eq!(
+                io.bus_flushes,
+                before + usize::from(!matches!(case, Rejected))
+            );
+            assert_eq!(io.bus_flush_pending_reads, 0);
+            io.fail_bus_flush_after = None;
+            io.bus_flush_readback_after_first = None;
+            if matches!(case, BusyThenIdle) {
+                let ch = m.channels.channel(CLIENT, CHANNEL).unwrap();
+                assert_eq!(posted.userd_stores, [(ch.userd + USERD_GP_PUT, 1, 0)]);
+                assert!(posted.pending.is_empty());
+            } else {
+                assert!(posted.userd_stores.is_empty(), "{case:?}");
+                if let HoldWord(i) = case {
+                    assert_eq!(posted.pending.len(), 1);
+                    assert_eq!(posted.pending[0].0, words[i]);
+                    posted.hold = None;
+                } else {
+                    assert_eq!(posted.pending.len(), count);
+                }
+            }
+        });
+        if matches!(case, BusyThenIdle) {
+            assert_eq!(result, Ok(0));
+            packet.fetch(&tx, 0, &code).unwrap();
+        } else {
+            let expected = match case {
+                HoldWord(1..) => status::INVALID_ARGUMENT,
+                _ => status::INVALID_STATE,
+            };
+            assert_eq!(result, Err(expected), "{case:?}");
+            // Even a later successful drain must not authorize slot reuse.
+            m.engine.flush_pascal_bar1().unwrap();
+            packet.verify_packet(&tx, 0, &code).unwrap();
+            packet.assert_unpublished(&tx, &mut code);
+        }
+        m.mock
+            .with(|io| assert!(io.posted.take().unwrap().pending.is_empty()));
         tx.retire().unwrap();
     }
 }

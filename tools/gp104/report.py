@@ -1472,6 +1472,62 @@ def golden_check_findings(notes, result, read):
     return False
 
 
+def residency_check_findings(notes, result, read):
+    """Verify one FECS producer and CPU consumer inside a single PCI window."""
+    result.update(GR_LIAISON="NON_VERIFIEE", VISIBILITE_FECS_PRAMIN="NON_VERIFIEE",
+                  COHERENCE_CUDA="NON_MESUREE", GR_RESIDENCE_DURABLE="NON_ETABLIE")
+    # Keep the original Golden decoder strict. The new transcript brackets
+    # the ACR/GR report with observations and a separate post-restore commit.
+    golden = [(k, v) for k, v in notes if not 0xe70 <= k < 0xf00]
+    if not golden_check_findings(golden, result, read):
+        return False
+    events = [0xe70, 0xe74, 0xe75, 0xe77, 0xe78, 0xe80, 0xe81,
+              0xe79, 0xe82, 0xe83, 0xe7a, 0xe7b, 0xe84, 0xe85,
+              0xe7c, 0xe86, 0xe87, 0xe71, 0xe72]
+    keys = [k for k, _ in notes]
+    if [k for k in keys if 0xe70 <= k < 0xf00] != events + [0xe73, 0xe76]:
+        return False
+    start = keys.index(0xe70)
+    if (not start or keys[start - 1:start + len(events) + 1] != [0xe10, *events, 0xe30]
+            or keys.index(0xe6b) >= keys.index(0xd58)
+            or keys[-6:] != [0xd5b, 0xe73, 0xd7e, 0xe76, 0xd60, 0xdff]):
+        return False
+    w = dict(notes)
+    size, attrib = w[0xe58], w[0xe68]
+    if not (0x1000 <= size <= 0x200000 and size % 256 == 0
+            and 0 < attrib <= 0x800000 and attrib % 128 == 0):
+        return False
+    # GoldenScratchLayout places MAIN, bundle, page pool, attributes,
+    # instance and V2 tables in ascending physical page order.
+    page = w[0xe74]
+    instance = page + (size + 4095) // 4096 + 3 + 32 + (attrib + 4095) // 4096
+    ceiling = instance + 8 + (attrib + 0x1fffff) // 0x200000
+    words = size // 4
+    # golden_readback_ctx hashes words. Baseline is zero except MAIN+0x1c.
+    prime, modulus = 0x01000193, 1 << 32
+    initial = ((0x811c9dc5 * pow(prime, 7, modulus)) ^ 1) * pow(prime, words - 7, modulus)
+    times = [w[k] | (w[k + 1] << 32) for k in range(0xe80, 0xe88, 2)]
+    if (w[0xe70] != 0x7f or w[0xe71] != 0x7f or w[0xe72] or w[0xe73] != size
+            or w[0xe76] != 1 or w[0xe6b] != 0x3f or not 0 < page < ceiling <= 0x200000
+            or w[0xe75] != ceiling or page << 12 != (w[0xe66] | w[0xe67] << 32)
+            or ceiling << 12 != (w[0xe31] | w[0xe32] << 32)
+            or w[0xe77] != 1 or w[0xe78] != initial % modulus
+            or _pri_bad(w[0xe79]) or (w[0xe79] & 0xbfffffff) != (0x80000000 | instance)
+            or _pri_bad(w[0xe7c]) or w[0xe7c] & 0x80000000
+            or not 64 <= w[0xe7a] <= words or w[0xe69] > words
+            or any(t >= u for t, u in zip(times, times[1:]))):
+        return False
+    # The second save may legitimately change MAIN. Compare the host copy
+    # against the final image in the kernel, never against a historical hash.
+    result.update(GR_LIAISON="VERIFIEE_PUIS_RETIREE", VISIBILITE_FECS_PRAMIN="PASS",
+                  GR_CUR_CTX_LIE=f"{w[0xe79]:08x}", GR_CUR_CTX_RETRAIT=f"{w[0xe7c]:08x}",
+                  MAIN_AVANT_NON_NULS=w[0xe77], MAIN_APRES_SAVE_NON_NULS=w[0xe7a],
+                  MAIN_APRES_SAVE_CHECKSUM=f"{w[0xe7b]:08x}", MAIN_OCTETS_VERIFIES=size,
+                  INTERVALLE_LIAISON_SAVE_NS=times[2] - times[1],
+                  INTERVALLE_MESURE_GR_NS=times[3] - times[0])
+    return True
+
+
 def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify=False):
     """Only a complete single transaction proves a temporary scheduling hold."""
     cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
@@ -1763,14 +1819,14 @@ def verdict(directory, mode):
         result["HOST_APERTURES"] = "FAIL"
     pmu = mode == "pmu-observe"
     claimed = (display and (probe[:3] if pmu else probe) == PROBE
-               and read("claims") == ("0 1 3" if mode in ("nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check") else "1 3"))
+               and read("claims") == ("0 1 3" if mode in ("nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check", "gp104-residency-check") else "1 3"))
     if claimed:
         result["HOST_APERTURES"] = "PASS"
     if mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe", "window-observe",
-                "nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check"):
-        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check"):
+                "nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check", "gp104-residency-check"):
+        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check", "gp104-residency-check"):
             result.update(NVDEC_RELEVES="INCOMPLETS", NVDEC_START="NON_ATTEINT",
-                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check") else "NON_LUE",
+                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check", "gp104-residency-check") else "NON_LUE",
                           NVDEC_OWNERSHIP="NON_ETABLIE")
         if mode == "mire-observe":
             result.update(MIRE_VISIBLE="NON_CONFIRMEE", IMAGE_RESTORED="NON_CONFIRMEE",
@@ -1790,7 +1846,9 @@ def verdict(directory, mode):
         if (not claimed or (directory / "first-open.errno").exists() or
                 any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
             return result, False
-        if mode == "gp104-golden-check":
+        if mode == "gp104-residency-check":
+            ok = residency_check_findings(notes, result, read)
+        elif mode == "gp104-golden-check":
             ok = golden_check_findings(notes, result, read)
         elif mode == "gp104-fecs-check":
             ok = fecs_check_findings(notes, result, read)

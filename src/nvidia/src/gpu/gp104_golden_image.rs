@@ -14,6 +14,19 @@ pub enum GoldenBorrowError {
     Consumer(NvStatus),
 }
 
+/// Measurements from one reserved scratch allocation. Saved is sampled
+/// before the ordinary FECS unload. That unload can change MAIN again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoldenObservation {
+    Baseline { nonzero: u32, checksum: u32 },
+    Bound { current: u32 },
+    Saved { nonzero: u32, checksum: u32 },
+    Retired { current: u32 },
+}
+
+pub(super) type Observer<I, T> =
+    fn(&mut T, &mut I, GoldenObservation) -> Result<(), GoldenBorrowError>;
+
 /// The layout, report and register provider belong to this invocation.
 /// A report alone cannot be converted back to a live image.
 pub struct GoldenImage<'a, I> {
@@ -22,6 +35,7 @@ pub struct GoldenImage<'a, I> {
     report: &'a GoldenTrialReport,
     generation: NonZeroU64,
     copied: Result<(), GoldenBorrowError>,
+    copy_mismatch: bool,
 }
 
 impl<I: AcrIo> GoldenImage<'_, I> {
@@ -91,13 +105,82 @@ impl<I: AcrIo> GoldenImage<'_, I> {
     pub fn io(&mut self) -> &mut I {
         self.io
     }
+}
+
+impl GoldenScratchLayout {
+    /// Only the +0x1c header marker precedes FECS ownership. Comparing
+    /// every dword rules out admitting a stale, already non-empty MAIN.
+    #[inline(never)]
+    pub(super) fn sample_main(
+        &self,
+        io: &mut impl AcrIo,
+        size: u32,
+        baseline: bool,
+    ) -> Result<GoldenObservation, GoldenBorrowError> {
+        self.check_mappings(io)?;
+        let mut initial = true;
+        let (nonzero, checksum) = golden_readback_ctx(io, self.ctx_phys, size, |i, w| {
+            initial &= w == u32::from(i == 0x1c / 4);
+        })
+        .map_err(|_| GoldenBorrowError::Readback)?;
+        if baseline && initial {
+            Ok(GoldenObservation::Baseline { nonzero, checksum })
+        } else if !baseline && nonzero >= GOLDEN_MIN_NONZERO_DWORDS {
+            Ok(GoldenObservation::Saved { nonzero, checksum })
+        } else {
+            Err(GoldenBorrowError::Readback)
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn observe_save<I: AcrIo, T>(
+        &self,
+        gr: &mut GrGoldenIo<'_, I>,
+        size: u32,
+        point: gr_golden::SavePoint,
+        ticket: &mut T,
+        check: &mut impl FnMut(&mut T, &mut I, GoldenObservation) -> Result<(), GoldenBorrowError>,
+    ) -> NvStatus {
+        use gr_golden::{bound_video_instance, context_retired, SavePoint, GENERIC, GR_CUR_CTX};
+        if gr.failed {
+            return GENERIC;
+        }
+        let io = &mut *gr.io;
+        let sample = match point {
+            SavePoint::Before => {
+                let current = io.read32(GR_CUR_CTX).unwrap_or(u32::MAX);
+                if !bound_video_instance(current, self.inst_phys) {
+                    return GENERIC;
+                }
+                self.check_mappings(io)
+                    .map(|()| GoldenObservation::Bound { current })
+            }
+            SavePoint::After => self.sample_main(io, size, false),
+        };
+        if sample.and_then(|sample| check(ticket, io, sample)).is_err()
+            || self.check_mappings(io).is_err()
+        {
+            return GENERIC;
+        }
+        // A post-save valid word must still name this instance. FECS need
+        // not preserve validity across its own save operation.
+        let current = io.read32(GR_CUR_CTX).unwrap_or(u32::MAX);
+        if bound_video_instance(current, self.inst_phys)
+            || (matches!(point, SavePoint::After) && context_retired(current))
+        {
+            NvStatus::OK
+        } else {
+            GENERIC
+        }
+    }
 
     /// Check the instance, every populated PDE/PTE, and the unused big-page
     /// half of each active dual PDE. Read only known scratch addresses.
-    fn check_mappings(&mut self) -> Result<(), GoldenBorrowError> {
+    #[inline(never)]
+    pub(super) fn check_mappings(&self, io: &mut impl AcrIo) -> Result<(), GoldenBorrowError> {
         use GoldenBorrowError::Readback;
-        flush_fb_only(self.io).map_err(|_| Readback)?;
-        let mut pr = PraminCursor::new(self.io);
+        flush_fb_only(io).map_err(|_| Readback)?;
+        let mut pr = PraminCursor::new(io);
         let mut check = |addr, expected: u64| {
             if pr.read32(addr).map_err(|_| Readback)? != expected as u32
                 || pr.read32(addr + 4).map_err(|_| Readback)? != (expected >> 32) as u32
@@ -106,18 +189,20 @@ impl<I: AcrIo> GoldenImage<'_, I> {
             }
             Ok(())
         };
-        let l = self.layout;
-        for i in 0..2 + l.pte_attrib_count {
-            check(l.pde0 + i as u64 * 16, 0)?;
+        for i in 0..2 + self.pte_attrib_count {
+            check(self.pde0 + i as u64 * 16, 0)?;
         }
-        golden_v2_entries(l, check)
+        golden_v2_entries(self, check)
     }
+}
 
+impl<I: AcrIo> GoldenImage<'_, I> {
     /// Copy the exact FECS byte count. In 580, _nv033210rm+0x253 passes
     /// that length twice to _nv052695rm, excluding allocation padding.
     /// Here the trial digest binds the copy to the first readback, then
     /// a separate FB flush and read verify every word.
     pub fn copy_main(&mut self, dst: &mut [u8]) -> Result<(), GoldenBorrowError> {
+        self.copy_mismatch = false;
         if dst.len() != self.ctx_bytes() as usize {
             self.copied = Err(GoldenBorrowError::CopyLength);
         } else {
@@ -137,6 +222,7 @@ impl<I: AcrIo> GoldenImage<'_, I> {
         let digest = golden_readback_ctx(self.io, base, size, |i, w| idx::put_u32(dst, i * 4, w))
             .map_err(|_| Readback)?;
         if digest != (self.report.nonzero_dwords, self.report.checksum) {
+            self.copy_mismatch = true;
             return Err(Readback);
         }
         let mut matches = true;
@@ -145,6 +231,7 @@ impl<I: AcrIo> GoldenImage<'_, I> {
         })
         .map_err(|_| Readback)?;
         if !matches {
+            self.copy_mismatch = true;
             return Err(Readback);
         }
         Ok(())
@@ -173,8 +260,77 @@ pub fn run_acr_golden_context_with_image<I: AcrIo, T>(
     reserve: impl FnOnce(&mut I, Range) -> Option<T>,
     consume: impl FnOnce(T, &mut GoldenImage<'_, I>) -> Result<(), GoldenBorrowError>,
 ) -> Result<(), GoldenBorrowError> {
+    borrow_golden_image(
+        io,
+        total_vram_bytes,
+        snap_after_scrub,
+        fw,
+        gr_nonctx,
+        golden,
+        workspace,
+        generation,
+        report,
+        reserve,
+        None::<Observer<I, T>>,
+        consume,
+    )
+}
+
+/// Keep the same reservation through binding, save, retirement and a final
+/// verified CPU copy. The observer must check the live owner and parked FIFO
+/// at each sample. It cannot retain references, submit work or alter scratch.
+/// A successful save demonstrates FECS writes visible through PRAMIN. It
+/// cannot prove restoration of an arbitrary MAIN image or DMA coherence.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_acr_golden_context_with_residency<I: AcrIo, T>(
+    io: &mut I,
+    total_vram_bytes: u64,
+    snap_after_scrub: ProtectionSnapshot,
+    fw: &AcrFirmwareSet<'_>,
+    gr_nonctx: &[u8],
+    golden: &GoldenFirmwareSet<'_>,
+    workspace: &mut AcrWorkspace,
+    generation: NonZeroU64,
+    report: &mut GoldenTrialReport,
+    reserve: impl FnOnce(&mut I, Range) -> Option<T>,
+    observe: impl FnMut(&mut T, &mut I, GoldenObservation) -> Result<(), GoldenBorrowError>,
+    consume: impl FnOnce(T, &mut GoldenImage<'_, I>) -> Result<(), GoldenBorrowError>,
+) -> Result<(), GoldenBorrowError> {
+    borrow_golden_image(
+        io,
+        total_vram_bytes,
+        snap_after_scrub,
+        fw,
+        gr_nonctx,
+        golden,
+        workspace,
+        generation,
+        report,
+        reserve,
+        Some(observe),
+        consume,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn borrow_golden_image<I: AcrIo, T>(
+    io: &mut I,
+    total_vram_bytes: u64,
+    snap_after_scrub: ProtectionSnapshot,
+    fw: &AcrFirmwareSet<'_>,
+    gr_nonctx: &[u8],
+    golden: &GoldenFirmwareSet<'_>,
+    workspace: &mut AcrWorkspace,
+    generation: NonZeroU64,
+    report: &mut GoldenTrialReport,
+    reserve: impl FnOnce(&mut I, Range) -> Option<T>,
+    observe: Option<impl FnMut(&mut T, &mut I, GoldenObservation) -> Result<(), GoldenBorrowError>>,
+    consume: impl FnOnce(T, &mut GoldenImage<'_, I>) -> Result<(), GoldenBorrowError>,
+) -> Result<(), GoldenBorrowError> {
     use GoldenBorrowError::Lifecycle;
     let mut result = Err(Lifecycle);
+    let resident = observe.is_some();
     run_golden(
         io,
         total_vram_bytes,
@@ -186,9 +342,10 @@ pub fn run_acr_golden_context_with_image<I: AcrIo, T>(
         generation,
         report,
         reserve,
+        observe,
         |io, layout, report, ticket| {
             if report.fecs.acr.stage_err != AcrStageError::None || report.errno() != 0 {
-                return;
+                return false;
             }
             let mut image = GoldenImage {
                 io,
@@ -196,12 +353,23 @@ pub fn run_acr_golden_context_with_image<I: AcrIo, T>(
                 report,
                 generation,
                 copied: Err(GoldenBorrowError::Readback),
+                copy_mismatch: false,
             };
-            result = image
-                .check_mappings()
+            result = layout
+                .check_mappings(image.io)
                 .and_then(|()| consume(ticket, &mut image))
-                .and(image.copied)
-                .and_then(|()| image.check_mappings());
+                .and(image.copied);
+            // A completed comparison can reject the private copy after
+            // retirement without losing the parked hardware. A missing
+            // copy, an I/O fault or a rejected owner check cannot.
+            if result.is_err()
+                && !(resident && image.copy_mismatch && result == Err(GoldenBorrowError::Readback))
+            {
+                return false;
+            }
+            let intact = layout.check_mappings(image.io);
+            result = result.and(intact);
+            intact.is_ok()
         },
     );
     if !report.golden_context_built()

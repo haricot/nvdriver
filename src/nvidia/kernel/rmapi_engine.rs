@@ -4256,8 +4256,16 @@ impl LiveEngine {
         pde3: u64,
         va: u64,
     ) -> Result<Option<(u64, u64)>, NvStatus> {
+        Self::walk_v2_pte4k_with_slot_using(pde3, va, |addr| self.pramin_read64_checked(addr))
+    }
+
+    fn walk_v2_pte4k_with_slot_using(
+        pde3: u64,
+        va: u64,
+        read: impl Fn(u64) -> Result<u64, NvStatus>,
+    ) -> Result<Option<(u64, u64)>, NvStatus> {
         let read_next = |entry_addr: u64| -> Result<Option<u64>, NvStatus> {
-            let existing = self.pramin_read64_checked(entry_addr)?;
+            let existing = read(entry_addr)?;
             if Self::mmu_entry_half_all_ones(existing) {
                 return Err(status::INVALID_STATE);
             }
@@ -4281,7 +4289,7 @@ impl LiveEngine {
         };
         let i0 = (va >> 21) & 0xff;
         let pde0_lo_slot = pde0 + i0 * 16;
-        let pde0_lo = self.pramin_read64_checked(pde0_lo_slot)?;
+        let pde0_lo = read(pde0_lo_slot)?;
         if Self::mmu_entry_half_all_ones(pde0_lo) {
             return Err(status::INVALID_STATE);
         }
@@ -13825,6 +13833,74 @@ fn default_space_sysmem_pte(phys: u64, read_only: bool, volatile: bool) -> u64 {
     nv_rs_core::mmu::v2_map::encode_v2_pte(phys, 2, 0, read_only, volatile)
 }
 
+/// Borrow the same locked engine and channel table across promotion,
+/// publication and completion. No cached RAMIN or caller-supplied PTEs.
+pub(crate) struct Gp104GrView<'a, A: nv_rs_core::rmapi::slab::RmAlloc> {
+    pub(crate) engine: &'a LiveEngine,
+    pub(crate) table: &'a nv_rs_core::rmapi::channel::Table<A>,
+    pub(crate) client: u32,
+    pub(crate) channel: u32,
+}
+
+impl<A: nv_rs_core::rmapi::slab::RmAlloc> nv_rs_core::gpu::gp104_compute::GrReadback
+    for Gp104GrView<'_, A>
+{
+    fn gr_link(&self) -> Option<nv_rs_core::gpu::gp104_compute::GrLink> {
+        let e = self.engine;
+        let ch = self.table.channel(self.client, self.channel)?;
+        let group = self.table.group(self.client, ch.group)?;
+        if !matches!(e.arch_mode, EngineArchMode::Pascal(ChipId::Gp104))
+            || !e.active
+            || e.pci.is_null()
+            || e.gpu_id != ch.gpu
+            || group.gpu != ch.gpu
+            || ch.space != 0
+            || ch.instance.aperture != Aperture::Video
+            || !ch.pascal_bar1_userd
+        {
+            return None;
+        }
+        let mut slots = e.tsg_gr_ctxs.iter().filter(|s| s.active && s.group_id == group.id);
+        let copy = slots.next()?.vram;
+        if slots.next().is_some() {
+            return None;
+        }
+        Some(nv_rs_core::gpu::gp104_compute::GrLink {
+            gpu: e.gpu_id,
+            cid: ch.cid,
+            tsg: group.unique_id,
+            instance: ch.instance.address,
+            root: e.rm_default_pdb,
+            main: e.gr_ctx_vram,
+            bytes: e.gr_ctx_sizes[0].size,
+            copy,
+        })
+    }
+
+    fn gr_word(&self, address: u64) -> Option<u32> {
+        self.engine.pramin_read32_checked(address)
+    }
+
+    fn gr_pte(&self, root: u64, tables: nv_rs_core::mmu::vram::Range, va: u64) -> Option<u64> {
+        let e = self.engine;
+        if !e.is_default_pdb(root) {
+            return None;
+        }
+        // Even a corrupted PDE must not turn a consistency check into
+        // a read outside the private tables of this promotion.
+        let read = |addr: u64| {
+            if addr < tables.start.max(e.vram_cursor)
+                || addr.checked_add(8).is_none_or(|end| end > tables.end)
+            {
+                return Err(status::INVALID_ADDRESS);
+            }
+            e.pramin_read64_checked(addr)
+        };
+        let (_, pt) = LiveEngine::walk_v2_pte4k_with_slot_using(root, va, read).ok()??;
+        read(pt.checked_add(((va >> 12) & 0x1ff) * 8)?).ok()
+    }
+}
+
 /// Encodes a GV100 MMU v2 4 KiB VRAM PTE (`NV_MMU_VER2_PTE_*`) with `pte_kind` (bits 63:56),
 /// `read_only` (bit 6), and `volatile` (bit 3) attributes.
 pub(crate) const fn default_space_vram_pte(
@@ -13987,10 +14063,24 @@ mod tests {
         MOCK_PRAMIN.with(|m| m.borrow().as_ref().map_or(1, |p| p.pascal_tlb_ack))
     }
 
+    /// Optional transport fault model. PRAMIN reads see only committed VRAM,
+    /// even the discarded read at the end of a Window::write. A flush covers
+    /// only stores preceding its trigger. The schedule is synthetic.
+    #[derive(Default)]
+    struct PostedWrites {
+        pages: core::ops::Range<u64>,
+        pending: Vec<(u64, u32)>,
+        triggered: usize,
+        hold: Option<u64>,
+        #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+        userd_stores: Vec<(u64, u32, usize)>,
+    }
+
     struct MockPramin {
         win: u32,
         removed: bool,
         vram: BTreeMap<u64, u32>,
+        posted: Option<PostedWrites>,
         /// Plain registers a test sets (read before any modelled register) and every write seen.
         plain_regs: BTreeMap<u64, u32>,
         /// Values a register returns on its next reads, before `plain_regs`.
@@ -14067,6 +14157,7 @@ mod tests {
                 win: 0,
                 removed: false,
                 vram: BTreeMap::new(),
+                posted: None,
                 plain_regs: BTreeMap::new(),
                 read_seq: BTreeMap::new(),
                 reg_writes: Vec::new(),
@@ -14147,7 +14238,28 @@ mod tests {
             self.vram.insert(phys + 4, (val >> 32) as u32);
         }
 
+        fn store_visible(vram: &mut BTreeMap<u64, u32>, phys: u64, val: u32) {
+            if val == 0 {
+                vram.remove(&phys);
+            } else {
+                vram.insert(phys, val);
+            }
+        }
+
         fn pci_read32(&mut self, offset: u64) -> Result<u32, NvStatus> {
+            let value = self.read_mock_register(offset)?;
+            if offset == BUS_FLUSH_REG && !is_pri_fault_word(value) && value & 3 == 0 {
+                if let Some(p) = &mut self.posted {
+                    let count = core::mem::take(&mut p.triggered);
+                    for (addr, word) in p.pending.extract_if(..count, |w| Some(w.0) != p.hold) {
+                        Self::store_visible(&mut self.vram, addr, word);
+                    }
+                }
+            }
+            Ok(value)
+        }
+
+        fn read_mock_register(&mut self, offset: u64) -> Result<u32, NvStatus> {
             if let Some(v) = self.read_seq.get_mut(&offset).and_then(|q| q.pop_front()) {
                 return Ok(v);
             }
@@ -14361,6 +14473,11 @@ mod tests {
                     return Err(status::INVALID_STATE);
                 }
                 self.bus_flushes += 1;
+                if let Some(p) = &mut self.posted {
+                    if val == 1 {
+                        p.triggered = p.pending.len();
+                    }
+                }
                 return Ok(());
             }
             if offset == 0x10_0cb8 {
@@ -14404,11 +14521,11 @@ mod tests {
                         }
                     }
                 }
-                if val == 0 {
-                    self.vram.remove(&phys);
-                } else {
-                    self.vram.insert(phys, val);
+                if let Some(p) = self.posted.as_mut().filter(|p| p.pages.contains(&phys)) {
+                    p.pending.push((phys, val));
+                    return Ok(());
                 }
+                Self::store_visible(&mut self.vram, phys, val);
                 if let Some(pte) = self.fail_window_restore_after_zeroing {
                     if phys == pte + 4 && self.read64(pte) == 0 {
                         self.fail_window_restore_after_zeroing = None;

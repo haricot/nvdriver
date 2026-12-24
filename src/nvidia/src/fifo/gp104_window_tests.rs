@@ -1385,6 +1385,8 @@ fn qualification_samples_passive_nvdec_state_and_restores_pmc_on_fault() {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ImageFault {
+    ChannelAtBind,
+    OwnerAtSave,
     LostFifo,
     NewChannel,
     ChangedWord,
@@ -1574,6 +1576,12 @@ impl gp10x_probe::Io for ScrubSim {
         let word = self.inner.read32(reg)?;
         Ok(match reg {
             0x200 if self.fecs_mode => self.scrub_pmc,
+            0x807ffc
+                if self.gr_cur_ctx >> 31 == 1
+                    && self.image_fault == Some(ImageFault::ChannelAtBind) =>
+            {
+                1
+            }
             0x807ffc if self.in_borrow && self.image_fault == Some(ImageFault::NewChannel) => 1,
             _ => word,
         })
@@ -1892,6 +1900,9 @@ impl ScrubIo for ScrubSim {
                     self.fecs_mbox0 = 0x10;
                 }
                 0x09 => {
+                    if self.image_fault == Some(ImageFault::OwnerAtSave) {
+                        self.inner.fifo = None;
+                    }
                     let rd64 = |vram: &std::collections::BTreeMap<u64, u32>, addr: u64| {
                         u64::from(*vram.get(&addr).unwrap_or(&0))
                             | (u64::from(*vram.get(&(addr + 4)).unwrap_or(&0)) << 32)
@@ -2486,6 +2497,8 @@ fn golden_check_trial_success_sparse_and_quarantine() {
     assert_eq!(invalid.used, 0);
     for fault in [
         None,
+        Some(ImageFault::ChannelAtBind),
+        Some(ImageFault::OwnerAtSave),
         Some(ImageFault::ChangedWord),
         Some(ImageFault::NewChannel),
         Some(ImageFault::LostFifo),
@@ -2510,6 +2523,26 @@ fn golden_check_trial_success_sparse_and_quarantine() {
         let current = slot.cache.owner().cache_generation().unwrap();
         assert_ne!(prior, current);
         prior = current;
+        if matches!(
+            fault,
+            Some(ImageFault::ChannelAtBind | ImageFault::OwnerAtSave)
+        ) {
+            assert_eq!(result, Err(-116), "{fault:?}");
+            assert_eq!(sim.inner.scheduler, 0x7f);
+            assert!(!slot.provider_retained());
+            assert_eq!(slot.image_bytes, 0);
+            assert!(shadow.iter().all(|&b| b == 0));
+            assert!(sim.scrub_notes.contains(&(0x77, 1)));
+            assert_eq!(
+                sim.scrub_notes.iter().any(|&(n, _)| n == 0x79),
+                fault == Some(ImageFault::OwnerAtSave)
+            );
+            assert!(!sim
+                .scrub_notes
+                .iter()
+                .any(|&(n, _)| matches!(n, 0x7a | 0x71 | 0x73)));
+            continue;
+        }
         assert!(
             sim.scrub_notes.contains(&(0x71, 0x7f)),
             "{fault:?} {result:?} {:?}",
@@ -2541,6 +2574,26 @@ fn golden_check_trial_success_sparse_and_quarantine() {
             result.unwrap();
             assert!(rep.golden_context_built());
             assert_eq!(slot.image_bytes, 0xeb100);
+            let observed: Vec<_> = sim
+                .scrub_notes
+                .iter()
+                .copied()
+                .filter(|&(k, _)| k >= 0x70)
+                .collect();
+            assert_eq!(
+                observed.iter().map(|&(k, _)| k).collect::<Vec<_>>(),
+                [
+                    0x70, 0x74, 0x75, 0x77, 0x78, 0x80, 0x81, 0x79, 0x82, 0x83, 0x7a, 0x7b, 0x84,
+                    0x85, 0x7c, 0x86, 0x87, 0x71, 0x72, 0x73
+                ]
+            );
+            assert_eq!(observed[3].1, 1);
+            assert_eq!(observed[4].1, 0xf9e0_9192);
+            let instance = (sim.fecs_bind_inst >> 12) as u32;
+            assert_eq!(observed[7].1, 0x8000_0000 | instance);
+            assert_eq!(observed[10].1, 129);
+            assert_eq!(observed[11].1, rep.checksum);
+            assert_eq!(observed[14].1, instance);
             assert!(sim
                 .scrub_notes
                 .contains(&(0x74, (rep.ctx_phys >> 12) as u32)));

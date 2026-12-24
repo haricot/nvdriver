@@ -153,6 +153,16 @@ pub const fn inst_block_word(phys_addr: u64, aperture: Aperture) -> u32 {
     0x8000_0000 | (aperture_target(aperture) << 28) | (((phys_addr >> 12) as u32) & 0x0fff_ffff)
 }
 
+/// _nv033430rm, Pascal GR +0xe68: validity is bit 31, target 29:28,
+/// page number 27:0. Bit 30 is not part of the decoded instance.
+pub(super) fn bound_video_instance(current: u32, inst: u64) -> bool {
+    !is_pri_error(current) && current & 0xbfff_ffff == inst_block_word(inst, Aperture::Video)
+}
+
+pub(super) fn context_retired(current: u32) -> bool {
+    !is_pri_error(current) && current & 0x8000_0000 == 0
+}
+
 /// Whether RC may reset GR, given `fecs_cur_ctx` (0x409b00, laid out as
 /// [`inst_block_word`]: valid bit 31, pointer 27:0). `is_faulting_context` says whether an
 /// instance address belongs to the faulting TSG (any member channel can be the one FECS
@@ -939,10 +949,17 @@ pub struct GoldenOutcome {
     pub unload_failed: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SavePoint {
+    Before,
+    After,
+}
+
 fn create_golden_diag_with<I: Io>(
     io: &mut I,
     inst_block_phys: u64,
     replay: impl FnOnce(&mut I) -> NvStatus,
+    mut observe: impl FnMut(&mut I, SavePoint) -> NvStatus,
 ) -> GoldenOutcome {
     let finish = |io: &mut I, status: NvStatus, step: u32, unload_failed: bool| GoldenOutcome {
         status,
@@ -969,31 +986,37 @@ fn create_golden_diag_with<I: Io>(
         // Reset and idle alone do not prove the scratch context is unloaded:
         // GR_CUR_CTX bit 31 stays set while it is live.
         let cur = io.read32(GR_CUR_CTX);
-        let retired = !is_pri_error(cur) && (cur & 0x8000_0000) == 0;
-        if !(reset_ok && idle_ok && retired) {
+        if !(reset_ok && idle_ok && context_retired(cur)) {
             diag.unload_failed = true;
         }
         return diag;
     }
-    let st = replay(io);
-    if st != NvStatus::OK {
-        let mut diag = finish(io, st, 4, false);
+    let recover = |io: &mut I, st, step| {
+        let mut diag = finish(io, st, step, false);
         if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
         {
             diag.unload_failed = true;
             let _ = ctxsw_reset(io);
         }
-        return diag;
+        diag
+    };
+    let st = replay(io);
+    if st != NvStatus::OK {
+        return recover(io, st, 4);
+    }
+    // A rejected observer means the owner can no longer vouch for the
+    // bound instance. Do not bind it again, issue a save or clear CUR_CTX.
+    let st = observe(io, SavePoint::Before);
+    if st != NvStatus::OK {
+        return finish(io, st, 5, true);
     }
     let st = fecs_golden_save(io, inst_block_phys);
     if st != NvStatus::OK {
-        let mut diag = finish(io, st, 5, false);
-        if fecs_unload_ctx(io, inst_block_phys) != NvStatus::OK || wait_gr_idle(io) != NvStatus::OK
-        {
-            diag.unload_failed = true;
-            let _ = ctxsw_reset(io);
-        }
-        return diag;
+        return recover(io, st, 5);
+    }
+    let st = observe(io, SavePoint::After);
+    if st != NvStatus::OK {
+        return finish(io, st, 5, true);
     }
     // `_nv033702rm`: unload scratch context and clear GR_CUR_CTX valid bit 31.
     let st = fecs_unload_ctx(io, inst_block_phys);
@@ -1014,9 +1037,12 @@ pub fn create_golden_diag<I: Io>(
     regions: &GoldenRegions<'_>,
     global_cbs: &GlobalCtxBuffers,
 ) -> GoldenOutcome {
-    create_golden_diag_with(io, inst_block_phys, |io| {
-        replay_init_lists(io, regions, global_cbs)
-    })
+    create_golden_diag_with(
+        io,
+        inst_block_phys,
+        |io| replay_init_lists(io, regions, global_cbs),
+        |_, _| NvStatus::OK,
+    )
 }
 
 /// Exact `580.196.07` `.rodata+0x4ce4660` scale-shift table used by `_nv033641rm`
@@ -1447,6 +1473,19 @@ pub fn create_golden_diag_gp10x<I: Io>(
     pascal: &PascalTopology,
     global_cbs: &GlobalCtxBuffers,
 ) -> GoldenOutcome {
+    create_golden_diag_gp10x_observed(io, inst_block_phys, regions, pascal, global_cbs, |_, _| {
+        NvStatus::OK
+    })
+}
+
+pub(super) fn create_golden_diag_gp10x_observed<I: Io>(
+    io: &mut I,
+    inst_block_phys: u64,
+    regions: &GoldenRegions<'_>,
+    pascal: &PascalTopology,
+    global_cbs: &GlobalCtxBuffers,
+    observe: impl FnMut(&mut I, SavePoint) -> NvStatus,
+) -> GoldenOutcome {
     if let Err(st) = validate_regions_gp10x(regions, pascal)
         .and_then(|()| validate_global_cb_vas(global_cbs).map(|_| ()))
     {
@@ -1458,9 +1497,12 @@ pub fn create_golden_diag_gp10x<I: Io>(
             unload_failed: false,
         };
     }
-    create_golden_diag_with(io, inst_block_phys, |io| {
-        replay_init_lists_gp10x(io, regions, pascal, global_cbs)
-    })
+    create_golden_diag_with(
+        io,
+        inst_block_phys,
+        |io| replay_init_lists_gp10x(io, regions, pascal, global_cbs),
+        observe,
+    )
 }
 
 /// GM107 CWD/PD floorsweep + SM ID programming (`_nv033405rm` writes `TPC + 0x698`,
@@ -1774,6 +1816,29 @@ pub fn create_golden<I: Io>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn residency_requires_the_valid_video_instance_and_a_clean_retirement() {
+        let inst = 0x1_fe91_6000;
+        let word = 0x801f_e916;
+        for observed in [word, word | 0x4000_0000] {
+            assert!(super::bound_video_instance(observed, inst));
+            assert!(!super::context_retired(observed));
+        }
+        for observed in [
+            word ^ 1,
+            word | (2 << 28),
+            word ^ (1 << 31),
+            0,
+            u32::MAX,
+            0xbad0_0010,
+        ] {
+            assert!(!super::bound_video_instance(observed, inst));
+        }
+        assert!(super::context_retired(word & 0x7fff_ffff));
+        assert!(!super::context_retired(u32::MAX));
+        assert!(!super::context_retired(0xbad0_0010));
+    }
+
     // RC for one client's fault must not reset GR while another client's context is
     // the one resident on FECS.
     #[test]

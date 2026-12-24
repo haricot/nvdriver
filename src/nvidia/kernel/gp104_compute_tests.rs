@@ -170,6 +170,9 @@ fn userd_word(pci: *mut c_void, offset: u64, write: Option<u32>) -> u32 {
         assert!(mapped && offset.is_multiple_of(4) && offset < span.end - span.start);
         let addr = span.start + offset;
         if let Some(word) = write {
+            if let Some(p) = &mut m.posted {
+                p.userd_stores.push((addr, word, p.pending.len()));
+            }
             m.vram.insert(addr, word);
         }
         // MockPramin omits zero words, including a freshly cleared USERD.
@@ -237,6 +240,7 @@ struct Model {
     published: bool,
     quiesced: bool,
     sparse: bool,
+    stale_group_copy: bool,
     wrong_buffer: bool,
 }
 
@@ -270,6 +274,7 @@ impl Model {
             published: false,
             quiesced: false,
             sparse: false,
+            stale_group_copy: false,
             wrong_buffer: false,
         }
     }
@@ -475,11 +480,52 @@ impl Model {
         le::idx::put_u64(&mut promote, 56, buffers.group.0);
         le::idx::put_u64(&mut promote, 64, size);
         rm_ok(table.promote_ctx(e, CLIENT, &promote))?;
-        assert_eq!(
-            e.pramin_read64_checked(ch.instance.address + 0x210)?,
-            buffers.group.0 | 4
-        );
-        Ok(())
+        if self.stale_group_copy {
+            e.pramin_write32_checked(phys + size - 4, 0).unwrap();
+        }
+        let view = Self::gr_view(e, table);
+        let cache = self
+            .cache
+            .published(self.cache.owner())
+            .map_err(|_| status::INVALID_STATE)?;
+        self.owner
+            .pin_resident_gr(
+                plan,
+                ATTRIB,
+                self.grants.get(),
+                &cache,
+                &e.runlist_bufs,
+                &view,
+            )
+            .map_err(|_| status::INVALID_STATE)
+    }
+
+    fn gr_view<'a>(
+        engine: &'a LiveEngine,
+        table: &'a Channels,
+    ) -> Gp104GrView<'a, crate::rmapi_node::kernel_alloc::KernelAlloc> {
+        Gp104GrView {
+            engine,
+            table,
+            client: CLIENT,
+            channel: CHANNEL,
+        }
+    }
+
+    fn gp104_queue<T>(&self, op: impl FnOnce(&pascal::LaunchQueue) -> T) -> Result<T, NvStatus> {
+        let cache = self
+            .cache
+            .published(self.cache.owner())
+            .map_err(|_| status::INVALID_STATE)?;
+        self.owner
+            .with_launch_queue(
+                self.grants.get(),
+                &cache,
+                &self.engine.runlist_bufs,
+                &Self::gr_view(&self.engine, &self.channels),
+                op,
+            )
+            .ok_or(status::INVALID_STATE)
     }
 }
 
@@ -501,9 +547,7 @@ impl activation::Backend for Model {
             Step::PrepareEngines => self.prepare_resident_gr(plan),
             Step::StageConsumers => self.open_compute_channel(plan),
             Step::Publish => {
-                if !self.fifo_matches() {
-                    return Err(status::INVALID_STATE);
-                }
+                self.gp104_queue(|_| ())?;
                 rm_ok(self.channels.schedule(
                     &mut self.engine,
                     &DefaultSpace,
@@ -747,12 +791,14 @@ fn gp104_resident_no_publication_without_userd_or_a_complete_image() {
     for step in [
         Step::InitializeInternal,
         Step::PrepareEngines,
+        Step::StageConsumers,
         Step::Publish,
     ] {
         let mut m = Model::maxq();
         match step {
             Step::InitializeInternal => m.mock.with(|io| io.bar1_bytes = None),
             Step::PrepareEngines => m.sparse = true,
+            Step::StageConsumers => m.stale_group_copy = true,
             Step::Publish => m
                 .mock
                 .with(|io| io.fail_runlist_write = Some(RUNLIST_SUBMIT_REG)),
