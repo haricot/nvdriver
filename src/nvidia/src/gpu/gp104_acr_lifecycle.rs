@@ -564,10 +564,7 @@ impl<I: AcrIo> gp106_sec2_control::Io for ControlBus<'_, I> {
 }
 
 #[inline(never)]
-fn flush_fb_and_invalidate_tlb(
-    io: &mut impl AcrIo,
-    instance_addr: u64,
-) -> Result<(), AcrStageError> {
+pub(crate) fn flush_fb_only(io: &mut impl AcrIo) -> Result<(), AcrStageError> {
     let deadline = io.monotonic_ns().saturating_add(TLB_TIMEOUT_NS);
     io.write32(FB_FLUSH_REG, 1)
         .map_err(|_| AcrStageError::RegisterFault)?;
@@ -579,18 +576,24 @@ fn flush_fb_and_invalidate_tlb(
             return Err(AcrStageError::RegisterFault);
         }
         if word & 3 == 0 {
-            break;
+            return Ok(());
         }
         if io.monotonic_ns() >= deadline {
             return Err(AcrStageError::FlushOrTlbTimeout);
         }
         io.delay_us(10);
     }
+}
+
+#[inline(never)]
+pub(crate) fn flush_fb_and_invalidate_tlb_root(
+    io: &mut impl AcrIo,
+    root: u64,
+) -> Result<(), AcrStageError> {
+    let deadline = io.monotonic_ns().saturating_add(TLB_TIMEOUT_NS);
+    flush_fb_only(io)?;
 
     // Ordinary single-VID-PDB invalidate (matches gp106_sec2_tlb::invalidate).
-    let root = instance_addr
-        .checked_add(0x1000)
-        .ok_or(AcrStageError::InvalidInput)?;
     loop {
         let word = io
             .read32(MMU_CTRL)
@@ -628,6 +631,17 @@ fn flush_fb_and_invalidate_tlb(
         io.delay_us(10);
     }
     Ok(())
+}
+
+#[inline(never)]
+fn flush_fb_and_invalidate_tlb(
+    io: &mut impl AcrIo,
+    instance_addr: u64,
+) -> Result<(), AcrStageError> {
+    let root = instance_addr
+        .checked_add(0x1000)
+        .ok_or(AcrStageError::InvalidInput)?;
+    flush_fb_and_invalidate_tlb_root(io, root)
 }
 
 #[inline(never)]

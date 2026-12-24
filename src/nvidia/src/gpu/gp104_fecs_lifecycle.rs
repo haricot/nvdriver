@@ -35,18 +35,18 @@ use nv_rs_abi::NvStatus;
 
 use super::gp104_acr::{AcrFirmware, GraphicsFalcon};
 use super::gp104_acr_lifecycle::{
-    acr_reg_allowed, pmu_disable_and_verify, prepare_acr_images, read_wpr_observations,
-    reserve_and_preflight, restore_bar0_window, run_pmu_hs_unload_once, run_sec2_hs_once,
-    sec2_disable_and_verify, AcrFirmwareSet, AcrIo, AcrStageError, AcrTrialReport,
-    AcrUnloadProtocol, AcrWorkspace, MaxqAcrReservation, PraminBus, LINUX_FW_UNLOAD_MBOX0_OK,
-    PMC_OFF, SEC2_RESET_BIT, SEC2_TIMEOUT_NS,
+    acr_reg_allowed, flush_fb_and_invalidate_tlb_root, flush_fb_only, pmu_disable_and_verify,
+    prepare_acr_images, read_wpr_observations, reserve_and_preflight, restore_bar0_window,
+    run_pmu_hs_unload_once, run_sec2_hs_once, sec2_disable_and_verify, AcrFirmwareSet, AcrIo,
+    AcrStageError, AcrTrialReport, AcrUnloadProtocol, AcrWorkspace, MaxqAcrReservation, PraminBus,
+    LINUX_FW_UNLOAD_MBOX0_OK, PMC_OFF, SEC2_RESET_BIT, SEC2_TIMEOUT_NS,
 };
 use super::gp104_sec2::{self, Queues, SEC2_BASE};
 use super::gp106_sec2_control::ResetFields;
 use super::gp10x_secure_transport::residency::Residency;
 use super::gp10x_secure_transport::{verify_wpr_readback, Image};
 use super::gp10x_vpr_scrub::{top_engine, ProtectionSnapshot};
-use super::gr_golden::is_pri_error;
+use super::gr_golden::{self, is_pri_error, GlobalCtxBuffers, GoldenRegions, PascalTopology};
 use super::registers::RegisterIo;
 
 /// GR PTOP engine kind verified on real GP104 Max-Q (`run-KbKtIptZ` `FIFO_PTOP`).
@@ -77,6 +77,152 @@ const GR_GPC_NR: u32 = 6;
 const GR_TPC_NR: u32 = 5;
 const GR_PPC_NR: usize = 3;
 const GR_TIMEOUT_NS: u64 = 2_000 * 1_000_000;
+const BAR0_WINDOW_REG: u32 = 0x1700;
+const PRAMIN_BASE: u32 = 0x70_0000;
+const GOLDEN_BUNDLE_BYTES: u32 = 0x3000;
+const GOLDEN_PAGEPOOL_BYTES: u32 = 0x2_0000;
+const GOLDEN_CTX_VA: u64 = 0x1_0000_0000;
+const GOLDEN_BUNDLE_VA: u64 = 0x1_0020_0000;
+const GOLDEN_PAGEPOOL_VA: u64 = 0x1_0021_0000;
+const GOLDEN_ATTRIB_VA: u64 = 0x1_0040_0000;
+const GOLDEN_MAX_CTX_ALLOC: u64 = 0x20_0000;
+const GOLDEN_MAX_ATTRIB_ALLOC: u64 = 0x80_0000;
+pub const GOLDEN_MIN_NONZERO_DWORDS: u32 = 64;
+const GOLDEN_LOW_VRAM_GUARD: u64 = 32 << 20;
+
+/// Bit flags recorded in `GoldenTrialReport::flags`.
+pub const GOLDEN_FLAG_FW_VALIDATED: u32 = 1 << 0;
+pub const GOLDEN_FLAG_SCRATCH_PLACED: u32 = 1 << 1;
+pub const GOLDEN_FLAG_V2_MAPPED_TLB: u32 = 1 << 2;
+pub const GOLDEN_FLAG_CREATE_OK: u32 = 1 << 3;
+pub const GOLDEN_FLAG_READBACK_OK: u32 = 1 << 4;
+pub const GOLDEN_FLAG_SCRUBBED: u32 = 1 << 5;
+pub const GOLDEN_FLAG_UNLOAD_FAILED: u32 = 1 << 6;
+pub const GOLDEN_FLAGS_ALL_OK: u32 = (1 << 6) - 1;
+
+/// Firmware slices required for bounded Pascal GR golden context creation.
+#[derive(Clone, Copy)]
+pub struct GoldenFirmwareSet<'a> {
+    pub sw_ctx: &'a [u8],
+    pub sw_bundle_init: &'a [u8],
+    pub sw_method_init: &'a [u8],
+}
+
+/// Deterministic error codes emitted in `0x4c470e61`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum GoldenStageError {
+    None = 0,
+    InvalidGoldenFw = 1,
+    ScratchPlacementFailed = 2,
+    PraminSetupFailed = 3,
+    TlbInvalidateFailed = 4,
+    CreateGoldenFailed = 5,
+    ReadbackTooSparse = 6,
+    ScrubFailed = 7,
+}
+
+impl GoldenStageError {
+    pub const fn errno(self) -> i32 {
+        match self {
+            Self::None => 0,
+            Self::InvalidGoldenFw => -22,
+            Self::ScratchPlacementFailed => -12,
+            Self::PraminSetupFailed | Self::CreateGoldenFailed | Self::ReadbackTooSparse => -5,
+            Self::TlbInvalidateFailed => -110,
+            Self::ScrubFailed => -116,
+        }
+    }
+}
+
+/// Compact operational verdict of the bounded Phase 5 GR golden context trial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoldenTrialReport {
+    pub fecs: FecsTrialReport,
+    pub golden_err: GoldenStageError,
+    pub outcome_step: u32,
+    pub outcome_status: u32,
+    pub outcome_mb0: u32,
+    pub outcome_gr_status: u32,
+    pub ctx_phys: u64,
+    pub attrib_bytes: u32,
+    pub nonzero_dwords: u32,
+    pub checksum: u32,
+    pub flags: u32,
+}
+
+impl GoldenTrialReport {
+    pub const fn empty() -> Self {
+        Self {
+            fecs: FecsTrialReport::empty(),
+            golden_err: GoldenStageError::None,
+            outcome_step: 0,
+            outcome_status: 0,
+            outcome_mb0: 0,
+            outcome_gr_status: 0,
+            ctx_phys: 0,
+            attrib_bytes: 0,
+            nonzero_dwords: 0,
+            checksum: 0,
+            flags: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.fecs.reset();
+        self.golden_err = GoldenStageError::None;
+        self.outcome_step = 0;
+        self.outcome_status = 0;
+        self.outcome_mb0 = 0;
+        self.outcome_gr_status = 0;
+        self.ctx_phys = 0;
+        self.attrib_bytes = 0;
+        self.nonzero_dwords = 0;
+        self.checksum = 0;
+        self.flags = 0;
+    }
+
+    pub const fn golden_errno(&self) -> i32 {
+        if self.fecs.quarantined {
+            -116
+        } else if self.golden_err as u32 != 0 {
+            self.golden_err.errno()
+        } else {
+            self.fecs.errno()
+        }
+    }
+
+    pub const fn errno(&self) -> i32 {
+        self.golden_errno()
+    }
+
+    pub const fn golden_context_built(&self) -> bool {
+        !self.fecs.quarantined
+            && matches!(self.fecs.fecs_err, FecsStageError::None)
+            && matches!(self.golden_err, GoldenStageError::None)
+            && self.outcome_step == 7
+            && self.outcome_status == 0
+            && (self.flags & GOLDEN_FLAGS_ALL_OK) == GOLDEN_FLAGS_ALL_OK
+            && (self.flags & GOLDEN_FLAG_UNLOAD_FAILED) == 0
+            && self.nonzero_dwords >= GOLDEN_MIN_NONZERO_DWORDS
+    }
+
+    pub const fn grants_vram_ownership(&self) -> bool {
+        false
+    }
+
+    pub const fn grants_runlist_ownership(&self) -> bool {
+        false
+    }
+
+    pub const fn runtime_activated(&self) -> bool {
+        false
+    }
+
+    pub const fn hardware_auth_verified(&self) -> bool {
+        false
+    }
+}
 
 /// Bit flags recorded in `FecsTrialReport::flags`.
 pub const FLAG_GR_ENABLED: u32 = 1 << 0;
@@ -624,7 +770,7 @@ fn init_gr_nonctx(
     io: &mut impl AcrIo,
     gr_nonctx: &[u8],
     report: &mut FecsTrialReport,
-) -> Result<(), FecsStageError> {
+) -> Result<Topology, FecsStageError> {
     let saved_fifo = rd(io, FIFO_ACCESS)?;
     wr(io, FIFO_ACCESS, saved_fifo & !FIFO_ACCESS_ENABLE)?;
     let res = (|| {
@@ -666,7 +812,7 @@ fn init_gr_nonctx(
         wr(io, FIFO_ACCESS, FIFO_ACCESS_ENABLE)?;
         topo.initialize_exceptions(io)?;
         report.flags |= FLAG_GR_NONCTX_OK;
-        Ok(())
+        Ok(topo)
     })();
     if res.is_err() {
         let _ = wr(io, FIFO_ACCESS, saved_fifo);
@@ -1238,12 +1384,14 @@ pub fn run_acr_fecs_bootstrap_trial_into(
     );
 
     let mut queues: Option<Queues> = None;
+    let mut last_topo: Option<Topology> = None;
     let acr_load_ok =
         report.acr.load_halted && report.acr.load_mailbox0 == 0 && report.acr.wpr1_verified;
     if acr_load_ok {
         let phase_res = (|| -> Result<(), FecsStageError> {
             enable_gr(io, report)?;
-            init_gr_nonctx(io, gr_nonctx, report)?;
+            let topo = init_gr_nonctx(io, gr_nonctx, report)?;
+            last_topo = Some(topo);
             let q = sec2_ls_and_bootstrap(io, report)?;
             queues = Some(q);
             start_fecs_and_discover(io, internal_span_bytes, report)
@@ -1254,6 +1402,7 @@ pub fn run_acr_fecs_bootstrap_trial_into(
     } else {
         report.fecs_err = FecsStageError::AcrLoadFailed;
     }
+    let _ = last_topo;
 
     fecs_teardown_and_unload(
         io,
@@ -1270,6 +1419,681 @@ pub fn run_acr_fecs_bootstrap_trial_into(
         unload_len,
         workspace,
         report,
+    );
+}
+
+fn validate_golden_fw(golden: &GoldenFirmwareSet<'_>) -> Result<(), GoldenStageError> {
+    let (ctx_rows, ctx_rem) = golden.sw_ctx.as_chunks::<12>();
+    if ctx_rows.is_empty() || ctx_rows.len() > 4096 || !ctx_rem.is_empty() {
+        return Err(GoldenStageError::InvalidGoldenFw);
+    }
+    for row in ctx_rows {
+        let addr = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+        let idx = u32::from_le_bytes([row[4], row[5], row[6], row[7]]);
+        if !(0x40_0000..0x42_0000).contains(&addr) || (addr & 3) != 0 || idx != 0 {
+            return Err(GoldenStageError::InvalidGoldenFw);
+        }
+    }
+    let (bnd_rows, bnd_rem) = golden.sw_bundle_init.as_chunks::<8>();
+    if bnd_rows.is_empty() || bnd_rows.len() > 4096 || !bnd_rem.is_empty() {
+        return Err(GoldenStageError::InvalidGoldenFw);
+    }
+    for row in bnd_rows {
+        let addr = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+        if addr >= 0x2_0000 {
+            return Err(GoldenStageError::InvalidGoldenFw);
+        }
+    }
+    let (mth_rows, mth_rem) = golden.sw_method_init.as_chunks::<8>();
+    if mth_rows.is_empty() || mth_rows.len() > 4096 || !mth_rem.is_empty() {
+        return Err(GoldenStageError::InvalidGoldenFw);
+    }
+    for row in mth_rows {
+        let addr = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+        if (addr & 0xf000_0000) != 0 || !matches!(addr as u16, 0x902d | 0xc197 | 0xc1c0) {
+            return Err(GoldenStageError::InvalidGoldenFw);
+        }
+    }
+    Ok(())
+}
+
+impl Topology {
+    #[inline(never)]
+    fn pascal_topology(&self) -> Result<(PascalTopology, [u8; 32], u32), GoldenStageError> {
+        let mut p = PascalTopology {
+            ppc_tpc_counts: [[0; 3]; 6],
+            ppc_tpc_masks: [[0; 3]; 6],
+            ppc_masks: [0; 6],
+            max_tpc_per_ppc: 0,
+            min_tpc_per_ppc: 0,
+            gpc_max: GR_GPC_NR as u8,
+            tpc_max: GR_TPC_NR as u8,
+        };
+        let mut gpc_tpc_counts = [0u8; 32];
+        for (gpc, &count) in self.tpcs[..self.gpcs as usize].iter().enumerate() {
+            gpc_tpc_counts[gpc] = count;
+            for ppc in 0..GR_PPC_NR {
+                let mask = self.ppc_masks[gpc][ppc];
+                if mask == 0 {
+                    continue;
+                }
+                let n = mask.count_ones() as u8;
+                p.ppc_masks[gpc] |= 1u8 << ppc;
+                p.ppc_tpc_masks[gpc][ppc] = mask;
+                p.ppc_tpc_counts[gpc][ppc] = n;
+                if p.min_tpc_per_ppc == 0 || n < p.min_tpc_per_ppc {
+                    p.min_tpc_per_ppc = n;
+                }
+                if n > p.max_tpc_per_ppc {
+                    p.max_tpc_per_ppc = n;
+                }
+            }
+        }
+        if p.min_tpc_per_ppc == 0 || p.max_tpc_per_ppc == 0 {
+            return Err(GoldenStageError::ScratchPlacementFailed);
+        }
+        let size = 0xc00u32
+            .checked_mul(u32::from(self.tpc_total))
+            .and_then(|a| {
+                u32::from(self.gpcs)
+                    .checked_mul(0xba8 * 3 * u32::from(p.max_tpc_per_ppc))
+                    .and_then(|b| a.checked_add(b))
+            })
+            .and_then(|s| s.checked_mul(32))
+            .map(|b| b.next_multiple_of(128))
+            .ok_or(GoldenStageError::ScratchPlacementFailed)?;
+        Ok((p, gpc_tpc_counts, size))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GoldenScratchLayout {
+    ctx_phys: u64,
+    ctx_alloc: u64,
+    bundle_phys: u64,
+    pagepool_phys: u64,
+    attrib_phys: u64,
+    attrib_alloc: u64,
+    attrib_bytes_raw: u32,
+    inst_phys: u64,
+    pde3: u64,
+    pde2: u64,
+    pde1: u64,
+    pde0: u64,
+    pte_ctx: u64,
+    pte_cb: u64,
+    pte_attrib: [u64; 4],
+    pte_attrib_count: usize,
+}
+
+impl GoldenScratchLayout {
+    fn place(
+        total_vram_bytes: u64,
+        snap_after_scrub: ProtectionSnapshot,
+        acr_shadow: u64,
+        ctx_bytes: u32,
+        attrib_bytes_raw: u32,
+    ) -> Result<Self, GoldenStageError> {
+        let env = snap_after_scrub.protection_envelope(total_vram_bytes);
+        let mut floor = GOLDEN_LOW_VRAM_GUARD;
+        if let Some(c) = env.ca8 {
+            floor = floor.max(c.end.saturating_add(1));
+        }
+        if let Some((_, prot_end)) = env.conservative_protected_range {
+            floor = floor.max(prot_end);
+        }
+        let ceiling = acr_shadow & !0xfff;
+        if ceiling <= floor {
+            return Err(GoldenStageError::ScratchPlacementFailed);
+        }
+        let ctx_alloc = u64::from(ctx_bytes).div_ceil(0x1000) * 0x1000;
+        let attrib_alloc = u64::from(attrib_bytes_raw).div_ceil(0x1000) * 0x1000;
+        if ctx_alloc == 0
+            || ctx_alloc > GOLDEN_MAX_CTX_ALLOC
+            || attrib_alloc == 0
+            || attrib_alloc > GOLDEN_MAX_ATTRIB_ALLOC
+        {
+            return Err(GoldenStageError::ScratchPlacementFailed);
+        }
+        let pte_attrib_count = (attrib_alloc.div_ceil(0x20_0000)) as usize;
+        if pte_attrib_count == 0 || pte_attrib_count > 4 {
+            return Err(GoldenStageError::ScratchPlacementFailed);
+        }
+        let mut cursor = ceiling;
+        let mut take = |bytes: u64| -> Result<u64, GoldenStageError> {
+            let next = cursor
+                .checked_sub(bytes)
+                .ok_or(GoldenStageError::ScratchPlacementFailed)?;
+            if next < floor {
+                return Err(GoldenStageError::ScratchPlacementFailed);
+            }
+            cursor = next;
+            Ok(next)
+        };
+        let mut pte_attrib = [0u64; 4];
+        for slot in pte_attrib.iter_mut().take(pte_attrib_count) {
+            *slot = take(0x1000)?;
+        }
+        let pte_cb = take(0x1000)?;
+        let pte_ctx = take(0x1000)?;
+        let pde0 = take(0x2000)?;
+        let pde1 = take(0x1000)?;
+        let pde2 = take(0x1000)?;
+        let pde3 = take(0x1000)?;
+        let inst_phys = take(0x1000)?;
+        let attrib_phys = take(attrib_alloc)?;
+        let pagepool_phys = take(u64::from(GOLDEN_PAGEPOOL_BYTES))?;
+        let bundle_phys = take(u64::from(GOLDEN_BUNDLE_BYTES))?;
+        let ctx_phys = take(ctx_alloc)?;
+        Ok(Self {
+            ctx_phys,
+            ctx_alloc,
+            bundle_phys,
+            pagepool_phys,
+            attrib_phys,
+            attrib_alloc,
+            attrib_bytes_raw,
+            inst_phys,
+            pde3,
+            pde2,
+            pde1,
+            pde0,
+            pte_ctx,
+            pte_cb,
+            pte_attrib,
+            pte_attrib_count,
+        })
+    }
+}
+
+struct PraminCursor<'a, I> {
+    io: &'a mut I,
+    win: u32,
+}
+
+impl<'a, I: AcrIo> PraminCursor<'a, I> {
+    fn new(io: &'a mut I) -> Self {
+        Self { io, win: u32::MAX }
+    }
+
+    fn select(&mut self, phys: u64) -> Result<u32, GoldenStageError> {
+        let win = (phys >> 16) as u32;
+        if win != self.win {
+            self.io
+                .write32(BAR0_WINDOW_REG, win)
+                .map_err(|_| GoldenStageError::PraminSetupFailed)?;
+            self.win = win;
+        }
+        Ok(PRAMIN_BASE + (phys & 0xffff) as u32)
+    }
+
+    fn write32(&mut self, phys: u64, value: u32) -> Result<(), GoldenStageError> {
+        let reg = self.select(phys)?;
+        self.io
+            .write32(reg, value)
+            .map_err(|_| GoldenStageError::PraminSetupFailed)
+    }
+
+    fn write64(&mut self, phys: u64, value: u64) -> Result<(), GoldenStageError> {
+        self.write32(phys, value as u32)?;
+        self.write32(phys + 4, (value >> 32) as u32)
+    }
+
+    fn read32(&mut self, phys: u64) -> Result<u32, GoldenStageError> {
+        let reg = self.select(phys)?;
+        self.io
+            .read32(reg)
+            .map_err(|_| GoldenStageError::PraminSetupFailed)
+    }
+
+    fn zero_range(&mut self, phys: u64, bytes: u64) -> Result<(), GoldenStageError> {
+        let mut off = 0u64;
+        while off < bytes {
+            self.write32(phys + off, 0)?;
+            off += 4;
+        }
+        Ok(())
+    }
+}
+
+#[inline(never)]
+fn golden_setup_v2_and_instance(
+    io: &mut impl AcrIo,
+    layout: &GoldenScratchLayout,
+) -> Result<(), GoldenStageError> {
+    let mut pr = PraminCursor::new(io);
+    pr.zero_range(layout.ctx_phys, layout.ctx_alloc)?;
+    pr.write32(layout.ctx_phys + 0x1c, 1)?;
+    pr.zero_range(layout.bundle_phys, u64::from(GOLDEN_BUNDLE_BYTES))?;
+    pr.zero_range(layout.pagepool_phys, u64::from(GOLDEN_PAGEPOOL_BYTES))?;
+    pr.zero_range(layout.inst_phys, 0x1000)?;
+    pr.zero_range(layout.pde3, 0x1000)?;
+    pr.zero_range(layout.pde2, 0x1000)?;
+    pr.zero_range(layout.pde1, 0x1000)?;
+    pr.zero_range(layout.pde0, 0x2000)?;
+    pr.zero_range(layout.pte_ctx, 0x1000)?;
+    pr.zero_range(layout.pte_cb, 0x1000)?;
+    for &pte in &layout.pte_attrib[..layout.pte_attrib_count] {
+        pr.zero_range(pte, 0x1000)?;
+    }
+
+    let pde3_idx = (GOLDEN_CTX_VA >> 47) & 0x3;
+    let pde2_idx = (GOLDEN_CTX_VA >> 38) & 0x1ff;
+    let pde1_idx = (GOLDEN_CTX_VA >> 29) & 0x1ff;
+    pr.write64(layout.pde3 + pde3_idx * 8, ((layout.pde2 >> 12) << 8) | 2)?;
+    pr.write64(layout.pde2 + pde2_idx * 8, ((layout.pde1 >> 12) << 8) | 2)?;
+    pr.write64(layout.pde1 + pde1_idx * 8, ((layout.pde0 >> 12) << 8) | 2)?;
+
+    // PDE0 slot 0: ctx_vram at GOLDEN_CTX_VA.
+    pr.write64(layout.pde0 + 8, ((layout.pte_ctx >> 12) << 8) | 2)?;
+    let ctx_pages = layout.ctx_alloc / 0x1000;
+    for i in 0..ctx_pages {
+        let p = layout.ctx_phys + i * 0x1000;
+        pr.write64(layout.pte_ctx + i * 8, ((p >> 12) << 8) | 1)?;
+    }
+
+    // PDE0 slot 1: bundle (pte 0..3) and pagepool (pte 16..48) at 0x1_0020_0000 / 0x1_0021_0000.
+    pr.write64(layout.pde0 + 16 + 8, ((layout.pte_cb >> 12) << 8) | 2)?;
+    for i in 0..(u64::from(GOLDEN_BUNDLE_BYTES) / 0x1000) {
+        let p = layout.bundle_phys + i * 0x1000;
+        pr.write64(layout.pte_cb + i * 8, ((p >> 12) << 8) | 1)?;
+    }
+    let pp_start = (GOLDEN_PAGEPOOL_VA >> 12) & 0x1ff;
+    for i in 0..(u64::from(GOLDEN_PAGEPOOL_BYTES) / 0x1000) {
+        let p = layout.pagepool_phys + i * 0x1000;
+        pr.write64(layout.pte_cb + (pp_start + i) * 8, ((p >> 12) << 8) | 1)?;
+    }
+
+    // PDE0 slots 2..2+pte_attrib_count: attrib_cb at 0x1_0040_0000.
+    let attrib_pages = layout.attrib_alloc / 0x1000;
+    let mut mapped = 0u64;
+    for (slot_idx, &pte) in layout.pte_attrib[..layout.pte_attrib_count]
+        .iter()
+        .enumerate()
+    {
+        let pde0_slot = 2 + slot_idx as u64;
+        pr.write64(layout.pde0 + pde0_slot * 16 + 8, ((pte >> 12) << 8) | 2)?;
+        let chunk = (512u64).min(attrib_pages - mapped);
+        for i in 0..chunk {
+            let p = layout.attrib_phys + (mapped + i) * 0x1000;
+            pr.write64(pte + i * 8, ((p >> 12) << 8) | 1)?;
+        }
+        mapped += chunk;
+    }
+
+    // Pascal instance block (leave Volta-only +0x298/+0x2a0 zeroed).
+    let pdb_lo = ((layout.pde3 as u32) & !0xfff) | 0xc00;
+    let pdb_hi = (layout.pde3 >> 32) as u32;
+    pr.write32(layout.inst_phys + 0x200, pdb_lo)?;
+    pr.write32(layout.inst_phys + 0x204, pdb_hi)?;
+    pr.write32(layout.inst_phys + 0x208, 0xffff_ffff)?;
+    pr.write32(layout.inst_phys + 0x20c, 0x0001_ffff)?;
+    let wfi_lo = ((GOLDEN_CTX_VA as u32) & !0xfff) | 0x4;
+    let wfi_hi = ((GOLDEN_CTX_VA >> 32) as u32) & 0xff;
+    pr.write32(layout.inst_phys + 0x210, wfi_lo)?;
+    pr.write32(layout.inst_phys + 0x214, wfi_hi)?;
+    pr.write32(layout.inst_phys + 0xac, 0x3_0000)?;
+    Ok(())
+}
+
+struct GrGoldenIo<'a, I>(&'a mut I);
+
+impl<I: AcrIo> gr_golden::Io for GrGoldenIo<'_, I> {
+    fn read32(&mut self, offset: u32) -> u32 {
+        self.0.read32(offset).unwrap_or(u32::MAX)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) {
+        let _ = self.0.write32(offset, value);
+    }
+
+    fn delay_us(&mut self, microseconds: u32) {
+        self.0.delay_us(microseconds);
+    }
+}
+
+#[inline(never)]
+fn golden_readback_ctx(
+    io: &mut impl AcrIo,
+    ctx_phys: u64,
+    ctx_bytes: u32,
+) -> Result<(u32, u32), GoldenStageError> {
+    flush_fb_only(io).map_err(|_| GoldenStageError::PraminSetupFailed)?;
+    let mut pr = PraminCursor::new(io);
+    let mut nonzero = 0u32;
+    let mut hash = 0x811c_9dc5u32;
+    let words = ctx_bytes / 4;
+    for i in 0..words {
+        let w = pr.read32(ctx_phys + u64::from(i) * 4)?;
+        if w != 0 {
+            nonzero += 1;
+        }
+        hash ^= w;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    Ok((nonzero, hash))
+}
+
+#[inline(never)]
+fn golden_scrub_scratch(
+    io: &mut impl AcrIo,
+    layout: &GoldenScratchLayout,
+) -> Result<(), GoldenStageError> {
+    let mut pr = PraminCursor::new(io);
+    pr.zero_range(layout.inst_phys, 0x1000)?;
+    pr.zero_range(layout.pde3, 0x1000)?;
+    pr.zero_range(layout.ctx_phys, 0x1000)?;
+    flush_fb_only(io).map_err(|_| GoldenStageError::ScrubFailed)
+}
+
+#[inline(never)]
+fn golden_execute_phase(
+    io: &mut impl AcrIo,
+    total_vram_bytes: u64,
+    snap_after_scrub: ProtectionSnapshot,
+    acr_shadow: u64,
+    topo: &Topology,
+    golden: &GoldenFirmwareSet<'_>,
+    report: &mut GoldenTrialReport,
+) {
+    let (pascal_topo, gpc_tpc_counts, attrib_bytes_raw) = match topo.pascal_topology() {
+        Ok(v) => v,
+        Err(e) => {
+            report.golden_err = e;
+            return;
+        }
+    };
+    report.attrib_bytes = attrib_bytes_raw;
+    let layout = match GoldenScratchLayout::place(
+        total_vram_bytes,
+        snap_after_scrub,
+        acr_shadow,
+        report.fecs.fecs_context_bytes,
+        attrib_bytes_raw,
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            report.golden_err = e;
+            return;
+        }
+    };
+    report.ctx_phys = layout.ctx_phys;
+    report.flags |= GOLDEN_FLAG_SCRATCH_PLACED;
+
+    if let Err(e) = golden_setup_v2_and_instance(io, &layout) {
+        report.golden_err = e;
+        let _ = golden_scrub_scratch(io, &layout);
+        return;
+    }
+    if flush_fb_and_invalidate_tlb_root(io, layout.pde3).is_err() {
+        report.golden_err = GoldenStageError::TlbInvalidateFailed;
+        let _ = golden_scrub_scratch(io, &layout);
+        return;
+    }
+    report.flags |= GOLDEN_FLAG_V2_MAPPED_TLB;
+
+    let regions = GoldenRegions {
+        sw_bundle_init: golden.sw_bundle_init,
+        sw_ctx_load: golden.sw_ctx,
+        sw_method_init: golden.sw_method_init,
+        sw_veid_bundle_init: &[],
+        gpc_tpc_counts,
+        gpc_count: topo.gpcs,
+        tpc_count: topo.tpc_total,
+    };
+    let global_cbs = GlobalCtxBuffers {
+        bundle_cb_va: GOLDEN_BUNDLE_VA,
+        bundle_cb_size: GOLDEN_BUNDLE_BYTES,
+        pagepool_va: GOLDEN_PAGEPOOL_VA,
+        attrib_cb_va: GOLDEN_ATTRIB_VA,
+        attrib_cb_size: layout.attrib_bytes_raw,
+    };
+    let out = {
+        let mut gr_io = GrGoldenIo(io);
+        gr_golden::create_golden_diag_gp10x(
+            &mut gr_io,
+            layout.inst_phys,
+            &regions,
+            &pascal_topo,
+            &global_cbs,
+        )
+    };
+    report.outcome_step = out.step;
+    report.outcome_status = out.status.0;
+    report.outcome_mb0 = out.fecs_mailbox0;
+    report.outcome_gr_status = out.gr_status;
+    if out.unload_failed {
+        report.flags |= GOLDEN_FLAG_UNLOAD_FAILED;
+    }
+    if out.status == NvStatus::OK && out.step == 7 && !out.unload_failed {
+        report.flags |= GOLDEN_FLAG_CREATE_OK;
+        match golden_readback_ctx(io, layout.ctx_phys, report.fecs.fecs_context_bytes) {
+            Ok((nonzero, checksum)) => {
+                report.nonzero_dwords = nonzero;
+                report.checksum = checksum;
+                if nonzero >= GOLDEN_MIN_NONZERO_DWORDS {
+                    report.flags |= GOLDEN_FLAG_READBACK_OK;
+                } else {
+                    report.golden_err = GoldenStageError::ReadbackTooSparse;
+                }
+            }
+            Err(e) => {
+                report.golden_err = e;
+            }
+        }
+    } else {
+        report.golden_err = GoldenStageError::CreateGoldenFailed;
+    }
+
+    if golden_scrub_scratch(io, &layout).is_ok() {
+        report.flags |= GOLDEN_FLAG_SCRUBBED;
+    } else if report.golden_err == GoldenStageError::None {
+        report.golden_err = GoldenStageError::ScrubFailed;
+    }
+}
+
+/// Executes the bounded Phase 5 trial:
+/// ACR load (SEC2 HS) -> GR non-context init -> SEC2 LS -> FECS/GPCCS bootstrap
+/// -> `FECS_READY` + `FECS_CONTEXT_BYTES` (256B-aligned) -> V2 page tables + TLB
+/// invalidate -> `gr_golden::create_golden_diag_gp10x` -> PRAMIN readback proof
+/// -> scratch scrub -> unconditional reverse teardown + PMU ACR unload (`0x1d`).
+///
+/// Guarantees:
+/// - Validates `gr_nonctx` and all 3 golden firmware images before any MMIO write.
+/// - Places scratch strictly inside `[max(32 MiB, +ca8_end), placement.shadow)`.
+/// - Never claims VRAM ownership, VRAM reuse, runlist ownership, runtime activation,
+///   or cryptographic hardware authentication.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_acr_golden_context_trial_into(
+    io: &mut impl AcrIo,
+    total_vram_bytes: u64,
+    snap_after_scrub: ProtectionSnapshot,
+    fw: &AcrFirmwareSet<'_>,
+    gr_nonctx: &[u8],
+    golden: &GoldenFirmwareSet<'_>,
+    workspace: &mut AcrWorkspace,
+    generation: NonZeroU64,
+    report: &mut GoldenTrialReport,
+) {
+    report.reset();
+    if validate_nonctx(gr_nonctx).is_err() {
+        report.fecs.fecs_err = FecsStageError::InvalidGrNonctx;
+        return;
+    }
+    if let Err(e) = validate_golden_fw(golden) {
+        report.golden_err = e;
+        return;
+    }
+    report.flags |= GOLDEN_FLAG_FW_VALIDATED;
+
+    let mut residency = Residency::new();
+    let Some((saved_win, boot0, capacity, placement, claim)) = reserve_and_preflight(
+        io,
+        total_vram_bytes,
+        snap_after_scrub,
+        generation,
+        &mut residency,
+        &mut report.fecs.acr,
+    ) else {
+        report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
+        return;
+    };
+
+    let internal_span_bytes = {
+        let env = snap_after_scrub.protection_envelope(total_vram_bytes);
+        let Ok((projection, _, _)) = MaxqAcrReservation::check_bounds(total_vram_bytes, &env, &[])
+        else {
+            report.fecs.acr.stage_err = AcrStageError::ReservationRefused;
+            report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
+            return;
+        };
+        projection
+            .internal()
+            .end
+            .saturating_sub(projection.internal().start)
+    };
+
+    let gr_ok = matches!(
+        top_engine(io, TOP_GR),
+        Ok(Some(e)) if e.base == GR_BASE && e.reset == GR_RESET_BIT
+    );
+    if !gr_ok {
+        report.fecs.fecs_err = FecsStageError::NoGrEngine;
+        report.fecs.acr.sec2_pmc_after = PMC_OFF;
+        report.fecs.acr.sec2_pmc_restored = true;
+        report.fecs.acr.window_restored = true;
+        return;
+    }
+
+    let (load_entry_page, unload_entry_page, load_len, unload_len) =
+        match prepare_acr_images(fw, placement, workspace) {
+            Ok(v) => v,
+            Err(e) => {
+                report.fecs.acr.stage_err = e;
+                report.fecs.acr.sec2_pmc_restored = true;
+                report.fecs.acr.sec2_pmc_after = PMC_OFF;
+                report.fecs.acr.window_restored = true;
+                report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
+                return;
+            }
+        };
+
+    if let Err(err) = residency.stage(
+        &claim,
+        Image::Load {
+            shadow: &workspace.shadow,
+            code: &workspace.code[..load_len],
+        },
+        &mut workspace.tables,
+        &mut PraminBus(io),
+    ) {
+        let win_ok = residency
+            .retire_after_quiescence(&claim, &mut PraminBus(io))
+            .is_ok()
+            && restore_bar0_window(io, saved_win);
+        report.fecs.acr.window_restored = win_ok;
+        report.fecs.acr.sec2_pmc_after = io.read32(0x200).unwrap_or(u32::MAX);
+        report.fecs.acr.sec2_pmc_restored = report.fecs.acr.sec2_pmc_after == PMC_OFF;
+        report.fecs.acr.stage_err = match err {
+            super::gp10x_secure_transport::residency::Error::Transfer(
+                super::gp10x_secure_transport::StageError::Mismatch { .. },
+            ) => AcrStageError::StageLoadMismatch,
+            _ => AcrStageError::StageLoadWindow,
+        };
+        report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
+        report.fecs.acr.quarantined = !win_ok;
+        report.fecs.quarantined = !win_ok;
+        return;
+    }
+
+    let acr_load_bl = match AcrFirmware::parse(fw.acr_load, fw.acr_bl) {
+        Ok(a) => a.bootloader,
+        Err(_) => {
+            report.fecs.acr.stage_err = AcrStageError::FirmwareParse;
+            report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
+            report.fecs.acr.window_restored = restore_bar0_window(io, saved_win);
+            report.fecs.acr.quarantined = !report.fecs.acr.window_restored;
+            report.fecs.quarantined = report.fecs.acr.quarantined;
+            return;
+        }
+    };
+    let acr_unload_parsed = match AcrFirmware::parse(fw.acr_unload, fw.acr_unload_bl) {
+        Ok(a) => a,
+        Err(_) => {
+            report.fecs.acr.stage_err = AcrStageError::FirmwareParse;
+            report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
+            report.fecs.acr.window_restored = restore_bar0_window(io, saved_win);
+            report.fecs.acr.quarantined = !report.fecs.acr.window_restored;
+            report.fecs.quarantined = report.fecs.acr.quarantined;
+            return;
+        }
+    };
+
+    let mut fields = ResetFields::default();
+    fecs_load_and_verify_wpr1(
+        io,
+        boot0,
+        capacity,
+        placement,
+        &mut fields,
+        acr_load_bl,
+        load_entry_page,
+        &workspace.load_desc,
+        &mut report.fecs,
+    );
+
+    let mut queues: Option<Queues> = None;
+    let acr_load_ok = report.fecs.acr.load_halted
+        && report.fecs.acr.load_mailbox0 == 0
+        && report.fecs.acr.wpr1_verified;
+    if acr_load_ok {
+        let mut topo_opt: Option<Topology> = None;
+        let phase_res = (|| -> Result<(), FecsStageError> {
+            enable_gr(io, &mut report.fecs)?;
+            let topo = init_gr_nonctx(io, gr_nonctx, &mut report.fecs)?;
+            topo_opt = Some(topo);
+            let q = sec2_ls_and_bootstrap(io, &mut report.fecs)?;
+            queues = Some(q);
+            start_fecs_and_discover(io, internal_span_bytes, &mut report.fecs)
+        })();
+        match phase_res {
+            Ok(()) => {
+                if let Some(topo) = topo_opt {
+                    golden_execute_phase(
+                        io,
+                        total_vram_bytes,
+                        snap_after_scrub,
+                        placement.shadow,
+                        &topo,
+                        golden,
+                        report,
+                    );
+                }
+            }
+            Err(e) => {
+                report.fecs.fecs_err = e;
+            }
+        }
+    } else {
+        report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
+    }
+
+    fecs_teardown_and_unload(
+        io,
+        boot0,
+        saved_win,
+        capacity,
+        placement,
+        &mut residency,
+        &claim,
+        &mut fields,
+        queues.as_ref(),
+        &acr_unload_parsed,
+        unload_entry_page,
+        unload_len,
+        workspace,
+        &mut report.fecs,
     );
 }
 
@@ -1332,6 +2156,16 @@ mod tests {
         fecs_ctx_bytes: u32,
         fecs_started: bool,
         fecs_method_writes: Vec<(u32, u32)>,
+        gr_cur_ctx: u32,
+        fecs_bind_inst: u64,
+        golden_bind_fail: bool,
+        golden_save_fail: bool,
+        golden_sparse_readback: bool,
+        golden_tlb_timeout: bool,
+        golden_bind_seen: bool,
+        golden_save_seen: bool,
+        golden_unload_seen: bool,
+        golden_last_saved_phys: u64,
         unload_mbox0: u32,
         keep_wpr1_after_unload: bool,
         stick_win_restore: bool,
@@ -1391,6 +2225,16 @@ mod tests {
                 fecs_ctx_bytes: 0x18_0000,
                 fecs_started: false,
                 fecs_method_writes: Vec::new(),
+                gr_cur_ctx: 0,
+                fecs_bind_inst: 0,
+                golden_bind_fail: false,
+                golden_save_fail: false,
+                golden_sparse_readback: false,
+                golden_tlb_timeout: false,
+                golden_bind_seen: false,
+                golden_save_seen: false,
+                golden_unload_seen: false,
+                golden_last_saved_phys: 0,
                 unload_mbox0: LINUX_FW_UNLOAD_MBOX0_OK,
                 keep_wpr1_after_unload: false,
                 stick_win_restore: false,
@@ -1429,7 +2273,14 @@ mod tests {
                 0x200 => self.pmc,
                 0x1700 => self.bar0_window,
                 0x7_0000 => 0,
-                0x10_0c80 => 0x0001_8000,
+                0x10_0c80 => {
+                    if self.golden_tlb_timeout && self.fecs_started && (self.pmc & GR_RESET_BIT) != 0
+                    {
+                        0
+                    } else {
+                        0x0001_8000
+                    }
+                }
                 // PTOP GR (dev 0, base 0x400000, bit 12) + SEC2 (dev 0xd, base 0x87000, bit 14)
                 0x2_2700 => {
                     if self.gr_missing {
@@ -1491,6 +2342,7 @@ mod tests {
                 o if o == FECS_BASE + 0x100 => self.fecs_cpuctl,
                 o if o == GPCCS_BASE + 0x100 => self.gpccs_cpuctl,
                 0x40_9800 => self.fecs_mbox0,
+                0x40_9b00 => self.gr_cur_ctx,
                 // SEC2
                 o if o == SEC2_BASE + 0x108 => 0x2042_0100,
                 o if o == SEC2_BASE + 0x12c => 0x30,
@@ -1630,18 +2482,77 @@ mod tests {
                     self.sec2_cmd_head = value;
                 }
                 0x40_9800 => self.fecs_mbox0 = value,
+                0x40_9840 => self.fecs_mbox0 &= !value,
                 0x40_9500 => {
                     self.fecs_method_data = value;
                     self.fecs_method_writes.push((0x40_9500, value));
                 }
                 0x40_9504 => {
                     self.fecs_method_writes.push((0x40_9504, value));
-                    if value == FECS_METHOD_DISCOVER_IMAGE_SIZE
-                        && self.fecs_started
-                        && self.fecs_method_data == 0
-                        && !self.fecs_discover_timeout
-                    {
-                        self.fecs_mbox0 = self.fecs_ctx_bytes;
+                    match value {
+                        FECS_METHOD_DISCOVER_IMAGE_SIZE => {
+                            if self.fecs_started
+                                && self.fecs_method_data == 0
+                                && !self.fecs_discover_timeout
+                            {
+                                self.fecs_mbox0 = self.fecs_ctx_bytes;
+                            }
+                        }
+                        gr_golden::FECS_METHOD_BIND => {
+                            self.golden_bind_seen = true;
+                            if self.golden_bind_fail {
+                                self.fecs_mbox0 = 0x21;
+                            } else {
+                                self.fecs_bind_inst =
+                                    u64::from(self.fecs_method_data & 0x0fff_ffff) << 12;
+                                self.gr_cur_ctx = self.fecs_method_data;
+                                self.fecs_mbox0 = 0x10;
+                            }
+                        }
+                        gr_golden::FECS_METHOD_GOLDEN_SAVE => {
+                            self.golden_save_seen = true;
+                            if self.golden_save_fail {
+                                self.fecs_mbox0 = 0x02;
+                            } else {
+                                // Walk Pascal V2 PDB -> PDE2 -> PDE1 -> PDE0 -> PTE4K for ctx VA.
+                                let rd64 = |vram: &BTreeMap<u64, u32>, addr: u64| {
+                                    u64::from(*vram.get(&addr).unwrap_or(&0))
+                                        | (u64::from(*vram.get(&(addr + 4)).unwrap_or(&0)) << 32)
+                                };
+                                let inst = self.fecs_bind_inst;
+                                let pde3 = rd64(&self.vram, inst + 0x200) & !0xfff;
+                                let wfi_va = rd64(&self.vram, inst + 0x210) & !0xfff;
+                                let pde2 = (rd64(&self.vram, pde3 + ((wfi_va >> 47) & 3) * 8) >> 8)
+                                    << 12;
+                                let pde1 =
+                                    (rd64(&self.vram, pde2 + ((wfi_va >> 38) & 0x1ff) * 8) >> 8)
+                                        << 12;
+                                let pde0 =
+                                    (rd64(&self.vram, pde1 + ((wfi_va >> 29) & 0x1ff) * 8) >> 8)
+                                        << 12;
+                                let pte4k =
+                                    (rd64(&self.vram, pde0 + ((wfi_va >> 21) & 0xff) * 16 + 8)
+                                        >> 8)
+                                        << 12;
+                                let ctx_phys = (rd64(&self.vram, pte4k) >> 8) << 12;
+                                self.golden_last_saved_phys = ctx_phys;
+                                let count = if self.golden_sparse_readback {
+                                    4u64
+                                } else {
+                                    128u64
+                                };
+                                for i in 0..count {
+                                    self.vram.insert(ctx_phys + 0x20 + i * 4, 0x5a00_0001 + i as u32);
+                                }
+                                self.fecs_mbox0 = 0x01;
+                            }
+                        }
+                        gr_golden::FECS_METHOD_SAVE => {
+                            self.golden_unload_seen = true;
+                            self.gr_cur_ctx &= 0x7fff_ffff;
+                            self.fecs_mbox0 = 0x01;
+                        }
+                        _ => {}
                     }
                 }
                 o if o == GPCCS_BASE + 0x130 && value == 2 => {
@@ -1726,6 +2637,9 @@ mod tests {
         acr_unload: Vec<u8>,
         acr_unload_bl: Vec<u8>,
         gr_nonctx: Vec<u8>,
+        sw_ctx: Vec<u8>,
+        sw_bundle_init: Vec<u8>,
+        sw_method_init: Vec<u8>,
     }
 
     impl HostPack {
@@ -1747,7 +2661,18 @@ mod tests {
                 acr_unload: load_host_fw("nvidia/gp104/acr/ucode_unload.bin.zst")?,
                 acr_unload_bl: load_host_fw("nvidia/gp104/acr/unload_bl.bin.zst")?,
                 gr_nonctx: load_host_fw("nvidia/gp104/gr/sw_nonctx.bin.zst")?,
+                sw_ctx: load_host_fw("nvidia/gp104/gr/sw_ctx.bin.zst")?,
+                sw_bundle_init: load_host_fw("nvidia/gp104/gr/sw_bundle_init.bin.zst")?,
+                sw_method_init: load_host_fw("nvidia/gp104/gr/sw_method_init.bin.zst")?,
             })
+        }
+
+        fn golden_set(&self) -> GoldenFirmwareSet<'_> {
+            GoldenFirmwareSet {
+                sw_ctx: &self.sw_ctx,
+                sw_bundle_init: &self.sw_bundle_init,
+                sw_method_init: &self.sw_method_init,
+            }
         }
 
         fn as_set(&self) -> AcrFirmwareSet<'_> {
@@ -2016,6 +2941,179 @@ mod tests {
             );
             assert!(r.quarantined, "case {name} must quarantine");
             assert_eq!(r.errno(), -116, "case {name} errno");
+        }
+    }
+
+    #[test]
+    fn golden_context_pass_failure_and_quarantine_matrices() {
+        let Some(pack) = HostPack::load() else {
+            return;
+        };
+        let fw = pack.as_set();
+        let golden = pack.golden_set();
+        let mut ws = std::boxed::Box::new(AcrWorkspace::zeroed());
+        let generation = NonZeroU64::new(1).unwrap();
+
+        // 1. Full PASS with real 19 linux-firmware files and Max-Q size 0xeb100.
+        let mut sim = FecsSim::new();
+        sim.fecs_ctx_bytes = 0xeb100;
+        let mut r = GoldenTrialReport::empty();
+        run_acr_golden_context_trial_into(
+            &mut sim,
+            8 << 30,
+            FecsSim::snap_after_scrub(),
+            &fw,
+            &pack.gr_nonctx,
+            &golden,
+            &mut ws,
+            generation,
+            &mut r,
+        );
+        assert_eq!(r.fecs.fecs_err, FecsStageError::None);
+        assert_eq!(r.golden_err, GoldenStageError::None);
+        assert_eq!(r.errno(), 0);
+        assert!(r.golden_context_built());
+        assert_eq!(r.outcome_step, 7);
+        assert_eq!(r.outcome_status, 0);
+        assert_eq!(r.flags, GOLDEN_FLAGS_ALL_OK);
+        assert_eq!(r.fecs.fecs_context_bytes, 0xeb100);
+        assert_eq!(r.attrib_bytes, 0x52_7400);
+        assert!(r.ctx_phys >= 0x1_fd30_0000 && r.ctx_phys < 0x1_fee4_0000);
+        assert_eq!(sim.golden_last_saved_phys, r.ctx_phys);
+        assert!(sim.golden_bind_seen && sim.golden_save_seen && sim.golden_unload_seen);
+        assert_eq!(r.nonzero_dwords, 129); // +0x1c = 1 plus 128 saved dwords
+        assert_ne!(r.checksum, 0);
+        assert!(!r.fecs.quarantined);
+        assert_eq!(sim.pmc, PMC_OFF);
+        assert!(r.fecs.acr.wpr1_released_after_unload);
+        assert!(r.fecs.acr.window_restored);
+        assert_eq!(*sim.vram.get(&r.ctx_phys).unwrap_or(&0), 0);
+        assert!(!r.grants_vram_ownership());
+        assert!(!r.grants_runlist_ownership());
+        assert!(!r.runtime_activated());
+        assert!(!r.hardware_auth_verified());
+
+        // 2. Pre-write validation rejections (zero MMIO writes).
+        let mut bad_ctx = [0u8; 12];
+        bad_ctx[..4].copy_from_slice(&0x13_7000u32.to_le_bytes());
+        let mut bad_bnd = [0u8; 8];
+        bad_bnd[..4].copy_from_slice(&0x3_0000u32.to_le_bytes());
+        let mut bad_mth = [0u8; 8];
+        bad_mth[..4].copy_from_slice(&0x1234u32.to_le_bytes());
+        for (name, g) in [
+            (
+                "bad_sw_ctx",
+                GoldenFirmwareSet {
+                    sw_ctx: &bad_ctx,
+                    ..golden
+                },
+            ),
+            (
+                "bad_sw_bundle",
+                GoldenFirmwareSet {
+                    sw_bundle_init: &bad_bnd,
+                    ..golden
+                },
+            ),
+            (
+                "bad_sw_method",
+                GoldenFirmwareSet {
+                    sw_method_init: &bad_mth,
+                    ..golden
+                },
+            ),
+        ] {
+            let mut sim = FecsSim::new();
+            let mut r = GoldenTrialReport::empty();
+            run_acr_golden_context_trial_into(
+                &mut sim,
+                8 << 30,
+                FecsSim::snap_after_scrub(),
+                &fw,
+                &pack.gr_nonctx,
+                &g,
+                &mut ws,
+                generation,
+                &mut r,
+            );
+            assert_eq!(r.golden_err, GoldenStageError::InvalidGoldenFw, "{name}");
+            assert_eq!(sim.writes, 0, "{name}");
+            assert!(!r.golden_context_built(), "{name}");
+        }
+
+        // 3. Failure matrix with clean reverse teardown (NO quarantine).
+        let cases: [(&str, fn(&mut FecsSim), GoldenStageError); 4] = [
+            (
+                "tlb_timeout",
+                |s| s.golden_tlb_timeout = true,
+                GoldenStageError::TlbInvalidateFailed,
+            ),
+            (
+                "fecs_bind_fail",
+                |s| s.golden_bind_fail = true,
+                GoldenStageError::CreateGoldenFailed,
+            ),
+            (
+                "fecs_save_fail",
+                |s| s.golden_save_fail = true,
+                GoldenStageError::CreateGoldenFailed,
+            ),
+            (
+                "sparse_readback",
+                |s| s.golden_sparse_readback = true,
+                GoldenStageError::ReadbackTooSparse,
+            ),
+        ];
+        for (name, mutate, expected_err) in cases {
+            let mut sim = FecsSim::new();
+            sim.fecs_ctx_bytes = 0xeb100;
+            mutate(&mut sim);
+            let mut r = GoldenTrialReport::empty();
+            run_acr_golden_context_trial_into(
+                &mut sim,
+                8 << 30,
+                FecsSim::snap_after_scrub(),
+                &fw,
+                &pack.gr_nonctx,
+                &golden,
+                &mut ws,
+                generation,
+                &mut r,
+            );
+            assert_eq!(r.golden_err, expected_err, "case {name}");
+            assert!(!r.golden_context_built(), "case {name}");
+            assert!(!r.fecs.quarantined, "case {name}");
+            assert_eq!(sim.pmc, PMC_OFF, "case {name}");
+            assert!(r.fecs.acr.wpr1_released_after_unload, "case {name}");
+            assert!(r.fecs.acr.window_restored, "case {name}");
+        }
+
+        // 4. Strict quarantine matrix.
+        let q_cases: [(&str, fn(&mut FecsSim)); 4] = [
+            ("gr_disable_stuck", |s| s.gr_disable_stuck = true),
+            ("pmu_unload_bad_mbox", |s| s.unload_mbox0 = 0xfe),
+            ("wpr1_still_active", |s| s.keep_wpr1_after_unload = true),
+            ("window_restore_stuck", |s| s.stick_win_restore = true),
+        ];
+        for (name, mutate) in q_cases {
+            let mut sim = FecsSim::new();
+            sim.fecs_ctx_bytes = 0xeb100;
+            mutate(&mut sim);
+            let mut r = GoldenTrialReport::empty();
+            run_acr_golden_context_trial_into(
+                &mut sim,
+                8 << 30,
+                FecsSim::snap_after_scrub(),
+                &fw,
+                &pack.gr_nonctx,
+                &golden,
+                &mut ws,
+                generation,
+                &mut r,
+            );
+            assert!(r.fecs.quarantined, "case {name}");
+            assert_eq!(r.errno(), -116, "case {name}");
+            assert!(!r.golden_context_built(), "case {name}");
         }
     }
 }
