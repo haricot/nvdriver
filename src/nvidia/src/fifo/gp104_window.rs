@@ -232,6 +232,83 @@ fn emit_fecs_notes(
 }
 
 #[inline(never)]
+fn emit_golden_notes(
+    io: &mut impl ScrubIo,
+    r: &crate::gpu::gp104_fecs_lifecycle::GoldenTrialReport,
+    rc: i32,
+) {
+    io.scrub_note(0x60, rc as u32);
+    io.scrub_note(0x61, r.golden_err as u32);
+    io.scrub_note(0x62, r.outcome_step);
+    io.scrub_note(0x63, r.outcome_status);
+    io.scrub_note(0x64, r.outcome_mb0);
+    io.scrub_note(0x65, r.outcome_gr_status);
+    io.scrub_note(0x66, r.ctx_phys as u32);
+    io.scrub_note(0x67, (r.ctx_phys >> 32) as u32);
+    io.scrub_note(0x68, r.attrib_bytes);
+    io.scrub_note(0x69, r.nonzero_dwords);
+    io.scrub_note(0x6a, r.checksum);
+    io.scrub_note(0x6b, r.flags);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_golden_phase(
+    io: &mut impl ScrubIo,
+    total_vram_bytes: u64,
+    snap_after: Option<crate::gpu::gp10x_vpr_scrub::ProtectionSnapshot>,
+    acr_fw: &crate::gpu::gp104_acr_lifecycle::AcrFirmwareSet<'_>,
+    gr_nonctx: &[u8],
+    golden: &crate::gpu::gp104_fecs_lifecycle::GoldenFirmwareSet<'_>,
+    workspace: &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
+    report: &mut crate::gpu::gp104_fecs_lifecycle::GoldenTrialReport,
+) -> (i32, bool) {
+    use crate::gpu::gp104_acr_lifecycle::AcrStageError;
+    use crate::gpu::gp104_fecs_lifecycle::{self, FecsStageError};
+
+    report.reset();
+    let Some(snap) = snap_after else {
+        report.fecs.acr.stage_err = AcrStageError::ReservationRefused;
+        report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
+        emit_acr_notes(io, &report.fecs.acr, -16);
+        emit_fecs_notes(io, &report.fecs, -16);
+        emit_golden_notes(io, report, -16);
+        return (-16, false);
+    };
+    let Some(generation) = core::num::NonZeroU64::new(1) else {
+        report.fecs.acr.stage_err = AcrStageError::InvalidInput;
+        report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
+        emit_acr_notes(io, &report.fecs.acr, -22);
+        emit_fecs_notes(io, &report.fecs, -22);
+        emit_golden_notes(io, report, -22);
+        return (-22, false);
+    };
+    let mut adapter = ScrubAdapter { io };
+    gp104_fecs_lifecycle::run_acr_golden_context_trial_into(
+        &mut adapter,
+        total_vram_bytes,
+        snap,
+        acr_fw,
+        gr_nonctx,
+        golden,
+        workspace,
+        generation,
+        report,
+    );
+    let acr_rc = if report.fecs.acr.quarantined {
+        -116
+    } else {
+        report.fecs.acr.stage_err.errno()
+    };
+    let fecs_rc = report.fecs.errno();
+    let golden_rc = report.golden_errno();
+    emit_acr_notes(io, &report.fecs.acr, acr_rc);
+    emit_fecs_notes(io, &report.fecs, fecs_rc);
+    emit_golden_notes(io, report, golden_rc);
+    (golden_rc, report.fecs.quarantined)
+}
+
+#[inline(never)]
 fn run_acr_phase(
     io: &mut impl ScrubIo,
     total_vram_bytes: u64,
@@ -986,7 +1063,7 @@ impl Storage {
         io: &mut impl ScrubIo,
         scrubber_blob: &[u8],
     ) -> Result<ScrubTrialReport, i32> {
-        self.run_scrub_trial_inner(io, scrubber_blob, false, None, None)
+        self.run_scrub_trial_inner(io, scrubber_blob, false, None, None, None)
             .map(|(scrub, _, _)| scrub)
     }
 
@@ -999,7 +1076,8 @@ impl Storage {
         io: &mut impl ScrubIo,
         scrubber_blob: &[u8],
     ) -> Result<VramCheckTrialReport, i32> {
-        let (scrub, vram, _) = self.run_scrub_trial_inner(io, scrubber_blob, true, None, None)?;
+        let (scrub, vram, _) =
+            self.run_scrub_trial_inner(io, scrubber_blob, true, None, None, None)?;
         let vram = vram.ok_or(-116)?;
         Ok(VramCheckTrialReport {
             scrub,
@@ -1023,8 +1101,14 @@ impl Storage {
         acr_fw: &crate::gpu::gp104_acr_lifecycle::AcrFirmwareSet<'_>,
         workspace: &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
     ) -> Result<AcrCheckTrialReport, i32> {
-        let (scrub, _, acr) =
-            self.run_scrub_trial_inner(io, scrubber_blob, false, Some((acr_fw, workspace)), None)?;
+        let (scrub, _, acr) = self.run_scrub_trial_inner(
+            io,
+            scrubber_blob,
+            false,
+            Some((acr_fw, workspace)),
+            None,
+            None,
+        )?;
         let acr = acr.ok_or(-116)?;
         Ok(AcrCheckTrialReport { scrub, acr })
     }
@@ -1071,11 +1155,37 @@ impl Storage {
             false,
             None,
             Some((acr_fw, gr_nonctx, workspace, out)),
+            None,
+        )?;
+        Ok(scrub)
+    }
+
+    /// Zero-copy Phase 5 Golden Context GR trial variant for kernel targets.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_golden_check_trial_into(
+        &mut self,
+        io: &mut impl ScrubIo,
+        scrubber_blob: &[u8],
+        acr_fw: &crate::gpu::gp104_acr_lifecycle::AcrFirmwareSet<'_>,
+        gr_nonctx: &[u8],
+        golden: &crate::gpu::gp104_fecs_lifecycle::GoldenFirmwareSet<'_>,
+        workspace: &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
+        out: &mut crate::gpu::gp104_fecs_lifecycle::GoldenTrialReport,
+    ) -> Result<ScrubTrialReport, i32> {
+        let (scrub, _, _) = self.run_scrub_trial_inner(
+            io,
+            scrubber_blob,
+            false,
+            None,
+            None,
+            Some((acr_fw, gr_nonctx, golden, workspace, out)),
         )?;
         Ok(scrub)
     }
 
     #[inline(never)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn run_scrub_trial_inner(
         &mut self,
         io: &mut impl ScrubIo,
@@ -1090,6 +1200,13 @@ impl Storage {
             &[u8],
             &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
             &mut crate::gpu::gp104_fecs_lifecycle::FecsTrialReport,
+        )>,
+        golden_ctx: Option<(
+            &crate::gpu::gp104_acr_lifecycle::AcrFirmwareSet<'_>,
+            &[u8],
+            &crate::gpu::gp104_fecs_lifecycle::GoldenFirmwareSet<'_>,
+            &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
+            &mut crate::gpu::gp104_fecs_lifecycle::GoldenTrialReport,
         )>,
     ) -> Result<
         (
@@ -1294,6 +1411,33 @@ impl Storage {
                 fwsec_before,
                 fwsec_after,
             };
+            if let Some((acr_fw, gr_nonctx, golden, workspace, golden_out)) = golden_ctx {
+                let total_vram_bytes = crate::mmu::gp10x_vram::Gp10xCapacity::from_register(
+                    crate::gpu::legacy_hal::chip::ChipId::Gp104,
+                    0x208,
+                )
+                .map_err(|_| -116)?
+                .addressable_bytes();
+                let (golden_rc, golden_quarantine) = run_golden_phase(
+                    io,
+                    total_vram_bytes,
+                    snap_after,
+                    acr_fw,
+                    gr_nonctx,
+                    golden,
+                    workspace,
+                    golden_out,
+                );
+                if golden_quarantine {
+                    quarantine = true;
+                    self.power.lost = true;
+                    return Err(-116);
+                }
+                if golden_rc != 0 {
+                    return Err(golden_rc);
+                }
+                return Ok((scrub_report, None, None));
+            }
             if let Some((acr_fw, gr_nonctx, workspace, fecs_out)) = fecs_ctx {
                 let total_vram_bytes = crate::mmu::gp10x_vram::Gp10xCapacity::from_register(
                     crate::gpu::legacy_hal::chip::ChipId::Gp104,

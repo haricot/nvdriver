@@ -1438,6 +1438,9 @@ struct ScrubSim {
     fecs_method_data: u32,
     fecs_started: bool,
     fecs_sec2_ls_unload: bool,
+    gr_cur_ctx: u32,
+    fecs_bind_inst: u64,
+    golden_sparse_readback: bool,
 }
 
 impl ScrubSim {
@@ -1684,6 +1687,7 @@ impl ScrubIo for ScrubSim {
             0x40_9100 if self.fecs_mode => self.fecs_cpuctl,
             0x41_a100 if self.fecs_mode => self.gpccs_cpuctl,
             0x40_9800 if self.fecs_mode => self.fecs_mbox0,
+            0x40_9b00 if self.fecs_mode => self.gr_cur_ctx,
             0x10_0800 | 0x10_0804 | 0x10_0cc4 | 0x10_0cc8 | 0x10_0ccc if self.fecs_mode => 0,
             0x40_0000..=0x41_fffc if self.fecs_mode => 0,
             0x50_0000..=0x52_fffc if self.fecs_mode => 0,
@@ -1830,12 +1834,52 @@ impl ScrubIo for ScrubSim {
                 self.fecs_cmd_head = value;
             }
             0x40_9800 if self.fecs_mode => self.fecs_mbox0 = value,
+            0x40_9840 if self.fecs_mode => self.fecs_mbox0 &= !value,
             0x40_9500 if self.fecs_mode => self.fecs_method_data = value,
-            0x40_9504 if self.fecs_mode && value == 0x10 => {
-                if self.fecs_started && self.fecs_method_data == 0 {
-                    self.fecs_mbox0 = 0xeb100;
+            0x40_9504 if self.fecs_mode => match value {
+                0x10 => {
+                    if self.fecs_started && self.fecs_method_data == 0 {
+                        self.fecs_mbox0 = 0xeb100;
+                    }
                 }
-            }
+                0x03 => {
+                    self.fecs_bind_inst = u64::from(self.fecs_method_data & 0x0fff_ffff) << 12;
+                    self.gr_cur_ctx = self.fecs_method_data;
+                    self.fecs_mbox0 = 0x10;
+                }
+                0x09 => {
+                    let rd64 = |vram: &std::collections::BTreeMap<u64, u32>, addr: u64| {
+                        u64::from(*vram.get(&addr).unwrap_or(&0))
+                            | (u64::from(*vram.get(&(addr + 4)).unwrap_or(&0)) << 32)
+                    };
+                    let inst = self.fecs_bind_inst;
+                    let pde3 = rd64(&self.acr_vram, inst + 0x200) & !0xfff;
+                    let wfi_va = rd64(&self.acr_vram, inst + 0x210) & !0xfff;
+                    let pde2 = (rd64(&self.acr_vram, pde3 + ((wfi_va >> 47) & 3) * 8) >> 8) << 12;
+                    let pde1 =
+                        (rd64(&self.acr_vram, pde2 + ((wfi_va >> 38) & 0x1ff) * 8) >> 8) << 12;
+                    let pde0 =
+                        (rd64(&self.acr_vram, pde1 + ((wfi_va >> 29) & 0x1ff) * 8) >> 8) << 12;
+                    let pte4k =
+                        (rd64(&self.acr_vram, pde0 + ((wfi_va >> 21) & 0xff) * 16 + 8) >> 8) << 12;
+                    let ctx_phys = (rd64(&self.acr_vram, pte4k) >> 8) << 12;
+                    let count = if self.golden_sparse_readback {
+                        4u64
+                    } else {
+                        128u64
+                    };
+                    for i in 0..count {
+                        self.acr_vram
+                            .insert(ctx_phys + 0x20 + i * 4, 0x5a00_0001 + i as u32);
+                    }
+                    self.fecs_mbox0 = 0x01;
+                }
+                0x01 => {
+                    self.gr_cur_ctx &= 0x7fff_ffff;
+                    self.fecs_mbox0 = 0x01;
+                }
+                _ => {}
+            },
             0x41_a130 if self.fecs_mode && value == 2 => self.gpccs_cpuctl = 0,
             0x40_9130 if self.fecs_mode && value == 2 => {
                 self.fecs_started = true;
@@ -2269,6 +2313,155 @@ fn fecs_check_trial_success_clean_failure_and_quarantine() {
             Err(-116),
             "case {case}"
         );
+        assert_eq!(q_sim.inner.scheduler, 127, "case {case}");
+        assert!(q_sim.scrub_notes.contains(&(0x5d, 1)), "case {case}");
+        assert!(q_sim.inner.notes.contains(&(0x76, 2)), "case {case}");
+    }
+}
+
+#[test]
+fn golden_check_trial_success_sparse_and_quarantine() {
+    use crate::gpu::gp104_acr_lifecycle::{AcrFirmwareSet, AcrWorkspace};
+    use crate::gpu::gp104_fecs_lifecycle::{GoldenFirmwareSet, GoldenTrialReport};
+    use std::path::Path;
+    use std::process::Command;
+
+    let load_fw = |rel: &str| -> Option<Vec<u8>> {
+        let p = Path::new("/usr/lib/firmware").join(rel);
+        if !p.is_file() {
+            return None;
+        }
+        let real = std::fs::canonicalize(p).ok()?;
+        let out = Command::new("zstd")
+            .args(["-qdc", "--"])
+            .arg(real)
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let Some(fecs_bl) = load_fw("nvidia/gp104/gr/fecs_bl.bin.zst") else {
+        return;
+    };
+    let fecs_inst = load_fw("nvidia/gp104/gr/fecs_inst.bin.zst").unwrap();
+    let fecs_data = load_fw("nvidia/gp104/gr/fecs_data.bin.zst").unwrap();
+    let fecs_sig = load_fw("nvidia/gp104/gr/fecs_sig.bin.zst").unwrap();
+    let gpccs_bl = load_fw("nvidia/gp104/gr/gpccs_bl.bin.zst").unwrap();
+    let gpccs_inst = load_fw("nvidia/gp104/gr/gpccs_inst.bin.zst").unwrap();
+    let gpccs_data = load_fw("nvidia/gp104/gr/gpccs_data.bin.zst").unwrap();
+    let gpccs_sig = load_fw("nvidia/gp104/gr/gpccs_sig.bin.zst").unwrap();
+    let sec2_desc = load_fw("nvidia/gp104/sec2/desc-1.bin.zst").unwrap();
+    let sec2_image = load_fw("nvidia/gp104/sec2/image-1.bin.zst").unwrap();
+    let sec2_sig = load_fw("nvidia/gp104/sec2/sig-1.bin.zst").unwrap();
+    let acr_bl = load_fw("nvidia/gp104/acr/bl.bin.zst").unwrap();
+    let acr_load = load_fw("nvidia/gp104/acr/ucode_load.bin.zst").unwrap();
+    let acr_unload = load_fw("nvidia/gp104/acr/ucode_unload.bin.zst").unwrap();
+    let acr_unload_bl = load_fw("nvidia/gp104/acr/unload_bl.bin.zst").unwrap();
+    let gr_nonctx = load_fw("nvidia/gp104/gr/sw_nonctx.bin.zst").unwrap();
+    let sw_ctx = load_fw("nvidia/gp104/gr/sw_ctx.bin.zst").unwrap();
+    let sw_bundle_init = load_fw("nvidia/gp104/gr/sw_bundle_init.bin.zst").unwrap();
+    let sw_method_init = load_fw("nvidia/gp104/gr/sw_method_init.bin.zst").unwrap();
+    let fw = AcrFirmwareSet {
+        fecs_bl: &fecs_bl,
+        fecs_inst: &fecs_inst,
+        fecs_data: &fecs_data,
+        fecs_sig: &fecs_sig,
+        gpccs_bl: &gpccs_bl,
+        gpccs_inst: &gpccs_inst,
+        gpccs_data: &gpccs_data,
+        gpccs_sig: &gpccs_sig,
+        sec2_desc: &sec2_desc,
+        sec2_image: &sec2_image,
+        sec2_sig: &sec2_sig,
+        acr_bl: &acr_bl,
+        acr_load: &acr_load,
+        acr_unload: &acr_unload,
+        acr_unload_bl: &acr_unload_bl,
+    };
+    let golden = GoldenFirmwareSet {
+        sw_ctx: &sw_ctx,
+        sw_bundle_init: &sw_bundle_init,
+        sw_method_init: &sw_method_init,
+    };
+    let blob = ScrubSim::synthetic_scrubber();
+    let mut ws = std::boxed::Box::new(AcrWorkspace::zeroed());
+
+    // 1. Full PASS: 0xeb100, 0x52_7400, 129 nonzero dwords, notes 0x30..=0x47, 0x50..=0x5d, 0x60..=0x6b.
+    let mut ok_sim = ScrubSim::new();
+    ok_sim.acr_mode = true;
+    ok_sim.fecs_mode = true;
+    let mut slot = Model::storage();
+    let mut rep = GoldenTrialReport::empty();
+    slot.run_golden_check_trial_into(&mut ok_sim, &blob, &fw, &gr_nonctx, &golden, &mut ws, &mut rep)
+        .unwrap();
+    assert!(rep.golden_context_built());
+    assert_eq!(rep.fecs.fecs_context_bytes, 0xeb100);
+    assert_eq!(rep.attrib_bytes, 0x52_7400);
+    assert_eq!(rep.nonzero_dwords, 129);
+    assert!(!rep.grants_vram_ownership());
+    assert!(!rep.grants_runlist_ownership());
+    assert!(!rep.runtime_activated());
+    assert!(!rep.hardware_auth_verified());
+    assert_eq!(ok_sim.inner.scheduler, 0);
+    let tail_keys: Vec<u32> = ok_sim
+        .scrub_notes
+        .iter()
+        .copied()
+        .filter_map(|(k, _)| (0x30..=0x6b).contains(&k).then_some(k))
+        .collect();
+    let mut expected: Vec<u32> = (0x30..=0x47).collect();
+    expected.extend(0x50..=0x5d);
+    expected.extend(0x60..=0x6b);
+    assert_eq!(tail_keys, expected);
+
+    // 2. Sparse readback: Err(-5), clean 7/7 restore, no quarantine, golden_context_built == false.
+    let mut sp_sim = ScrubSim::new();
+    sp_sim.acr_mode = true;
+    sp_sim.fecs_mode = true;
+    sp_sim.golden_sparse_readback = true;
+    let mut slot = Model::storage();
+    let mut sp_rep = GoldenTrialReport::empty();
+    assert_eq!(
+        slot.run_golden_check_trial_into(
+            &mut sp_sim,
+            &blob,
+            &fw,
+            &gr_nonctx,
+            &golden,
+            &mut ws,
+            &mut sp_rep
+        ),
+        Err(-5)
+    );
+    assert!(!sp_rep.golden_context_built());
+    assert_eq!(sp_sim.inner.scheduler, 0);
+    assert!(sp_sim.scrub_notes.contains(&(0x5d, 0)));
+
+    // 3. Quarantine: GR disable stuck or WPR1 kept active latches -116 and parks all 7 runlists.
+    for case in 0..2 {
+        let mut q_sim = ScrubSim::new();
+        q_sim.acr_mode = true;
+        q_sim.fecs_mode = true;
+        if case == 0 {
+            q_sim.fecs_gr_disable_stuck = true;
+        } else {
+            q_sim.acr_keep_wpr1 = true;
+        }
+        let mut slot = Model::storage();
+        let mut q_rep = GoldenTrialReport::empty();
+        assert_eq!(
+            slot.run_golden_check_trial_into(
+                &mut q_sim,
+                &blob,
+                &fw,
+                &gr_nonctx,
+                &golden,
+                &mut ws,
+                &mut q_rep
+            ),
+            Err(-116),
+            "case {case}"
+        );
+        assert!(!q_rep.golden_context_built(), "case {case}");
         assert_eq!(q_sim.inner.scheduler, 127, "case {case}");
         assert!(q_sim.scrub_notes.contains(&(0x5d, 1)), "case {case}");
         assert!(q_sim.inner.notes.contains(&(0x76, 2)), "case {case}");

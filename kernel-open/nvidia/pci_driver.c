@@ -122,6 +122,11 @@ module_param(gp104_fecs_check, bool, 0400);
 MODULE_PARM_DESC(gp104_fecs_check,
     "Laboratory only: opt-in bounded ACR + GR non-context + SEC2 LS -> FECS/GPCCS bootstrap check");
 
+static bool gp104_golden_check;
+module_param(gp104_golden_check, bool, 0400);
+MODULE_PARM_DESC(gp104_golden_check,
+    "Laboratory only: opt-in bounded Phase 5 GP104 GR golden context create/readback/scrub check");
+
 /* The exact 580.178.04 GP104 +450 image after _nv016965rm, production
  * signature, including the entire data segment. No hash supplied by the
  * file or by userspace. This never attests to Falcon execution. */
@@ -137,6 +142,7 @@ struct gp104_acr_spec {
 };
 
 #define GP104_ACR_FW_COUNT 15
+#define GP104_GR_GOLDEN_COUNT 3
 #define GP104_ACR_WS_BYTES ((262144u) + (65536u) + (24576u) + (0x4cu * 2u))
 
 struct gp104_images {
@@ -145,6 +151,19 @@ struct gp104_images {
     const struct firmware *scrubber;
     const struct firmware *acr[GP104_ACR_FW_COUNT];
     const struct firmware *gr_nonctx;
+    const struct firmware *gr_golden[GP104_GR_GOLDEN_COUNT];
+};
+
+static const struct gp104_acr_spec gp104_gr_golden_specs[GP104_GR_GOLDEN_COUNT] = {
+    { "nvidia/gp104/gr/sw_ctx.bin", 6216,
+      { 0xee,0xc9,0x7c,0x35,0xcc,0xf2,0xc6,0x61,0x25,0xc4,0x90,0xc1,0x2a,0x33,0xf7,0x3d,
+        0x8a,0x44,0xfd,0x68,0x26,0xd0,0x83,0x10,0x0c,0x6e,0xf7,0xf1,0x1f,0x0e,0xd0,0xe6 } },
+    { "nvidia/gp104/gr/sw_bundle_init.bin", 7680,
+      { 0x5f,0x54,0x38,0x72,0xe7,0x27,0x31,0xf1,0x64,0xe9,0xe9,0xf1,0xfc,0x19,0xfc,0x30,
+        0xe7,0x3a,0x50,0x86,0x29,0xd2,0xc6,0xd0,0x72,0x4f,0xe6,0x24,0x7c,0x97,0x6c,0x50 } },
+    { "nvidia/gp104/gr/sw_method_init.bin", 12288,
+      { 0x11,0x23,0x17,0x6e,0xc9,0x3d,0xf9,0x04,0x6b,0x3f,0xb5,0x07,0x11,0x41,0x23,0x54,
+        0x24,0xc1,0x01,0xe4,0x05,0x29,0x4f,0x50,0x54,0x94,0xe0,0x0b,0xa9,0x25,0xa7,0x19 } },
 };
 
 static const struct gp104_acr_spec gp104_gr_nonctx_spec = {
@@ -236,6 +255,27 @@ static int gp104_verify_gr_nonctx(const struct firmware *f)
 #endif
 }
 
+static int gp104_verify_gr_golden(const struct gp104_images *images)
+{
+#if IS_REACHABLE(CONFIG_CRYPTO_LIB_SHA256) && defined(NV_RS_RETAINED_AVAILABLE) && !defined(NV_RS_PCI_TEST_EDU)
+    u8 digest[SHA256_DIGEST_SIZE];
+    unsigned int i;
+
+    for (i = 0; i < GP104_GR_GOLDEN_COUNT; i++) {
+        const struct firmware *f = images->gr_golden[i];
+
+        if (!f || !f->data || f->size != gp104_gr_golden_specs[i].size)
+            return -EBADMSG;
+        sha256(f->data, f->size, digest);
+        if (memcmp(digest, gp104_gr_golden_specs[i].sha256, sizeof(digest)))
+            return -EKEYREJECTED;
+    }
+    return 0;
+#else
+    return -EOPNOTSUPP;
+#endif
+}
+
 static void gp104_release_acr_fw(struct gp104_images *images)
 {
     unsigned int i;
@@ -243,6 +283,10 @@ static void gp104_release_acr_fw(struct gp104_images *images)
     for (i = 0; i < GP104_ACR_FW_COUNT; i++) {
         release_firmware(images->acr[i]);
         images->acr[i] = NULL;
+    }
+    for (i = 0; i < GP104_GR_GOLDEN_COUNT; i++) {
+        release_firmware(images->gr_golden[i]);
+        images->gr_golden[i] = NULL;
     }
     release_firmware(images->gr_nonctx);
     images->gr_nonctx = NULL;
@@ -325,6 +369,14 @@ extern int nv_rs_gp104_fecs_check_window(void *lease, void *owner, void *memory,
                                          const struct gp104_acr_slice *slices,
                                          const u8 *gr_nonctx, size_t gr_nonctx_len,
                                          void *workspace, size_t workspace_len);
+extern int nv_rs_gp104_golden_check_window(void *lease, void *owner, void *memory,
+                                           int (*check)(void *, void *),
+                                           const u8 *records, const u8 *scrubber,
+                                           size_t scrubber_len,
+                                           const struct gp104_acr_slice *slices,
+                                           const u8 *gr_nonctx, size_t gr_nonctx_len,
+                                           const struct gp104_acr_slice *golden_slices,
+                                           void *workspace, size_t workspace_len);
 extern int nv_rs_gp104_provider_valid(void *lease, void *owner, const void *memory,
                                       const u8 *records);
 
@@ -526,12 +578,15 @@ static int window_run(struct nv_rs_retained *p, void *memory, struct gp104_image
             goto out;
         if (gp104_fecs_check) {
             struct gp104_acr_slice slices[GP104_ACR_FW_COUNT];
+            struct gp104_acr_slice golden_slices[GP104_GR_GOLDEN_COUNT];
             void *ws;
             unsigned int i;
 
             rc = gp104_verify_acr_fw(fw);
             if (!rc)
                 rc = gp104_verify_gr_nonctx(fw->gr_nonctx);
+            if (!rc && gp104_golden_check)
+                rc = gp104_verify_gr_golden(fw);
             if (rc)
                 goto out;
             for (i = 0; i < GP104_ACR_FW_COUNT; i++) {
@@ -543,11 +598,23 @@ static int window_run(struct nv_rs_retained *p, void *memory, struct gp104_image
                 rc = -ENOMEM;
                 goto out;
             }
-            rc = nv_rs_gp104_fecs_check_window(p->lease, p, memory, window_owned,
-                                               fw->ls->data, fw->scrubber->data,
-                                               fw->scrubber->size, slices,
-                                               fw->gr_nonctx->data, fw->gr_nonctx->size,
-                                               ws, GP104_ACR_WS_BYTES);
+            if (gp104_golden_check) {
+                for (i = 0; i < GP104_GR_GOLDEN_COUNT; i++) {
+                    golden_slices[i].ptr = fw->gr_golden[i]->data;
+                    golden_slices[i].len = fw->gr_golden[i]->size;
+                }
+                rc = nv_rs_gp104_golden_check_window(p->lease, p, memory, window_owned,
+                                                     fw->ls->data, fw->scrubber->data,
+                                                     fw->scrubber->size, slices,
+                                                     fw->gr_nonctx->data, fw->gr_nonctx->size,
+                                                     golden_slices, ws, GP104_ACR_WS_BYTES);
+            } else {
+                rc = nv_rs_gp104_fecs_check_window(p->lease, p, memory, window_owned,
+                                                   fw->ls->data, fw->scrubber->data,
+                                                   fw->scrubber->size, slices,
+                                                   fw->gr_nonctx->data, fw->gr_nonctx->size,
+                                                   ws, GP104_ACR_WS_BYTES);
+            }
             kvfree(ws);
         } else if (gp104_acr_check) {
             struct gp104_acr_slice slices[GP104_ACR_FW_COUNT];
@@ -743,6 +810,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * userspace open. Validate policy before even considering ReBAR. */
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
         return -EINVAL;
+    if (gp104_golden_check && (!gp104_fecs_check || gp104_vram_check || gp104_acr_check))
+        return -EINVAL;
     if (gp104_fecs_check && (!gp104_nvdec_scrub || gp104_vram_check || gp104_acr_check))
         return -EINVAL;
     if (gp104_acr_check && (!gp104_nvdec_scrub || gp104_vram_check))
@@ -808,6 +877,14 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                                             &pdev->dev);
             if (!error)
                 error = gp104_verify_gr_nonctx(fw.gr_nonctx);
+            if (!error && gp104_golden_check) {
+                for (i = 0; i < GP104_GR_GOLDEN_COUNT && !error; i++)
+                    error = request_firmware_direct(&fw.gr_golden[i],
+                                                    gp104_gr_golden_specs[i].path,
+                                                    &pdev->dev);
+                if (!error)
+                    error = gp104_verify_gr_golden(&fw);
+            }
         }
     }
     if (!error) {

@@ -1387,6 +1387,91 @@ def fecs_check_findings(notes, result, read):
     return acr_ok and fecs_ok
 
 
+def golden_check_findings(notes, result, read):
+    """Decode bounded scrub + ACR/PMU 0x1d + GR/SEC2 LS/FECS + 12-note Golden notes (0x0e60..=0x0e6b).
+
+    Sets GOLDEN_CONTEXT=PASS only when fecs_ok holds, all 12 contiguous notes
+    0x0e60..=0x0e6b immediately follow 0x0e5d, step == 7, status == 0,
+    nonzero_dwords >= 64, flags & 0x3f == 0x3f, unload_failed == 0, and zero
+    quarantine.
+
+    Never grants VRAM ownership, VRAM reuse, runlist ownership, runtime
+    activation, or cryptographic hardware authentication.
+    """
+    fecs_ok = fecs_check_findings(notes, result, read)
+    cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
+    tail = notes[cut:]
+    g_keys = [k - 0xe60 for k, _ in tail if 0xe60 <= k <= 0xe6b]
+    g_values = {k - 0xe60: v for k, v in tail if 0xe60 <= k <= 0xe6b}
+    complete = g_keys == list(range(0x0c))
+    if complete:
+        start = next(i for i, (k, _) in enumerate(tail) if k == 0xe60)
+        complete = (
+            start > 0
+            and tail[start - 1][0] == 0xe5d
+            and [k for k, _ in tail[start:start + 0x0c]] == list(range(0xe60, 0xe6c))
+        )
+
+    # Strict negative-authority invariants.
+    result["VRAM_OWNERSHIP"] = "NON_ETABLIE"
+    result["VRAM_REUSE"] = "REFUSEE"
+    result["RUNLIST_OWNERSHIP"] = "NON_ETABLIE"
+    result["RM_RUNTIME_ACTIVATION"] = "NON_ATTEINT"
+    result["FIRMWARE_AUTH"] = "NON_ATTEINT"
+    result["NVDEC_FALCON_AUTH"] = "NON_DEMONTREE_PAR_HALT"
+    result["GOLDEN_CONTEXT"] = "NON_ATTEINT"
+
+    if 0x00 in g_values:
+        result["GOLDEN_CHECK_RC"] = _signed_i32(g_values[0x00])
+    if 0x01 in g_values:
+        result["GOLDEN_STAGE_ERR"] = g_values[0x01]
+    if 0x02 in g_values:
+        result["GOLDEN_STEP"] = g_values[0x02]
+    if 0x03 in g_values:
+        result["GOLDEN_STATUS"] = f"{g_values[0x03]:08x}"
+    if 0x04 in g_values:
+        result["GOLDEN_MAILBOX0"] = f"{g_values[0x04]:08x}"
+    if 0x05 in g_values:
+        result["GOLDEN_GR_STATUS"] = f"{g_values[0x05]:08x}"
+    if 0x06 in g_values and 0x07 in g_values:
+        result["GOLDEN_CTX_PHYS"] = f"{(g_values[0x06] | (g_values[0x07] << 32)):#x}"
+    if 0x08 in g_values:
+        result["GOLDEN_ATTRIB_BYTES"] = f"{g_values[0x08]:#x}"
+    if 0x09 in g_values:
+        result["GOLDEN_NONZERO_DWORDS"] = g_values[0x09]
+    if 0x0a in g_values:
+        result["GOLDEN_CHECKSUM"] = f"{g_values[0x0a]:08x}"
+    if 0x0b in g_values:
+        result["GOLDEN_FLAGS"] = f"{g_values[0x0b]:08x}"
+
+    if any(v for k, v in tail if k in (0xe5d, 0xe42, 0xd76)):
+        result["NVDEC_QUARANTAINE"] = "ACTIVE"
+        result["ETAT_FINAL"] = "QUARANTAINE_LISTES_SUSPENDUES"
+        result.pop("LISTES_RESTITUEES", None)
+
+    if not complete:
+        if 0x00 in g_values:
+            result["GOLDEN_CONTEXT"] = "FAIL"
+        return False
+
+    flags = g_values[0x0b]
+    golden_ok = (
+        g_values[0x00] == 0
+        and g_values[0x01] == 0
+        and g_values[0x02] == 7
+        and g_values[0x03] == 0
+        and g_values[0x09] >= 64
+        and (flags & 0x3f) == 0x3f
+        and (flags & 0x40) == 0
+        and result["NVDEC_QUARANTAINE"] == "AUCUNE"
+    )
+    if fecs_ok and golden_ok:
+        result["GOLDEN_CONTEXT"] = "PASS"
+        return True
+    result["GOLDEN_CONTEXT"] = "FAIL"
+    return False
+
+
 def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify=False):
     """Only a complete single transaction proves a temporary scheduling hold."""
     cut = next((i for i, (k, _) in enumerate(notes) if k >= 0xd00), len(notes))
@@ -1678,14 +1763,14 @@ def verdict(directory, mode):
         result["HOST_APERTURES"] = "FAIL"
     pmu = mode == "pmu-observe"
     claimed = (display and (probe[:3] if pmu else probe) == PROBE
-               and read("claims") == ("0 1 3" if mode in ("nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check") else "1 3"))
+               and read("claims") == ("0 1 3" if mode in ("nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check") else "1 3"))
     if claimed:
         result["HOST_APERTURES"] = "PASS"
     if mode in ("dma-observe", "scan-observe", "surface-observe", "mire-observe", "window-observe",
-                "nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check"):
-        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check"):
+                "nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check"):
+        if mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check"):
             result.update(NVDEC_RELEVES="INCOMPLETS", NVDEC_START="NON_ATTEINT",
-                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check") else "NON_LUE",
+                          NVDEC_CAPACITE="NON_VERIFIEE" if mode in ("nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial", "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check") else "NON_LUE",
                           NVDEC_OWNERSHIP="NON_ETABLIE")
         if mode == "mire-observe":
             result.update(MIRE_VISIBLE="NON_CONFIRMEE", IMAGE_RESTORED="NON_CONFIRMEE",
@@ -1705,7 +1790,9 @@ def verdict(directory, mode):
         if (not claimed or (directory / "first-open.errno").exists() or
                 any(m.startswith("bringup note ") and not NOTE.fullmatch(m) for m in messages)):
             return result, False
-        if mode == "gp104-fecs-check":
+        if mode == "gp104-golden-check":
+            ok = golden_check_findings(notes, result, read)
+        elif mode == "gp104-fecs-check":
             ok = fecs_check_findings(notes, result, read)
         elif mode == "gp104-acr-check":
             ok = acr_check_findings(notes, result, read)

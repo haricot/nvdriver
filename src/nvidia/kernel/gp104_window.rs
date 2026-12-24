@@ -648,3 +648,123 @@ pub unsafe extern "C" fn nv_rs_gp104_fecs_check_window(
         .map(|_| 0)
         .unwrap_or_else(|e| e)
 }
+
+/// Dedicated bounded Phase 5 Golden Context GR trial (`gp104_golden_check`).
+///
+/// Reuses `fecs_reg_allowed` (no new allowlisted MMIO registers) and requires
+/// 3 verified immutable golden firmware slices (`sw_ctx`, `sw_bundle_init`,
+/// `sw_method_init`) in addition to the 15 ACR + `sw_nonctx.bin` slices.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp104_golden_check_window(
+    pci: *mut c_void,
+    console: *mut c_void,
+    memory: *mut c_void,
+    check: Option<Check>,
+    records: *const u8,
+    scrubber: *const u8,
+    scrubber_len: usize,
+    slices: *const AcrSlice,
+    gr_nonctx: *const u8,
+    gr_nonctx_len: usize,
+    golden_slices: *const AcrSlice,
+    workspace: *mut c_void,
+    workspace_len: usize,
+) -> i32 {
+    use nv_rs_core::gpu::gp104_acr_lifecycle::{AcrFirmwareSet, AcrWorkspace};
+    use nv_rs_core::gpu::gp104_fecs_lifecycle::{GoldenFirmwareSet, GoldenTrialReport};
+
+    let Some(check) = check else { return -22 };
+    if pci.is_null()
+        || console.is_null()
+        || memory.is_null()
+        || records.is_null()
+        || scrubber.is_null()
+        || scrubber_len == 0
+        || scrubber_len > 65536
+        || slices.is_null()
+        || gr_nonctx.is_null()
+        || gr_nonctx_len == 0
+        || gr_nonctx_len > 65536
+        || golden_slices.is_null()
+        || workspace.is_null()
+        || workspace_len != core::mem::size_of::<AcrWorkspace>()
+        || !memory.cast::<Allocation>().is_aligned()
+        || !workspace.cast::<AcrWorkspace>().is_aligned()
+    {
+        return -22;
+    }
+    let slice_arr = unsafe { core::slice::from_raw_parts(slices, 15) };
+    let mut parts: [&[u8]; 15] = [&[]; 15];
+    for (i, s) in slice_arr.iter().enumerate() {
+        if s.ptr.is_null() || s.len == 0 || s.len > 262_144 {
+            return -22;
+        }
+        parts[i] = unsafe { core::slice::from_raw_parts(s.ptr, s.len) };
+    }
+    let g_arr = unsafe { core::slice::from_raw_parts(golden_slices, 3) };
+    let mut g_parts: [&[u8]; 3] = [&[]; 3];
+    for (i, s) in g_arr.iter().enumerate() {
+        if s.ptr.is_null() || s.len == 0 || s.len > 65536 {
+            return -22;
+        }
+        g_parts[i] = unsafe { core::slice::from_raw_parts(s.ptr, s.len) };
+    }
+    let acr_fw = AcrFirmwareSet {
+        fecs_bl: parts[0],
+        fecs_inst: parts[1],
+        fecs_data: parts[2],
+        fecs_sig: parts[3],
+        gpccs_bl: parts[4],
+        gpccs_inst: parts[5],
+        gpccs_data: parts[6],
+        gpccs_sig: parts[7],
+        sec2_desc: parts[8],
+        sec2_image: parts[9],
+        sec2_sig: parts[10],
+        acr_bl: parts[11],
+        acr_load: parts[12],
+        acr_unload: parts[13],
+        acr_unload_bl: parts[14],
+    };
+    let golden_fw = GoldenFirmwareSet {
+        sw_ctx: g_parts[0],
+        sw_bundle_init: g_parts[1],
+        sw_method_init: g_parts[2],
+    };
+    let slot = unsafe { &mut *memory.cast::<Allocation>() };
+    if !slot.pci.is_null() {
+        return -16;
+    }
+    slot.pci = pci;
+    slot.console = console;
+    slot.records = records;
+    let mut window = Window {
+        records: Some(unsafe { core::slice::from_raw_parts(records, 5 * 192) }),
+        pci,
+        console,
+        check,
+        nvdec_mode: 3,
+        vram_check: false,
+        acr_check: false,
+        fecs_check: true,
+        fifo: None,
+        lost: false,
+    };
+    let blob = unsafe { core::slice::from_raw_parts(scrubber, scrubber_len) };
+    let nonctx = unsafe { core::slice::from_raw_parts(gr_nonctx, gr_nonctx_len) };
+    let ws = unsafe { &mut *workspace.cast::<AcrWorkspace>() };
+    let mut golden_report = GoldenTrialReport::empty();
+    slot.storage
+        .run_golden_check_trial_into(
+            &mut window,
+            blob,
+            &acr_fw,
+            nonctx,
+            &golden_fw,
+            ws,
+            &mut golden_report,
+        )
+        .map(|_| 0)
+        .unwrap_or_else(|e| e)
+}

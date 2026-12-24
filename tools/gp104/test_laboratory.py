@@ -885,6 +885,68 @@ class Laboratory(unittest.TestCase):
         self.assertEqual(data["GOLDEN_CONTEXT"], "NON_ATTEINT")
         self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
 
+        # Phase 5: gp104-golden-check (scrub + 24-note ACR/PMU 0x1d + 14-note FECS + 12-note Golden).
+        def golden_notes(rc=0, err=0, step=7, status=0, mb0=0x01, gr_st=0,
+                         ctx_phys=0x1fe7fe000, attrib=0x527400, nonzero=129, csum=0x12345678, flags=0x3f):
+            return [
+                (0x0e60, rc & 0xffffffff), (0x0e61, err), (0x0e62, step),
+                (0x0e63, status), (0x0e64, mb0), (0x0e65, gr_st),
+                (0x0e66, ctx_phys & 0xffffffff), (0x0e67, (ctx_phys >> 32) & 0xffffffff),
+                (0x0e68, attrib), (0x0e69, nonzero), (0x0e6a, csum), (0x0e6b, flags),
+            ]
+
+        fecs_ok_maxq = fecs_notes(ctx=0xeb100)
+        data, ok = self.run_report(
+            base_dma + wkp + acr_ok + fecs_ok_maxq + golden_notes() + tail_ok,
+            "gp104-golden-check",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(data["GOLDEN_CONTEXT"], "PASS")
+        self.assertEqual(data["GOLDEN_STEP"], 7)
+        self.assertEqual(data["GOLDEN_CTX_PHYS"], "0x1fe7fe000")
+        self.assertEqual(data["GOLDEN_ATTRIB_BYTES"], "0x527400")
+        self.assertEqual(data["GOLDEN_NONZERO_DWORDS"], 129)
+        self.assertEqual(data["GOLDEN_CHECKSUM"], "12345678")
+        self.assertEqual(data["GOLDEN_FLAGS"], "0000003f")
+        self.assertEqual(data["FECS_CONTEXT_BYTES"], "0xeb100")
+        self.assertEqual(data["LISTES_RESTITUEES"], "7/7")
+        for neg, val in (
+            ("VRAM_OWNERSHIP", "NON_ETABLIE"),
+            ("VRAM_REUSE", "REFUSEE"),
+            ("RUNLIST_OWNERSHIP", "NON_ETABLIE"),
+            ("RM_RUNTIME_ACTIVATION", "NON_ATTEINT"),
+            ("FIRMWARE_AUTH", "NON_ATTEINT"),
+            ("NVDEC_FALCON_AUTH", "NON_DEMONTREE_PAR_HALT"),
+        ):
+            self.assertEqual(data[neg], val)
+
+        # Negative golden cases must all fail closed.
+        for bad_g in (
+            golden_notes(rc=-5, err=6, nonzero=5, flags=0x2f),  # sparse readback < 64
+            golden_notes(rc=-5, err=5, step=5, status=0x65, flags=0x27),  # step < 7
+            golden_notes(flags=0x7f),  # unload_failed bit 6 set
+            golden_notes(flags=0x1f),  # missing scrubbed bit 5
+            golden_notes()[:-1],  # truncated
+        ):
+            with self.subTest(bad_g=bad_g[-2:]):
+                data, ok = self.run_report(
+                    base_dma + wkp + acr_ok + fecs_ok_maxq + bad_g + tail_ok,
+                    "gp104-golden-check",
+                )
+                self.assertFalse(ok)
+                self.assertEqual(data["GOLDEN_CONTEXT"], "FAIL")
+                self.assertEqual(data["VRAM_REUSE"], "REFUSEE")
+
+        # Failed ACR/PMU unload invalidates gp104-golden-check and quarantines.
+        data, ok = self.run_report(
+            base_dma + wkp + acr_pmu_notes(umb0=0xfe) + fecs_ok_maxq + golden_notes() + tail_q,
+            "gp104-golden-check",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(data["GOLDEN_CONTEXT"], "FAIL")
+        self.assertEqual(data["NVDEC_QUARANTAINE"], "ACTIVE")
+        self.assertNotIn("LISTES_RESTITUEES", data)
+
     def test_reject_partial_duplicate_bad_selector_or_pri_fault(self):
         self.check_resources()
         for notes in [self.notes[:-1], self.notes + [(0x310, 0)], self.notes * 2,
