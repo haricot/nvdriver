@@ -8229,10 +8229,7 @@ impl LiveEngine {
             if reg == mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE {
                 val |= 1 << 2; // HUB_ONLY (BAR address space)
             }
-            let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(reg), val) };
-            if rc != 0 {
-                return Err(rc);
-            }
+            self.write_pascal_register(u64::from(reg), val)?;
         }
         self.wait_pascal_mmu(mmu_v2_pascal::MMU_CTRL_PRI_FIFO_EMPTY)?;
         self.flush_pascal_bar1()
@@ -8454,8 +8451,7 @@ impl LiveEngine {
         if pmc & PMC_ENABLE_PFIFO == 0 || self.read_pri_register(PFIFO_INTR).is_none() {
             return Err(-95);
         }
-        let bytes = (u64::from(self.num_channels) * nv_rs_core::fifo::USERD_BYTES as u64)
-            .next_multiple_of(Span::PAGE);
+        let bytes = Span::userd_pool_bytes(self.num_channels);
         if bytes == 0 || bytes > Span::VA {
             return Err(-22);
         }
@@ -14002,6 +13998,7 @@ mod tests {
         reg_writes: Vec<(u64, u32)>,
         bar1_bytes: Option<u64>,
         bar1_bytes_queries: usize,
+        userd_fixture: Option<(nv_rs_core::mmu::vram::Range, bool)>,
         bar1_block: u32,
         bar2_block: u32,
         bar2_unbind_stalled: bool,
@@ -14075,6 +14072,7 @@ mod tests {
                 reg_writes: Vec::new(),
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
+                userd_fixture: None,
                 bar1_block: 0,
                 bar2_block: 0,
                 bar2_unbind_stalled: false,
@@ -14336,6 +14334,10 @@ mod tests {
             if offset == TSG_PREEMPT_REG && core::mem::take(&mut self.fail_tsg_preempt_write) {
                 return Err(status::INVALID_STATE);
             }
+            if self.userd_fixture.is_some() && offset == u64::from(nv_rs_core::fifo::load::BAR1_USERD_BASE) {
+                self.plain_regs.insert(offset, val);
+                return Ok(());
+            }
             if offset == 0x1704 {
                 if self.fail_bar1_write {
                     return Err(status::INVALID_STATE);
@@ -14455,6 +14457,12 @@ mod tests {
             return None;
         }
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().map(|p| p.pci_write32(offset, val)))
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    mod gp104_compute {
+        use super::*;
+        include!("gp104_compute_tests.rs");
     }
 
     struct MockPraminGuard(*mut c_void);

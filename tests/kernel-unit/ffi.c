@@ -486,9 +486,7 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
+// GP104 kernel tests supply the checked BAR1 map/unmap and read32/write32 pair.
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
@@ -499,7 +497,6 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64_batch, void *, u64, const 
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_zero64_batch, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64, u64, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.

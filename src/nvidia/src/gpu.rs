@@ -90,8 +90,14 @@ pub mod gmmu_fault_buffer_size;
 pub mod gp100_inforom;
 pub mod gp104_acr;
 pub mod gp104_acr_lifecycle;
+pub mod gp104_compute;
 pub mod gp104_fecs_lifecycle;
 pub mod gp104_fifo_observe;
+#[cfg(test)]
+mod gp104_fixture {
+    use super::gp10x_vpr_scrub::ProtectionSnapshot;
+    include!("../tests/gp104/fecs_fixture.rs");
+}
 pub mod gp104_framebuffer;
 pub mod gp104_nonstall;
 pub mod gp104_nvdec_ownership;

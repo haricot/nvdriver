@@ -993,6 +993,11 @@ pub mod mmu_v2_pascal {
         pub const VA: u64 = 0x20_0000;
         pub const TABLE_BYTES: u64 = 5 * Self::PAGE;
 
+        /// Storage reserved before any runlist allocations by init_pascal_userd_bar1.
+        pub fn userd_pool_bytes(channels: u32) -> u64 {
+            (u64::from(channels) * crate::fifo::USERD_BYTES as u64).next_multiple_of(Self::PAGE)
+        }
+
         pub fn new(table: u64, data: u64, bytes: u64) -> Option<Self> {
             if table == 0
                 || data == 0

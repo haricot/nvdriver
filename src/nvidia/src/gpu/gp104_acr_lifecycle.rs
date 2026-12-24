@@ -1429,6 +1429,7 @@ pub fn run_acr_load_unload_trial(
 
 #[cfg(test)]
 mod tests {
+    use crate::gpu::gp104_fixture::snap_after_scrub;
     extern crate std;
 
     use super::*;
@@ -1531,17 +1532,6 @@ mod tests {
                 fecs_touched: false,
                 last_shadow: 0x1_fee4_0000,
                 last_protected: 0x1_fee8_0000,
-            }
-        }
-
-        fn snap_after_scrub() -> ProtectionSnapshot {
-            ProtectionSnapshot {
-                vpr_start_word: 0x001d_3000,
-                vpr_end_word: 0x01ef_f001,
-                vpr_info: 0x0000_002a,
-                wpr1: [0x1fff_fe02, 0x0000_0003],
-                wpr2: [0x1fff_fe04, 0x0000_0005],
-                fwsec_scratch: Some([0x0000_1e00, 0x6860_01d3]),
             }
         }
     }
@@ -1815,7 +1805,7 @@ mod tests {
     #[test]
     fn reservation_covers_600k_plus_alignment_and_rejects_overlap_and_busy() {
         let total = 8192u64 * 1024 * 1024;
-        let snap = AcrSim::snap_after_scrub();
+        let snap = snap_after_scrub();
         let env = snap.protection_envelope(total);
         let (projection, placement, span) =
             MaxqAcrReservation::check_bounds(total, &env, &[]).unwrap();
@@ -1856,7 +1846,7 @@ mod tests {
         };
         let fw = pack.as_set();
         let total = 8192u64 * 1024 * 1024;
-        let snap = AcrSim::snap_after_scrub();
+        let snap = snap_after_scrub();
         let mut ws = std::boxed::Box::new(AcrWorkspace::zeroed());
         let generation = NonZeroU64::new(1).unwrap();
 
@@ -1952,7 +1942,7 @@ mod tests {
     #[test]
     fn sec2_3client_and_pmu_5client_residency_paths_are_mutually_exclusive() {
         let total = 8192u64 * 1024 * 1024;
-        let snap = AcrSim::snap_after_scrub();
+        let snap = snap_after_scrub();
         let env = snap.protection_envelope(total);
         let (projection, _placement, _span) =
             MaxqAcrReservation::check_bounds(total, &env, &[]).unwrap();

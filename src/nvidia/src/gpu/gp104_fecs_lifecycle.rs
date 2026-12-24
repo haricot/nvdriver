@@ -79,15 +79,16 @@ const GR_PPC_NR: usize = 3;
 const GR_TIMEOUT_NS: u64 = 2_000 * 1_000_000;
 const BAR0_WINDOW_REG: u32 = 0x1700;
 const PRAMIN_BASE: u32 = 0x70_0000;
-const GOLDEN_BUNDLE_BYTES: u32 = 0x3000;
-const GOLDEN_PAGEPOOL_BYTES: u32 = 0x2_0000;
-const GOLDEN_CTX_VA: u64 = 0x1_0000_0000;
-const GOLDEN_BUNDLE_VA: u64 = 0x1_0020_0000;
-const GOLDEN_PAGEPOOL_VA: u64 = 0x1_0021_0000;
-const GOLDEN_ATTRIB_VA: u64 = 0x1_0040_0000;
-const GOLDEN_MAX_CTX_ALLOC: u64 = 0x20_0000;
-const GOLDEN_MAX_ATTRIB_ALLOC: u64 = 0x80_0000;
+pub(super) const GOLDEN_BUNDLE_BYTES: u32 = 0x3000;
+pub(super) const GOLDEN_PAGEPOOL_BYTES: u32 = 0x2_0000;
+pub(super) const GOLDEN_CTX_VA: u64 = 0x1_0000_0000;
+pub(super) const GOLDEN_BUNDLE_VA: u64 = 0x1_0020_0000;
+pub(super) const GOLDEN_PAGEPOOL_VA: u64 = 0x1_0021_0000;
+pub(super) const GOLDEN_ATTRIB_VA: u64 = 0x1_0040_0000;
+pub(super) const GOLDEN_MAX_CTX_ALLOC: u64 = 0x20_0000;
+pub(super) const GOLDEN_MAX_ATTRIB_ALLOC: u64 = 0x80_0000;
 pub const GOLDEN_MIN_NONZERO_DWORDS: u32 = 64;
+pub(super) const CONTEXT_ALIGNMENT: u32 = 0x100;
 const GOLDEN_LOW_VRAM_GUARD: u64 = 32 << 20;
 
 /// Bit flags recorded in `GoldenTrialReport::flags`.
@@ -940,7 +941,7 @@ fn start_fecs_and_discover(
     report.fecs_context_bytes = ctx_bytes;
     if is_pri_error(ctx_bytes)
         || ctx_bytes < 0x1000
-        || !ctx_bytes.is_multiple_of(0x100)
+        || !ctx_bytes.is_multiple_of(CONTEXT_ALIGNMENT)
         || u64::from(ctx_bytes).div_ceil(0x1000).saturating_mul(0x1000) > internal_span_bytes
     {
         return Err(FecsStageError::FecsDiscoverInvalid);
@@ -2096,6 +2097,7 @@ pub fn run_acr_golden_context_trial_into(
 
 #[cfg(test)]
 mod tests {
+    use crate::gpu::gp104_fixture::{simulated_fecs_words, snap_after_scrub};
     extern crate std;
 
     use super::super::gp10x_secure_transport::REGION;
@@ -2237,17 +2239,6 @@ mod tests {
                 stick_win_restore: false,
                 vram: BTreeMap::new(),
                 writes: 0,
-            }
-        }
-
-        fn snap_after_scrub() -> ProtectionSnapshot {
-            ProtectionSnapshot {
-                vpr_start_word: 0x001d_3000,
-                vpr_end_word: 0x01ef_f001,
-                vpr_info: 0x0000_002a,
-                wpr1: [0x1fff_fe02, 0x0000_0003],
-                wpr2: [0x1fff_fe04, 0x0000_0005],
-                fwsec_scratch: Some([0x0000_1e00, 0x6860_01d3]),
             }
         }
     }
@@ -2535,15 +2526,10 @@ mod tests {
                                         << 12;
                                 let ctx_phys = (rd64(&self.vram, pte4k) >> 8) << 12;
                                 self.golden_last_saved_phys = ctx_phys;
-                                let count = if self.golden_sparse_readback {
-                                    4u64
-                                } else {
-                                    128u64
-                                };
-                                for i in 0..count {
-                                    self.vram
-                                        .insert(ctx_phys + 0x20 + i * 4, 0x5a00_0001 + i as u32);
-                                }
+                                self.vram.extend(simulated_fecs_words(
+                                    ctx_phys,
+                                    self.golden_sparse_readback,
+                                ));
                                 self.fecs_mbox0 = 0x01;
                             }
                         }
@@ -2746,7 +2732,7 @@ mod tests {
         let r = run_acr_fecs_bootstrap_trial(
             &mut sim,
             8 << 30,
-            FecsSim::snap_after_scrub(),
+            snap_after_scrub(),
             &fw,
             &pack.gr_nonctx,
             &mut ws,
@@ -2789,7 +2775,7 @@ mod tests {
         let r = run_acr_fecs_bootstrap_trial(
             &mut sim,
             8 << 30,
-            FecsSim::snap_after_scrub(),
+            snap_after_scrub(),
             &fw,
             &bad_nonctx,
             &mut ws,
@@ -2803,7 +2789,7 @@ mod tests {
         let r = run_acr_fecs_bootstrap_trial(
             &mut sim,
             8 << 30,
-            FecsSim::snap_after_scrub(),
+            snap_after_scrub(),
             &fw,
             &pack.gr_nonctx,
             &mut ws,
@@ -2818,7 +2804,7 @@ mod tests {
         let r = run_acr_fecs_bootstrap_trial(
             &mut sim,
             8 << 30,
-            FecsSim::snap_after_scrub(),
+            snap_after_scrub(),
             &fw,
             &pack.gr_nonctx,
             &mut ws,
@@ -2875,7 +2861,7 @@ mod tests {
             let r = run_acr_fecs_bootstrap_trial(
                 &mut sim,
                 8 << 30,
-                FecsSim::snap_after_scrub(),
+                snap_after_scrub(),
                 &fw,
                 &pack.gr_nonctx,
                 &mut ws,
@@ -2898,7 +2884,7 @@ mod tests {
         let r = run_acr_fecs_bootstrap_trial(
             &mut sim,
             8 << 30,
-            FecsSim::snap_after_scrub(),
+            snap_after_scrub(),
             &fw,
             &pack.gr_nonctx,
             &mut ws,
@@ -2933,7 +2919,7 @@ mod tests {
             let r = run_acr_fecs_bootstrap_trial(
                 &mut sim,
                 8 << 30,
-                FecsSim::snap_after_scrub(),
+                snap_after_scrub(),
                 &fw,
                 &pack.gr_nonctx,
                 &mut ws,
@@ -2961,7 +2947,7 @@ mod tests {
         run_acr_golden_context_trial_into(
             &mut sim,
             8 << 30,
-            FecsSim::snap_after_scrub(),
+            snap_after_scrub(),
             &fw,
             &pack.gr_nonctx,
             &golden,
@@ -3028,7 +3014,7 @@ mod tests {
             run_acr_golden_context_trial_into(
                 &mut sim,
                 8 << 30,
-                FecsSim::snap_after_scrub(),
+                snap_after_scrub(),
                 &fw,
                 &pack.gr_nonctx,
                 &g,
@@ -3072,7 +3058,7 @@ mod tests {
             run_acr_golden_context_trial_into(
                 &mut sim,
                 8 << 30,
-                FecsSim::snap_after_scrub(),
+                snap_after_scrub(),
                 &fw,
                 &pack.gr_nonctx,
                 &golden,
@@ -3103,7 +3089,7 @@ mod tests {
             run_acr_golden_context_trial_into(
                 &mut sim,
                 8 << 30,
-                FecsSim::snap_after_scrub(),
+                snap_after_scrub(),
                 &fw,
                 &pack.gr_nonctx,
                 &golden,

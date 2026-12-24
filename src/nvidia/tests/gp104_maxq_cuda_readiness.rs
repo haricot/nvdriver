@@ -10,24 +10,20 @@ use core::num::NonZeroU64;
 use std::path::Path;
 use std::process::Command;
 
-use nv_rs_abi::NvStatus;
 use nv_rs_core::fifo::{self, RunlistChannel};
 use nv_rs_core::gpu::acr_wpr_region::Region;
-use nv_rs_core::gpu::fecs_mailbox::SubmitIo;
 use nv_rs_core::gpu::gp104_acr::AcrFirmware;
 use nv_rs_core::gpu::gp104_vram_check::{
     self, ExclusionKind, VramExclusion, GP104_STAGE_BASE, GP104_STAGE_BYTES, LOW_VBIOS_GUARD_BYTES,
 };
 use nv_rs_core::gpu::gp104_wpr::{self, GraphicsFirmware, Sec2Firmware};
-use nv_rs_core::gpu::gp10x_activation::{Binding, Evidence, Plan, PlanError, Requirement};
-use nv_rs_core::gpu::gp10x_fecs::{self, BootEvidence, Budget, Gate, MAILBOX0, METHOD_DISCOVER};
+use nv_rs_core::gpu::gp10x_activation::{Binding, Plan, PlanError, Requirement};
 use nv_rs_core::gpu::gp10x_firmware::{validate_gr_table, PascalChip, Role};
 use nv_rs_core::gpu::gp10x_secure_transport::{
     verify_wpr_readback, Placement, WprReadbackError, INSTANCE_BYTES, REGION,
 };
 use nv_rs_core::gpu::gp10x_vpr_scrub::ProtectionSnapshot;
 use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-use nv_rs_core::gpu::registers::RegisterIo;
 use nv_rs_core::mmu::gp10x_geometry::{GeometryRequest, Gp10xGeometry, ReservationInventory};
 use nv_rs_core::mmu::gp10x_probe::Gp104WprObservations;
 use nv_rs_core::mmu::gp10x_reservations::CaptureId;
@@ -331,52 +327,8 @@ fn maxq_placement_readback_and_vram_probe_disjointness() {
     assert!(probe + gp104_vram_check::WINDOW_ALIGN <= placement.shadow);
 }
 
-struct MockFecsIo {
-    now: u64,
-    mailbox: u32,
-    submitted: bool,
-}
-
-impl RegisterIo for MockFecsIo {
-    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        Ok(match offset {
-            MAILBOX0 if !self.submitted => self.mailbox,
-            MAILBOX0 => 0x0004_0000, // 256 KiB main GR context image
-            _ => 0,
-        })
-    }
-
-    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        if offset == MAILBOX0 {
-            self.mailbox = value;
-        } else if offset == 0x409500 {
-            assert_eq!(value, 0);
-        } else if offset == 0x409504 {
-            assert_eq!(value, METHOD_DISCOVER);
-            self.submitted = true;
-        }
-        Ok(())
-    }
-}
-
-impl SubmitIo for MockFecsIo {
-    type Unavailable = NvStatus;
-    fn prepare_submit(&mut self, raw_method: u32) -> Result<(), NvStatus> {
-        assert_eq!(raw_method, METHOD_DISCOVER);
-        Ok(())
-    }
-}
-
-impl gp10x_fecs::Io for MockFecsIo {
-    fn now_us(&mut self) -> Result<u64, NvStatus> {
-        self.now += 10;
-        Ok(self.now)
-    }
-
-    fn yield_poll(&mut self) -> Result<(), NvStatus> {
-        Ok(())
-    }
-}
+#[path = "gp104/compute_fixture.rs"]
+mod compute_fixture;
 
 #[test]
 fn fecs_gate_activation_fail_closed_and_sm61_channel_readiness() {
@@ -385,42 +337,9 @@ fn fecs_gate_activation_fail_closed_and_sm61_channel_readiness() {
         gpu_id: 0x10de_1be0,
         generation: NonZeroU64::new(1).unwrap(),
     };
-    let mut gate = Gate::new(id, projection).expect("FECS gate");
-    let mut io = MockFecsIo {
-        now: 0,
-        mailbox: 1,
-        submitted: false,
-    };
-    let discovery = gate
-        .discover(
-            &mut io,
-            BootEvidence {
-                id,
-                mailbox_cleared_before_start: true,
-                falcons_started: true,
-                firmware_protocol_established: true,
-                exclusive_method_access: true,
-            },
-            Budget {
-                timeout_us: 1000,
-                max_polls: 16,
-            },
-        )
-        .expect("FECS discovery");
-    assert_eq!(io.mailbox, 0);
-
-    // Activation plan must fail closed on every single missing requirement.
     let binding = Binding { id, projection };
-    let full = Evidence {
-        binding,
-        ownership_and_continuity: true,
-        reservations_closed: true,
-        recovery_clear: true,
-        firmware_protocol_ready: true,
-        native_scrub_and_retirement: true,
-        memory_and_mapping_abi: true,
-        power_policy: true,
-    };
+    let (discovery, full) = compute_fixture::discovery(binding, 0x0004_0000);
+    // Activation plan must fail closed on every single missing requirement.
     assert!(Plan::new(binding, discovery, full).is_ok());
 
     for req in [

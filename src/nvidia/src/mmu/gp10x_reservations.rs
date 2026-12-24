@@ -365,7 +365,7 @@ pub struct Gp104ProtectionCandidates {
     pub vpr_bounds: ProtectionCandidate,
 }
 
-fn validate_candidate_words(
+pub(crate) fn validate_candidate_words(
     words: &[u32],
     selectors: &[u32],
     mask: u32,

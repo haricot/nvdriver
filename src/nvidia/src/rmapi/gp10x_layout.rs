@@ -18,6 +18,13 @@ pub const DUMMY_BYTES: u64 = INTERNAL_GRANULE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resource {
+    PascalUserd,
+    PascalBar1Tables,
+    Bundle,
+    PagePool,
+    Attributes,
+    MethodBuffers,
+    GroupContext,
     Dummy,
     Runlist { index: usize, buffer: usize },
     MainContext,
@@ -158,7 +165,12 @@ impl Projection {
 
 /// All requests in this private routine are nonzero and <= u32::MAX.
 /// With aligned cursor and floor, each reservation consumes whole pages.
-fn reserve(heap: Range, cursor: &mut u64, bytes: u64, resource: Resource) -> Result<Range, Error> {
+pub(crate) fn reserve(
+    heap: Range,
+    cursor: &mut u64,
+    bytes: u64,
+    resource: Resource,
+) -> Result<Range, Error> {
     let required = bytes.div_ceil(INTERNAL_GRANULE) * INTERNAL_GRANULE;
     let remaining = *cursor - heap.start;
     if required > remaining {
