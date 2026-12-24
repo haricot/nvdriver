@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: MIT
+use super::*;
+use crate::{
+    gpu::{gp104_fixture::snap_after_scrub, timeout::GpuId},
+    mmu::{
+        engine_cache::EngineCache, engine_discovery::Topology, gp10x_geometry::ReservationInventory,
+    },
+};
+use nv_rs_abi::NvStatus;
+use Evidence::{Confirmed, Refused, Unknown};
+
+mod fixture {
+    use crate as nv_rs_core;
+    include!("../../tests/gp104/compute_fixture.rs");
+}
+include!("../../tests/gp104/fifo_fixture.rs");
+
+const GPU: u32 = 0x10de_1be0;
+
+fn layout(generation: u64) -> Layout {
+    let id = CaptureId {
+        gpu_id: GPU,
+        generation: generation.try_into().unwrap(),
+    };
+    let registers = snap_after_scrub();
+    let capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x208).unwrap();
+    // Keep only the lower interval and exclude everything above it, including
+    // all potential firmware reservations and the retained console workspace.
+    let firmware = [
+        Range {
+            start: 0,
+            end: maxq::WORK.end,
+        },
+        Range {
+            start: 0x1d30_0000,
+            end: maxq::TOP,
+        },
+    ];
+    Layout::from_inventory(
+        capacity,
+        OwnershipReport {
+            id,
+            exclusive_driver: Confirmed,
+            memory_initialized: Confirmed,
+            prior_engines_quiesced: Confirmed,
+            display_detached: Confirmed,
+            selectors_restored: Confirmed,
+            inventory_complete: Confirmed,
+        },
+        ReservationSnapshot {
+            id,
+            capacity,
+            wpr1: reservations::Wpr1Observation::DisabledVerified,
+            vpr_status: Some(registers.vpr_info),
+            inventory: ReservationInventory {
+                wpr: Some(&[]),
+                vpr: Some(&[]),
+                firmware: Some(&firmware),
+                display: Some(&[maxq::SCREEN, maxq::WORK, maxq::DEST]),
+                existing_allocations: Some(&[]),
+                other: Some(&[]),
+            },
+        },
+        ProtectionEvidence {
+            id,
+            capacity,
+            additional_wpr: Some(&[]),
+            vpr: Some(&[]),
+        },
+        registers,
+        GeometryRequest {
+            alignment: 0x20000,
+            internal_bytes: 32 << 20,
+            min_user_bytes: 0x20_0000,
+        },
+    )
+    .unwrap()
+}
+
+fn cache() -> EngineCache<10> {
+    let mut c = EngineCache::new(GpuId(GPU)).unwrap();
+    c.construct_gp104(c.owner(), &gp104_fifo_topology())
+        .unwrap();
+    c
+}
+
+// This test double supplies the current-owner case only to exercise the
+// contract. It cannot grant access to any device or selector.
+struct Provider {
+    id: CaptureId,
+    origin: Origin,
+    coverage: Coverage,
+    drain: Quiescence,
+    lost_in_drain: bool,
+    drains: u32,
+}
+
+impl Provider {
+    fn new(layout: Layout, cache: engine_cache::Owner) -> Self {
+        let id = layout.binding.id;
+        Self {
+            id,
+            origin: Origin::OwnerAssertion,
+            coverage: Coverage {
+                grants: Grants {
+                    vram: Some(id),
+                    fifo: [Some(id); 7],
+                },
+                vram: layout.grant_range(),
+                cache,
+                exclusive_pci: Confirmed,
+                d0_pinned: Confirmed,
+                serialized: Confirmed,
+                recovery_clear: Confirmed,
+            },
+            drain: Quiescence {
+                cache,
+                clients_drained: Confirmed,
+                lists_parked: Confirmed,
+                engines_idle: Confirmed,
+                dma_drained: Confirmed,
+                wpr_released: Confirmed,
+            },
+            lost_in_drain: false,
+            drains: 0,
+        }
+    }
+
+    fn observe<T>(&self, value: T) -> Observation<T> {
+        Observation::Supplied {
+            id: self.id,
+            origin: self.origin,
+            value,
+        }
+    }
+}
+
+impl pramin::Registers for Provider {
+    fn read32(&mut self, _: u32) -> Result<u32, NvStatus> {
+        unreachable!()
+    }
+    fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        unreachable!()
+    }
+}
+
+impl RetainedProvider for Provider {
+    fn current_exclusion(&self) -> Observation<Coverage> {
+        self.observe(self.coverage)
+    }
+    fn drain_compute(&mut self) -> Observation<Quiescence> {
+        self.drains += 1;
+        if self.lost_in_drain {
+            self.coverage.grants.fifo[6] = None;
+        }
+        self.observe(self.drain)
+    }
+}
+
+#[test]
+fn retained_refuses_diagnostics_even_with_a_successful_golden_report() {
+    let mut golden = gr::GoldenTrialReport::empty();
+    golden.flags = gr::GOLDEN_FLAGS_ALL_OK;
+    golden.outcome_step = 7;
+    golden.nonzero_dwords = gr::GOLDEN_MIN_NONZERO_DWORDS;
+    assert!(golden.golden_context_built());
+    assert!(!golden.grants_vram_ownership() && !golden.grants_runlist_ownership());
+    let layout = layout(1);
+    let cache = cache();
+    let mut provider = Provider::new(layout, cache.owner());
+    let mut slot = residency::Residency::new();
+    for origin in [Origin::Synthetic, Origin::PhysicalDiagnostic] {
+        provider.origin = origin;
+        assert_eq!(
+            Retained::acquire(
+                &mut slot,
+                &mut provider,
+                cache.published(cache.owner()).unwrap(),
+                layout
+            )
+            .err(),
+            Some(Error::Grants)
+        );
+        assert!(slot.occupied().is_none());
+    }
+}
+
+#[test]
+fn retained_requires_full_exclusion_same_cache_and_current_generation() {
+    let first = layout(1);
+    let c = cache();
+    let mut slot = residency::Residency::new();
+    let view = || c.published(c.owner()).unwrap();
+    for case in 0..10 {
+        let mut provider = Provider::new(first, c.owner());
+        match case {
+            0 => provider.coverage.vram.start += 0x1000,
+            1 => provider.coverage.vram.end = first.binding.projection.internal().end,
+            2 => provider.coverage.cache = cache().owner(),
+            3 => provider.coverage.grants.fifo[1] = None,
+            4 => provider.coverage.exclusive_pci = Refused,
+            5 => provider.coverage.d0_pinned = Unknown,
+            6 => provider.coverage.serialized = Refused,
+            7 => provider.coverage.recovery_clear = Unknown,
+            8 => provider.id = layout(2).binding.id,
+            _ => provider.coverage.grants.vram = Some(layout(2).binding.id),
+        }
+        assert_eq!(
+            Retained::acquire(&mut slot, &mut provider, view(), first).err(),
+            Some(Error::Grants)
+        );
+        assert!(slot.occupied().is_none());
+    }
+    let mut p = Provider::new(first, c.owner());
+    {
+        let mut held = Retained::acquire(&mut slot, &mut p, view(), first).unwrap();
+        assert!(held.bound_layout().is_some());
+        held.release_after_quiescence().unwrap();
+        assert_eq!(held.release_after_quiescence(), Err(Error::Binding));
+    }
+    assert_eq!(p.drains, 1);
+    assert_eq!(
+        Retained::acquire(&mut slot, &mut p, view(), first).err(),
+        Some(Error::Residency(residency::Error::StaleCapture))
+    );
+    let fresh = layout(2);
+    let mut p = Provider::new(fresh, c.owner());
+    {
+        let _lost = Retained::acquire(&mut slot, &mut p, view(), fresh).unwrap();
+    }
+    assert!(slot.occupied().is_some());
+    assert_eq!(p.drains, 0);
+    let next = layout(3);
+    let mut p = Provider::new(next, c.owner());
+    assert_eq!(
+        Retained::acquire(&mut slot, &mut p, view(), next).err(),
+        Some(Error::Residency(residency::Error::Busy))
+    );
+}
+
+#[test]
+fn retained_keeps_all_claims_until_complete_drain_and_revalidation() {
+    let layout = layout(1);
+    let c = cache();
+    let mut p = Provider::new(layout, c.owner());
+    let mut slot = residency::Residency::new();
+    let ready = p.drain;
+    let mut held =
+        Retained::acquire(&mut slot, &mut p, c.published(c.owner()).unwrap(), layout).unwrap();
+    for case in 0..6 {
+        let mut q = ready;
+        match case {
+            0 => q.clients_drained = Unknown,
+            1 => q.lists_parked = Refused,
+            2 => q.engines_idle = Unknown,
+            3 => q.dma_drained = Refused,
+            4 => q.wpr_released = Unknown,
+            _ => q.cache = cache().owner(),
+        }
+        held.provider.drain = q;
+        assert_eq!(held.release_after_quiescence(), Err(Error::Busy));
+        assert!(held.bound_layout().is_none() && held.owner.occupied());
+    }
+    held.provider.drain = ready;
+    held.provider.lost_in_drain = true;
+    assert_eq!(held.release_after_quiescence(), Err(Error::Grants));
+    assert!(held.owner.occupied());
+    held.provider.lost_in_drain = false;
+    held.provider.coverage.grants.fifo[6] = Some(layout.binding.id);
+    assert!(held.bound_layout().is_none());
+    held.release_after_quiescence().unwrap();
+    assert!(slot.occupied().is_none());
+}
+
+#[test]
+fn retained_rechecks_the_provider_before_each_fifo_use_and_latches_loss() {
+    let layout = layout(1);
+    let c = cache();
+    let mut provider = Provider::new(layout, c.owner());
+    let mut slot = residency::Residency::new();
+    let binding = layout.binding;
+    let (d, e) = fixture::discovery(binding, 0xeb100);
+    let plan = Plan::new(binding, d, e).unwrap();
+    let a = plan.allocations();
+    let mut bases = a.runlists().map(|pair| pair.map(|r| r.start));
+    let mut held = Retained::acquire(
+        &mut slot,
+        &mut provider,
+        c.published(c.owner()).unwrap(),
+        layout,
+    )
+    .unwrap();
+    held.bind_runtime_memory(
+        &plan,
+        EngineMemory {
+            userd: layout.userd,
+            dummy: a.dummy().start,
+            runlists: &mut bases,
+            main: a.main_context().start,
+            main_bytes: u64::from(a.main_context_word()),
+            cursor: a.remaining().end,
+        },
+        4096,
+    )
+    .unwrap();
+    assert!(held.fifo_matches(&bases));
+    held.provider.coverage.grants.fifo[0] = None;
+    assert!(!held.fifo_matches(&bases));
+    assert_eq!(held.release_after_quiescence(), Err(Error::Grants));
+    assert_eq!(held.provider.drains, 0);
+    held.provider.coverage.grants.fifo[0] = Some(binding.id);
+    assert!(!held.fifo_matches(&bases));
+    assert!(held.owner.fifo.is_some());
+    held.release_after_quiescence().unwrap();
+    assert!(slot.occupied().is_none());
+}

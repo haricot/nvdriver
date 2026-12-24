@@ -5,8 +5,12 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostFormat {
     MaxwellKernel,
+    /// C06F from the Pascal libcuda 580.178.04 writer at 0x433f20.
+    PascalUser,
     Turing,
-    Hopper { segment_base: u64 },
+    Hopper {
+        segment_base: u64,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncodeError {
@@ -55,10 +59,10 @@ impl GpEntry {
         let low = (address as u32) & !3;
         let high = ((address >> 32) as u32 & 0xff)
             | ((bytes >> 2) << 10)
-            | if matches!(format, HostFormat::MaxwellKernel) {
-                1 << 8
-            } else {
-                0
+            | match format {
+                HostFormat::MaxwellKernel => 1 << 8, // PRIV_KERNEL
+                HostFormat::PascalUser => 1 << 9,    // LEVEL_SUBROUTINE, PRIV_USER
+                _ => 0,
             }
             | if wait { 1 << 31 } else { 0 };
         Ok(Self(u64::from(low) | (u64::from(high) << 32)))

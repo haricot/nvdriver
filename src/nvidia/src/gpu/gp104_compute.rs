@@ -5,6 +5,7 @@
 use super::{
     bar0_poll::is_pri_fault_word,
     gp104_fecs_lifecycle as gr,
+    gp104_nvdec_ownership::{Observation, Origin},
     gp104_vram_check::GP104_STAGE_BASE,
     gp10x_activation::{Binding, Plan},
     gp10x_secure_transport::{residency, Placement},
@@ -15,12 +16,13 @@ use super::{
     },
 };
 use crate::{
+    compute::pascal::LaunchQueue,
     fifo::{init, load::gp104::Stop},
     mmu::{
         engine_cache,
         gp10x_geometry::GeometryRequest,
         gp10x_reservations::{
-            self as reservations, maxq, CaptureId, OwnershipReport, ProtectionEvidence,
+            self as reservations, maxq, CaptureId, Evidence, OwnershipReport, ProtectionEvidence,
             ReservationSnapshot,
         },
         gp10x_vram::Gp10xCapacity,
@@ -30,6 +32,7 @@ use crate::{
     },
     rmapi::gp10x_layout::{self, reserve, Projection, Resource, RUNLIST_BUFFERS, RUNLIST_COUNT},
 };
+use core::borrow::BorrowMut;
 
 /// Seven physical lists on this board. The 16 double buffers reserved by
 /// the legacy RM allocator describe storage only.
@@ -155,6 +158,16 @@ impl Layout {
     pub const fn binding(self) -> Binding {
         self.binding
     }
+
+    /// Full half-open interval the physical allocator would have to exclude,
+    /// including user memory, BAR1 metadata, alignment padding and secure tail.
+    pub fn grant_range(self) -> Range {
+        Range {
+            start: self.heap.user_region().base,
+            end: self.heap.internal().end,
+        }
+    }
+
     pub const fn userd(self) -> Range {
         self.userd
     }
@@ -230,6 +243,7 @@ pub struct EngineMemory<'a> {
 }
 
 struct Fifo {
+    queue: LaunchQueue,
     owner: engine_cache::Owner,
     spans: [[Range; RUNLIST_BUFFERS]; 7],
 }
@@ -245,18 +259,26 @@ impl Fifo {
 /// Retained in the serialized, per-device model across activation and cleanup
 /// retries. The claim is never handed out and the high-water mark survives
 /// release. Losing any grant closes admission without freeing the buffers.
-pub struct Owner {
+pub struct Owner<S = residency::Residency> {
     gpu_id: u32,
-    residency: residency::Residency,
+    residency: S,
     current: Option<(Layout, residency::Claim)>,
     fifo: Option<Fifo>,
 }
 
 impl Owner {
+    /// Standalone simulation only. This private slot cannot coordinate with a
+    /// probe's display or firmware owners. Retained uses the device slot.
     pub const fn new(gpu_id: u32) -> Self {
+        Self::with_residency(gpu_id, residency::Residency::new())
+    }
+}
+
+impl<S: BorrowMut<residency::Residency>> Owner<S> {
+    const fn with_residency(gpu_id: u32, residency: S) -> Self {
         Self {
             gpu_id,
-            residency: residency::Residency::new(),
+            residency,
             current: None,
             fifo: None,
         }
@@ -269,6 +291,7 @@ impl Owner {
         }
         let claim = self
             .residency
+            .borrow_mut()
             .reserve_capture(layout.heap, id.generation)
             .map_err(Error::Residency)?;
         self.current = Some((layout, claim));
@@ -330,6 +353,7 @@ impl Owner {
         let mut heap = InternalHeap::new(expected.main_context().end, expected.dummy().start)
             .map_err(|_| Error::Fifo)?;
         let mut fifo = Fifo {
+            queue: LaunchQueue::default(),
             owner: cache.owner(),
             spans: [[Range { start: 0, end: 0 }; RUNLIST_BUFFERS]; 7],
         };
@@ -362,6 +386,21 @@ impl Owner {
                 .all(|(i, pair)| *pair == fifo.addresses(i))
     }
 
+    /// Recheck every assignment on both producer and completion paths.
+    /// The callback cannot take the queue out of its FIFO residency.
+    pub fn with_launch_queue<T>(
+        &self,
+        grants: Grants,
+        cache: &engine_cache::Published<'_>,
+        actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+        f: impl FnOnce(&LaunchQueue) -> T,
+    ) -> Option<T> {
+        if !self.fifo_matches(grants, cache, actual) {
+            return None;
+        }
+        Some(f(&self.fifo.as_ref()?.queue))
+    }
+
     /// Only after closing clients, quiescing DMA and retiring the secure tail.
     /// No grant, clock or firmware status is inferred from a successful return.
     pub fn release_after_quiescence(
@@ -377,6 +416,7 @@ impl Owner {
         self.bound_layout(layout, grants).ok_or(Error::Binding)?;
         let (_, claim) = self.current.as_ref().ok_or(Error::Binding)?;
         self.residency
+            .borrow_mut()
             .retire_after_quiescence(claim, io)
             .map_err(Error::Residency)?;
         self.fifo = None;
@@ -384,3 +424,168 @@ impl Owner {
         Ok(())
     }
 }
+
+/// One observation from the *same* serialized physical owner. The cache
+/// token identifies an allocation even when another adapter has the same ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Coverage {
+    pub grants: Grants,
+    pub vram: Range,
+    pub cache: engine_cache::Owner,
+    pub exclusive_pci: Evidence,
+    pub d0_pinned: Evidence,
+    pub serialized: Evidence,
+    pub recovery_clear: Evidence,
+}
+
+/// A stopped list alone cannot prove that a stale DMA transfer has finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quiescence {
+    pub cache: engine_cache::Owner,
+    pub clients_drained: Evidence,
+    pub lists_parked: Evidence,
+    pub engines_idle: Evidence,
+    pub dma_drained: Evidence,
+    pub wpr_released: Evidence,
+}
+
+/// Offline interface to an independently retained lease. There is no native
+/// implementation here. The provider must own the PCI and power references,
+/// the device operation lock and all exclusions until successful release,
+/// including on abandoned work. It must observe current state on every call.
+/// A diagnostic report, a BDF, a successful BAR read or a GoldenTrialReport
+/// is never a source of owner assertions.
+pub trait RetainedProvider: pramin::Registers {
+    fn current_exclusion(&self) -> Observation<Coverage>;
+    /// Called only after admission closes. Retry must be idempotent.
+    fn drain_compute(&mut self) -> Observation<Quiescence>;
+}
+
+fn owner_attested<T>(id: CaptureId, observed: Observation<T>) -> Result<T, Error> {
+    match observed {
+        Observation::Supplied {
+            id: actual,
+            origin: Origin::OwnerAssertion,
+            value,
+        } if actual == id => Ok(value),
+        _ => Err(Error::Grants),
+    }
+}
+
+/// Borrow the per-probe residency slot, immutable published engine table and
+/// pinned provider together. Only this object can retire its claim. Dropping
+/// it early deliberately leaves the shared slot occupied, including on loss
+/// of the provider. No Drop I/O and no reconstruction from historical grants.
+#[must_use = "retain through explicit quiescence and successful retirement"]
+pub struct Retained<'a, P> {
+    owner: Owner<&'a mut residency::Residency>,
+    provider: &'a mut P,
+    cache: engine_cache::Published<'a>,
+    layout: Layout,
+    closing: bool,
+}
+
+impl<'a, P: RetainedProvider> Retained<'a, P> {
+    /// Supply the slot and cache of this exact device under the same lock.
+    /// The slot's generation watermark survives replacement of the wrapper.
+    pub fn acquire(
+        slot: &'a mut residency::Residency,
+        provider: &'a mut P,
+        cache: engine_cache::Published<'a>,
+        layout: Layout,
+    ) -> Result<Self, Error> {
+        let mut held = Self {
+            owner: Owner::with_residency(cache.owner().gpu().0, slot),
+            provider,
+            cache,
+            layout,
+            closing: false,
+        };
+        let grants = held.pinned_grants()?;
+        held.owner.acquire(layout, grants)?;
+        Ok(held)
+    }
+
+    fn pinned_grants(&self) -> Result<Grants, Error> {
+        let id = self.layout.binding.id;
+        let c = owner_attested(id, self.provider.current_exclusion())?;
+        if c.cache != self.cache.owner()
+            || c.vram != self.layout.grant_range()
+            || !c.grants.covers(id)
+            || c.exclusive_pci != Evidence::Confirmed
+            || c.d0_pinned != Evidence::Confirmed
+            || c.serialized != Evidence::Confirmed
+            || c.recovery_clear != Evidence::Confirmed
+        {
+            return Err(Error::Grants);
+        }
+        Ok(c.grants)
+    }
+
+    // Admission loss is sticky. A subsequent matching observation permits
+    // cleanup only, even when the original capture label reappears.
+    fn admitted(&mut self) -> Result<Grants, Error> {
+        if self.closing {
+            return Err(Error::Busy);
+        }
+        let grants = self.pinned_grants();
+        self.closing = grants.is_err();
+        grants
+    }
+
+    pub fn bound_layout(&mut self) -> Option<LegacyVramLayout> {
+        let grants = self.admitted().ok()?;
+        self.owner.bound_layout(self.layout, grants)
+    }
+
+    pub fn bind_runtime_memory(
+        &mut self,
+        plan: &Plan,
+        actual: EngineMemory<'_>,
+        channels: u32,
+    ) -> Result<(), Error> {
+        let grants = self.admitted()?;
+        self.owner
+            .bind_runtime_memory(plan, grants, actual, &self.cache, channels)
+    }
+
+    pub fn fifo_matches(&mut self, actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT]) -> bool {
+        self.with_launch_queue(actual, |_| ()).is_some()
+    }
+
+    pub fn with_launch_queue<T>(
+        &mut self,
+        actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+        f: impl FnOnce(&LaunchQueue) -> T,
+    ) -> Option<T> {
+        let grants = self.admitted().ok()?;
+        let result = self.owner.with_launch_queue(grants, &self.cache, actual, f);
+        self.closing = result.is_none();
+        result
+    }
+
+    pub fn release_after_quiescence(&mut self) -> Result<(), Error> {
+        self.closing = true;
+        if !self.owner.occupied() {
+            return Err(Error::Binding);
+        }
+        self.pinned_grants()?;
+        let q = owner_attested(self.layout.binding.id, self.provider.drain_compute())?;
+        if q.cache != self.cache.owner()
+            || q.clients_drained != Evidence::Confirmed
+            || q.lists_parked != Evidence::Confirmed
+            || q.engines_idle != Evidence::Confirmed
+            || q.dma_drained != Evidence::Confirmed
+            || q.wpr_released != Evidence::Confirmed
+        {
+            return Err(Error::Busy);
+        }
+        let grants = self.pinned_grants()?;
+        self.owner
+            .release_after_quiescence(self.layout, grants, true, self.provider)
+    }
+}
+
+#[cfg(test)]
+#[path = "gp104_compute_owner_tests.rs"]
+mod tests;

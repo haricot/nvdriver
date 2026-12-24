@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Strict, straight-line interpreter for the nvcc 12.9 output of add_sm61.cu.
-// The input is cuobjdump text. No instruction scheduling,
-// QMD, firmware, physical dispatch, warp synchronization or CUDA API emulation.
+// SASS text is matched against the cubin bytes fetched via the Pascal packet.
+// No warp scheduling, firmware, physical dispatch or CUDA API emulation.
 fn sm61_program(dump: &str) -> Vec<Vec<&str>> {
     let (metadata, text) = dump.split_once("code for sm_61").expect("SM61 code");
     let info: Vec<_> = metadata
@@ -50,17 +50,10 @@ fn sm61_reg(name: &str) -> usize {
     name.strip_prefix('R').unwrap().parse().unwrap()
 }
 
-fn run_sm61_thread(tx: &Transaction<Model>, program: &[Vec<&str>], tid: u32, delta: u32) {
+fn run_sm61_thread(tx: &Transaction<Model>, program: &[Vec<&str>], tid: u32, params: &[u32; 5]) {
     let mut r = [None::<u32>; 256];
     let mut carry = None;
     let (mut loads, mut stores) = (0, 0);
-    let params = [
-        OUTPUT as u32,
-        (OUTPUT >> 32) as u32,
-        INPUT as u32,
-        (INPUT >> 32) as u32,
-        delta,
-    ];
     let offset = 4 * u64::from(tid);
     assert!(offset < Bar1::PAGE);
     for instruction in program {
@@ -135,15 +128,62 @@ fn run_sm61_thread(tx: &Transaction<Model>, program: &[Vec<&str>], tid: u32, del
     panic!("thread did not exit")
 }
 
+fn sm61_text(dump: &str, cubin: &[u8]) -> Vec<u8> {
+    let (metadata, sass) = dump.split_once("code for sm_61").unwrap();
+    let section = |name| {
+        let row: Vec<_> = metadata
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .find(|fields| fields.len() == 10 && fields[5] == "PROGBITS" && fields[9] == name)
+            .expect("cubin section");
+        let offset = usize::from_str_radix(row[1], 16).unwrap();
+        let size = usize::from_str_radix(row[2], 16).unwrap();
+        &cubin[offset..offset + size]
+    };
+    assert_eq!(section(".nv.constant0.add_sm61"), [0; 0x154]);
+    for attr in [
+        "register count: 7",
+        "frame size: 0x0",
+        "min stack size: 0x0",
+    ] {
+        assert!(metadata.lines().any(|line| line.trim_end().ends_with(attr)));
+    }
+    let bytes: Vec<_> = sass
+        .split("/* 0x")
+        .skip(1)
+        .flat_map(|s| u64::from_str_radix(&s[..16], 16).unwrap().to_le_bytes())
+        .collect();
+    assert_eq!(
+        bytes,
+        section(".text.add_sm61"),
+        "SASS words, including scheduling"
+    );
+    bytes
+}
+
 #[test]
 #[ignore = "compile the SM61 cubin with tools/gp104/sm61_offline.sh"]
 fn gp104_resident_cubin_sm61() {
-    let dump = std::fs::read_to_string(std::env::var_os("NV_RS_GP104_SM61_DUMP").unwrap()).unwrap();
+    let path = std::path::PathBuf::from(std::env::var_os("NV_RS_GP104_SM61_DUMP").unwrap());
+    let dump = std::fs::read_to_string(&path).unwrap();
+    let mut code = sm61_text(&dump, &std::fs::read(path.with_extension("cubin")).unwrap());
+    let vectors = std::env::var_os("NV_RS_GP104_SM61_ORACLE").map(|path| {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes.len(), 3 * 624);
+        bytes
+    });
     let program = sm61_program(&dump);
     let mut tx = Model::maxq().transaction();
     tx.activate().unwrap();
     let generation = tx.backend().engine.runtime_gen;
-    for (threads, delta) in [(32, 1), (257, 0x8000_0001), (1024, u32::MAX)] {
+    for (i, (threads, delta)) in [(32, 1), (257, 0x8000_0001), (1024, u32::MAX)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut packet = Packet::new(threads as u32, i as u32 + 1, delta);
+        if let Some(bytes) = &vectors {
+            packet.compare_original(&bytes[i * 624..(i + 1) * 624]);
+        }
         let mut input = [0; Bar1::PAGE as usize];
         for i in 0..threads {
             le::idx::put_u32(&mut input, i * 4, u32::MAX.wrapping_sub(i as u32 * 0x10203));
@@ -151,9 +191,20 @@ fn gp104_resident_cubin_sm61() {
         let mut output = [0xa5; Bar1::PAGE as usize];
         copy_page(&tx, INPUT, &mut input, true).unwrap();
         copy_page(&tx, OUTPUT, &mut output, true).unwrap();
-        for tid in 0..threads {
-            run_sm61_thread(&tx, &program, tid as u32, delta);
+        let slot = packet.submit(&tx, &mut code).unwrap();
+        assert_eq!(slot as usize, i);
+        let fetched = packet.fetch(&tx, slot, &code).unwrap();
+        assert!(!packet.completed(&tx).unwrap());
+        for tid in 0..fetched.threads {
+            run_sm61_thread(&tx, &program, tid, &fetched.params);
         }
+        // Model the QMD release only after every thread has exited.
+        let signal = mapped_page(&tx, fetched.release).unwrap().0;
+        tx.backend()
+            .engine
+            .pramin_write32_checked(signal, fetched.payload)
+            .unwrap();
+        assert!(packet.completed(&tx).unwrap());
         copy_page(&tx, OUTPUT, &mut output, false).unwrap();
         for i in 0..threads {
             let expected = le::idx::u32(&input, i * 4).wrapping_add(delta);

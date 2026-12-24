@@ -172,7 +172,8 @@ fn userd_word(pci: *mut c_void, offset: u64, write: Option<u32>) -> u32 {
         if let Some(word) = write {
             m.vram.insert(addr, word);
         }
-        m.vram[&addr]
+        // MockPramin omits zero words, including a freshly cleared USERD.
+        m.vram.get(&addr).copied().unwrap_or(0)
     })
 }
 
@@ -416,13 +417,14 @@ impl Model {
         for (va, span) in buffers.globals.into_iter().chain([buffers.group]) {
             rm_ok(e.map_rm_default_vram(va, span.start, span.end - span.start, 0))?;
         }
-        // Two GPFIFO pages followed by a page each for input and output.
+        // Two GPFIFO pages, input/output and the five Pascal packet pages.
         let user = plan.binding().projection.user_region();
-        assert!(user.last >= user.base + 4 * Bar1::PAGE - 1);
-        rm_ok(e.map_rm_default_vram(FIFO_VA, user.base, 4 * Bar1::PAGE, 0))?;
+        let size_bytes = PAGES.push + Bar1::PAGE - FIFO_VA;
+        assert!(user.last >= user.base + size_bytes - 1);
+        rm_ok(e.map_rm_default_vram(FIFO_VA, user.base, size_bytes, 0))?;
         let mut params = [0; channel::CHANNEL_PARAMS];
         le::idx::put_u64(&mut params, 8, FIFO_VA);
-        le::idx::put_u32(&mut params, 0x10, 1024);
+        le::idx::put_u32(&mut params, 0x10, pascal::ENTRIES);
         rm_ok(table.channel_alloc(
             e,
             &mut NoOs,
@@ -812,7 +814,8 @@ fn mapped_page(tx: &Transaction<Model>, va: u64) -> Result<(u64, u64), NvStatus>
         || !m.owner.occupied()
         || !m.fifo_matches()
         || e.live_pascal_userd().is_none()
-        || !matches!(va, INPUT | OUTPUT)
+        || !(FIFO_VA..=PAGES.push).contains(&va)
+        || !va.is_multiple_of(Bar1::PAGE)
     {
         return Err(status::INVALID_STATE);
     }
@@ -829,6 +832,21 @@ fn mapped_page(tx: &Transaction<Model>, va: u64) -> Result<(u64, u64), NvStatus>
 }
 
 fn copy_page(
+    tx: &Transaction<Model>,
+    va: u64,
+    bytes: &mut [u8],
+    to_device: bool,
+) -> Result<(), NvStatus> {
+    if !matches!(va, INPUT | OUTPUT) {
+        return Err(status::INVALID_ADDRESS);
+    }
+    if !queue_access(tx, |queue, _, _, _| queue.packet_idle())? {
+        return Err(status::INVALID_STATE);
+    }
+    transfer_page(tx, va, bytes, to_device)
+}
+
+fn transfer_page(
     tx: &Transaction<Model>,
     va: u64,
     bytes: &mut [u8],
@@ -897,4 +915,5 @@ fn gp104_resident_pramin_copy_checks_grants_and_mappings() {
     assert!(copy_page(&tx, INPUT, &mut readback, false).is_err());
 }
 
+include!("../../../tests/kernel-unit/pascal_submit.rs");
 include!("../../../tests/kernel-unit/sm61.rs");
