@@ -9063,8 +9063,8 @@ mod tests {
     /// A runtime suspend also forgets the heap zero, so each runtime resume would zero the
     /// whole client heap again (~95 GiB on GB202). That is free only while runtime PM never
     /// fires: the PCI core forbids it at enumeration and probe keeps the usage count
-    /// `local_pci_probe` took, since every `pm_runtime_put_noidle` balances a get in
-    /// `nv_rs_pci_power_get`. Enabling RTD3 must first make the runtime path keep the zero
+    /// `local_pci_probe` took. No-idle puts balance the power helpers and the
+    /// separate GP104 probe pins. Enabling RTD3 must first make the runtime path keep the zero
     /// when VRAM stays powered (D3hot), or measure the re-zero per resume.
     ///
     /// Every `.c`, `.h` and `.rs` under `kernel-open/` and `src/nvidia/kernel/` is scanned.
@@ -9085,12 +9085,16 @@ mod tests {
             "pm_runtime_mark_last_busy(",
             "pm_runtime_put_noidle(",
         ];
-        const ALLOWED: [(&str, &str, usize); 4] = [
+        const ALLOWED: [(&str, &str, usize); 5] = [
             (
+                // The two power helpers and the GP104 compute reference.
+                // The latter is balanced on either failed open or final put.
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_put_noidle(",
-                2,
+                4,
             ),
+            // This match is the mock definition itself, checked below.
+            ("src/nvidia/kernel/pci_mock.h", "pm_runtime_put_noidle(", 1),
             (
                 // Max-Q GP104 diagnostic provider pin: both calls strictly balance
                 // pm_runtime_get_noresume(&pdev->dev) (release & error path), never
@@ -9161,6 +9165,33 @@ mod tests {
         assert!(power.contains("pm_runtime_put_noidle(dev);"));
         let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
         assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
+        let compute = glue_fn(adapter, "int nv_rs_pci_open_gp104_compute(");
+        assert_glue_order(
+            compute,
+            [
+                "pm_runtime_get_noresume(&pdev->dev);",
+                "pci_cfg_access_trylock(pdev)",
+                "p->gp104_ticket = ++last_ticket;",
+                "*out = p;",
+                "return 0;",
+                "nv_rs_pci_put(p);",
+                "put_power:\n    pm_runtime_put_noidle(&pdev->dev);",
+            ],
+            0,
+        );
+        let release = glue_fn(adapter, "static void nv_rs_pci_release(");
+        assert_glue_order(
+            release,
+            [
+                "pci_release_region(p->pdev, 0);",
+                "if (p->gp104_ticket)\n        pm_runtime_put_noidle(&p->pdev->dev);",
+                "pci_dev_put(p->pdev);",
+            ],
+            1,
+        );
+        let mock = include_str!("../../kernel/pci_mock.h");
+        let mock_put = glue_fn(mock, "static void pm_runtime_put_noidle(struct device *d)");
+        assert_glue_order(mock_put, ["mock_pm_pins > 0", "mock_pm_pins--;"], 1);
         let pci_driver = include_str!("../../../../kernel-open/nvidia/pci_driver.c");
         assert!(pci_driver.contains("pm_runtime_get_noresume(&pdev->dev);"));
         let modeset = include_str!("../../../../kernel-open/nvidia-modeset/nvidia_rs_modeset.c");
