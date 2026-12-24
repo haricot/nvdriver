@@ -704,7 +704,7 @@ mod gp104_transfer {
         &mut crate::rmapi_engine::LiveEngine,
         &mut probe::RetainedGpu<'_, '_>,
         &nv_rs_core::gpu::gp10x_activation::Plan,
-    ) -> Result<(), nv_rs_abi::NvStatus> = crate::rmapi_engine::LiveEngine::bind_gp104_memory;
+    ) -> Result<(), nv_rs_abi::NvStatus> = probe::bind_gp104_memory;
     #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_GP104_RELEASE: fn(
         &mut Retained<'static, Provider<'static, Physical>>,

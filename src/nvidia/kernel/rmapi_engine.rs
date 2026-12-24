@@ -8434,7 +8434,7 @@ impl LiveEngine {
     /// consumer. No allocation, channel enable or RM publication here.
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
-    fn gp104_memory(
+    pub(crate) fn gp104_memory(
         &mut self,
     ) -> Result<(nv_rs_core::gpu::gp104_compute::EngineMemory<'_>, u32), NvStatus> {
         use nv_rs_core::{gpu::gp104_compute::EngineMemory, mmu::vram::Range};
@@ -8459,26 +8459,6 @@ impl LiveEngine {
             cursor: self.vram_cursor,
         };
         Ok((actual, channels))
-    }
-
-    #[cfg(not(nv_rs_edu_guest))]
-    #[inline(never)]
-    pub(crate) fn bind_gp104_memory(
-        &mut self,
-        held: &mut crate::gp104_residency::compute::probe::RetainedGpu<'_, '_>,
-        plan: &nv_rs_core::gpu::gp10x_activation::Plan,
-    ) -> Result<(), NvStatus> {
-        held.check_engine_binding(plan, |owner| {
-            self.gpu_id == plan.binding().id.gpu_id && owner.matches_controller(self.pci)
-        })
-        .map_err(|_| status::INVALID_STATE)?;
-        let (actual, channels) = self.gp104_memory()?;
-        held.bind_runtime_memory(plan, actual, channels)
-            .map_err(|_| status::INVALID_STATE)?;
-        if !held.fifo_matches(&self.runlist_bufs) {
-            return Err(status::INVALID_STATE);
-        }
-        Ok(())
     }
 
     pub(crate) fn pascal_userd_offset(&self, address: u64, length: u64, block: u32) -> Option<u64> {

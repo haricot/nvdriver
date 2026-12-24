@@ -11,10 +11,27 @@ use nv_rs_core::{
 
 pub(crate) type RetainedGpu<'a, 'b> = Retained<'a, Provider<'b, Physical>>;
 
-impl Provider<'_, Physical> {
-    pub(crate) fn matches_controller(&self, pci: *mut c_void) -> bool {
-        self.lease.matches_pci(pci)
+/// Offline consumer only. The native engine exposes its allocations but
+/// never accepts a modeled plan as evidence for runtime activation.
+#[cfg(any(test, feature = "codegen_audit"))]
+#[inline(never)]
+pub(crate) fn bind_gp104_memory(
+    engine: &mut crate::rmapi_engine::LiveEngine,
+    held: &mut RetainedGpu<'_, '_>,
+    plan: &nv_rs_core::gpu::gp10x_activation::Plan,
+) -> Result<(), NvStatus> {
+    use nv_rs_core::rmapi::status;
+    held.check_engine_binding(plan, |owner| {
+        engine.gpu_id == plan.binding().id.gpu_id && owner.lease.matches_pci(engine.pci)
+    })
+    .map_err(|_| status::INVALID_STATE)?;
+    let (actual, channels) = engine.gp104_memory()?;
+    held.bind_runtime_memory(plan, actual, channels)
+        .map_err(|_| status::INVALID_STATE)?;
+    if !held.fifo_matches(&engine.runlist_bufs) {
+        return Err(status::INVALID_STATE);
     }
+    Ok(())
 }
 
 type Authorize = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;

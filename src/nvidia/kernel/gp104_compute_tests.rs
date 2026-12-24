@@ -409,7 +409,9 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
                     assert_ne!(pci, foreign);
                     let result = ACTIVE_MOCK_PCI.with(|active| {
                         assert_eq!(active.replace(foreign), pci);
-                        let result = self.mock.with(|_| engine.bind_gp104_memory(held, plan));
+                        let result = self
+                            .mock
+                            .with(|_| transfer::probe::bind_gp104_memory(engine, held, plan));
                         active.set(pci);
                         result
                     });
@@ -418,7 +420,7 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
                     assert!(held.bound_layout().is_none());
                     return result;
                 }
-                engine.bind_gp104_memory(held, plan)?;
+                transfer::probe::bind_gp104_memory(engine, held, plan)?;
                 *pairs = Some(engine.runlist_bufs);
                 Ok(())
             }
