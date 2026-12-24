@@ -26,6 +26,8 @@ struct nv_rs_retained {
     struct nv_rs_pci *lease;
     struct pci_dev *pdev;
     struct fb_info *fb;
+    /* Private to the synchronous, PCI configuration locked probe. */
+    struct gp104_provider *capture;
     u32 *saved, *live;
     u32 palette[16];
     atomic_t console_opens;
@@ -144,6 +146,7 @@ static int retained_prepare(struct pci_dev *pdev, struct nv_rs_pci *lease,
     p->lease = lease;
     p->pdev = pdev;
     p->fb = fb;
+    p->capture = NULL;
     atomic_set(&p->console_opens, 0);
     p->console_released = false;
     fb->fbops = &retained_ops;

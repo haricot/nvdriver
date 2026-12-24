@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MIT
+//! The one-shot, config-locked PCI provider lends a parked scheduler and
+//! the fresh Golden scratch reservation. Existing FIFO buffers remain
+//! foreign. Only the CPU copy may outlive this bracket.
+
+use super::{
+    empty_channels, parked_with_pmc, Owner, ScrubAdapter, ScrubIo, Topology, TopologyScratch,
+    PMC_OFF,
+};
+use crate::gpu::{
+    gp104_acr_lifecycle::SEC2_RESET_BIT,
+    gp104_fecs_lifecycle::{GoldenBorrowError, GoldenImage, GR_RESET_BIT},
+    gp10x_vpr_scrub::ProtectionSnapshot,
+};
+use crate::mmu::{gp10x_reservations::maxq, vram::Range};
+use crate::rmapi::status::INVALID_STATE;
+
+const ACTIVE: u32 = PMC_OFF | SEC2_RESET_BIT | GR_RESET_BIT;
+
+pub(super) struct Capture<'a> {
+    owner: Owner,
+    scratch: &'a mut TopologyScratch,
+    topology: &'a Topology,
+    dst: &'a mut [u8],
+    span: Option<Range>,
+    lost: bool,
+}
+
+impl<'a> Capture<'a> {
+    pub(super) fn new(
+        owner: Owner,
+        scratch: &'a mut TopologyScratch,
+        topology: &'a Topology,
+        dst: &'a mut [u8],
+    ) -> Self {
+        Self {
+            owner,
+            scratch,
+            topology,
+            dst,
+            span: None,
+            lost: false,
+        }
+    }
+
+    /// Recheck the PCI lease around the entire CCSR scan. A busy engine,
+    /// new channel or changed topology during the borrow rules out resume.
+    #[inline(never)]
+    pub(super) fn verify_parked_scope(
+        &mut self,
+        io: &mut impl ScrubIo,
+        pmc: u32,
+    ) -> Result<(), i32> {
+        if self.lost {
+            return Err(-116);
+        }
+        self.lost = true;
+        if io.fifo_owner() != Some(self.owner) {
+            return Err(-116);
+        }
+        parked_with_pmc(io, self.scratch, self.topology, pmc)?;
+        empty_channels(io, 0x7f)?;
+        io.owned()?;
+        if io.fifo_owner() != Some(self.owner) {
+            return Err(-116);
+        }
+        self.lost = false;
+        Ok(())
+    }
+
+    /// One scratch allocation for the lifetime of this PCI bracket. The
+    /// Golden allocator checks its ceiling against ACR and its floor against
+    /// CA8. Check the live scheduler again before authorizing the first PTE.
+    #[inline(never)]
+    pub(super) fn reserve_golden_scratch(
+        &mut self,
+        io: &mut impl ScrubIo,
+        span: Range,
+        snap: ProtectionSnapshot,
+        total: u64,
+    ) -> Option<&mut Self> {
+        self.verify_parked_scope(io, ACTIVE).ok()?;
+        let size = span.end.checked_sub(span.start)?;
+        if self.span.is_some()
+            || size == 0
+            || total != maxq::TOP
+            || span.start < maxq::WORK.end
+            || span.end > crate::gpu::gp104_vram_check::GP104_STAGE_BASE
+            || snap
+                .protection_envelope(total)
+                .interval_conflicts(span.start, size)
+        {
+            return None;
+        }
+        self.span = Some(span);
+        io.scrub_note(0x74, (span.start >> 12) as u32);
+        io.scrub_note(0x75, (span.end >> 12) as u32);
+        Some(self)
+    }
+
+    #[inline(never)]
+    pub(super) fn retain_main_image<I: ScrubIo>(
+        &mut self,
+        image: &mut GoldenImage<'_, ScrubAdapter<'_, I>>,
+    ) -> Result<(), GoldenBorrowError> {
+        let stale = GoldenBorrowError::Consumer(INVALID_STATE);
+        self.verify_parked_scope(image.io().io, ACTIVE)
+            .map_err(|_| stale)?;
+        if Some(image.generation()) != self.owner.cache_generation()
+            || self.span != Some(image.scratch())
+        {
+            self.lost = true;
+            return Err(stale);
+        }
+        let bytes = image.ctx_bytes() as usize;
+        let dst = self
+            .dst
+            .get_mut(..bytes)
+            .ok_or(GoldenBorrowError::CopyLength)?;
+        image.io().io.scrub_note(0x71, 0x7f);
+        let copied = image.copy_main(dst);
+        self.verify_parked_scope(image.io().io, ACTIVE)
+            .map_err(|_| stale)?;
+        copied
+    }
+}

@@ -114,6 +114,7 @@ impl Model {
             power: power::Power::default(),
             provider: lsfm::Slot::Empty,
             complete: false,
+            image_bytes: 0,
         }
     }
     fn run(&mut self) -> Result<(), i32> {
@@ -1382,6 +1383,15 @@ fn qualification_samples_passive_nvdec_state_and_restores_pmc_on_fault() {
     assert!(lost.writes.iter().all(|&(i, _, _)| i < loss_call));
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ImageFault {
+    LostFifo,
+    NewChannel,
+    ChangedWord,
+    Scrub,
+    Restore,
+}
+
 #[derive(Default)]
 struct ScrubSim {
     inner: Model,
@@ -1441,6 +1451,9 @@ struct ScrubSim {
     gr_cur_ctx: u32,
     fecs_bind_inst: u64,
     golden_sparse_readback: bool,
+    image_fault: Option<ImageFault>,
+    in_borrow: bool,
+    seen_image_word: bool,
 }
 
 impl ScrubSim {
@@ -1542,6 +1555,15 @@ impl Io for ScrubSim {
         self.inner.note(index, value);
     }
     fn scrub_note(&mut self, index: u32, value: u32) {
+        if index == 0x71 {
+            self.in_borrow = true;
+            if self.image_fault == Some(ImageFault::LostFifo) {
+                self.inner.fifo = None;
+            }
+        }
+        if index == 0x72 && self.image_fault == Some(ImageFault::Restore) {
+            self.inner.loss = self.inner.calls + 1;
+        }
         self.scrub_notes.push((index, value));
     }
 }
@@ -1549,7 +1571,12 @@ impl Io for ScrubSim {
 impl gp10x_probe::Io for ScrubSim {
     type Error = i32;
     fn read32(&mut self, reg: u32) -> Result<u32, i32> {
-        self.inner.read32(reg)
+        let word = self.inner.read32(reg)?;
+        Ok(match reg {
+            0x200 if self.fecs_mode => self.scrub_pmc,
+            0x807ffc if self.in_borrow && self.image_fault == Some(ImageFault::NewChannel) => 1,
+            _ => word,
+        })
     }
     fn write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
         self.inner.write32(reg, value)
@@ -1704,7 +1731,17 @@ impl ScrubIo for ScrubSim {
             0x70_0000..=0x7f_fffc if self.acr_mode && (reg - 0x70_0000).is_multiple_of(4) => {
                 let phys =
                     (u64::from(self.bar0_window & 0x00ff_ffff) << 16) + u64::from(reg - 0x70_0000);
-                *self.acr_vram.get(&phys).unwrap_or(&0)
+                let word = *self.acr_vram.get(&phys).unwrap_or(&0);
+                if self.in_borrow
+                    && word == 0x5a00_0001
+                    && self.image_fault == Some(ImageFault::ChangedWord)
+                {
+                    if self.seen_image_word {
+                        return Ok(word ^ 1);
+                    }
+                    self.seen_image_word = true;
+                }
+                word
             }
             0x70_0000..=0x70_003c if (reg - 0x70_0000).is_multiple_of(4) => {
                 let idx = ((reg - 0x70_0000) / 4) as usize;
@@ -1771,6 +1808,13 @@ impl ScrubIo for ScrubSim {
             0x70_0000..=0x7f_fffc if self.acr_mode && (reg - 0x70_0000).is_multiple_of(4) => {
                 let phys =
                     (u64::from(self.bar0_window & 0x00ff_ffff) << 16) + u64::from(reg - 0x70_0000);
+                if self.in_borrow
+                    && self.image_fault == Some(ImageFault::Scrub)
+                    && phys == self.fecs_bind_inst
+                    && value == 0
+                {
+                    return Err(-5);
+                }
                 self.acr_vram.insert(phys, value);
             }
             0x8_70a4 if value & 8 != 0 => self.acr_sec2_bind_state = 5 << 12,
@@ -2420,6 +2464,105 @@ fn golden_check_trial_success_sparse_and_quarantine() {
     expected.extend(0x50..=0x5d);
     expected.extend(0x60..=0x6b);
     assert_eq!(tail_keys, expected);
+
+    assert!(!ok_sim.scrub_notes.iter().any(|&(n, _)| n >= 0x70));
+    let mut shadow =
+        std::vec![0xa5; crate::gpu::gp104_fecs_lifecycle::GOLDEN_MAX_CTX_ALLOC as usize];
+    let mut prior = slot.cache.owner().cache_generation().unwrap();
+    let mut invalid = Model::storage();
+    assert_eq!(
+        invalid.run_residency_check_trial_into(
+            &mut ok_sim,
+            &blob,
+            &fw,
+            &gr_nonctx,
+            &golden,
+            &mut ws,
+            &mut rep,
+            Some(&mut shadow[1..])
+        ),
+        Err(-22)
+    );
+    assert_eq!(invalid.used, 0);
+    for fault in [
+        None,
+        Some(ImageFault::ChangedWord),
+        Some(ImageFault::NewChannel),
+        Some(ImageFault::LostFifo),
+        Some(ImageFault::Scrub),
+        Some(ImageFault::Restore),
+    ] {
+        let mut sim = ScrubSim::new();
+        sim.acr_mode = true;
+        sim.fecs_mode = true;
+        sim.image_fault = fault;
+        let mut slot = Model::storage();
+        let result = slot.run_residency_check_trial_into(
+            &mut sim,
+            &blob,
+            &fw,
+            &gr_nonctx,
+            &golden,
+            &mut ws,
+            &mut rep,
+            Some(&mut shadow),
+        );
+        let current = slot.cache.owner().cache_generation().unwrap();
+        assert_ne!(prior, current);
+        prior = current;
+        assert!(
+            sim.scrub_notes.contains(&(0x71, 0x7f)),
+            "{fault:?} {result:?} {:?}",
+            sim.scrub_notes
+        );
+        assert_eq!(slot.provider_retained(), fault.is_none());
+        assert_eq!(
+            sim.inner.scheduler,
+            if matches!(fault, None | Some(ImageFault::ChangedWord)) {
+                0
+            } else {
+                127
+            }
+        );
+        if let Some(reason) = fault {
+            assert_eq!(
+                result,
+                Err(if reason == ImageFault::ChangedWord {
+                    -5
+                } else {
+                    -116
+                }),
+                "{reason:?}"
+            );
+            assert!(shadow.iter().all(|&b| b == 0));
+            assert_eq!(slot.image_bytes, 0);
+            assert!(!sim.scrub_notes.iter().any(|&(n, _)| n == 0x73));
+        } else {
+            result.unwrap();
+            assert!(rep.golden_context_built());
+            assert_eq!(slot.image_bytes, 0xeb100);
+            assert!(sim
+                .scrub_notes
+                .contains(&(0x74, (rep.ctx_phys >> 12) as u32)));
+            assert!(sim
+                .scrub_notes
+                .contains(&(0x75, (rep.fecs.acr.placement_shadow >> 12) as u32)));
+            assert!(sim.scrub_notes.ends_with(&[(0x73, 0xeb100)]));
+            assert_eq!(crate::le::idx::u32(&shadow, 0x1c), 1);
+            for i in 0..128 {
+                assert_eq!(
+                    crate::le::idx::u32(&shadow, 0x20 + 4 * i),
+                    0x5a00_0001 + i as u32
+                );
+            }
+            assert!(shadow[0x220..].iter().all(|&b| b == 0));
+            assert!(sim
+                .acr_vram
+                .range(rep.ctx_phys..rep.ctx_phys + 0xeb100)
+                .all(|(_, &v)| v == 0));
+            assert!(!rep.grants_vram_ownership() && !rep.grants_runlist_ownership());
+        }
+    }
 
     // 2. Sparse readback: Err(-5), clean 7/7 restore, no quarantine, golden_context_built == false.
     let mut sp_sim = ScrubSim::new();

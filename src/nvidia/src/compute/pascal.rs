@@ -184,45 +184,75 @@ struct Issued {
     delta: u32,
     next: u32,
     payload: u32,
-    busy: bool,
+    state: PacketState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PacketState {
+    Reserved,
+    Published,
+    Complete,
 }
 
 impl LaunchQueue {
     pub fn packet_idle(&self) -> bool {
-        self.last.get().is_none_or(|last| !last.busy)
+        self.last
+            .get()
+            .is_none_or(|last| last.state == PacketState::Complete)
     }
 
-    /// Reserve before changing any shared packet page. GET alone permits no
-    /// reuse, even if submission failed before the producer could update PUT.
-    pub fn issue_slot(&self, launch: &Launch, get: u32, put: u32, signal: u32) -> Option<u32> {
+    /// Keep a failed reservation until owner retirement. Even a matching
+    /// signal and GET cannot retire work that never reached publication.
+    /// The provider stages the packet, performs its memory-domain flush,
+    /// verifies the bytes and returns a fresh (GET, PUT, release) sample
+    /// under the same lease. Only the publish callback may advance PUT.
+    pub fn issue_slot<E>(
+        &self,
+        launch: &Launch,
+        get: u32,
+        put: u32,
+        signal: u32,
+        stage_and_verify: impl FnOnce(u32) -> Result<(u32, u32, u32), E>,
+        publish: impl FnOnce(u32) -> Result<(), E>,
+    ) -> Result<Option<u32>, E> {
         if get != put || put >= ENTRIES {
-            return None;
+            return Ok(None);
         }
         let previous = match self.last.get() {
             None => 0,
-            Some(last) if !last.busy && last.next == put && last.pages == launch.pages => {
+            Some(last)
+                if last.state == PacketState::Complete
+                    && last.next == put
+                    && last.pages == launch.pages =>
+            {
                 last.payload
             }
-            _ => return None,
+            _ => return Ok(None),
         };
         let expected = if previous == 0 {
-            6
+            Some(6)
         } else {
-            previous.checked_add(4)?
+            previous.checked_add(4)
         };
-        if signal != previous || launch.payload != expected {
-            return None;
+        if signal != previous || Some(launch.payload) != expected {
+            return Ok(None);
         }
-        let next = (put + 1) % ENTRIES;
-        self.last.set(Some(Issued {
+        let mut packet = Issued {
             pages: launch.pages,
             threads: launch.threads,
             delta: launch.delta,
-            next,
-            payload: expected,
-            busy: true,
-        }));
-        Some(next)
+            next: (put + 1) % ENTRIES,
+            payload: launch.payload,
+            state: PacketState::Reserved,
+        };
+        self.last.set(Some(packet));
+        if stage_and_verify(put)? != (get, put, signal) {
+            return Ok(None);
+        }
+        publish(packet.next)?;
+        packet.state = PacketState::Published;
+        self.last.set(Some(packet));
+        Ok(Some(put))
     }
 
     /// The release is consumed once and belongs to the same ring and pages.
@@ -230,7 +260,7 @@ impl LaunchQueue {
         let Some(mut last) = self.last.get() else {
             return false;
         };
-        if !last.busy
+        if last.state != PacketState::Published
             || last.pages != launch.pages
             || last.threads != launch.threads
             || last.delta != launch.delta
@@ -241,7 +271,7 @@ impl LaunchQueue {
         {
             return false;
         }
-        last.busy = false;
+        last.state = PacketState::Complete;
         self.last.set(Some(last));
         true
     }
@@ -260,6 +290,51 @@ mod tests {
         completion: 0xfd_ffff_f000,
         push: 0xfe_ffff_f000,
     };
+
+    #[test]
+    fn pascal_publication_fails_closed_before_completion() {
+        let launch = PAGES.launch(32, 1, 41).unwrap();
+        for case in 0..6 {
+            let queue = LaunchQueue::default();
+            let mut writes = 0;
+            let issued = queue.issue_slot(
+                &launch,
+                0,
+                0,
+                0,
+                |slot| {
+                    assert_eq!(slot, 0);
+                    assert!(!queue.packet_idle());
+                    assert!(!queue.observe_release(&launch, 1, 1, 6));
+                    match case {
+                        0 => Err(()),
+                        1 => Ok((1, 0, 0)),
+                        2 => Ok((0, 1, 0)),
+                        3 => Ok((0, 0, 6)),
+                        _ => Ok((0, 0, 0)),
+                    }
+                },
+                |next| {
+                    assert_eq!(next, 1);
+                    assert!(!queue.observe_release(&launch, 1, 1, 6));
+                    writes += 1;
+                    if case == 4 {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(issued == Ok(Some(0)), case == 5);
+            assert_eq!(writes, u32::from(case >= 4));
+            assert_eq!(queue.observe_release(&launch, 1, 1, 6), case == 5);
+            assert_eq!(queue.packet_idle(), case == 5);
+            assert_eq!(
+                queue.issue_slot::<()>(&launch, 0, 0, 0, |_| unreachable!(), |_| unreachable!()),
+                Ok(None)
+            );
+        }
+    }
 
     #[test]
     fn pascal_address_splits_and_release() {

@@ -843,7 +843,25 @@ fn copy_page(
     if !queue_access(tx, |queue, _, _, _| queue.packet_idle())? {
         return Err(status::INVALID_STATE);
     }
-    transfer_page(tx, va, bytes, to_device)
+    let drain = || {
+        tx.backend()
+            .engine
+            .flush_pascal_bar1()
+            .map_err(|_| status::INVALID_STATE)
+    };
+    if to_device {
+        transfer_page(tx, va, bytes, true)?;
+        drain()?;
+        let mut actual = vec![0; bytes.len()];
+        transfer_page(tx, va, &mut actual, false)?;
+        if actual != bytes {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(())
+    } else {
+        drain()?;
+        transfer_page(tx, va, bytes, false)
+    }
 }
 
 fn transfer_page(

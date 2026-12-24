@@ -116,6 +116,15 @@ impl Packet {
     }
 
     fn submit(&mut self, tx: &Transaction<Model>, code: &mut [u8]) -> Result<u32, NvStatus> {
+        self.submit_checked(tx, code, || {})
+    }
+
+    fn submit_checked(
+        &mut self,
+        tx: &Transaction<Model>,
+        code: &mut [u8],
+        after_stage: impl FnOnce(),
+    ) -> Result<u32, NvStatus> {
         if code.is_empty() || code.len() > Bar1::PAGE as usize || !code.len().is_multiple_of(4) {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -131,34 +140,77 @@ impl Packet {
         ] {
             mapped_page(tx, page)?;
         }
-        let (slot, next) = queue_access(tx, |q, get, put, signal| {
-            q.issue_slot(&self.launch, get, put, signal)
-                .map(|next| (put, next))
-        })?
-        .ok_or(status::INVALID_STATE)?;
-        let addr = slot_phys(tx, slot)?;
         let e = &tx.backend().engine;
-        transfer_page(tx, PAGES.program, code, true)?;
-        transfer_page(tx, PAGES.constants, &mut self.cb, true)?;
-        transfer_page(tx, PAGES.qmd, &mut self.qmd, true)?;
-        transfer_page(tx, PAGES.push, &mut self.push, true)?;
-        e.pramin_write64_checked(addr, self.launch.entry().0)
-            .map_err(|e| e.0)?;
-        // 0x460be3..0x460c34, one entry. Only the ordering of operations is
-        // observable in this single-threaded model.
-        userd(tx, USERD_GP_PUT, Some(next))?;
-        Ok(slot)
+        queue_access(tx, |q, get, put, signal| {
+            q.issue_slot(
+                &self.launch,
+                get,
+                put,
+                signal,
+                |slot| {
+                    let addr = slot_phys(tx, slot)?;
+                    transfer_page(tx, PAGES.program, code, true)?;
+                    // Preserve immutable reference bytes for the readback.
+                    for (page, bytes) in [
+                        (PAGES.constants, self.cb.as_slice()),
+                        (PAGES.qmd, self.qmd.as_slice()),
+                        (PAGES.push, self.push.as_slice()),
+                    ] {
+                        transfer_page(tx, page, &mut bytes.to_vec(), true)?;
+                    }
+                    e.pramin_write64_checked(addr, self.launch.entry().0)
+                        .map_err(|e| e.0)?;
+                    after_stage();
+                    // PRAMIN transport in the fixture. The WC aperture and
+                    // conditional host cache callbacks have separate ELF tests.
+                    e.flush_pascal_bar1().map_err(|_| status::INVALID_STATE)?;
+                    self.verify_packet(tx, slot, code)?;
+                    for va in [PAGES.fifo, PAGES.fifo + Bar1::PAGE] {
+                        mapped_page(tx, va)?;
+                    }
+                    queue_access(tx, |_, get, put, signal| (get, put, signal))
+                },
+                |next| {
+                    // Model the two ordering points around the one USERD
+                    // write (libcuda 0x460af0). The emulator checks SFENCE.
+                    use core::sync::atomic::{fence, Ordering};
+                    fence(Ordering::SeqCst);
+                    let result = userd(tx, USERD_GP_PUT, Some(next));
+                    fence(Ordering::SeqCst);
+                    if result? != next {
+                        return Err(status::INVALID_STATE);
+                    }
+                    Ok(())
+                },
+            )
+        })??
+        .ok_or(status::INVALID_STATE)
     }
 
-    /// Follow the ring entry, program region and PCAS references in VRAM.
-    /// Check all words before admitting the fixed SASS interpreter.
     fn fetch(&self, tx: &Transaction<Model>, slot: u32, code: &[u8]) -> Result<Fetched, NvStatus> {
-        let e = &tx.backend().engine;
-        let entry = e.pramin_read64_checked(slot_phys(tx, slot)?)?;
         if userd(tx, USERD_GP_GET, None)? != slot
             || userd(tx, USERD_GP_PUT, None)? != (slot + 1) % pascal::ENTRIES
-            || entry != self.launch.entry().0
         {
+            return Err(status::INVALID_STATE);
+        }
+        let fetched = self.verify_packet(tx, slot, code)?;
+        userd(tx, USERD_GP_GET, Some((slot + 1) % pascal::ENTRIES))?;
+        Ok(fetched)
+    }
+
+    /// Follow the actual GP entry, PCAS and program references both before
+    /// publishing and before interpreting. No USERD mutation here.
+    fn verify_packet(
+        &self,
+        tx: &Transaction<Model>,
+        slot: u32,
+        code: &[u8],
+    ) -> Result<Fetched, NvStatus> {
+        let entry = tx
+            .backend()
+            .engine
+            .pramin_read64_checked(slot_phys(tx, slot)?)?;
+        if entry != self.launch.entry().0 {
             return Err(status::INVALID_STATE);
         }
         let mut push = [0; pascal::PUSH_BYTES];
@@ -186,14 +238,12 @@ impl Packet {
         for page in [INPUT, OUTPUT, release] {
             mapped_page(tx, page)?;
         }
-        let fetched = Fetched {
+        Ok(Fetched {
             threads: le::idx::u32(&qmd, 72) >> 16,
             params: std::array::from_fn(|i| le::idx::u32(&cb, 0x140 + i * 4)),
             release,
             payload: le::idx::u32(&qmd, 100),
-        };
-        userd(tx, USERD_GP_GET, Some((slot + 1) % pascal::ENTRIES))?;
-        Ok(fetched)
+        })
     }
 
     fn completed(&self, tx: &Transaction<Model>) -> Result<bool, NvStatus> {
@@ -263,4 +313,55 @@ fn gp104_resident_pascal_ring_guards_and_wrap() {
     assert!(packet.submit(&tx, &mut code).is_err());
     tx.retire().unwrap();
     assert!(packet.completed(&tx).is_err());
+}
+
+#[test]
+fn gp104_resident_prepublication_rechecks_every_reference() {
+    // All mutations occur after the packet writes, before the FB flush.
+    for case in 0..10 {
+        let mut tx = Model::maxq().transaction();
+        tx.activate().unwrap();
+        let m = tx.backend();
+        let mut packet = Packet::new(32, 1, 7);
+        let mut code = [0x71; 16];
+        let before = m.mock.with(|io| io.bus_flushes);
+        let changed = match case {
+            0 => Some(slot_phys(&tx, 0).unwrap() + 4),
+            1 => Some(mapped_page(&tx, PAGES.push).unwrap().0 + 28),
+            2 => Some(mapped_page(&tx, PAGES.qmd).unwrap().0 + 72),
+            3 => Some(mapped_page(&tx, PAGES.constants).unwrap().0 + 0x148),
+            4 => Some(mapped_page(&tx, PAGES.program).unwrap().0),
+            5 => Some(mapped_page(&tx, PAGES.completion).unwrap().0),
+            6 => Some(mapped_page(&tx, INPUT).unwrap().1),
+            7 => Some(mapped_page(&tx, PAGES.fifo + Bar1::PAGE).unwrap().1),
+            _ => None,
+        };
+        let mut saved = None;
+        let result = packet.submit_checked(&tx, &mut code, || {
+            if let Some(addr) = changed {
+                let value = m.engine.pramin_read32_checked(addr).unwrap();
+                saved = Some((addr, value));
+                m.engine.pramin_write32_checked(addr, value ^ 1).unwrap();
+            } else if case == 8 {
+                m.mock.with(|io| io.fail_bus_flush_after = Some(before));
+            } else {
+                m.mock
+                    .with(|io| io.bus_flush_readback_after_first = Some(0xbad0_0000));
+            }
+        });
+        assert!(result.is_err(), "case {case}");
+        m.mock.with(|io| {
+            assert_eq!(io.bus_flushes, before + usize::from(case != 8));
+            io.fail_bus_flush_after = None;
+            io.bus_flush_readback_after_first = None;
+        });
+        if let Some((addr, value)) = saved {
+            m.engine.pramin_write32_checked(addr, value).unwrap();
+        }
+        assert_eq!(userd(&tx, USERD_GP_PUT, None).unwrap(), 0);
+        assert_eq!(userd(&tx, USERD_GP_GET, None).unwrap(), 0);
+        assert!(packet.submit(&tx, &mut code).is_err());
+        assert!(!packet.completed(&tx).unwrap());
+        tx.retire().unwrap();
+    }
 }

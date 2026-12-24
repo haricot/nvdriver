@@ -654,6 +654,11 @@ pub unsafe extern "C" fn nv_rs_gp104_fecs_check_window(
 /// Reuses `fecs_reg_allowed` (no new allowlisted MMIO registers) and requires
 /// 3 verified immutable golden firmware slices (`sw_ctx`, `sw_bundle_init`,
 /// `sw_method_init`) in addition to the 15 ACR + `sw_nonctx.bin` slices.
+///
+/// # Safety
+/// Caller pins the PCI and console lease, firmware slices and exclusive
+/// zeroed storage and workspace through return. The optional shadow is a
+/// separate writable allocation owned by the pending provider.
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gp104_golden_check_window(
@@ -670,6 +675,8 @@ pub unsafe extern "C" fn nv_rs_gp104_golden_check_window(
     golden_slices: *const AcrSlice,
     workspace: *mut c_void,
     workspace_len: usize,
+    shadow: *mut u8,
+    shadow_len: usize,
 ) -> i32 {
     use nv_rs_core::gpu::gp104_acr_lifecycle::{AcrFirmwareSet, AcrWorkspace};
     use nv_rs_core::gpu::gp104_fecs_lifecycle::{GoldenFirmwareSet, GoldenTrialReport};
@@ -694,6 +701,17 @@ pub unsafe extern "C" fn nv_rs_gp104_golden_check_window(
     {
         return -22;
     }
+    let shadow = if shadow.is_null() && shadow_len == 0 {
+        None
+    } else if !shadow.is_null()
+        && shadow_len == nv_rs_core::gpu::gp104_fecs_lifecycle::GOLDEN_MAX_CTX_ALLOC as usize
+    {
+        // SAFETY: The C probe owns this disjoint, zeroed allocation until
+        // commit or failure. No pointer is retained by the Rust window.
+        Some(unsafe { core::slice::from_raw_parts_mut(shadow, shadow_len) })
+    } else {
+        return -22;
+    };
     let slice_arr = unsafe { core::slice::from_raw_parts(slices, 15) };
     let mut parts: [&[u8]; 15] = [&[]; 15];
     for (i, s) in slice_arr.iter().enumerate() {
@@ -756,7 +774,7 @@ pub unsafe extern "C" fn nv_rs_gp104_golden_check_window(
     let ws = unsafe { &mut *workspace.cast::<AcrWorkspace>() };
     let mut golden_report = GoldenTrialReport::empty();
     slot.storage
-        .run_golden_check_trial_into(
+        .run_residency_check_trial_into(
             &mut window,
             blob,
             &acr_fw,
@@ -764,6 +782,7 @@ pub unsafe extern "C" fn nv_rs_gp104_golden_check_window(
             &golden_fw,
             ws,
             &mut golden_report,
+            shadow,
         )
         .map(|_| 0)
         .unwrap_or_else(|e| e)

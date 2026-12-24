@@ -1,5 +1,6 @@
 //! One reversible scheduling bracket during the private Max-Q PCI probe.
-//! No RUNLIST_BASE, SUBMIT, PREEMPT, instance memory, DMA or Falcon writes.
+//! No RUNLIST_BASE, SUBMIT or PREEMPT writes. The explicit scrub and GR
+//! trials additionally use the restricted Falcon and scratch interfaces.
 //! The existing lists remain foreign even when scheduling is disabled.
 use super::{fifo, init, request, row, validate_records, ChipId, EngineRecord, TopologyScratch};
 use crate::{
@@ -25,6 +26,8 @@ mod lsfm;
 mod nvdec;
 #[path = "gp104_nvdec_power.rs"]
 mod power;
+#[path = "gp104_residency.rs"]
+mod residency;
 pub use power::{OFF as PMC_OFF, ON as PMC_ON};
 
 pub trait Io: gp10x_probe::Io<Error = i32> {
@@ -262,6 +265,7 @@ fn run_golden_phase(
     golden: &crate::gpu::gp104_fecs_lifecycle::GoldenFirmwareSet<'_>,
     workspace: &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
     report: &mut crate::gpu::gp104_fecs_lifecycle::GoldenTrialReport,
+    capture: Option<residency::Capture<'_>>,
 ) -> (i32, bool) {
     use crate::gpu::gp104_acr_lifecycle::AcrStageError;
     use crate::gpu::gp104_fecs_lifecycle::{self, FecsStageError};
@@ -275,7 +279,7 @@ fn run_golden_phase(
         emit_golden_notes(io, report, -16);
         return (-16, false);
     };
-    let Some(generation) = core::num::NonZeroU64::new(1) else {
+    let Some(generation) = io.fifo_owner().and_then(Owner::cache_generation) else {
         report.fecs.acr.stage_err = AcrStageError::InvalidInput;
         report.fecs.fecs_err = FecsStageError::AcrLoadFailed;
         emit_acr_notes(io, &report.fecs.acr, -22);
@@ -283,18 +287,60 @@ fn run_golden_phase(
         emit_golden_notes(io, report, -22);
         return (-22, false);
     };
-    let mut adapter = ScrubAdapter { io };
-    gp104_fecs_lifecycle::run_acr_golden_context_trial_into(
-        &mut adapter,
-        total_vram_bytes,
-        snap,
-        acr_fw,
-        gr_nonctx,
-        golden,
-        workspace,
-        generation,
-        report,
-    );
+    let mut lost = false;
+    let mut image_rc = 0;
+    if let Some(mut capture) = capture {
+        if capture.verify_parked_scope(io, PMC_OFF).is_err() {
+            return (-116, true);
+        }
+        io.scrub_note(0x70, 0x7f);
+        let copied = gp104_fecs_lifecycle::run_acr_golden_context_with_image(
+            &mut ScrubAdapter { io },
+            total_vram_bytes,
+            snap,
+            acr_fw,
+            gr_nonctx,
+            golden,
+            workspace,
+            generation,
+            report,
+            |adapter, span| {
+                capture.reserve_golden_scratch(adapter.io, span, snap, total_vram_bytes)
+            },
+            |ticket, image| ticket.retain_main_image(image),
+        );
+        use gp104_fecs_lifecycle::{
+            GOLDEN_FLAG_SCRATCH_PLACED, GOLDEN_FLAG_SCRUBBED, GOLDEN_FLAG_UNLOAD_FAILED,
+        };
+        // A failed setup may have partially programmed the instance. Never
+        // resume foreign lists with unverified invalidation or unload.
+        lost = report.fecs.quarantined
+            || report.flags & GOLDEN_FLAG_UNLOAD_FAILED != 0
+            || (report.flags & GOLDEN_FLAG_SCRATCH_PLACED != 0
+                && report.flags & GOLDEN_FLAG_SCRUBBED == 0)
+            || capture.verify_parked_scope(io, PMC_OFF).is_err();
+        image_rc = if lost {
+            -116
+        } else if copied.is_err() {
+            -5
+        } else {
+            0
+        };
+        io.scrub_note(0x72, image_rc as u32);
+    } else {
+        let mut adapter = ScrubAdapter { io };
+        gp104_fecs_lifecycle::run_acr_golden_context_trial_into(
+            &mut adapter,
+            total_vram_bytes,
+            snap,
+            acr_fw,
+            gr_nonctx,
+            golden,
+            workspace,
+            generation,
+            report,
+        );
+    }
     let acr_rc = if report.fecs.acr.quarantined {
         -116
     } else {
@@ -305,7 +351,8 @@ fn run_golden_phase(
     emit_acr_notes(io, &report.fecs.acr, acr_rc);
     emit_fecs_notes(io, &report.fecs, fecs_rc);
     emit_golden_notes(io, report, golden_rc);
-    (golden_rc, report.fecs.quarantined)
+    let rc = if golden_rc != 0 { golden_rc } else { image_rc };
+    (rc, report.fecs.quarantined || lost)
 }
 
 #[inline(never)]
@@ -558,6 +605,7 @@ pub struct Storage {
     power: power::Power,
     provider: lsfm::Slot,
     complete: bool,
+    image_bytes: u32,
 }
 
 fn read(io: &mut impl Io, offset: u32) -> Result<u32, i32> {
@@ -584,11 +632,15 @@ fn expect(io: &mut impl Io, offset: u32, wanted: u32) -> Result<u32, i32> {
 }
 
 fn identity(io: &mut impl Io) -> Result<(), i32> {
+    identity_with_pmc(io, PMC_OFF)
+}
+
+fn identity_with_pmc(io: &mut impl Io, pmc: u32) -> Result<(), i32> {
     io.owned()?;
     for (r, v) in [
         (0, 0x134000a1),
         (0xa00, 0x134a1000),
-        (0x200, 0x40002121),
+        (0x200, pmc),
         (0x100ce0, 0x208),
         (0x619f00, 9),
         (0x619f04, 0x20e09),
@@ -681,6 +733,13 @@ fn sample(io: &mut impl Io, base: u32, mask: u32) -> Result<[u32; 12], i32> {
 // Never cancel a channel or poll a pending list inherited from firmware.
 fn empty(io: &mut impl Io, mask: u32, code: u32) -> Result<(), i32> {
     identity(io)?;
+    empty_channels(io, mask)?;
+    io.note(code, 4096);
+    Ok(())
+}
+
+#[inline(never)]
+fn empty_channels(io: &mut impl Io, mask: u32) -> Result<(), i32> {
     expect(io, SCHEDULING_DISABLE, mask)?;
     expect(io, PREEMPT, 0)?;
     expect(io, 0x2008, 4096)?;
@@ -694,7 +753,6 @@ fn empty(io: &mut impl Io, mask: u32, code: u32) -> Result<(), i32> {
     expect(io, 0x2008, 4096)?;
     expect(io, PREEMPT, 0)?;
     expect(io, SCHEDULING_DISABLE, mask)?;
-    io.note(code, 4096);
     Ok(())
 }
 
@@ -753,7 +811,16 @@ fn unchanged(scratch: &TopologyScratch, topo: &Topology) -> bool {
 }
 
 fn parked(io: &mut impl Io, scratch: &mut TopologyScratch, topo: &Topology) -> Result<(), i32> {
-    identity(io)?;
+    parked_with_pmc(io, scratch, topo, PMC_OFF)
+}
+
+fn parked_with_pmc(
+    io: &mut impl Io,
+    scratch: &mut TopologyScratch,
+    topo: &Topology,
+    pmc: u32,
+) -> Result<(), i32> {
+    identity_with_pmc(io, pmc)?;
     fifo::check_parked(scratch, |r| read(io, r))?;
     if !unchanged(scratch, topo) {
         return Err(-116);
@@ -1173,14 +1240,68 @@ impl Storage {
         workspace: &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
         out: &mut crate::gpu::gp104_fecs_lifecycle::GoldenTrialReport,
     ) -> Result<ScrubTrialReport, i32> {
-        let (scrub, _, _) = self.run_scrub_trial_inner(
+        self.run_residency_check_trial_into(
+            io,
+            scrubber_blob,
+            acr_fw,
+            gr_nonctx,
+            golden,
+            workspace,
+            out,
+            None,
+        )
+    }
+
+    /// The optional private host allocation belongs to this one probe.
+    /// On any failure, including a failed FIFO restore, leave no image.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_residency_check_trial_into(
+        &mut self,
+        io: &mut impl ScrubIo,
+        scrubber_blob: &[u8],
+        acr_fw: &crate::gpu::gp104_acr_lifecycle::AcrFirmwareSet<'_>,
+        gr_nonctx: &[u8],
+        golden: &crate::gpu::gp104_fecs_lifecycle::GoldenFirmwareSet<'_>,
+        workspace: &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
+        out: &mut crate::gpu::gp104_fecs_lifecycle::GoldenTrialReport,
+        shadow: Option<&mut [u8]>,
+    ) -> Result<ScrubTrialReport, i32> {
+        let mut shadow = shadow;
+        if let Some(dst) = shadow.as_deref_mut() {
+            if dst.len() != crate::gpu::gp104_fecs_lifecycle::GOLDEN_MAX_CTX_ALLOC as usize {
+                return Err(-22);
+            }
+            crate::le::idx::zero(dst);
+        }
+        let result = self.run_scrub_trial_inner(
             io,
             scrubber_blob,
             false,
             None,
             None,
-            Some((acr_fw, gr_nonctx, golden, workspace, out)),
-        )?;
+            Some((
+                acr_fw,
+                gr_nonctx,
+                golden,
+                workspace,
+                out,
+                shadow.as_deref_mut(),
+            )),
+        );
+        let (scrub, _, _) = match result {
+            Ok(trial) => trial,
+            Err(e) => {
+                if let Some(dst) = shadow {
+                    crate::le::idx::zero(dst);
+                }
+                return Err(e);
+            }
+        };
+        if shadow.is_some() {
+            self.image_bytes = out.fecs.fecs_context_bytes;
+            io.scrub_note(0x73, self.image_bytes);
+        }
         Ok(scrub)
     }
 
@@ -1207,6 +1328,7 @@ impl Storage {
             &crate::gpu::gp104_fecs_lifecycle::GoldenFirmwareSet<'_>,
             &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
             &mut crate::gpu::gp104_fecs_lifecycle::GoldenTrialReport,
+            Option<&mut [u8]>,
         )>,
     ) -> Result<
         (
@@ -1411,10 +1533,30 @@ impl Storage {
                 fwsec_before,
                 fwsec_after,
             };
-            if let Some((acr_fw, gr_nonctx, golden, workspace, golden_out)) = golden_ctx {
+            if let Some((acr_fw, gr_nonctx, golden, workspace, golden_out, shadow)) = golden_ctx {
+                if shadow.is_some()
+                    && (self.attempted != 7
+                        || self.power.pending
+                        || self.power.lost
+                        || !self.provider.matches(&cache)
+                        || probe.recovery_required()
+                        || !halted_cleanly
+                        || !pmc_restored
+                        || vpr_locked_after
+                        || wpr2_active_after)
+                {
+                    quarantine = true;
+                    self.power.lost = true;
+                    return Err(-116);
+                }
+                let raw = if shadow.is_some() {
+                    expect(io, 0x100ce0, 0x208)?
+                } else {
+                    0x208
+                };
                 let total_vram_bytes = crate::mmu::gp10x_vram::Gp10xCapacity::from_register(
                     crate::gpu::legacy_hal::chip::ChipId::Gp104,
-                    0x208,
+                    raw,
                 )
                 .map_err(|_| -116)?
                 .addressable_bytes();
@@ -1427,6 +1569,14 @@ impl Storage {
                     golden,
                     workspace,
                     golden_out,
+                    shadow.map(|dst| {
+                        residency::Capture::new(
+                            cache.owner(),
+                            &mut self.scratch,
+                            &self.topology,
+                            dst,
+                        )
+                    }),
                 );
                 if golden_quarantine {
                     quarantine = true;

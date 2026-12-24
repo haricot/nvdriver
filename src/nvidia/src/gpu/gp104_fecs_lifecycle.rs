@@ -24,8 +24,8 @@
 //!
 //! Safety boundaries:
 //! - Never touches clocks, MCLK, Boost, voltages, fans, memory timings, or display/PDISP.
-//! - Never builds a golden context, activates runtime, or claims VRAM/runlist ownership
-//!   or cryptographic authentication beyond register readback.
+//! - Only the Golden variants build a scratch context. None activates runtime,
+//!   grants VRAM/runlist ownership or proves cryptographic authentication.
 //! - Any unverified GR disable, PMU unload (`mbox0 != 0x1d`), still-active WPR1,
 //!   PMU/SEC2 teardown, or `BAR0_WINDOW` restore latches strict quarantine (`-116`).
 
@@ -48,6 +48,10 @@ use super::gp10x_secure_transport::{verify_wpr_readback, Image};
 use super::gp10x_vpr_scrub::{top_engine, ProtectionSnapshot};
 use super::gr_golden::{self, is_pri_error, GlobalCtxBuffers, GoldenRegions, PascalTopology};
 use super::registers::RegisterIo;
+
+#[path = "gp104_golden_image.rs"]
+mod golden_image;
+pub use golden_image::{run_acr_golden_context_with_image, GoldenBorrowError, GoldenImage};
 
 /// GR PTOP engine kind verified on real GP104 Max-Q (`run-KbKtIptZ` `FIFO_PTOP`).
 pub const TOP_GR: u32 = 0x00;
@@ -85,7 +89,7 @@ pub(super) const GOLDEN_CTX_VA: u64 = 0x1_0000_0000;
 pub(super) const GOLDEN_BUNDLE_VA: u64 = 0x1_0020_0000;
 pub(super) const GOLDEN_PAGEPOOL_VA: u64 = 0x1_0021_0000;
 pub(super) const GOLDEN_ATTRIB_VA: u64 = 0x1_0040_0000;
-pub(super) const GOLDEN_MAX_CTX_ALLOC: u64 = 0x20_0000;
+pub const GOLDEN_MAX_CTX_ALLOC: u64 = 0x20_0000;
 pub(super) const GOLDEN_MAX_ATTRIB_ALLOC: u64 = 0x80_0000;
 pub const GOLDEN_MIN_NONZERO_DWORDS: u32 = 64;
 pub(super) const CONTEXT_ALIGNMENT: u32 = 0x100;
@@ -1675,31 +1679,42 @@ fn golden_setup_v2_and_instance(
         pr.zero_range(pte, 0x1000)?;
     }
 
+    golden_v2_entries(layout, |addr, value| pr.write64(addr, value))?;
+    pr.write32(layout.inst_phys + 0xac, 0x3_0000)?;
+    Ok(())
+}
+
+// Keep the readback verifier and the scratch table writer on the same
+// physical pages, including every 2 MiB transition in the attribute CB.
+fn golden_v2_entries<E>(
+    layout: &GoldenScratchLayout,
+    mut entry: impl FnMut(u64, u64) -> Result<(), E>,
+) -> Result<(), E> {
     let pde3_idx = (GOLDEN_CTX_VA >> 47) & 0x3;
     let pde2_idx = (GOLDEN_CTX_VA >> 38) & 0x1ff;
     let pde1_idx = (GOLDEN_CTX_VA >> 29) & 0x1ff;
-    pr.write64(layout.pde3 + pde3_idx * 8, ((layout.pde2 >> 12) << 8) | 2)?;
-    pr.write64(layout.pde2 + pde2_idx * 8, ((layout.pde1 >> 12) << 8) | 2)?;
-    pr.write64(layout.pde1 + pde1_idx * 8, ((layout.pde0 >> 12) << 8) | 2)?;
+    entry(layout.pde3 + pde3_idx * 8, ((layout.pde2 >> 12) << 8) | 2)?;
+    entry(layout.pde2 + pde2_idx * 8, ((layout.pde1 >> 12) << 8) | 2)?;
+    entry(layout.pde1 + pde1_idx * 8, ((layout.pde0 >> 12) << 8) | 2)?;
 
     // PDE0 slot 0: ctx_vram at GOLDEN_CTX_VA.
-    pr.write64(layout.pde0 + 8, ((layout.pte_ctx >> 12) << 8) | 2)?;
+    entry(layout.pde0 + 8, ((layout.pte_ctx >> 12) << 8) | 2)?;
     let ctx_pages = layout.ctx_alloc / 0x1000;
     for i in 0..ctx_pages {
         let p = layout.ctx_phys + i * 0x1000;
-        pr.write64(layout.pte_ctx + i * 8, ((p >> 12) << 8) | 1)?;
+        entry(layout.pte_ctx + i * 8, ((p >> 12) << 8) | 1)?;
     }
 
     // PDE0 slot 1: bundle (pte 0..3) and pagepool (pte 16..48) at 0x1_0020_0000 / 0x1_0021_0000.
-    pr.write64(layout.pde0 + 16 + 8, ((layout.pte_cb >> 12) << 8) | 2)?;
+    entry(layout.pde0 + 16 + 8, ((layout.pte_cb >> 12) << 8) | 2)?;
     for i in 0..(u64::from(GOLDEN_BUNDLE_BYTES) / 0x1000) {
         let p = layout.bundle_phys + i * 0x1000;
-        pr.write64(layout.pte_cb + i * 8, ((p >> 12) << 8) | 1)?;
+        entry(layout.pte_cb + i * 8, ((p >> 12) << 8) | 1)?;
     }
     let pp_start = (GOLDEN_PAGEPOOL_VA >> 12) & 0x1ff;
     for i in 0..(u64::from(GOLDEN_PAGEPOOL_BYTES) / 0x1000) {
         let p = layout.pagepool_phys + i * 0x1000;
-        pr.write64(layout.pte_cb + (pp_start + i) * 8, ((p >> 12) << 8) | 1)?;
+        entry(layout.pte_cb + (pp_start + i) * 8, ((p >> 12) << 8) | 1)?;
     }
 
     // PDE0 slots 2..2+pte_attrib_count: attrib_cb at 0x1_0040_0000.
@@ -1710,28 +1725,19 @@ fn golden_setup_v2_and_instance(
         .enumerate()
     {
         let pde0_slot = 2 + slot_idx as u64;
-        pr.write64(layout.pde0 + pde0_slot * 16 + 8, ((pte >> 12) << 8) | 2)?;
+        entry(layout.pde0 + pde0_slot * 16 + 8, ((pte >> 12) << 8) | 2)?;
         let chunk = (512u64).min(attrib_pages - mapped);
         for i in 0..chunk {
             let p = layout.attrib_phys + (mapped + i) * 0x1000;
-            pr.write64(pte + i * 8, ((p >> 12) << 8) | 1)?;
+            entry(pte + i * 8, ((p >> 12) << 8) | 1)?;
         }
         mapped += chunk;
     }
 
-    // Pascal instance block (leave Volta-only +0x298/+0x2a0 zeroed).
-    let pdb_lo = ((layout.pde3 as u32) & !0xfff) | 0xc00;
-    let pdb_hi = (layout.pde3 >> 32) as u32;
-    pr.write32(layout.inst_phys + 0x200, pdb_lo)?;
-    pr.write32(layout.inst_phys + 0x204, pdb_hi)?;
-    pr.write32(layout.inst_phys + 0x208, 0xffff_ffff)?;
-    pr.write32(layout.inst_phys + 0x20c, 0x0001_ffff)?;
-    let wfi_lo = ((GOLDEN_CTX_VA as u32) & !0xfff) | 0x4;
-    let wfi_hi = ((GOLDEN_CTX_VA >> 32) as u32) & 0xff;
-    pr.write32(layout.inst_phys + 0x210, wfi_lo)?;
-    pr.write32(layout.inst_phys + 0x214, wfi_hi)?;
-    pr.write32(layout.inst_phys + 0xac, 0x3_0000)?;
-    Ok(())
+    // Pascal instance block, low word first. Keep Volta's +0x298/+0x2a0 zero.
+    entry(layout.inst_phys + 0x200, layout.pde3 | 0xc00)?;
+    entry(layout.inst_phys + 0x208, 0x0001_ffff_ffff_ffff)?;
+    entry(layout.inst_phys + 0x210, GOLDEN_CTX_VA | 4)
 }
 
 struct GrGoldenIo<'a, I>(&'a mut I);
@@ -1755,6 +1761,7 @@ fn golden_readback_ctx(
     io: &mut impl AcrIo,
     ctx_phys: u64,
     ctx_bytes: u32,
+    mut visit: impl FnMut(usize, u32),
 ) -> Result<(u32, u32), GoldenStageError> {
     flush_fb_only(io).map_err(|_| GoldenStageError::PraminSetupFailed)?;
     let mut pr = PraminCursor::new(io);
@@ -1763,6 +1770,7 @@ fn golden_readback_ctx(
     let words = ctx_bytes / 4;
     for i in 0..words {
         let w = pr.read32(ctx_phys + u64::from(i) * 4)?;
+        visit(i as usize, w);
         if w != 0 {
             nonzero += 1;
         }
@@ -1785,14 +1793,17 @@ fn golden_scrub_scratch(
 }
 
 #[inline(never)]
-fn golden_execute_phase(
-    io: &mut impl AcrIo,
+#[allow(clippy::too_many_arguments)]
+fn golden_execute_phase<I: AcrIo, T>(
+    io: &mut I,
     total_vram_bytes: u64,
     snap_after_scrub: ProtectionSnapshot,
     acr_shadow: u64,
     topo: &Topology,
     golden: &GoldenFirmwareSet<'_>,
     report: &mut GoldenTrialReport,
+    reserve: impl FnOnce(&mut I, crate::mmu::vram::Range) -> Option<T>,
+    consume: impl FnOnce(&mut I, &GoldenScratchLayout, &GoldenTrialReport, T),
 ) {
     let (pascal_topo, gpc_tpc_counts, attrib_bytes_raw) = match topo.pascal_topology() {
         Ok(v) => v,
@@ -1814,6 +1825,18 @@ fn golden_execute_phase(
             report.golden_err = e;
             return;
         }
+    };
+    let Some(ticket) = reserve(
+        io,
+        crate::mmu::vram::Range {
+            start: layout.ctx_phys,
+            end: acr_shadow,
+        },
+    ) else {
+        // No scratch write has happened, so even a cleanup zero would be
+        // outside the owner's grant. The caller still owes ACR teardown.
+        report.golden_err = GoldenStageError::ScratchPlacementFailed;
+        return;
     };
     report.ctx_phys = layout.ctx_phys;
     report.flags |= GOLDEN_FLAG_SCRATCH_PLACED;
@@ -1865,12 +1888,18 @@ fn golden_execute_phase(
     }
     if out.status == NvStatus::OK && out.step == 7 && !out.unload_failed {
         report.flags |= GOLDEN_FLAG_CREATE_OK;
-        match golden_readback_ctx(io, layout.ctx_phys, report.fecs.fecs_context_bytes) {
+        match golden_readback_ctx(
+            io,
+            layout.ctx_phys,
+            report.fecs.fecs_context_bytes,
+            |_, _| {},
+        ) {
             Ok((nonzero, checksum)) => {
                 report.nonzero_dwords = nonzero;
                 report.checksum = checksum;
                 if nonzero >= GOLDEN_MIN_NONZERO_DWORDS {
                     report.flags |= GOLDEN_FLAG_READBACK_OK;
+                    consume(io, &layout, report, ticket);
                 } else {
                     report.golden_err = GoldenStageError::ReadbackTooSparse;
                 }
@@ -1913,6 +1942,36 @@ pub fn run_acr_golden_context_trial_into(
     workspace: &mut AcrWorkspace,
     generation: NonZeroU64,
     report: &mut GoldenTrialReport,
+) {
+    run_golden(
+        io,
+        total_vram_bytes,
+        snap_after_scrub,
+        fw,
+        gr_nonctx,
+        golden,
+        workspace,
+        generation,
+        report,
+        |_, _| Some(()),
+        |_, _, _, _| {},
+    );
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_golden<I: AcrIo, T>(
+    io: &mut I,
+    total_vram_bytes: u64,
+    snap_after_scrub: ProtectionSnapshot,
+    fw: &AcrFirmwareSet<'_>,
+    gr_nonctx: &[u8],
+    golden: &GoldenFirmwareSet<'_>,
+    workspace: &mut AcrWorkspace,
+    generation: NonZeroU64,
+    report: &mut GoldenTrialReport,
+    reserve: impl FnOnce(&mut I, crate::mmu::vram::Range) -> Option<T>,
+    consume: impl FnOnce(&mut I, &GoldenScratchLayout, &GoldenTrialReport, T),
 ) {
     report.reset();
     if validate_nonctx(gr_nonctx).is_err() {
@@ -2066,6 +2125,8 @@ pub fn run_acr_golden_context_trial_into(
                         &topo,
                         golden,
                         report,
+                        reserve,
+                        consume,
                     );
                 }
             }
@@ -2165,6 +2226,7 @@ mod tests {
         golden_save_seen: bool,
         golden_unload_seen: bool,
         golden_last_saved_phys: u64,
+        corrupt_on_second_read: Option<u64>,
         unload_mbox0: u32,
         keep_wpr1_after_unload: bool,
         stick_win_restore: bool,
@@ -2234,6 +2296,7 @@ mod tests {
                 golden_save_seen: false,
                 golden_unload_seen: false,
                 golden_last_saved_phys: 0,
+                corrupt_on_second_read: None,
                 unload_mbox0: LINUX_FW_UNLOAD_MBOX0_OK,
                 keep_wpr1_after_unload: false,
                 stick_win_restore: false,
@@ -2313,7 +2376,12 @@ mod tests {
                 0x70_0000..=0x7f_fffc => {
                     let phys = (u64::from(self.bar0_window & 0x00ff_ffff) << 16)
                         + u64::from(offset - 0x70_0000);
-                    *self.vram.get(&phys).unwrap_or(&0)
+                    let word = *self.vram.get(&phys).unwrap_or(&0);
+                    if self.corrupt_on_second_read == Some(phys) {
+                        self.vram.insert(phys, word ^ 1);
+                        self.corrupt_on_second_read = None;
+                    }
+                    word
                 }
                 // GR topology: 4 GPCs, 5 TPCs/GPC (20 total), 2 PPCs/GPC (masks 0x7, 0x18), 8 ROPs
                 0x40_060c => {
@@ -2927,6 +2995,162 @@ mod tests {
             );
             assert!(r.quarantined, "case {name} must quarantine");
             assert_eq!(r.errno(), -116, "case {name} errno");
+        }
+    }
+
+    #[test]
+    fn golden_image_is_borrowed_before_scratch_and_wpr_retirement() {
+        let Some(pack) = HostPack::load() else {
+            return;
+        };
+        let mut ws = std::boxed::Box::new(AcrWorkspace::zeroed());
+        let mut sim = FecsSim::new();
+        sim.fecs_ctx_bytes = 0xeb100;
+        let mut dst = std::vec![0xa5; 0xec000];
+        let generation = NonZeroU64::new(73).unwrap();
+        let mut report = GoldenTrialReport::empty();
+        let mut checksum = None;
+        let result = run_acr_golden_context_with_image(
+            &mut sim,
+            8 << 30,
+            snap_after_scrub(),
+            &pack.as_set(),
+            &pack.gr_nonctx,
+            &pack.golden_set(),
+            &mut ws,
+            generation,
+            &mut report,
+            |io, span| {
+                assert!(!io.golden_unload_seen);
+                assert!(!io.vram.contains_key(&(span.start + 0x1c)));
+                Some(span)
+            },
+            |reserved, image| {
+                assert_eq!(reserved, image.scratch());
+                assert_eq!(image.generation(), generation);
+                assert_eq!(image.ctx_bytes(), 0xeb100);
+                assert_eq!(image.attrib_bytes(), 0x52_7400);
+                assert_eq!(image.io().pmc, PMC_OFF | SEC2_RESET_BIT | GR_RESET_BIT);
+                assert!(image.io().golden_unload_seen);
+                assert!(!image.io().sec2_ls_unload_seen);
+                let main = image.main();
+                let scratch = image.scratch();
+                assert_eq!(main.start, image.io().golden_last_saved_phys);
+                assert_eq!(main.start, scratch.start);
+                assert_eq!(main.end - main.start, 0xec000);
+                let mut end = main.end;
+                for ((va, span), (expected, bytes)) in image.globals().into_iter().zip([
+                    (GOLDEN_BUNDLE_VA, 0x3000),
+                    (GOLDEN_PAGEPOOL_VA, 0x2_0000),
+                    (GOLDEN_ATTRIB_VA, 0x52_8000),
+                ]) {
+                    assert_eq!((va, span.start, span.end), (expected, end, end + bytes));
+                    end = span.end;
+                }
+                assert_eq!(end, image.io().fecs_bind_inst);
+                assert!(end < scratch.end);
+                image.copy_main(&mut dst[..0xeb100])?;
+                checksum = Some(image.checksum());
+                for offset in (0..0xeb100).step_by(4) {
+                    let actual = crate::le::idx::u32(&dst, offset);
+                    assert_eq!(actual, image.io().vram[&(main.start + offset as u64)]);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(checksum, Some(report.checksum));
+        assert_eq!(crate::le::idx::u32(&dst, 0x1c), 1);
+        assert!(dst[0xeb100..].iter().all(|&b| b == 0xa5));
+        assert_eq!(sim.vram[&(report.ctx_phys + 0x1c)], 0);
+        assert!(sim.sec2_ls_unload_seen && report.fecs.acr.wpr1_released_after_unload);
+        assert_eq!((sim.pmc, sim.bar0_window), (PMC_OFF, 0x42));
+        assert!(!report.grants_vram_ownership() && !report.grants_runlist_ownership());
+    }
+
+    #[test]
+    fn golden_image_failure_keeps_teardown_and_rejects_unverified_copies() {
+        use GoldenBorrowError::*;
+        let Some(pack) = HostPack::load() else {
+            return;
+        };
+        let mut ws = std::boxed::Box::new(AcrWorkspace::zeroed());
+        let mut report = GoldenTrialReport::empty();
+        for (case, expected) in [
+            ("reserve", Lifecycle),
+            ("sparse", Lifecycle),
+            ("no copy", Readback),
+            ("wrong size", CopyLength),
+            ("before copy", Readback),
+            ("second read", Readback),
+            ("attribute mapping", Readback),
+            ("consumer", Consumer(gr_golden::GENERIC)),
+            ("unload", Lifecycle),
+        ] {
+            let mut sim = FecsSim::new();
+            sim.fecs_ctx_bytes = 0x2100;
+            sim.golden_sparse_readback = case == "sparse";
+            sim.keep_wpr1_after_unload = case == "unload";
+            let mut called = false;
+            let mut dst = std::vec![0xa5; sim.fecs_ctx_bytes as usize];
+            let result = run_acr_golden_context_with_image(
+                &mut sim,
+                8 << 30,
+                snap_after_scrub(),
+                &pack.as_set(),
+                &pack.gr_nonctx,
+                &pack.golden_set(),
+                &mut ws,
+                NonZeroU64::MIN,
+                &mut report,
+                |_, span| (case != "reserve").then_some(span),
+                |reserved, image| {
+                    assert_eq!(reserved, image.scratch());
+                    called = true;
+                    let last = image.main().start + u64::from(image.ctx_bytes()) - 4;
+                    match case {
+                        "no copy" => return Ok(()),
+                        "wrong size" => {
+                            assert_eq!(image.copy_main(&mut dst[..4096]), Err(CopyLength));
+                            return Ok(()); // A caller ignoring the error cannot publish.
+                        }
+                        "before copy" => {
+                            image.io().vram.insert(last, 1);
+                        }
+                        "second read" => image.io().corrupt_on_second_read = Some(last),
+                        _ => {}
+                    }
+                    image.copy_main(&mut dst)?;
+                    if case == "attribute mapping" {
+                        // First attribute PTE is in the top page of scratch.
+                        let pte = image.scratch().end - 4096;
+                        *image.io().vram.get_mut(&pte).unwrap() ^= 0x100;
+                    }
+                    if case == "consumer" {
+                        return Err(Consumer(gr_golden::GENERIC));
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(called, !matches!(case, "reserve" | "sparse"), "{case}");
+            assert_eq!(result, Err(expected), "{case}");
+            if matches!(case, "before copy" | "second read") {
+                assert!(dst.iter().all(|&b| b == 0), "{case}");
+            }
+            assert_eq!(report.fecs.quarantined, case == "unload", "{case}");
+            if case == "reserve" {
+                assert_eq!(
+                    report.flags & (GOLDEN_FLAG_SCRATCH_PLACED | GOLDEN_FLAG_SCRUBBED),
+                    0
+                );
+                assert_eq!(report.ctx_phys, 0);
+                assert_eq!(sim.golden_last_saved_phys, 0);
+            } else {
+                assert!(report.flags & GOLDEN_FLAG_SCRUBBED != 0, "{case}");
+                assert_eq!(sim.vram[&(report.ctx_phys + 0x1c)], 0, "{case}");
+            }
+            assert!(sim.sec2_ls_unload_seen, "{case}");
+            assert_eq!((sim.pmc, sim.bar0_window), (PMC_OFF, 0x42), "{case}");
         }
     }
 

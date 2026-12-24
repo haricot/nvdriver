@@ -13,6 +13,12 @@ pub struct Owner {
     gpu: GpuId,
 }
 impl Owner {
+    /// A retained bracket must use the identity allocated at cache adoption,
+    /// even across two probes of the same BDF. Zero denotes unused storage.
+    pub(crate) fn cache_generation(self) -> Option<core::num::NonZeroU64> {
+        core::num::NonZeroU64::new(self.identity)
+    }
+
     pub const fn gpu(self) -> GpuId {
         self.gpu
     }

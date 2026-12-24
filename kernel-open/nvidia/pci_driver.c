@@ -127,6 +127,11 @@ module_param(gp104_golden_check, bool, 0400);
 MODULE_PARM_DESC(gp104_golden_check,
     "Laboratory only: opt-in bounded Phase 5 GP104 GR golden context create/readback/scrub check");
 
+static bool gp104_residency_check;
+module_param(gp104_residency_check, bool, 0400);
+MODULE_PARM_DESC(gp104_residency_check,
+    "Laboratory only: retain a private host copy from a fresh GP104 golden check without submission");
+
 /* The exact 580.178.04 GP104 +450 image after _nv016965rm, production
  * signature, including the entire data segment. No hash supplied by the
  * file or by userspace. This never attests to Falcon execution. */
@@ -143,6 +148,8 @@ struct gp104_acr_spec {
 
 #define GP104_ACR_FW_COUNT 15
 #define GP104_GR_GOLDEN_COUNT 3
+/* GOLDEN_MAX_CTX_ALLOC in gp104_fecs_lifecycle.rs. FECS supplies the actual size. */
+#define GP104_GR_SHADOW_BYTES (2u << 20)
 #define GP104_ACR_WS_BYTES ((262144u) + (65536u) + (24576u) + (0x4cu * 2u))
 
 struct gp104_images {
@@ -152,6 +159,7 @@ struct gp104_images {
     const struct firmware *acr[GP104_ACR_FW_COUNT];
     const struct firmware *gr_nonctx;
     const struct firmware *gr_golden[GP104_GR_GOLDEN_COUNT];
+    u8 *shadow;
 };
 
 static const struct gp104_acr_spec gp104_gr_golden_specs[GP104_GR_GOLDEN_COUNT] = {
@@ -276,10 +284,20 @@ static int gp104_verify_gr_golden(const struct gp104_images *images)
 #endif
 }
 
+static void gp104_release_shadow(struct gp104_images *images)
+{
+    if (images->shadow) {
+        memzero_explicit(images->shadow, GP104_GR_SHADOW_BYTES);
+        kvfree(images->shadow);
+        images->shadow = NULL;
+    }
+}
+
 static void gp104_release_acr_fw(struct gp104_images *images)
 {
     unsigned int i;
 
+    gp104_release_shadow(images);
     for (i = 0; i < GP104_ACR_FW_COUNT; i++) {
         release_firmware(images->acr[i]);
         images->acr[i] = NULL;
@@ -376,7 +394,8 @@ extern int nv_rs_gp104_golden_check_window(void *lease, void *owner, void *memor
                                            const struct gp104_acr_slice *slices,
                                            const u8 *gr_nonctx, size_t gr_nonctx_len,
                                            const struct gp104_acr_slice *golden_slices,
-                                           void *workspace, size_t workspace_len);
+                                           void *workspace, size_t workspace_len,
+                                           u8 *shadow, size_t shadow_len);
 extern int nv_rs_gp104_provider_valid(void *lease, void *owner, const void *memory,
                                       const u8 *records);
 
@@ -412,6 +431,14 @@ static struct gp104_provider *gp104_provider_find(struct device *dev)
     return devres_find(dev, gp104_provider_release, NULL, NULL);
 }
 
+static void gp104_provider_invalidate(struct gp104_provider *provider)
+{
+    /* Only the first revoker of a committed provider owns the shadow.
+     * During capture the probe still owns it, including on a failed commit. */
+    if (atomic_xchg(&provider->state, GP104_REVOKED) == GP104_RETAINED)
+        gp104_release_shadow(&provider->images);
+}
+
 static void gp104_provider_revoke(struct pci_dev *pdev)
 {
     struct gp104_provider *provider;
@@ -420,7 +447,7 @@ static void gp104_provider_revoke(struct pci_dev *pdev)
         return;
     provider = gp104_provider_find(&pdev->dev);
     if (provider)
-        atomic_set(&provider->state, GP104_REVOKED);
+        gp104_provider_invalidate(provider);
 }
 
 /* No PCI configuration or MMIO read, power transition, command or retry.
@@ -444,7 +471,7 @@ static ssize_t gp104_lsfm_show(struct device *dev, struct device_attribute *attr
         (provider->images.scrubber && gp104_scrubber_image(provider->images.scrubber)) ||
         nv_rs_gp104_provider_valid(p->lease, p, provider->memory, provider->images.ls->data) ||
         atomic_read_acquire(&p->console_opens) <= 0 || READ_ONCE(p->console_released))
-        atomic_set(&provider->state, GP104_REVOKED);
+        gp104_provider_invalidate(provider);
     return sysfs_emit(buf, "%s\n", atomic_read_acquire(&provider->state) == GP104_RETAINED ?
                       "host-retained" : "unavailable");
 }
@@ -467,20 +494,31 @@ static int gp104_provider_prepare(struct nv_rs_retained *p, void *memory)
     provider->images.hs = NULL;
     provider->images.ls = NULL;
     provider->images.scrubber = NULL;
+    provider->images.shadow = NULL;
     atomic_set(&provider->state, GP104_PENDING);
     devres_add(dev, provider);
     return devm_device_add_group(dev, &gp104_provider_group);
 }
 
-/* Move, never reacquire, the two firmware references and PM pin. All
- * fallible work precedes publication under the PCI configuration lock. */
-static int gp104_provider_commit(struct nv_rs_retained *p, void *memory,
-                                 struct gp104_images *images)
+static struct gp104_provider *gp104_provider_pending(struct nv_rs_retained *p, void *memory)
 {
     struct gp104_provider *provider = gp104_provider_find(&p->pdev->dev);
 
     if (!provider || provider->console != p || provider->memory != memory ||
-        atomic_read(&provider->state) != GP104_PENDING ||
+        atomic_read_acquire(&provider->state) != GP104_PENDING)
+        return NULL;
+    return provider;
+}
+
+/* Transfer firmware, the optional private GR image and the PM pin together.
+ * All fallible work precedes publication under the PCI configuration lock. */
+static int gp104_provider_commit(struct nv_rs_retained *p, void *memory,
+                                 struct gp104_images *images)
+{
+    struct gp104_provider *provider = gp104_provider_pending(p, memory);
+
+    if (!provider || (gp104_residency_check && p->capture != provider) ||
+        gp104_residency_check != !!images->shadow ||
         nv_rs_gp104_provider_valid(p->lease, p, memory, images->ls->data) ||
         READ_ONCE(p->console_released))
         return -ESTALE;
@@ -491,6 +529,7 @@ static int gp104_provider_commit(struct nv_rs_retained *p, void *memory,
         provider->images.hs = NULL;
         provider->images.ls = NULL;
         provider->images.scrubber = NULL;
+        provider->images.shadow = NULL;
         for (i = 0; i < GP104_ACR_FW_COUNT; i++)
             provider->images.acr[i] = NULL;
         return -ESTALE;
@@ -498,6 +537,7 @@ static int gp104_provider_commit(struct nv_rs_retained *p, void *memory,
     images->hs = NULL;
     images->ls = NULL;
     images->scrubber = NULL;
+    images->shadow = NULL;
     {
         unsigned int i;
 
@@ -526,6 +566,21 @@ static int window_owned(void *lease, void *owner)
         (READ_ONCE(p->console_released) || !pm_runtime_active(&p->pdev->dev)))
         return -ESTALE;
     return rc;
+}
+
+/* The probe installs this exact provider after taking pci_cfg_access_trylock
+ * and clears it before unlocking. A historical provider cannot pass this gate. */
+static int gp104_capture_owned(void *lease, void *owner)
+{
+    struct nv_rs_retained *p = owner;
+    int rc = window_owned(lease, owner);
+
+    if (rc)
+        return rc;
+    if (!p->capture || p->capture->console != p ||
+        atomic_read_acquire(&p->capture->state) != GP104_PENDING)
+        return -ESTALE;
+    return 0;
 }
 
 static int window_run(struct nv_rs_retained *p, void *memory, struct gp104_images *fw)
@@ -561,6 +616,13 @@ static int window_run(struct nv_rs_retained *p, void *memory, struct gp104_image
          * and recovery. No waiting on another config owner or retry. */
         if (!pci_cfg_access_trylock(p->pdev))
             return -EBUSY;
+        if (gp104_residency_check) {
+            p->capture = gp104_provider_pending(p, memory);
+            if (!p->capture || !fw->shadow) {
+                rc = -ESTALE;
+                goto out;
+            }
+        }
         rc = window_owned(p->lease, p);
         if (rc)
             goto out;
@@ -603,11 +665,15 @@ static int window_run(struct nv_rs_retained *p, void *memory, struct gp104_image
                     golden_slices[i].ptr = fw->gr_golden[i]->data;
                     golden_slices[i].len = fw->gr_golden[i]->size;
                 }
-                rc = nv_rs_gp104_golden_check_window(p->lease, p, memory, window_owned,
+                rc = nv_rs_gp104_golden_check_window(p->lease, p, memory,
+                                                     gp104_residency_check ?
+                                                         gp104_capture_owned : window_owned,
                                                      fw->ls->data, fw->scrubber->data,
                                                      fw->scrubber->size, slices,
                                                      fw->gr_nonctx->data, fw->gr_nonctx->size,
-                                                     golden_slices, ws, GP104_ACR_WS_BYTES);
+                                                     golden_slices, ws, GP104_ACR_WS_BYTES,
+                                                     fw->shadow,
+                                                     fw->shadow ? GP104_GR_SHADOW_BYTES : 0);
             } else {
                 rc = nv_rs_gp104_fecs_check_window(p->lease, p, memory, window_owned,
                                                    fw->ls->data, fw->scrubber->data,
@@ -663,12 +729,17 @@ static int window_run(struct nv_rs_retained *p, void *memory, struct gp104_image
         rc = window_owned(p->lease, p);
         if (!rc)
             rc = gp104_provider_commit(p, memory, fw);
-        if (!rc)
+        if (!rc) {
             nv_rs_bringup_note(p->lease, 0x4c470d7e, 1);
+            if (gp104_residency_check)
+                nv_rs_bringup_note(p->lease, 0x4c470e76, 1);
+        }
     }
 out:
-    if (qualify)
+    if (qualify) {
+        p->capture = NULL;
         pci_cfg_access_unlock(p->pdev);
+    }
     if (!rc)
         nv_rs_bringup_note(p->lease, 0x4c470d60, 1);
     return rc;
@@ -810,6 +881,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * userspace open. Validate policy before even considering ReBAR. */
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
         return -EINVAL;
+    if (gp104_residency_check && !gp104_golden_check)
+        return -EINVAL;
     if (gp104_golden_check && (!gp104_fecs_check || gp104_vram_check || gp104_acr_check))
         return -EINVAL;
     if (gp104_fecs_check && (!gp104_nvdec_scrub || gp104_vram_check || gp104_acr_check))
@@ -886,6 +959,14 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                     error = gp104_verify_gr_golden(&fw);
             }
         }
+    }
+    /* Allocate before the display handoff. Until commit, every exit from
+     * this probe still has fw.hs and scrubs the copy in gp104_release_acr_fw,
+     * even if nv_rs_probe_selected returns success to preserve fbcon. */
+    if (!error && gp104_residency_check) {
+        fw.shadow = kvzalloc(GP104_GR_SHADOW_BYTES, GFP_KERNEL);
+        if (!fw.shadow)
+            error = -ENOMEM;
     }
     if (!error) {
         /* Pin the already active device across the private lease, FIFO
