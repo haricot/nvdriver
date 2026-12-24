@@ -51,11 +51,22 @@ unsafe extern "C" {
 /// not become reusable just because the PCI callback returned.
 pub(crate) struct Ledger {
     last: u64,
-    quarantined: bool,
+    pub(super) quarantined: bool,
     pin: Option<ManuallyDrop<(GpuLease, Physical)>>,
 }
 
 impl Ledger {
+    pub(super) fn consume(&mut self, generation: u64) -> Result<(), i32> {
+        if self.quarantined() {
+            return Err(-16);
+        }
+        if generation <= self.last {
+            return Err(-116);
+        }
+        self.last = generation;
+        Ok(())
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             last: 0,
@@ -228,19 +239,30 @@ pub(crate) unsafe fn run<F>(
 where
     F: FnOnce(&mut RetainedGpu<'_, '_>) -> Result<(), i32>,
 {
-    if ledger.quarantined() {
-        return Err(-16);
+    ledger.consume(offer.inventory.owner.id.generation.get())?;
+    // SAFETY: this is the only invocation with the just-consumed generation.
+    unsafe { run_consumed(ledger, offer, operation) }
+}
+
+/// # Safety
+/// Same requirements as run. The sender has already consumed this attempt
+/// before asking the Linux device core to enter the synchronous probe.
+#[inline(never)]
+pub(super) unsafe fn run_consumed<F>(
+    ledger: &mut Ledger,
+    offer: Handover<'_, '_>,
+    operation: F,
+) -> Result<(), i32>
+where
+    F: FnOnce(&mut RetainedGpu<'_, '_>) -> Result<(), i32>,
+{
+    if ledger.quarantined || ledger.last != offer.inventory.owner.id.generation.get() {
+        return Err(-116);
     }
     let pdev = offer.pdev;
     if pdev.is_null() {
         return Err(-19);
     }
-    let generation = offer.inventory.owner.id.generation.get();
-    if generation <= ledger.last {
-        return Err(-116);
-    }
-    // Consume on first attempt, even if Linux rejects this device.
-    ledger.last = generation;
     let mut scope = Scope {
         ledger,
         offer,

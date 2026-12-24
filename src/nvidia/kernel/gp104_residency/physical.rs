@@ -73,6 +73,8 @@ pub(crate) struct Physical {
     span: Range,
     parked: Option<handoff::Parked>,
     drained: bool,
+    #[cfg(any(not(test), feature = "host"))]
+    pub(super) gr: super::active_gr::Retirement,
 }
 
 impl Physical {
@@ -109,6 +111,10 @@ unsafe impl Exclusion for Physical {
 
     fn drain(&mut self, lease: &GpuLease, io: &mut GpuRegisters) -> Observation<Quiescence> {
         self.drained = false;
+        #[cfg(any(not(test), feature = "host"))]
+        if self.gr.verify_retired(lease).is_err() {
+            return Observation::Refused;
+        }
         let Some(parked) = &self.parked else {
             return Observation::Refused;
         };
@@ -128,6 +134,11 @@ unsafe impl Exclusion for Physical {
         }
         // SAFETY: begin pinned this lease and we still hold the GPU operation mutex.
         if unsafe { nv_rs_pci_gp104_compute_drain(lease.pci_token(), self.ticket) } != 0 {
+            return Observation::Refused;
+        }
+        // The firmware may still change CUR_CTX while the PCI drain runs.
+        #[cfg(any(not(test), feature = "host"))]
+        if self.gr.verify_retired(lease).is_err() {
             return Observation::Refused;
         }
         self.drained = true;
@@ -225,11 +236,13 @@ impl Storage<'_, Physical> {
                 span: layout.grant_range(),
                 parked: None,
                 drained: false,
+                #[cfg(any(not(test), feature = "host"))]
+                gr: Default::default(),
             },
         )));
         let result = self
             .take_empty(guard, inventory, ticket)
-            .and_then(|_| self.run_parked(guard, inventory, layout, operation));
+            .and_then(|_| self.run_parked(guard, inventory, &layout, operation));
         match result {
             Ok(outcome) => {
                 self.unpin();

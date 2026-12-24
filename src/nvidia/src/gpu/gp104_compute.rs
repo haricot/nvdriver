@@ -163,7 +163,7 @@ impl Layout {
 
     /// Full half-open interval the physical allocator would have to exclude,
     /// including user memory, BAR1 metadata, alignment padding and secure tail.
-    pub fn grant_range(self) -> Range {
+    pub fn grant_range(&self) -> Range {
         Range {
             start: self.heap.user_region().base,
             end: self.heap.internal().end,
@@ -235,7 +235,7 @@ pub struct Buffers {
 
 /// Identity of a promoted channel under its device lock. Software IDs and
 /// physical addresses are both needed (channel slots can be recycled).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq)]
 pub struct GrLink {
     pub gpu: u32,
     pub cid: u32,
@@ -247,6 +247,30 @@ pub struct GrLink {
     pub main: u64,
     pub bytes: u64,
     pub copy: u64,
+}
+
+impl GrLink {
+    // Keep channel identity and the context allocation separate. A single
+    // aggregate comparison emits a GOT reference to memcmp in the module.
+    #[inline(never)]
+    fn same_channel(&self, other: &Self) -> bool {
+        self.gpu == other.gpu
+            && self.cid == other.cid
+            && self.tsg == other.tsg
+            && self.gpfifo == other.gpfifo
+            && self.entries == other.entries
+    }
+}
+
+impl PartialEq for GrLink {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_channel(other)
+            && self.instance == other.instance
+            && self.root == other.root
+            && self.main == other.main
+            && self.bytes == other.bytes
+            && self.copy == other.copy
+    }
 }
 
 /// Read from the live channel table and checked PRAMIN transport. Never
@@ -704,7 +728,8 @@ pub trait RetainedProvider: pramin::Registers {
     fn drain_compute(&mut self) -> Observation<Quiescence>;
 }
 
-fn owner_attested<T>(id: CaptureId, observed: &Observation<T>) -> Result<&T, Error> {
+/// Accept only the owner's observation for this exact device and generation.
+pub fn owner_attested<T>(id: CaptureId, observed: &Observation<T>) -> Result<&T, Error> {
     match observed {
         Observation::Supplied {
             id: actual,
@@ -726,6 +751,7 @@ pub struct Retained<'a, P> {
     cache: engine_cache::Published<'a>,
     layout: &'a Layout,
     closing: bool,
+    dma_quarantined: bool,
 }
 
 impl<'a, P: RetainedProvider> Retained<'a, P> {
@@ -751,6 +777,7 @@ impl<'a, P: RetainedProvider> Retained<'a, P> {
             cache,
             layout,
             closing: false,
+            dma_quarantined: false,
         };
         let grants = held.pinned_grants()?;
         held.owner.acquire(*layout, grants)?;
@@ -875,10 +902,20 @@ impl<'a, P: RetainedProvider> Retained<'a, P> {
         result
     }
 
+    /// A failed DMA drain with no remaining retry handle cannot be cleared
+    /// by an unrelated idle sample. Preserve the residency and PCI pins.
+    pub fn quarantine_dma(&mut self) {
+        self.closing = true;
+        self.dma_quarantined = true;
+    }
+
     /// Stop producers before testing the in-flight slot. A pending launch
     /// keeps its GR image and all FIFO buffers pinned, even if an external
     /// provider would report an idle device. Only completion may still run.
     pub fn release_after_quiescence(&mut self) -> Result<(), Error> {
+        if self.dma_quarantined {
+            return Err(Error::Busy);
+        }
         if let Some(fifo) = self.owner.state.fifo.as_mut() {
             fifo.retiring = true;
             if fifo.pending.get().is_some() {

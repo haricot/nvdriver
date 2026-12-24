@@ -69,7 +69,7 @@ pub(crate) struct Page {
     pub(crate) fixture_put: u32,
 }
 
-fn errno(e: Error) -> i32 {
+pub(super) fn errno(e: Error) -> i32 {
     match e {
         Error::Backend(e) => e.0,
         Error::AddressWidth | Error::InvalidMapping => -34,
@@ -102,7 +102,7 @@ fn page_word(addr: u64) -> u32 {
 // The device owner holds a 32-bit context throughout the probe.
 // nv_rs_pci_dma_acquire refuses a different width while it is live.
 // EVO's 40-bit address encoding does not negotiate a wider PCI mask.
-const PROBE_DMA_BITS: u8 = 32;
+pub(super) const PROBE_DMA_BITS: u8 = 32;
 
 /// # Safety
 /// Caller owns and serializes the live PCI lease. Only a host fixture
@@ -115,7 +115,7 @@ unsafe fn allocate_memory(
     Ok((memory, h, page_word(addr)))
 }
 
-unsafe fn coherent(
+pub(super) unsafe fn coherent(
     pci: *mut core::ffi::c_void,
     width: u8,
     bytes: u64,
@@ -210,7 +210,7 @@ pub(crate) unsafe fn check_unpublished_pair(pci: *mut core::ffi::c_void) -> Resu
     result
 }
 
-fn cleanup(memory: &mut Manager<LinuxDma, 1>) -> Result<(), i32> {
+pub(super) fn cleanup(memory: &mut Manager<LinuxDma, 1>) -> Result<(), i32> {
     memory.release_all().map_err(errno)?;
     memory
         .backend_mut_if_empty()

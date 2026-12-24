@@ -155,11 +155,11 @@ pub const fn inst_block_word(phys_addr: u64, aperture: Aperture) -> u32 {
 
 /// _nv033430rm, Pascal GR +0xe68: validity is bit 31, target 29:28,
 /// page number 27:0. Bit 30 is not part of the decoded instance.
-pub(super) fn bound_video_instance(current: u32, inst: u64) -> bool {
+pub fn bound_video_instance(current: u32, inst: u64) -> bool {
     !is_pri_error(current) && current & 0xbfff_ffff == inst_block_word(inst, Aperture::Video)
 }
 
-pub(super) fn context_retired(current: u32) -> bool {
+pub fn context_retired(current: u32) -> bool {
     !is_pri_error(current) && current & 0x8000_0000 == 0
 }
 

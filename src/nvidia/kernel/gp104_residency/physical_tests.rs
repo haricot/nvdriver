@@ -6,6 +6,7 @@ use physical::Physical;
 #[path = "probe_tests.rs"]
 mod probe_tests;
 pub(crate) use probe_tests::with_test_probe;
+pub(crate) use probe_tests::with_test_cession;
 
 fn grants() -> Grants {
     let id = CaptureId {

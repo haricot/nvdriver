@@ -17,6 +17,23 @@ void fixture_probe_gpu(void *gpu, unsigned fault)
 
 unsigned fixture_probe_opened(void) { return transfer.opened; }
 
+/* The device core and contention on the pending request are exercised by
+ * the separate PCI fixture. Preserve the synchronous Rust callback here. */
+int nv_rs_pci_gp104_attach(void *dev, void *ctx,
+                          int (*deliver)(void *, void *, u32 *))
+{
+    u32 quarantine = 1;
+    int rc;
+    assert(dev == mock_pci && ctx && !transfer.opened);
+    if (transfer.probe_fault == 9) return -EBUSY;
+    if (transfer.probe_fault == 10) return 0;
+    rc = deliver(ctx, transfer.probe_fault == 11 ? NULL : dev, &quarantine);
+    if (transfer.probe_fault == 12) return -ESTALE;
+    if (transfer.probe_fault == 13) return deliver(ctx, dev, &quarantine);
+    assert(!quarantine || rc < 0);
+    return rc;
+}
+
 /* Deliberately break the callback contract to check the Rust boundary.
  * The Linux implementation and its own cleanup are tested in pci-mock. */
 int nv_rs_pci_gp104_compute_probe(void *dev, void *ctx,

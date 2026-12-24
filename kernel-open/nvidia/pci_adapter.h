@@ -18,6 +18,10 @@ bool nv_rs_pci_gp104_maxq(struct pci_dev *pdev);
  * display users independently. Never promote a console/observation lease.
  * The host apertures and active-power pin last through the final PCI put. */
 int nv_rs_pci_open_gp104_compute(struct pci_dev *pdev, struct nv_rs_pci **out);
+/* Kernel-private, synchronous dispatch from the surrendering allocator.
+ * The owner retains all exclusions even if the device core declines probe. */
+int nv_rs_pci_gp104_attach(struct pci_dev *pdev, void *ctx,
+                         int (*deliver)(void *ctx, void *pdev, u32 *quarantine));
 /* Internal dedicated probe, under the Linux device lock, before publication.
  * The caller excludes old clients and mappings until this call returns. The
  * synchronous callbacks run at most once in order, first before PCI open,

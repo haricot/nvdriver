@@ -913,6 +913,14 @@ static bool gp104_competing_paths(struct pci_dev *pdev)
 
 #include "gp104_compute_probe.h"
 
+#ifndef NV_RS_PCI_TEST_EDU
+static int gp104_attach_unbound(struct pci_dev *pdev)
+{
+    return device_driver_attach(&nv_rs_driver.driver, &pdev->dev);
+}
+#include "gp104_cession.h"
+#endif
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct gp104_images fw = {0};
@@ -921,6 +929,10 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     error = nv_rs_probe_admitted(pdev);
     if (error) return error;
+#ifndef NV_RS_PCI_TEST_EDU
+    error = gp104_dispatch(pdev);
+    if (error) return error;
+#endif
     /* Never evict a console via wildcard binding, normal startup or a
      * userspace open. Validate policy before even considering ReBAR. */
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)

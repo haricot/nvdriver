@@ -135,7 +135,73 @@ static void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 }
 
 #include "../../../kernel-open/nvidia/gp104_compute_probe.h"
+static int gp104_attach_unbound(struct pci_dev *p);
+#include "../../../kernel-open/nvidia/gp104_cession.h"
 #undef nv_rs_driver
+
+enum loan_fault { NO_MATCH, SENDER_BUSY, OTHER_TASK, WRONG_OBJECT,
+                  REFUSED_LOAN, ACCEPT_LOAN, POSITIVE, INCONSISTENT, QUARANTINE };
+static enum loan_fault loan_fault;
+static unsigned int deliveries;
+
+static int deliver_loan(void *ctx, void *raw, u32 *quarantine)
+{
+    struct pci_dev *p = raw;
+
+    CHECK(ctx == &probe && p == current && p->dev.locked && !deliveries++);
+    CHECK(gp104_dispatch(p) == -EBUSY);
+    CHECK(nv_rs_pci_gp104_attach(p, ctx, deliver_loan) == -EBUSY);
+    *quarantine = loan_fault == QUARANTINE;
+    if (loan_fault == POSITIVE) return 1;
+    if (loan_fault == REFUSED_LOAN) return -EPERM;
+    if (loan_fault == ACCEPT_LOAN)
+        return nv_rs_pci_gp104_compute_probe(p, ctx, probe_authorize, probe_transfer);
+    return 0;
+}
+
+static int gp104_attach_unbound(struct pci_dev *p)
+{
+    int rc;
+
+    CHECK(gp104_pending && !p->dev.locked);
+    if (loan_fault == NO_MATCH) return -ENODEV;
+    if (loan_fault == SENDER_BUSY) return -EBUSY;
+    device_lock(&p->dev);
+    if (loan_fault == OTHER_TASK) gp104_pending->task = NULL;
+    if (loan_fault == WRONG_OBJECT) gp104_pending->pdev = NULL;
+    rc = gp104_dispatch(p);
+    device_unlock(&p->dev);
+    return loan_fault == INCONSISTENT ? 0 : rc;
+}
+
+static void check_loan_dispatch(struct pci_dev *p)
+{
+    const int expected[] = {-ENODEV, -EBUSY, -EBUSY, -EBUSY, -EPERM, 0,
+                            -ESTALE, -ESTALE, -EBUSY};
+
+    memset(&probe, 0, sizeof(probe));
+    probe.fault = COMPLETE;
+    CHECK(!gp104_dispatch(p));
+    CHECK(nv_rs_pci_gp104_attach(p, NULL, deliver_loan) == -EINVAL);
+    CHECK(nv_rs_pci_gp104_attach(p, &probe, NULL) == -EINVAL);
+    pci_target = "*";
+    CHECK(nv_rs_pci_gp104_attach(p, &probe, deliver_loan) == -ENODEV);
+    pci_target = "0000:01:00.0";
+    for (loan_fault = NO_MATCH; loan_fault <= QUARANTINE; ++loan_fault) {
+        deliveries = 0;
+        CHECK(nv_rs_pci_gp104_attach(p, &probe, deliver_loan) == expected[loan_fault]);
+        CHECK(deliveries == (loan_fault >= REFUSED_LOAN));
+        CHECK(!gp104_pending && !p->dev.locked && !p->driver_data);
+        CHECK(gp104_blocked == (loan_fault >= POSITIVE));
+        if (gp104_blocked) {
+            CHECK(gp104_dispatch(p) == -EBUSY);
+            CHECK(nv_rs_pci_gp104_attach(p, &probe, deliver_loan) == -EBUSY);
+            gp104_blocked = false; /* destroy this synthetic board */
+        }
+    }
+    CHECK(probe.grants == 1 && probe.transfers == 1 && probe.removals == 1);
+    CHECK(!mock_pm_pins && !fixture_pci_module_refs && !acquired && !p->region);
+}
 
 static void check_gp104_probe(struct pci_dev *p)
 {
@@ -206,6 +272,9 @@ static void check_gp104_probe(struct pci_dev *p)
         *p = saved;
         rebar_pci_cmd = command;
     }
+    check_loan_dispatch(p);
+    *p = saved;
+    rebar_pci_cmd = command;
     mmio[0] = boot0;
     mmio[1] = boot1;
     mmio[0xa00/4] = boot42;

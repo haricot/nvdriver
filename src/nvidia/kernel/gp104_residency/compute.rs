@@ -4,12 +4,24 @@
 //! Exclusively owned empty lists can be transferred by the dedicated PCI
 //! owner. A parked diagnostic window can never issue these grants.
 use super::*;
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[path = "cession.rs"]
+pub(crate) mod cession;
 #[path = "inventory.rs"]
 mod inventory;
 #[cfg(not(nv_rs_edu_guest))]
 #[path = "physical.rs"]
 pub(crate) mod physical;
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[path = "regions.rs"]
+pub(crate) mod regions;
 // gp104_first_open_inputs supplies firmware mocks only, without an RM node.
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[path = "active_gr.rs"]
+pub(crate) mod active_gr;
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[path = "coherence.rs"]
+pub(crate) mod coherence;
 #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
 #[path = "probe.rs"]
 pub(crate) mod probe;
@@ -60,11 +72,8 @@ pub(crate) struct Inventory<'a> {
 }
 
 impl Inventory<'_> {
-    // The device table, including unrelated allocations, is independent of
-    // the protection inventory. Require one containing free region. Convert
-    // the whole half-open grant to _nv044000rm inclusive bounds exactly once.
     #[inline(never)]
-    fn stage_regions(&mut self) -> Result<Layout, i32> {
+    fn check_regions(&self) -> Result<Layout, i32> {
         let capacity = self.snapshot.capacity;
         let layout = Layout::from_inventory(
             capacity,
@@ -78,7 +87,22 @@ impl Inventory<'_> {
         require_clear_wpr(&self.snapshot, self.protections)?;
         validate_regions(self.regions, &self.snapshot, capacity.addressable_bytes())?;
         self.verify_allocations()?;
-        let span = layout.grant_range();
+        Ok(layout)
+    }
+
+    // Keep the projection in the caller's frame throughout the transaction.
+    // Only the two bounds are needed by the allocator.
+    #[inline(always)]
+    fn stage_regions(&mut self) -> Result<Layout, i32> {
+        let layout = self.check_regions()?;
+        self.stage_span(layout.grant_range())?;
+        Ok(layout)
+    }
+
+    // Require one containing free region. Convert the whole half-open
+    // grant to _nv044000rm inclusive bounds exactly once.
+    #[inline(never)]
+    fn stage_span(&mut self, span: nv_rs_core::mmu::vram::Range) -> Result<(), i32> {
         let old = self
             .regions
             .regions()
@@ -97,7 +121,7 @@ impl Inventory<'_> {
                 ..*old
             })
             .map_err(|_| -28)?;
-        Ok(layout)
+        Ok(())
     }
 }
 
@@ -262,7 +286,7 @@ impl<'a, E: Exclusion> Storage<'a, E> {
         let fwsec = inventory.registers.fwsec_scratch.ok_or(-22)?;
         self.capture_scheduler(guard, &inventory, fifo::State::Parked { fwsec })?;
         *self.held = Some(ManuallyDrop::new((self.lease.try_clone()?, owner)));
-        let result = self.run_parked(guard, &mut inventory, layout, operation);
+        let result = self.run_parked(guard, &mut inventory, &layout, operation);
         if guard.gp104_residency_io().0.occupied().is_none() {
             self.unpin();
         }
@@ -302,7 +326,7 @@ impl<'a, E: Exclusion> Storage<'a, E> {
         &mut self,
         guard: &mut LockedGpuRegisters,
         inventory: &mut Inventory<'_>,
-        layout: Layout,
+        layout: &Layout,
         operation: impl FnOnce(&mut Retained<'_, Provider<'_, E>>) -> Result<T, i32>,
     ) -> Result<Result<T, i32>, i32> {
         let fwsec = inventory.registers.fwsec_scratch.ok_or(-22)?;
@@ -315,7 +339,7 @@ impl<'a, E: Exclusion> Storage<'a, E> {
             lease,
             io,
             token: self.token,
-            layout: &layout,
+            layout,
             snapshot: &inventory.snapshot,
             fwsec,
             topology: &scheduler.topology,
@@ -325,7 +349,7 @@ impl<'a, E: Exclusion> Storage<'a, E> {
         // physical owner before reserving it. Publish the entire narrowed
         // table before exposing the first consumer under the same lock.
         let state = scheduler.compute.write(Default::default());
-        match Retained::acquire(state, slot, &mut provider, published, &layout) {
+        match Retained::acquire(state, slot, &mut provider, published, layout) {
             Ok(mut held) => {
                 inventory.regions.exchange_regions(inventory.scratch);
                 let result = operation(&mut held);
@@ -351,4 +375,4 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
-pub(crate) use tests::transfer::with_test_probe;
+pub(crate) use tests::transfer::{with_test_cession, with_test_probe};

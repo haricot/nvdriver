@@ -679,8 +679,10 @@ mod gp104_video {
 #[cfg(not(nv_rs_edu_guest))]
 mod gp104_transfer {
     use crate::{
+        gp104_residency::compute::{
+            active_gr, cession, coherence, physical::Physical, probe, Inventory, Provider, Storage,
+        },
         gpu::LockedGpuRegisters,
-        gp104_residency::compute::{physical::Physical, probe, Inventory, Provider, Storage},
     };
     use nv_rs_core::gpu::gp104_compute::{Error, Grants, Retained};
 
@@ -693,6 +695,32 @@ mod gp104_transfer {
         &mut Inventory<'_>,
         Client,
     ) -> Result<(), i32> = Storage::with_transfer::<()>;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_CEDE: unsafe fn(
+        &mut cession::Loan<'_, '_>,
+        &mut cession::Client<'_>,
+    ) -> Result<(), i32> = cession::nv_rs_gp104_cede;
+
+    type GrClient = fn(&mut active_gr::Active<'_>) -> Result<(), i32>;
+    type View<'a> =
+        crate::rmapi_engine::Gp104GrView<'a, crate::rmapi_node::kernel_alloc::KernelAlloc>;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_ACTIVE_GR: fn(
+        &mut probe::RetainedGpu<'_, '_>,
+        &nv_rs_core::gpu::gp10x_activation::Plan,
+        &View<'_>,
+        GrClient,
+    ) -> Result<(), i32> =
+        active_gr::with_active::<crate::rmapi_node::kernel_alloc::KernelAlloc, ()>;
+
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_COHERENCE: fn(
+        &mut probe::RetainedGpu<'_, '_>,
+        &nv_rs_core::gpu::gp10x_activation::Plan,
+        &View<'_>,
+        &mut dyn coherence::Device,
+        &mut dyn FnMut(&mut dyn coherence::Device) -> Result<(), i32>,
+    ) -> Result<(), i32> = coherence::nv_rs_gp104_before_copy;
     #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_GP104_PROBE: unsafe fn(
         &mut probe::Ledger,

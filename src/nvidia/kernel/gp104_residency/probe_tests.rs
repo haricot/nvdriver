@@ -3,6 +3,8 @@
 use super::*;
 use probe::{Handover, Ledger};
 
+include!("cession_tests.rs");
+
 unsafe extern "C" {
     fn fixture_probe_gpu(gpu: *mut c_void, fault: u32);
     fn fixture_probe_opened() -> u32;

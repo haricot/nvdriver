@@ -1182,3 +1182,50 @@ fn gp104_resident_pramin_copy_checks_grants_and_mappings() {
 
 include!("../../../tests/kernel-unit/pascal_submit.rs");
 include!("../../../tests/kernel-unit/sm61.rs");
+
+include!("gp104_residency/active_gr_tests.rs");
+include!("gp104_residency/coherence_integration_tests.rs");
+
+#[test]
+fn gp104_resident_cession_keeps_gr_bound_through_dma_probe() {
+    transfer::with_test_cession(|held, layout, pci| {
+        let mut tx = Model::registered(held, layout, pci).transaction();
+        tx.activate().unwrap();
+        let m = tx.backend();
+        active_gr_tests::bind(m);
+        use transfer::coherence::{
+            nv_rs_gp104_before_copy,
+            tests::{simulated, Fault},
+        };
+        let ClaimSource::Registered { held, .. } = &m.claim else {
+            panic!()
+        };
+        let mut copies = 0;
+        for fault in [Fault::NoAdmission, Fault::ReleaseOnly, Fault::None] {
+            let mut device = active_gr_tests::with_active(m, |active| {
+                Ok(simulated(active, m.mock.pci(), fault))
+            })
+            .unwrap();
+            let result = nv_rs_gp104_before_copy(
+                &mut held.borrow_mut(),
+                &compute_plan(m.layout, MAIN),
+                &Model::gr_view(&m.engine, &m.channels),
+                &mut device,
+                &mut |_| {
+                    copies += 1;
+                    Ok(())
+                },
+            );
+            match fault {
+                Fault::NoAdmission => assert_eq!(result, Err(-16)),
+                Fault::ReleaseOnly => assert_eq!(result, Err(-5)),
+                _ => result.unwrap(),
+            }
+            assert_eq!(copies, u32::from(fault == Fault::None));
+        }
+        active_gr_tests::unload(m);
+        tx.retire().unwrap();
+        Ok(())
+    })
+    .unwrap();
+}

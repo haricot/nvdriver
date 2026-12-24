@@ -34,14 +34,15 @@ fn read_range(io: &mut GpuRegisters) -> Result<RangeRegisters, i32> {
 
 // +ca8 supplies bounds, not a physical allocation or a WPR/VPR enable bit.
 // Require a separate explicit exclusion even if a different heap would fit.
-fn check_range(raw: RangeRegisters, snapshot: &ReservationSnapshot<'_>) -> Result<(), i32> {
-    let range = raw.decode();
-    if range.valid
-        && !snapshot.inventory.other.is_some_and(|ranges| {
-            ranges
-                .iter()
-                .any(|r| r.start <= range.start && range.end < r.end)
-        })
+pub(super) fn check_fwsec_range(
+    snapshot: &ReservationSnapshot<'_>,
+    start: u64,
+    last: u64,
+) -> Result<(), i32> {
+    if !snapshot
+        .inventory
+        .other
+        .is_some_and(|ranges| ranges.iter().any(|r| r.start <= start && last < r.end))
     {
         return Err(-16);
     }
@@ -66,7 +67,10 @@ pub(super) fn observe_scheduler(
             return Err(-116);
         }
     }
-    check_range(before, snapshot)?;
+    let range = before.decode();
+    if range.valid {
+        check_fwsec_range(snapshot, range.start, range.end)?;
+    }
     let capacity = init::read_capacity(io, None).map_err(|_| -5)?;
     if capacity.channels != 4096 {
         return Err(-116);

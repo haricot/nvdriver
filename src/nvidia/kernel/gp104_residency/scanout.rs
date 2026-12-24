@@ -24,10 +24,7 @@ pub(crate) fn check_bases(io: &mut GpuRegisters) -> Result<(), Failure> {
 // _nv044084rm invokes _nv060399rm *before* rereading the workspace.
 // Protect both ends of that possible copy. We never perform the move.
 // SCREEN is a conservative exclusion, not proof of the VESA mapping.
-pub(crate) fn check_ranges(
-    io: &mut GpuRegisters,
-    snapshot: &ReservationSnapshot<'_>,
-) -> Result<(), i32> {
+pub(crate) fn check_surface_inventory(snapshot: &ReservationSnapshot<'_>) -> Result<(), i32> {
     let inv = snapshot.inventory;
     if snapshot.capacity.addressable_bytes() != TOP
         || ![SCREEN, WORK, DEST].iter().all(|span| {
@@ -40,6 +37,14 @@ pub(crate) fn check_ranges(
     {
         return Err(-16);
     }
+    Ok(())
+}
+
+pub(crate) fn check_ranges(
+    io: &mut GpuRegisters,
+    snapshot: &ReservationSnapshot<'_>,
+) -> Result<(), i32> {
+    check_surface_inventory(snapshot)?;
     check_bases(io).map_err(|_| -116)
 }
 

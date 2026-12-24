@@ -134,7 +134,7 @@ fn board_unlocked(expected: u32, f: impl FnOnce(*mut c_void, *mut gpu::KernelGpu
 
 const HIGH: u64 = 0x1d30_0000;
 
-fn table() -> RegionTable {
+pub(super) fn table() -> RegionTable {
     RegionTable::from_regions(&[
         Region {
             base: 0,
@@ -157,7 +157,10 @@ fn table() -> RegionTable {
     .unwrap()
 }
 
-fn inventory<'a>(regions: &'a mut RegionTable, scratch: &'a mut RegionTable) -> Inventory<'a> {
+pub(super) fn inventory<'a>(
+    regions: &'a mut RegionTable,
+    scratch: &'a mut RegionTable,
+) -> Inventory<'a> {
     let id = CaptureId {
         gpu_id: 0x100,
         generation: 1u64.try_into().unwrap(),
@@ -595,7 +598,6 @@ fn rechecks_parked_routes_and_scratch_while_held() {
         });
     }
 }
-
 
 #[path = "physical_tests.rs"]
 pub(crate) mod transfer;
