@@ -2391,8 +2391,16 @@ fn golden_check_trial_success_sparse_and_quarantine() {
     ok_sim.fecs_mode = true;
     let mut slot = Model::storage();
     let mut rep = GoldenTrialReport::empty();
-    slot.run_golden_check_trial_into(&mut ok_sim, &blob, &fw, &gr_nonctx, &golden, &mut ws, &mut rep)
-        .unwrap();
+    slot.run_golden_check_trial_into(
+        &mut ok_sim,
+        &blob,
+        &fw,
+        &gr_nonctx,
+        &golden,
+        &mut ws,
+        &mut rep,
+    )
+    .unwrap();
     assert!(rep.golden_context_built());
     assert_eq!(rep.fecs.fecs_context_bytes, 0xeb100);
     assert_eq!(rep.attrib_bytes, 0x52_7400);
@@ -2450,13 +2458,7 @@ fn golden_check_trial_success_sparse_and_quarantine() {
         let mut q_rep = GoldenTrialReport::empty();
         assert_eq!(
             slot.run_golden_check_trial_into(
-                &mut q_sim,
-                &blob,
-                &fw,
-                &gr_nonctx,
-                &golden,
-                &mut ws,
-                &mut q_rep
+                &mut q_sim, &blob, &fw, &gr_nonctx, &golden, &mut ws, &mut q_rep
             ),
             Err(-116),
             "case {case}"

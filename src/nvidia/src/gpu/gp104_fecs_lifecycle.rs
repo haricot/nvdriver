@@ -941,10 +941,7 @@ fn start_fecs_and_discover(
     if is_pri_error(ctx_bytes)
         || ctx_bytes < 0x1000
         || !ctx_bytes.is_multiple_of(0x100)
-        || u64::from(ctx_bytes)
-            .div_ceil(0x1000)
-            .saturating_mul(0x1000)
-            > internal_span_bytes
+        || u64::from(ctx_bytes).div_ceil(0x1000).saturating_mul(0x1000) > internal_span_bytes
     {
         return Err(FecsStageError::FecsDiscoverInvalid);
     }
@@ -2274,7 +2271,9 @@ mod tests {
                 0x1700 => self.bar0_window,
                 0x7_0000 => 0,
                 0x10_0c80 => {
-                    if self.golden_tlb_timeout && self.fecs_started && (self.pmc & GR_RESET_BIT) != 0
+                    if self.golden_tlb_timeout
+                        && self.fecs_started
+                        && (self.pmc & GR_RESET_BIT) != 0
                     {
                         0
                     } else {
@@ -2522,14 +2521,14 @@ mod tests {
                                 let inst = self.fecs_bind_inst;
                                 let pde3 = rd64(&self.vram, inst + 0x200) & !0xfff;
                                 let wfi_va = rd64(&self.vram, inst + 0x210) & !0xfff;
-                                let pde2 = (rd64(&self.vram, pde3 + ((wfi_va >> 47) & 3) * 8) >> 8)
+                                let pde2 =
+                                    (rd64(&self.vram, pde3 + ((wfi_va >> 47) & 3) * 8) >> 8) << 12;
+                                let pde1 = (rd64(&self.vram, pde2 + ((wfi_va >> 38) & 0x1ff) * 8)
+                                    >> 8)
                                     << 12;
-                                let pde1 =
-                                    (rd64(&self.vram, pde2 + ((wfi_va >> 38) & 0x1ff) * 8) >> 8)
-                                        << 12;
-                                let pde0 =
-                                    (rd64(&self.vram, pde1 + ((wfi_va >> 29) & 0x1ff) * 8) >> 8)
-                                        << 12;
+                                let pde0 = (rd64(&self.vram, pde1 + ((wfi_va >> 29) & 0x1ff) * 8)
+                                    >> 8)
+                                    << 12;
                                 let pte4k =
                                     (rd64(&self.vram, pde0 + ((wfi_va >> 21) & 0xff) * 16 + 8)
                                         >> 8)
@@ -2542,7 +2541,8 @@ mod tests {
                                     128u64
                                 };
                                 for i in 0..count {
-                                    self.vram.insert(ctx_phys + 0x20 + i * 4, 0x5a00_0001 + i as u32);
+                                    self.vram
+                                        .insert(ctx_phys + 0x20 + i * 4, 0x5a00_0001 + i as u32);
                                 }
                                 self.fecs_mbox0 = 0x01;
                             }
