@@ -505,9 +505,9 @@ unsafe extern "C" {
     );
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_set_gcx_support(gpu_id: u32, gc6: bool, gcoff: bool);
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_lock();
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32, static_end: u64);
@@ -4465,10 +4465,6 @@ pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool
 /// timed out ([`flush_gpu_tlb`]) (caller defers).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
-    unsafe extern "C" {
-        fn nv_rs_rmapi_node_trylock() -> i32;
-        fn nv_rs_rmapi_node_unlock();
-    }
     unsafe {
         if nv_rs_rmapi_node_trylock() == 0 {
             return false;
@@ -4729,9 +4725,6 @@ pub(crate) struct RmapiNodeLockGuard;
 impl RmapiNodeLockGuard {
     #[inline(always)]
     pub(crate) unsafe fn acquire() -> Self {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-        }
         unsafe { nv_rs_rmapi_node_lock() };
         Self
     }
@@ -4740,9 +4733,6 @@ impl RmapiNodeLockGuard {
 impl Drop for RmapiNodeLockGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_unlock();
-        }
         unsafe { nv_rs_rmapi_node_unlock() };
     }
 }
@@ -4753,6 +4743,7 @@ mod test_locks {
         pub(super) static AFTER_LOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
         pub(super) static AFTER_UNLOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
         pub(super) static LOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        pub(super) static BUSY_ONCE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     #[unsafe(no_mangle)]
@@ -4763,9 +4754,13 @@ mod test_locks {
         }
     }
 
-    /// The host has no contention: a try always takes the node mutex.
+    /// Simulate contention once without invoking a successful lock hook.
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
+        if BUSY_ONCE.replace(false) {
+            return 0;
+        }
+        nv_rs_rmapi_node_lock();
         1
     }
 
@@ -4775,6 +4770,11 @@ mod test_locks {
             hook();
         }
     }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) fn test_busy_next_node_trylock() {
+    test_locks::BUSY_ONCE.set(true);
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -6167,6 +6167,28 @@ unsafe fn live_rmapi_node_ref<'a>() -> Option<&'a Node> {
     }
 }
 
+/// Probe runs under the PCI device lock. Never wait here for a node user
+/// that might itself enter PCI. No GPU lock, allocation or callbacks.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn check_gpu_vacancy(gpu: u32) -> Result<(), i32> {
+    // SAFETY: the module initializes the node before PCI registration.
+    // The trylock protects both global references until the guard drops.
+    unsafe {
+        if nv_rs_rmapi_node_trylock() != 1 {
+            return Err(EBUSY);
+        }
+        let _lock = RmapiNodeLockGuard;
+        let node = live_rmapi_node_ref().ok_or(-19)?;
+        let engines = &*ptr::addr_of!(LIVE_ENGINES);
+        if node.retains_gpu(gpu) || engines.retains_gpu(gpu) {
+            return Err(EBUSY);
+        }
+        memory_os::check_mapping_vacancy(gpu)?;
+        crate::uvm_node::check_gpu_vacancy(&node.gpus, gpu)
+    }
+}
+
 /// Returns an exclusive reference to the initialized, aligned global RM API node.
 ///
 /// # Safety
@@ -6249,6 +6271,13 @@ impl Drop for TestRmapiNode {
 pub(crate) fn lock_test_engine_pool() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap()
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) fn with_vacant_node_for_test(run: impl FnOnce()) {
+    let _lock = lock_test_engine_pool();
+    let _node = test_rmapi_node();
+    run();
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]

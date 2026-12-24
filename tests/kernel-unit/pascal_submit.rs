@@ -27,7 +27,7 @@ fn userd(tx: &Transaction<Model>, field: u64, write: Option<u32>) -> Result<u32,
         || ch.gpfifo != PAGES.fifo
         || ch.userd
             != m.engine
-                .pascal_userd_slot(GPU, ch.id)?
+                .pascal_userd_slot(m.layout.binding().id.gpu_id, ch.id)?
                 .ok_or(status::INVALID_STATE)?
                 .1
     {
@@ -59,6 +59,11 @@ fn queue_access<T>(
     tx: &Transaction<Model>,
     op: impl FnOnce(&mut roundtrip::Channel<'_>, u32, u32, u32) -> T,
 ) -> Result<T, NvStatus> {
+    let (get, put, signal) = queue_sample(tx)?;
+    tx.backend().gp104_queue(|q| op(q, get, put, signal))
+}
+
+fn queue_sample(tx: &Transaction<Model>) -> Result<(u32, u32, u32), NvStatus> {
     let m = tx.backend();
     let get = userd(tx, USERD_GP_GET, None)?;
     let put = userd(tx, USERD_GP_PUT, None)?;
@@ -67,7 +72,7 @@ fn queue_access<T>(
         .engine
         .pramin_read32_checked(addr)
         .ok_or(status::INVALID_STATE)?;
-    m.gp104_queue(|q| op(q, get, put, signal))
+    Ok((get, put, signal))
 }
 
 struct Packet {
@@ -164,7 +169,12 @@ impl Packet {
                     }
                     Ok(())
                 },
-                || queue_access(tx, |_, get, put, signal| (get, put, signal)),
+                || match (&tx.backend().claim, &self.request) {
+                    // The Add verifier just checked live mappings and lease.
+                    // Never re-enter a borrowed Retained during this sample.
+                    (ClaimSource::Registered { .. }, Request::Add(_)) => queue_sample(tx),
+                    _ => queue_access(tx, |_, get, put, signal| (get, put, signal)),
+                },
                 |next| {
                     // Model the two ordering points around the one USERD
                     // write (libcuda 0x460af0). The emulator checks SFENCE.
@@ -268,7 +278,11 @@ struct Fetched {
     payload: u32,
 }
 
-fn transport_packet() -> (Transaction<Model>, Packet, [u8; 16]) {
+fn transport_packet() -> (
+    Transaction<Model<'static, 'static, 'static>>,
+    Packet,
+    [u8; 16],
+) {
     // Transport-only canary, never interpreted.
     (
         Model::maxq().transaction(),
@@ -405,10 +419,10 @@ fn gp104_resident_rejects_lost_gr_even_after_repair() {
         assert_eq!(userd(&tx, USERD_GP_PUT, None).unwrap(), 0);
         assert_eq!(userd(&tx, USERD_GP_GET, None).unwrap(), 0);
         e.pramin_write32_checked(addr, original).unwrap();
-        assert!(m.owner.occupied());
+        assert!(m.claim.occupied());
         assert!(queue_access(&tx, |_, _, _, _| ()).is_err());
         tx.retire().unwrap();
-        assert!(!tx.backend().owner.occupied());
+        assert!(!tx.backend().claim.occupied());
     }
 }
 
@@ -613,7 +627,7 @@ fn gp104_resident_challenge_release_alone_never_confirms_data() {
         e.pramin_write32_checked(addr, original).unwrap();
         m.mock.with(|io| io.fail_bus_flush_after = None);
         assert!(packet.completion(&tx).is_err());
-        assert!(m.owner.occupied());
+        assert!(m.claim.occupied());
         tx.retire().unwrap();
     }
 }

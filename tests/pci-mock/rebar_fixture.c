@@ -19,6 +19,7 @@ static struct { struct screen_info screen; } sysfb_primary_display;
 static struct pci_driver own = {"nvidia_rs"};
 static unsigned int checks;
 #define CHECK(v) do { assert(v); checks++; } while (0)
+#include "gp104_probe_fixture.h"
 
 static void set_bar_len(struct resource *r, resource_size_t len)
 {
@@ -112,6 +113,7 @@ static void check_gp104_compute(struct pci_dev *p)
     CHECK(nv_rs_pci_open_gp104_compute(p, &lease) == -ENODEV && !lease);
     sysfb_primary_display.screen.lfb_base = 0x90000000; /* unrelated display */
 #endif
+    check_gp104_probe(p);
     mock_pm_inactive = true;
     CHECK(nv_rs_pci_open_gp104_compute(p, &lease) == -ENODEV && !lease);
     mock_pm_inactive = false;
@@ -139,6 +141,11 @@ static void check_gp104_compute(struct pci_dev *p)
 
     CHECK(!nv_rs_pci_open_gp104_compute(p, &lease));
     CHECK(mock_pm_pins == 1 && p->region == 2 && acquired == 10 && !p->cfg_held);
+    current = NULL;
+    CHECK(nv_rs_pci_read32(lease, 0, &value) == -EACCES && !p->cfg_held);
+    CHECK(nv_rs_pci_dma_acquire(lease, 32) == -EBUSY && !lease->dma_users);
+    CHECK(nv_rs_pci_gp104_compute_begin(lease, &token) == -EACCES && !token && !p->cfg_held);
+    current = p;
     CHECK(!nv_rs_pci_read32(lease, 0, &value) && !p->cfg_held);
     CHECK(nv_rs_pci_write32(lease, 0, 0) == -ESTALE);
     CHECK(!nv_rs_pci_dma_acquire(lease, 32));

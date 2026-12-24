@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Kernel-unit only. Uses the real RM channel table and LiveEngine with the
 // in-memory PCI/VRAM provider. No driver device, Falcon or GPU execution.
+use crate::gp104_residency::compute::{self as transfer, probe::RetainedGpu};
 use core::num::NonZeroU64;
 use nv_rs_core::{
     fifo::load::BAR1_USERD_BASE,
@@ -229,12 +230,59 @@ fn rm_ok(status: NvStatus) -> Result<(), NvStatus> {
     }
 }
 
-struct Model {
-    mock: MockPraminGuard,
+struct Isolated {
     owner: Owner,
     cache: EngineCache<10>,
-    layout: Layout,
     grants: Cell<Grants>,
+}
+
+type ListPairs = [[u64; 2]; MAX_RUNLISTS];
+
+// The registered test must not create another Owner, cache or reservation.
+// Both paths drive the same LiveEngine, RM table and SM61 interpreter.
+enum ClaimSource<'op, 'slot, 'io> {
+    Isolated(Box<Isolated>),
+    Registered {
+        held: RefCell<&'op mut RetainedGpu<'slot, 'io>>,
+        binding: Binding,
+        pairs: Option<ListPairs>,
+        released: bool,
+    },
+}
+
+fn fixture_cache(
+    c: &EngineCache<10>,
+) -> Result<nv_rs_core::mmu::engine_cache::Published<'_>, NvStatus> {
+    c.published(c.owner()).map_err(|_| status::INVALID_STATE)
+}
+
+impl ClaimSource<'_, '_, '_> {
+    fn isolated(&self) -> &Isolated {
+        let Self::Isolated(local) = self else {
+            panic!("isolated fixture required")
+        };
+        local
+    }
+
+    fn isolated_mut(&mut self) -> &mut Isolated {
+        let Self::Isolated(local) = self else {
+            panic!("isolated fixture required")
+        };
+        local
+    }
+
+    fn occupied(&self) -> bool {
+        match self {
+            Self::Isolated(local) => local.owner.occupied(),
+            Self::Registered { released, .. } => !released,
+        }
+    }
+}
+
+struct Model<'op, 'slot, 'io> {
+    mock: MockPraminGuard,
+    claim: ClaimSource<'op, 'slot, 'io>,
+    layout: Layout,
     engine: LiveEngine,
     channels: Channels,
     published: bool,
@@ -242,9 +290,10 @@ struct Model {
     sparse: bool,
     stale_group_copy: bool,
     wrong_buffer: bool,
+    foreign_controller: bool,
 }
 
-impl Model {
+impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
     fn maxq() -> Self {
         let id = maxq_id(1);
         let snap = snap_after_scrub();
@@ -253,7 +302,38 @@ impl Model {
         cache
             .construct_gp104(cache.owner(), &gp104_fifo_topology())
             .unwrap();
-        let mock = MockPraminGuard::install();
+        let claim = ClaimSource::Isolated(Box::new(Isolated {
+            owner: Owner::new(GPU),
+            cache,
+            grants: Cell::new(modeled_grants(id)),
+        }));
+        Self::for_claim(claim, layout, MockPraminGuard::install())
+    }
+
+    fn registered(
+        held: &'op mut RetainedGpu<'slot, 'io>,
+        layout: Layout,
+        pci: *mut c_void,
+    ) -> Self {
+        assert!(!pci.is_null());
+        let claim = ClaimSource::Registered {
+            held: RefCell::new(held),
+            binding: layout.binding(),
+            pairs: None,
+            released: false,
+        };
+        // One PCI token and one transfer claim. The C fixture models parking
+        // and restoring the seven lists, while engine accesses (PRAMIN, BAR1
+        // and scheduling) stay in the separate Rust simulation.
+        Self::for_claim(claim, layout, MockPraminGuard::install_for(pci))
+    }
+
+    fn for_claim(
+        claim: ClaimSource<'op, 'slot, 'io>,
+        layout: Layout,
+        mock: MockPraminGuard,
+    ) -> Self {
+        let snap = snap_after_scrub();
         mock.with(|m| {
             let [size, base] = snap.fwsec_scratch.unwrap();
             m.plain_regs.insert(u64::from(FWSEC_SCRATCH_BASE), size);
@@ -265,10 +345,8 @@ impl Model {
         });
         Self {
             mock,
-            owner: Owner::new(GPU),
-            cache,
+            claim,
             layout,
-            grants: Cell::new(modeled_grants(id)),
             engine: LiveEngine::new(),
             channels: Channels::new_in(),
             published: false,
@@ -276,6 +354,7 @@ impl Model {
             sparse: false,
             stale_group_copy: false,
             wrong_buffer: false,
+            foreign_controller: false,
         }
     }
 
@@ -284,22 +363,24 @@ impl Model {
     }
 
     fn stage_engine(&mut self, plan: &Plan) -> Result<(), NvStatus> {
-        let layout = self
-            .owner
-            .bound_layout(&self.layout, self.grants.get())
-            .ok_or(status::INVALID_STATE)?;
+        let layout = match &mut self.claim {
+            ClaimSource::Isolated(local) => {
+                local.owner.bound_layout(&self.layout, local.grants.get())
+            }
+            ClaimSource::Registered { held, .. } => held.get_mut().bound_layout(),
+        }
+        .ok_or(status::INVALID_STATE)?;
         let a = plan.allocations();
         let engine = &mut self.engine;
         engine
             .activate_legacy(
-                GPU,
+                plan.binding().id.gpu_id,
                 self.mock.pci(),
                 legacy_hal::chip::profile_for_chip(ChipId::Gp104),
                 u64::from(a.main_context_word()),
                 layout,
             )
             .map_err(|_| status::INVALID_STATE)?;
-        let pool = engine.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
         if self.wrong_buffer {
             engine.runlist_bufs[6][1] = engine.runlist_bufs[0][0];
         }
@@ -307,38 +388,56 @@ impl Model {
             self.layout.tables().start,
             plan.binding().projection.internal().end
         );
-        let reported = engine
-            .read_pri_register(0x2008)
-            .ok_or(status::INVALID_STATE)?;
-        self.owner
-            .bind_runtime_memory(
-                plan,
-                self.grants.get(),
-                gp104_compute::EngineMemory {
-                    userd: Range {
-                        start: pool.data,
-                        end: pool.data + pool.bytes,
-                    },
-                    dummy: engine.dummy_page,
-                    runlists: &mut engine.runlist_bufs,
-                    main: engine.gr_ctx_vram,
-                    main_bytes: engine.gr_ctx_sizes[0].size,
-                    cursor: engine.vram_cursor,
-                },
-                &self
-                    .cache
-                    .published(self.cache.owner())
-                    .map_err(|_| status::INVALID_STATE)?,
-                reported,
-            )
-            .map_err(|_| status::INVALID_STATE)
+        match &mut self.claim {
+            ClaimSource::Isolated(local) => {
+                let (actual, reported) = engine.gp104_memory()?;
+                let cache = fixture_cache(&local.cache)?;
+                local
+                    .owner
+                    .bind_runtime_memory(plan, local.grants.get(), actual, &cache, reported)
+                    .map_err(|_| status::INVALID_STATE)
+            }
+            ClaimSource::Registered { held, pairs, .. } => {
+                let held = held.get_mut();
+                if self.foreign_controller {
+                    // Route the foreign token only to the thread-local mock.
+                    // Holding its exclusive borrow traps even an attempted
+                    // engine register read before controller validation.
+                    let mut tag = 0u8;
+                    let foreign = core::ptr::from_mut(&mut tag).cast();
+                    let pci = core::mem::replace(&mut engine.pci, foreign);
+                    assert_ne!(pci, foreign);
+                    let result = ACTIVE_MOCK_PCI.with(|active| {
+                        assert_eq!(active.replace(foreign), pci);
+                        let result = self.mock.with(|_| engine.bind_gp104_memory(held, plan));
+                        active.set(pci);
+                        result
+                    });
+                    engine.pci = pci;
+                    assert_eq!(result, Err(status::INVALID_STATE));
+                    assert!(held.bound_layout().is_none());
+                    return result;
+                }
+                engine.bind_gp104_memory(held, plan)?;
+                *pairs = Some(engine.runlist_bufs);
+                Ok(())
+            }
+        }
     }
 
     fn fifo_matches(&self) -> bool {
-        self.cache.published(self.cache.owner()).is_ok_and(|cache| {
-            self.owner
-                .fifo_matches(self.grants.get(), &cache, &self.engine.runlist_bufs)
-        })
+        let actual = &self.engine.runlist_bufs;
+        match &self.claim {
+            ClaimSource::Isolated(local) => fixture_cache(&local.cache)
+                .is_ok_and(|cache| local.owner.fifo_matches(local.grants.get(), &cache, actual)),
+            // Per-word model checks cannot reborrow the provider from inside
+            // its own staging callback. Compare all addresses to the set
+            // accepted at binding. Each queue entry separately revalidates
+            // the actual owner, lease, topology, addresses and GR mappings.
+            ClaimSource::Registered {
+                pairs, released, ..
+            } => !released && pairs.as_ref() == Some(actual),
+        }
     }
 
     fn prepare_resident_gr(&mut self, plan: &Plan) -> Result<(), NvStatus> {
@@ -395,7 +494,7 @@ impl Model {
             &channel::GroupRequest {
                 client: CLIENT,
                 handle: TSG,
-                gpu: GPU,
+                gpu: plan.binding().id.gpu_id,
                 va_mode: 0,
                 params: &group_params,
                 internal: &internal,
@@ -442,7 +541,7 @@ impl Model {
                 parent: TSG,
                 parent_is_group: true,
                 va_mode: 0,
-                gpu: GPU,
+                gpu: plan.binding().id.gpu_id,
                 admin: false,
                 allow_sysmem_userd: false,
                 owner: channel::IsolationId(1),
@@ -472,7 +571,12 @@ impl Model {
             (ch.runlist, ch.pascal_bar1_userd, ch.gpfifo),
             (0, true, FIFO_VA)
         );
-        assert_eq!(ch.userd, e.pascal_userd_slot(GPU, ch.id)?.unwrap().1);
+        assert_eq!(
+            ch.userd,
+            e.pascal_userd_slot(plan.binding().id.gpu_id, ch.id)?
+                .unwrap()
+                .1
+        );
         let mut promote = [0; 560];
         le::idx::put_u32(&mut promote, 16, CHANNEL);
         le::idx::put_u32(&mut promote, 40, 1);
@@ -484,20 +588,24 @@ impl Model {
             e.pramin_write32_checked(phys + size - 4, 0).unwrap();
         }
         let view = Self::gr_view(e, table);
-        let cache = self
-            .cache
-            .published(self.cache.owner())
-            .map_err(|_| status::INVALID_STATE)?;
-        self.owner
-            .pin_resident_gr(
-                plan,
-                ATTRIB,
-                self.grants.get(),
-                &cache,
-                &e.runlist_bufs,
-                &view,
-            )
-            .map_err(|_| status::INVALID_STATE)
+        match &mut self.claim {
+            ClaimSource::Isolated(local) => {
+                let cache = fixture_cache(&local.cache)?;
+                local.owner.pin_resident_gr(
+                    plan,
+                    ATTRIB,
+                    local.grants.get(),
+                    &cache,
+                    &e.runlist_bufs,
+                    &view,
+                )
+            }
+            ClaimSource::Registered { held, .. } => {
+                held.get_mut()
+                    .pin_resident_gr(plan, ATTRIB, &e.runlist_bufs, &view)
+            }
+        }
+        .map_err(|_| status::INVALID_STATE)
     }
 
     fn gr_view<'a>(
@@ -516,36 +624,53 @@ impl Model {
         &self,
         op: impl FnOnce(&mut roundtrip::Channel<'_>) -> T,
     ) -> Result<T, NvStatus> {
-        let cache = self
-            .cache
-            .published(self.cache.owner())
-            .map_err(|_| status::INVALID_STATE)?;
-        self.owner
-            .with_launch_queue(
-                self.grants.get(),
-                &cache,
-                &self.engine.runlist_bufs,
-                &Self::gr_view(&self.engine, &self.channels),
-                op,
-            )
-            .ok_or(status::INVALID_STATE)
+        let view = Self::gr_view(&self.engine, &self.channels);
+        let actual = &self.engine.runlist_bufs;
+        match &self.claim {
+            ClaimSource::Isolated(local) => {
+                let cache = fixture_cache(&local.cache)?;
+                local
+                    .owner
+                    .with_launch_queue(local.grants.get(), &cache, actual, &view, op)
+            }
+            ClaimSource::Registered { held, .. } => held
+                .try_borrow_mut()
+                .map_err(|_| status::INVALID_STATE)?
+                .with_launch_queue(actual, &view, op),
+        }
+        .ok_or(status::INVALID_STATE)
     }
 }
 
-impl activation::Backend for Model {
+impl activation::Backend for Model<'_, '_, '_> {
     fn binding(&self) -> Option<Binding> {
         let binding = self.layout.binding();
-        self.grants.get().covers(binding.id).then_some(binding)
+        match &self.claim {
+            ClaimSource::Isolated(local) => {
+                local.grants.get().covers(binding.id).then_some(binding)
+            }
+            // The transfer callback keeps its capture through the final
+            // transaction step. A binding identifies it but cannot issue I/O.
+            ClaimSource::Registered { binding, .. } => Some(*binding),
+        }
     }
     fn prepare(&mut self, step: Step, plan: &Plan) -> Result<(), NvStatus> {
         if self.layout.binding() != plan.binding() {
             return Err(status::INVALID_STATE);
         }
         match step {
-            Step::Reserve => self
-                .owner
-                .acquire(self.layout, self.grants.get())
-                .map_err(|_| status::INVALID_STATE),
+            Step::Reserve => match &mut self.claim {
+                ClaimSource::Isolated(local) => local
+                    .owner
+                    .acquire(self.layout, local.grants.get())
+                    .map_err(|_| status::INVALID_STATE),
+                // Storage::with_transfer acquired this claim before invoking us.
+                ClaimSource::Registered { held, .. } => held
+                    .get_mut()
+                    .bound_layout()
+                    .map(|_| ())
+                    .ok_or(status::INVALID_STATE),
+            },
             Step::InitializeInternal => self.stage_engine(plan),
             Step::PrepareEngines => self.prepare_resident_gr(plan),
             Step::StageConsumers => self.open_compute_channel(plan),
@@ -587,17 +712,24 @@ impl activation::Backend for Model {
                 self.quiesced = true;
             }
             Undo::DiscardPrivateState => self.engine.clear_and_free(),
-            Undo::ReleaseReservations if self.owner.occupied() => {
-                self.mock
-                    .with(|m| {
-                        self.owner.release_after_quiescence(
+            Undo::ReleaseReservations if self.claim.occupied() => {
+                assert!(self.quiesced && !self.published);
+                match &mut self.claim {
+                    ClaimSource::Isolated(local) => self.mock.with(|m| {
+                        local.owner.release_after_quiescence(
                             &self.layout,
-                            self.grants.get(),
+                            local.grants.get(),
                             self.quiesced,
                             m,
                         )
-                    })
-                    .map_err(|_| status::INVALID_STATE)?;
+                    }),
+                    ClaimSource::Registered { held, released, .. } => {
+                        let outcome = held.get_mut().release_after_quiescence();
+                        *released = outcome.is_ok();
+                        outcome
+                    }
+                }
+                .map_err(|_| status::INVALID_STATE)?;
             }
             Undo::ReleaseReservations => {}
         }
@@ -610,7 +742,7 @@ fn gp104_resident_sm61_channel() {
     let mut tx = Model::maxq().transaction();
     tx.activate().unwrap();
     let m = tx.backend();
-    assert!(tx.is_active() && m.published && m.owner.occupied());
+    assert!(tx.is_active() && m.published && m.claim.occupied());
     assert!(m.engine.present(GPU));
     assert_eq!(m.engine.used_runlists, 1);
     assert_eq!(m.engine.runlist_entries, 2);
@@ -626,11 +758,14 @@ fn gp104_resident_sm61_channel() {
     }
     assert!(ceiling >= m.engine.gr_ctx_vram + 0xec000);
     assert_eq!(m.engine.runlist_bufs[7..], [[0; 2]; 9]);
-    let cache = m.cache.published(m.cache.owner()).unwrap();
+    let local = m.claim.isolated();
+    let cache = fixture_cache(&local.cache).unwrap();
     for index in 0..m.engine.runlist_bufs.len() {
         let mut changed = m.engine.runlist_bufs;
         changed[index][1] ^= 0x1000;
-        assert!(!m.owner.fifo_matches(m.grants.get(), &cache, &changed));
+        assert!(!local
+            .owner
+            .fifo_matches(local.grants.get(), &cache, &changed));
     }
     assert!(m.mock.with(|io| io.reg_writes.iter().any(|&(reg, value)| {
         reg == RUNLIST_BASE_REG && value == (m.engine.runlist_bufs[0][0] >> 12) as u32
@@ -639,7 +774,7 @@ fn gp104_resident_sm61_channel() {
     assert_eq!(m.engine.runlist_pending[0], [false; 2]);
     tx.retire().unwrap();
     let m = tx.backend();
-    assert!(!m.published && !m.owner.occupied() && !m.engine.present(GPU));
+    assert!(!m.published && !m.claim.occupied() && !m.engine.present(GPU));
     assert_eq!(
         m.mock
             .with(|m| (m.bar1_block, m.plain_regs[&u64::from(BAR1_USERD_BASE)])),
@@ -652,11 +787,46 @@ fn gp104_resident_sm61_channel() {
 }
 
 #[test]
+fn gp104_resident_transfer_rejects_stale_group_before_scheduling() {
+    reject_transfer_before_publication(Step::StageConsumers, |model| model.stale_group_copy = true);
+}
+
+#[test]
+fn gp104_resident_transfer_rejects_foreign_controller_before_engine_read() {
+    reject_transfer_before_publication(Step::InitializeInternal, |model| {
+        model.foreign_controller = true
+    });
+}
+
+fn reject_transfer_before_publication(expected: Step, inject: impl FnOnce(&mut Model)) {
+    transfer::with_test_probe(|held, layout, pci| {
+        let mut model = Model::registered(held, layout, pci);
+        inject(&mut model);
+        let mut tx = model.transaction();
+        assert!(matches!(
+            tx.activate(),
+            Err(activation::ActivationError::Failed {
+                step,
+                cleanup: None,
+                ..
+            }) if step == expected
+        ));
+        assert_eq!(tx.phase(), activation::Phase::Retired);
+        let m = tx.backend();
+        assert!(!m.published && m.quiesced && !m.claim.occupied());
+        assert!(!m.engine.present(layout.binding().id.gpu_id));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn gp104_resident_requires_fresh_exclusive_grants_and_complete_protections() {
     use nv_rs_core::gpu::gp104_compute::Error;
     let mut m = Model::maxq();
     let id = maxq_id(1);
-    let grants = m.grants.get();
+    let local = m.claim.isolated_mut();
+    let grants = local.grants.get();
     let layout = m.layout;
     let next = compute_layout(maxq_id(2), snap_after_scrub(), 32 << 20).unwrap();
     let a = compute_plan(layout, MAIN);
@@ -703,41 +873,47 @@ fn gp104_resident_requires_fresh_exclusive_grants_and_complete_protections() {
     );
     let mut missing = grants;
     missing.vram = None;
-    assert_eq!(m.owner.acquire(layout, missing), Err(Error::Grants));
+    assert_eq!(local.owner.acquire(layout, missing), Err(Error::Grants));
     for index in 0..grants.fifo.len() {
         let mut partial = grants;
         partial.fifo[index] = None;
-        assert_eq!(m.owner.acquire(layout, partial), Err(Error::Grants));
+        assert_eq!(local.owner.acquire(layout, partial), Err(Error::Grants));
         partial.fifo[index] = Some(maxq_id(2));
-        assert_eq!(m.owner.acquire(layout, partial), Err(Error::Grants));
+        assert_eq!(local.owner.acquire(layout, partial), Err(Error::Grants));
     }
-    assert!(!m.owner.occupied());
-    m.owner.acquire(layout, grants).unwrap();
+    assert!(!local.owner.occupied());
+    local.owner.acquire(layout, grants).unwrap();
     assert_eq!(
-        m.owner.acquire(next, modeled_grants(maxq_id(2))),
+        local.owner.acquire(next, modeled_grants(maxq_id(2))),
         Err(Error::Residency(residency::Error::Busy))
     );
-    assert!(m.owner.bound_layout(&next, grants).is_none());
+    assert!(local.owner.bound_layout(&next, grants).is_none());
     m.mock.with(|io| {
         assert_eq!(
-            m.owner.release_after_quiescence(&layout, grants, false, io),
+            local
+                .owner
+                .release_after_quiescence(&layout, grants, false, io),
             Err(Error::Busy)
         );
         assert_eq!(
-            m.owner.release_after_quiescence(&layout, missing, true, io),
+            local
+                .owner
+                .release_after_quiescence(&layout, missing, true, io),
             Err(Error::Binding)
         );
-        assert!(m.owner.occupied());
-        m.owner
+        assert!(local.owner.occupied());
+        local
+            .owner
             .release_after_quiescence(&layout, grants, true, io)
             .unwrap();
         assert_eq!(
-            m.owner.acquire(layout, grants),
+            local.owner.acquire(layout, grants),
             Err(Error::Residency(residency::Error::StaleCapture))
         );
         let fresh = modeled_grants(maxq_id(2));
-        m.owner.acquire(next, fresh).unwrap();
-        m.owner
+        local.owner.acquire(next, fresh).unwrap();
+        local
+            .owner
             .release_after_quiescence(&next, fresh, true, io)
             .unwrap();
     });
@@ -752,7 +928,7 @@ fn gp104_resident_rejects_foreign_cache_or_changed_fifo_capacity() {
             foreign
                 .construct_gp104(foreign.owner(), &gp104_fifo_topology())
                 .unwrap();
-            model.cache = foreign;
+            model.claim.isolated_mut().cache = foreign;
         } else {
             model.mock.with(|m| {
                 m.plain_regs
@@ -768,7 +944,7 @@ fn gp104_resident_rejects_foreign_cache_or_changed_fifo_capacity() {
                 ..
             })
         ));
-        assert!(!tx.backend().published && !tx.backend().owner.occupied());
+        assert!(!tx.backend().published && !tx.backend().claim.occupied());
     }
 }
 
@@ -786,7 +962,7 @@ fn gp104_resident_rejects_an_aliased_fifo_pair_before_scheduling() {
         })
     ));
     assert!(tx.backend().mock.with(|io| io.runlist_writes.is_empty()));
-    assert!(!tx.backend().owner.occupied());
+    assert!(!tx.backend().claim.occupied());
 }
 
 #[test]
@@ -822,13 +998,26 @@ fn gp104_resident_no_publication_without_userd_or_a_complete_image() {
             retry_failed_drain(&mut tx);
         }
         assert_eq!(tx.phase(), activation::Phase::Retired);
-        assert!(!tx.backend().owner.occupied() && !tx.backend().published);
+        assert!(!tx.backend().claim.occupied() && !tx.backend().published);
     }
 }
 
 #[test]
 fn gp104_resident_holds_reservations_until_quiescence_retry() {
-    let mut tx = Model::maxq().transaction();
+    fail_then_retry_quiescence(Model::maxq());
+}
+
+#[test]
+fn gp104_resident_transfer_holds_reservations_until_quiescence_retry() {
+    transfer::with_test_probe(|held, layout, pci| {
+        fail_then_retry_quiescence(Model::registered(held, layout, pci));
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn fail_then_retry_quiescence(model: Model) {
+    let mut tx = model.transaction();
     tx.activate().unwrap();
     tx.backend()
         .mock
@@ -840,16 +1029,22 @@ fn gp104_resident_holds_reservations_until_quiescence_retry() {
 fn retry_failed_drain(tx: &mut Transaction<Model>) {
     assert_eq!(tx.phase(), activation::Phase::Quarantined);
     assert_eq!(tx.pending_cleanup(), Some(Undo::QuiesceHardware));
-    assert!(!tx.backend().published && tx.backend().owner.occupied());
+    assert!(!tx.backend().published && tx.backend().claim.occupied());
     assert!(tx.backend().engine.pt_quiescence_unconfirmed());
     assert!(tx.backend().fifo_matches());
+    if let ClaimSource::Registered { held, .. } = &tx.backend().claim {
+        // Check the retained owner itself before allowing the retry.
+        assert!(held
+            .borrow_mut()
+            .fifo_matches(&tx.backend().engine.runlist_bufs));
+    }
     tx.backend().mock.with(|io| {
         io.fail_sched_restore_write = false;
         io.fail_runlist_write = None;
     });
     tx.retire().unwrap();
     assert_eq!(tx.phase(), activation::Phase::Retired);
-    assert!(!tx.backend().owner.occupied());
+    assert!(!tx.backend().claim.occupied());
 }
 
 const INPUT: u64 = PAGES.input;
@@ -860,7 +1055,7 @@ fn mapped_page(tx: &Transaction<Model>, va: u64) -> Result<(u64, u64), NvStatus>
     let e = &m.engine;
     if !tx.is_active()
         || !m.published
-        || !m.owner.occupied()
+        || !m.claim.occupied()
         || !m.fifo_matches()
         || e.live_pascal_userd().is_none()
         || !(FIFO_VA..=PAGES.push).contains(&va)
@@ -967,16 +1162,17 @@ fn gp104_resident_pramin_copy_checks_grants_and_mappings() {
     );
     m.mock
         .with(|io| io.write64(pte, default_space_vram_pte(phys, 0, false, false)));
-    let grants = m.grants.get();
+    let local = m.claim.isolated();
+    let grants = local.grants.get();
     let mut lost = grants;
     lost.fifo[6] = None;
-    m.grants.set(lost);
+    local.grants.set(lost);
     assert!(!tx.is_active());
     assert!(copy_page(&tx, OUTPUT, &mut bytes, true).is_err());
     assert!(tx.retire().is_err());
-    assert!(tx.backend().owner.occupied());
+    assert!(tx.backend().claim.occupied());
     assert_eq!(tx.pending_cleanup(), Some(Undo::CloseAdmission));
-    tx.backend().grants.set(grants);
+    tx.backend().claim.isolated().grants.set(grants);
     assert!(copy_page(&tx, OUTPUT, &mut bytes, true).is_err());
     tx.retire().unwrap();
     assert!(copy_page(&tx, INPUT, &mut readback, false).is_err());

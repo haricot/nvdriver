@@ -6756,6 +6756,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             || self.classes.has_client_gpu_backing_ref(client, gpu_id)
     }
 
+    /// Check the local RM before publishing a new PCI owner. Detached
+    /// devices can still have file references, exported objects or pending
+    /// mappings. A negative result describes only this node at this instant.
+    pub fn retains_gpu(&self, gpu: u32) -> bool {
+        gpu == 0
+            || self.gpus.instance_gen(gpu).is_some()
+            || self.server.any_client_depends_on(gpu)
+            || self.classes.retains_gpu(gpu)
+            || self
+                .exports
+                .attached_owners
+                .iter()
+                .flatten()
+                .any(|a| a.has(gpu))
+            || self
+                .exports
+                .slots
+                .iter()
+                .flatten()
+                .any(|s| s.entry.gpu_id == gpu || s.mem.as_ref().is_some_and(|m| m.gpu == gpu))
+            || self
+                .pending_post_dma_record
+                .as_ref()
+                .is_some_and(|m| m.refers_to_gpu(gpu))
+    }
+
     /// Returns `true` if `client` is a live client owned by `owner`.
     pub fn client_owned_by(&self, client: u32, owner: u64) -> bool {
         self.server.client_owner(client) == Some(owner)

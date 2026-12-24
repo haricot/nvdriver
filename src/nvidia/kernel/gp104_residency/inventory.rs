@@ -1,9 +1,37 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(test, allow(unexpected_cfgs))]
 //! Cross-check independent owner records before reserving the compute heap.
 //! No allocation, register access or inference of empty reservation classes.
 use super::Inventory;
 use crate::gp10x_reservation_audit::ReservationAudit;
 use nv_rs_core::mmu::vram::Range;
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[path = "inventory_tests.rs"]
+mod tests;
+
+pub(super) const TARGET: (u32, u8, u8, u8) = (0, 1, 0, 0);
+
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+pub(super) const fn target_gpu() -> u32 {
+    let (domain, bus, slot, function) = TARGET;
+    crate::gpu::PciIdentity {
+        domain,
+        bus,
+        slot,
+        function,
+        is_virtfn: false,
+    }
+    .gpu_id()
+}
+
+/// Called before opening the dedicated Max-Q adapter, while PCI serializes
+/// probe and before creating a GPU or taking its operation mutex. A vacancy
+/// cannot prove cession by a different driver, nor authorize VRAM reuse.
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+pub(super) fn check_local_vacancy() -> Result<(), i32> {
+    crate::rmapi_node::check_gpu_vacancy(target_gpu())
+}
 
 impl Inventory<'_> {
     /// The forward check in validate_regions excludes every known claim

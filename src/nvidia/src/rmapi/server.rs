@@ -300,6 +300,10 @@ impl Client {
     fn owned_by(&self, owner: u64) -> bool {
         self.owner == owner
     }
+
+    fn depends_on_gpu(&self, gpu_id: u32) -> bool {
+        self.gpus_overflow || self.gpus.contains(&gpu_id)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -888,7 +892,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(client) = self.clients[slot].as_mut() else {
             return;
         };
-        if client.gpus_overflow || client.gpus.contains(&gpu_id) {
+        if client.depends_on_gpu(gpu_id) {
             return;
         }
         if let Some(empty) = client.gpus.iter_mut().find(|g| **g == 0) {
@@ -908,7 +912,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         self.clients[slot]
             .as_ref()
-            .is_some_and(|client| client.gpus_overflow || client.gpus.contains(&gpu_id))
+            .is_some_and(|client| client.depends_on_gpu(gpu_id))
+    }
+    /// Includes clients that already freed all handles on this GPU. Scan all
+    /// files without truncating the result to a caller-sized handle array.
+    pub(super) fn any_client_depends_on(&self, gpu_id: u32) -> bool {
+        self.clients
+            .iter()
+            .flatten()
+            .any(|client| client.depends_on_gpu(gpu_id))
     }
     /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
     /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,

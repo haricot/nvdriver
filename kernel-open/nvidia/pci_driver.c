@@ -817,9 +817,9 @@ static void nv_rs_gp104_release_private(void *lease)
 }
 
 static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw);
+static struct pci_driver nv_rs_driver;
 
 #ifdef CONFIG_PCI_IOV
-static struct pci_driver nv_rs_driver;
 static struct workqueue_struct *nv_rs_sriov_wq;
 static DEFINE_MUTEX(nv_rs_sriov_guard_lock);
 static LIST_HEAD(nv_rs_sriov_disabling_list);
@@ -871,12 +871,8 @@ static bool nv_rs_sriov_teardown_pending(const struct pci_dev *pdev)
 }
 #endif
 
-static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+static int nv_rs_probe_admitted(struct pci_dev *pdev)
 {
-    struct gp104_images fw = {0};
-    int error;
-    (void)id;
-    if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
 #ifdef CONFIG_PCI_IOV
     if (nv_rs_sriov_teardown_pending(pdev)) {
         dev_info(&pdev->dev,
@@ -894,6 +890,37 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  pdev->subsystem_vendor, pdev->subsystem_device);
         return -ENODEV;
     }
+    return 0;
+}
+
+#ifndef NV_RS_PCI_TEST_EDU
+static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev);
+
+static bool gp104_competing_paths(struct pci_dev *pdev)
+{
+    return gp104_display_handoff || gp104_pmu_observe || gp104_retained_console ||
+           gp104_schedule_window || gp104_nvdec_observe || gp104_nvdec_capacity ||
+           gp104_nvdec_qualify || gp104_nvdec_scrub || gp104_vram_check ||
+           gp104_acr_check || gp104_fecs_check || gp104_golden_check ||
+           gp104_residency_check || gp104_dma_observe || gp104_scan_observe ||
+           gp104_surface_observe || nv_rs_runtime_engines() || nv_rs_live_pci_irq() ||
+           nv_rs_gp104_cold_topology() || nv_rs_gp104_protection_diagnostic() ||
+           nv_rs_pascal_cold_post_unverified() || nv_rs_hardware_inventory() ||
+           nv_rs_bringup_level() || nv_rs_bringup_bar1() ||
+           nv_rs_gpu_pm_quarantine_state(nv_rs_pdev_gpu_id(pdev)) != NV_RS_PM_QUARANTINE_NONE;
+}
+#endif
+
+#include "gp104_compute_probe.h"
+
+static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+    struct gp104_images fw = {0};
+    int error;
+    (void)id;
+    if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
+    error = nv_rs_probe_admitted(pdev);
+    if (error) return error;
     /* Never evict a console via wildcard binding, normal startup or a
      * userspace open. Validate policy before even considering ReBAR. */
     if ((gp104_pmu_observe || gp104_dma_observe) && !gp104_display_handoff)
@@ -1026,21 +1053,8 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
                  "verify hardware support and follow the approved SR-IOV bring-up procedure before enabling VFs\n");
     }
 #endif
-    error = nv_rs_pci_read32(lease, 0, &info.boot0);
+    error = nv_rs_probe_boot(lease, &info, gp104_pmu_observe || gp104_dma_observe);
     if (error) goto fail_lease;
-    error = nv_rs_pci_read32(lease, 4, &info.boot1);
-    if (error) goto fail_lease;
-    error = nv_rs_pci_read32(lease, 0xa00, &info.boot42);
-    if (error) goto fail_lease;
-    if (info.boot0 == U32_MAX || info.boot42 == U32_MAX ||
-        (info.boot0 >> 20) == 0xbadU || (info.boot42 >> 20) == 0xbadU) {
-        error = -ENODEV; goto fail_lease;
-    }
-    if ((gp104_pmu_observe || gp104_dma_observe) &&
-        (info.boot0 >> 20 != 0x134 || info.boot42 >> 20 == 0xbad)) {
-        error = -ENODEV;
-        goto fail_lease;
-    }
     /* The BAR0 lease is valid but still private. No owner, RM node,
      * operation mutex or open callback can race the platform removal. */
     if (gp104_dma_observe) {
@@ -1142,9 +1156,7 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
                      sample.cpuctl_end, sample.dmactl_end, sample.idle_end);
         }
     }
-    info.vendor = pdev->vendor; info.device = pdev->device;
-    info.subvendor = pdev->subsystem_vendor; info.subdevice = pdev->subsystem_device;
-    error = nv_rs_gpu_owner_create(lease, &info, &owner);
+    error = nv_rs_register_probe(pdev, lease, &info, &owner);
     if (error) goto fail_lease;
     if (nv_rs_acpi_power_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register ACPI power notifier\n");
@@ -1183,8 +1195,7 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
                  : "Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)\n");
     return 0;
 fail_lease:
-    nv_rs_pci_mark_removed(lease);
-    nv_rs_pci_put(lease);
+    nv_rs_gp104_release_private(lease);
     return error;
 }
 #ifdef CONFIG_PCI_IOV

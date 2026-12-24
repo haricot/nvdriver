@@ -164,18 +164,60 @@ fn sm61_text(dump: &str, cubin: &[u8]) -> Vec<u8> {
 #[test]
 #[ignore = "compile the SM61 cubin with tools/gp104/sm61_offline.sh"]
 fn gp104_resident_cubin_sm61() {
+    run_sm61_model(Model::maxq(), sm61_image());
+}
+
+#[test]
+#[ignore = "compile the SM61 cubin with tools/gp104/sm61_offline.sh"]
+fn gp104_resident_transfer_cubin_sm61() {
+    // Load external fixtures before entering the registered transfer.
+    let image = sm61_image();
+    transfer::with_test_probe(|held, layout, pci| {
+        assert_eq!(layout.binding().id.gpu_id, 0x100);
+        run_sm61_model(Model::registered(held, layout, pci), image);
+        Ok(())
+    })
+    .unwrap();
+}
+
+struct Sm61Image {
+    dump: String,
+    code: Vec<u8>,
+    vectors: Option<Vec<u8>>,
+}
+
+fn sm61_image() -> Sm61Image {
     let path = std::path::PathBuf::from(std::env::var_os("NV_RS_GP104_SM61_DUMP").unwrap());
     let dump = std::fs::read_to_string(&path).unwrap();
-    let mut code = sm61_text(&dump, &std::fs::read(path.with_extension("cubin")).unwrap());
+    let code = sm61_text(&dump, &std::fs::read(path.with_extension("cubin")).unwrap());
     let vectors = std::env::var_os("NV_RS_GP104_SM61_ORACLE").map(|path| {
         let bytes = std::fs::read(path).unwrap();
         assert_eq!(bytes.len(), 3 * 624);
         bytes
     });
+    Sm61Image {
+        dump,
+        code,
+        vectors,
+    }
+}
+
+fn run_sm61_model(model: Model, image: Sm61Image) {
+    let Sm61Image {
+        dump,
+        mut code,
+        vectors,
+    } = image;
     let program = sm61_program(&dump);
-    let mut tx = Model::maxq().transaction();
+    let mut tx = model.transaction();
     tx.activate().unwrap();
     let generation = tx.backend().engine.runtime_gen;
+    let m = tx.backend();
+    assert!(m.published && m.claim.occupied() && m.fifo_matches());
+    assert_eq!(m.engine.gpu_id, m.layout.binding().id.gpu_id);
+    assert_eq!(m.engine.pci, m.mock.pci());
+    let lists = m.engine.runlist_bufs;
+    let link = gp104_compute::GrReadback::gr_link(&Model::gr_view(&m.engine, &m.channels)).unwrap();
     for (i, (threads, delta)) in [(32, 1), (257, 0x8000_0001), (1024, u32::MAX)]
         .into_iter()
         .enumerate()
@@ -228,8 +270,15 @@ fn gp104_resident_cubin_sm61() {
         assert_eq!(output[4 * threads..], guards[4 * threads..]);
         copy_page(&tx, INPUT, &mut output, false).unwrap();
         assert_eq!(input, output);
-        assert_eq!(tx.backend().engine.runtime_gen, generation);
+        let m = tx.backend();
+        assert_eq!(m.engine.runtime_gen, generation);
+        assert!(m.claim.occupied() && m.fifo_matches());
+        assert_eq!(m.engine.runlist_bufs, lists);
+        assert!(
+            gp104_compute::GrReadback::gr_link(&Model::gr_view(&m.engine, &m.channels))
+                == Some(link)
+        );
     }
     tx.retire().unwrap();
-    assert!(!tx.backend().owner.occupied());
+    assert!(!tx.backend().claim.occupied());
 }

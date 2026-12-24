@@ -66,6 +66,7 @@ typedef struct { bool held; } raw_spinlock_t;
     assert((lock)->held && (flags) == 1); (lock)->held = false; \
 } while (0)
 struct kref {unsigned int count;};
+static inline unsigned int kref_read(const struct kref *k) { return k->count; }
 static void kref_init(struct kref*k){k->count=1;}
 static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
@@ -121,6 +122,7 @@ unsigned int device, subsystem_vendor, subsystem_device;
 bool is_virtfn;
 int current_state;
 bool offline, cfg_held;
+void *driver_data;
 u32 config_bars[6];
 #endif
 };

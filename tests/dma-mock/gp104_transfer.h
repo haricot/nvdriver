@@ -5,7 +5,40 @@ static struct {
     unsigned wcursor, vcursor, ignore;
     u32 wpr[16], vpr[4], writes[14];
     struct nv_rs_pci *pci;
+    void *gpu;
+    unsigned probe_fault, opened;
 } transfer;
+
+void fixture_probe_gpu(void *gpu, unsigned fault)
+{
+    transfer.gpu = gpu;
+    transfer.probe_fault = fault;
+}
+
+unsigned fixture_probe_opened(void) { return transfer.opened; }
+
+/* Deliberately break the callback contract to check the Rust boundary.
+ * The Linux implementation and its own cleanup are tested in pci-mock. */
+int nv_rs_pci_gp104_compute_probe(void *dev, void *ctx,
+        int (*authorize)(void *, void *),
+        int (*enter)(void *, void *, void *, void *))
+{
+    unsigned fault = transfer.probe_fault;
+    int rc;
+    assert(dev == mock_pci && ctx && transfer.gpu);
+    if (fault == 1) return enter(ctx, dev, dev, transfer.gpu);
+    if (fault == 2) return 0;
+    rc = authorize(ctx, fault == 3 ? NULL : dev);
+    if (rc) return rc;
+    if (fault == 4) return authorize(ctx, dev);
+    if (fault == 5) return 0;
+    transfer.opened++;
+    rc = enter(ctx, fault == 6 ? NULL : dev,
+               fault == 7 ? (void *)&transfer : dev, transfer.gpu);
+    if (rc) return rc;
+    if (fault == 8) return -ESTALE;
+    return transfer.returned && !transfer.held ? 0 : -ESTALE;
+}
 
 void fixture_transfer_init(const u32 *wpr, const u32 *vpr, unsigned ignore)
 {

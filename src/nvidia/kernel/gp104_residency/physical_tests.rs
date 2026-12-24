@@ -3,6 +3,10 @@
 use super::*;
 use physical::Physical;
 
+#[path = "probe_tests.rs"]
+mod probe_tests;
+pub(crate) use probe_tests::with_test_probe;
+
 fn grants() -> Grants {
     let id = CaptureId {
         gpu_id: 0x100,
@@ -57,7 +61,8 @@ fn discard_synthetic_pin(storage: &mut Storage<'_, Physical>) {
 fn each_grant_is_needed_before_the_first_register_access() {
     board(|lease, guard| {
         let mut scheduler = scheduler();
-        let mut storage = Storage::<Physical>::adopt(lease, &mut scheduler).unwrap();
+        let mut pin = None;
+        let mut storage = Storage::<Physical>::adopt(lease, &mut scheduler, &mut pin).unwrap();
         let mut regions = table();
         let mut scratch = RegionTable::new();
         for i in 0..8 {
@@ -74,13 +79,13 @@ fn each_grant_is_needed_before_the_first_register_access() {
                 } else {
                     missing.fifo[i] = old;
                 }
-                let input = inventory(&mut regions, &mut scratch);
+                let mut input = inventory(&mut regions, &mut scratch);
                 configure(0, input.registers);
                 // SAFETY: synthetic grants and an exclusively held mock.
                 unsafe {
                     let before = fixture_register_accesses();
                     let result: Result<(), i32> =
-                        storage.with_transfer(guard, &missing, input, |_| panic!());
+                        storage.with_transfer(guard, &missing, &mut input, |_| panic!());
                     assert_eq!(result, Err(-116));
                     assert_eq!(fixture_register_accesses(), before);
                 }
@@ -96,15 +101,16 @@ fn partial_or_rotated_cycle_invalidates_the_receipt_even_after_recovery() {
     for case in 0..3 {
         board_with_writes(7, |lease, guard| {
             let mut scheduler = scheduler();
-            let mut storage = Storage::<Physical>::adopt(lease, &mut scheduler).unwrap();
+            let mut pin = None;
+            let mut storage = Storage::<Physical>::adopt(lease, &mut scheduler, &mut pin).unwrap();
             let mut regions = table();
             let mut scratch = RegionTable::new();
-            let input = inventory(&mut regions, &mut scratch);
+            let mut input = inventory(&mut regions, &mut scratch);
             configure(0, input.registers);
             // SAFETY: the serial mock can inject a read failure or rotate
             // the cursor independently of the payload.
             let result = unsafe {
-                storage.with_transfer(guard, &grants(), input, |held| {
+                storage.with_transfer(guard, &grants(), &mut input, |held| {
                     match case {
                         0 => fixture_mmio_fail_read(0x100cd0),
                         1 => fixture_transfer_rotate(1, 0),
@@ -133,14 +139,15 @@ fn partial_or_rotated_cycle_invalidates_the_receipt_even_after_recovery() {
 fn same_owner_park_borrow_drain_resume_and_return_client_error() {
     board_with_writes(14, |lease, guard| {
         let mut scheduler = scheduler();
-        let mut storage = Storage::<Physical>::adopt(lease, &mut scheduler).unwrap();
+        let mut pin = None;
+        let mut storage = Storage::<Physical>::adopt(lease, &mut scheduler, &mut pin).unwrap();
         let mut regions = table();
         let mut scratch = RegionTable::new();
-        let input = inventory(&mut regions, &mut scratch);
+        let mut input = inventory(&mut regions, &mut scratch);
         configure(0, input.registers);
         // SAFETY: exclusive test owner, synthetic empty lists and in-memory allocator.
         let result: Result<(), i32> = unsafe {
-            storage.with_transfer(guard, &grants(), input, |held| {
+            storage.with_transfer(guard, &grants(), &mut input, |held| {
                 assert!(held.bound_layout().is_some());
                 outcome(0, 7);
                 fixture_set_dma_pending(true);
@@ -163,7 +170,7 @@ fn same_owner_park_borrow_drain_resume_and_return_client_error() {
             storage.with_transfer(
                 guard,
                 &grants(),
-                inventory(&mut regions, &mut scratch),
+                &mut inventory(&mut regions, &mut scratch),
                 |_| panic!(),
             )
         };
@@ -176,14 +183,15 @@ fn ignored_write_at_every_step_keeps_the_exclusions_and_stops() {
     for step in 1..=14 {
         board_with_writes(step, |lease, guard| {
             let mut scheduler = scheduler();
-            let mut storage = Storage::<Physical>::adopt(lease, &mut scheduler).unwrap();
+            let mut pin = None;
+            let mut storage = Storage::<Physical>::adopt(lease, &mut scheduler, &mut pin).unwrap();
             let mut regions = table();
             let mut scratch = RegionTable::new();
-            let input = inventory(&mut regions, &mut scratch);
+            let mut input = inventory(&mut regions, &mut scratch);
             configure(step, input.registers);
             // SAFETY: failures affect only this synthetic lease and register map.
             let result = unsafe {
-                storage.with_transfer(guard, &grants(), input, |held| {
+                storage.with_transfer(guard, &grants(), &mut input, |held| {
                     assert!(step > 7);
                     held.release_after_quiescence().unwrap();
                     Ok(())
@@ -202,7 +210,8 @@ fn deny_unregistered_console_partial_inventory_changed_protection_and_live_chann
     for case in 0..6 {
         board(|lease, guard| {
             let mut scheduler = scheduler();
-            let mut storage = Storage::<Physical>::adopt(lease, &mut scheduler).unwrap();
+            let mut pin = None;
+            let mut storage = Storage::<Physical>::adopt(lease, &mut scheduler, &mut pin).unwrap();
             let mut regions = table();
             let mut scratch = RegionTable::new();
             let mut input = inventory(&mut regions, &mut scratch);
@@ -219,7 +228,7 @@ fn deny_unregistered_console_partial_inventory_changed_protection_and_live_chann
             }
             // SAFETY: fixtures only. No consumer may run in these cases.
             let result: Result<(), i32> =
-                unsafe { storage.with_transfer(guard, &grants(), input, |_| panic!()) };
+                unsafe { storage.with_transfer(guard, &grants(), &mut input, |_| panic!()) };
             assert!(result.is_err());
             assert_eq!(regions.regions(), table().regions());
             if case < 3 {
@@ -238,14 +247,15 @@ fn abandonment_revocation_and_late_channel_never_resume() {
     for case in 0..4 {
         board_with_writes(7, |lease, guard| {
             let mut scheduler = scheduler();
-            let mut storage = Storage::<Physical>::adopt(lease, &mut scheduler).unwrap();
+            let mut pin = None;
+            let mut storage = Storage::<Physical>::adopt(lease, &mut scheduler, &mut pin).unwrap();
             let mut regions = table();
             let mut scratch = RegionTable::new();
-            let input = inventory(&mut regions, &mut scratch);
+            let mut input = inventory(&mut regions, &mut scratch);
             configure(0, input.registers);
             // SAFETY: no device, concurrent actor or external caller in the test.
             let result = unsafe {
-                storage.with_transfer(guard, &grants(), input, |held| {
+                storage.with_transfer(guard, &grants(), &mut input, |held| {
                     match case {
                         0 => return Ok(()),
                         1 => fixture_transfer_revoke(),

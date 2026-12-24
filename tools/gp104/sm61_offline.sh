@@ -26,3 +26,4 @@ sh tools/test_kernel_unit.sh --include-ignored --nocapture gp104_resident > "$di
 }
 cat "$dir/results"
 grep -q 'gp104_resident_cubin_sm61 .* ok$' "$dir/results"
+grep -q 'gp104_resident_transfer_cubin_sm61 .* ok$' "$dir/results"

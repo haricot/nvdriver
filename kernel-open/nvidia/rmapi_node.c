@@ -11891,6 +11891,65 @@ static DEFINE_MUTEX(nv_rs_dyn_bar1_lock);
 static LIST_HEAD(nv_rs_dyn_bar1_maps);
 static unsigned long nv_rs_dyn_bar1_next_pgoff = 1UL << 24;
 
+#ifndef NV_RS_PCI_TEST_EDU
+/* The unpublished PCI probe holds the RM node mutex. No new mappings
+ * can enter. Cover in-flight zaps even after removal from their lists.
+ * Never nest USERD and dynamic BAR1 locks or wait for another owner. */
+int nv_rs_gp104_rm_mappings_trylock(u32 gpu_id);
+int nv_rs_gp104_rm_mappings_trylock(u32 gpu_id)
+{
+    struct nv_rs_dyn_bar1_map *map;
+    struct nv_rs_rmapi_file *file;
+    struct nv_rs_rmapi_dma_map *dm;
+    bool busy = false;
+
+    if (!mutex_trylock(&nv_rs_dyn_bar1_revoke_lock))
+        return 0;
+    if (!mutex_trylock(&nv_rs_dyn_bar1_lock)) {
+        mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
+        return 0;
+    }
+    list_for_each_entry(map, &nv_rs_dyn_bar1_maps, link) {
+        if (!map->gpu_id || map->gpu_id == gpu_id) {
+            busy = true;
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_dyn_bar1_lock);
+    mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
+    if (busy || !mutex_trylock(&nv_rs_rmapi_userd_revoke_lock))
+        return 0;
+    if (!mutex_trylock(&nv_rs_rmapi_userd_lock)) {
+        mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
+        return 0;
+    }
+    list_for_each_entry(file, &nv_rs_rmapi_userd_files, userd_link) {
+        if (!file->userd_gpu_id || file->userd_gpu_id == gpu_id) {
+            busy = true;
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
+    if (busy || !mutex_trylock(&nv_rs_rmapi_alloc_lock))
+        return 0;
+    list_for_each_entry(dm, &nv_rs_rmapi_pending_unmap_list, pending_unmap_node) {
+        if (!dm->gpu_id || dm->gpu_id == gpu_id) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            return 0;
+        }
+    }
+    /* Rust examines the live DMA and file mapping ledgers under this lock. */
+    return 1;
+}
+
+void nv_rs_gp104_rm_mappings_unlock(void);
+void nv_rs_gp104_rm_mappings_unlock(void)
+{
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+}
+#endif
+
 static bool nv_rs_dyn_bar1_file_busy(struct nv_rs_rmapi_file *context)
 {
     bool busy;

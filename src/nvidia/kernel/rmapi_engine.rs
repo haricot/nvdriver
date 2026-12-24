@@ -8430,6 +8430,57 @@ impl LiveEngine {
             .then_some(binding)
     }
 
+    /// Borrow the already activated, still private engine before any FIFO
+    /// consumer. No allocation, channel enable or RM publication here.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn gp104_memory(
+        &mut self,
+    ) -> Result<(nv_rs_core::gpu::gp104_compute::EngineMemory<'_>, u32), NvStatus> {
+        use nv_rs_core::{gpu::gp104_compute::EngineMemory, mmu::vram::Range};
+        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104))
+            || self.pci.is_null()
+            || self.used_runlists != 0
+            || self.pt_quiescence_unconfirmed
+        {
+            return Err(status::INVALID_STATE);
+        }
+        let pool = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
+        let channels = self.read_pri_register(0x2008).ok_or(status::INVALID_STATE)?;
+        let actual = EngineMemory {
+            userd: Range {
+                start: pool.data,
+                end: pool.data.checked_add(pool.bytes).ok_or(status::INVALID_STATE)?,
+            },
+            dummy: self.dummy_page,
+            runlists: &mut self.runlist_bufs,
+            main: self.gr_ctx_vram,
+            main_bytes: self.gr_ctx_sizes[0].size,
+            cursor: self.vram_cursor,
+        };
+        Ok((actual, channels))
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn bind_gp104_memory(
+        &mut self,
+        held: &mut crate::gp104_residency::compute::probe::RetainedGpu<'_, '_>,
+        plan: &nv_rs_core::gpu::gp10x_activation::Plan,
+    ) -> Result<(), NvStatus> {
+        held.check_engine_binding(plan, |owner| {
+            self.gpu_id == plan.binding().id.gpu_id && owner.matches_controller(self.pci)
+        })
+        .map_err(|_| status::INVALID_STATE)?;
+        let (actual, channels) = self.gp104_memory()?;
+        held.bind_runtime_memory(plan, actual, channels)
+            .map_err(|_| status::INVALID_STATE)?;
+        if !held.fifo_matches(&self.runlist_bufs) {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(())
+    }
+
     pub(crate) fn pascal_userd_offset(&self, address: u64, length: u64, block: u32) -> Option<u64> {
         use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
 
@@ -11000,6 +11051,13 @@ impl LiveEnginePool {
 
     pub fn by_gpu(&self, gpu_id: u32) -> Option<&LiveEngine> {
         self.engines.iter().find(|e| e.active && e.gpu_id == gpu_id)
+    }
+
+    /// Also veto a BAR1 reservation made before activation or an engine
+    /// retained for recovery after withdrawal from the active set.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn retains_gpu(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|e| e.gpu_id == gpu_id && !e.available())
     }
 
     pub fn by_gpu_mut(&mut self, gpu_id: u32) -> Option<&mut LiveEngine> {

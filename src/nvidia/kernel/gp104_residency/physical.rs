@@ -180,14 +180,15 @@ impl Storage<'_, Physical> {
         &mut self,
         guard: &mut LockedGpuRegisters,
         grants: &Grants,
-        mut inventory: Inventory<'_>,
+        inventory: &mut Inventory<'_>,
         operation: impl FnOnce(&mut Retained<'_, Provider<'_, Physical>>) -> Result<T, i32>,
     ) -> Result<T, i32> {
         self.preflight(guard)?;
         let bdf = self.lease.pci_identity()?;
-        if (bdf.domain, bdf.bus, bdf.slot, bdf.function) != (0, 1, 0, 0)
+        if (bdf.domain, bdf.bus, bdf.slot, bdf.function) != inventory::TARGET
             || bdf.is_virtfn
             || self.lease.device()? != 0x1be0
+            || self.lease.identity()? != (0x13, 4)
         {
             return Err(-19);
         }
@@ -215,7 +216,7 @@ impl Storage<'_, Physical> {
         // SAFETY: the checked lease pins the PCI object, the ticket output is
         // exclusive, and all paths below call either end or abandon on this task.
         status(unsafe { nv_rs_pci_gp104_compute_begin(pci, &mut ticket) })?;
-        self.held = Some(ManuallyDrop::new((
+        *self.held = Some(ManuallyDrop::new((
             pin,
             Physical {
                 ticket,
@@ -227,8 +228,8 @@ impl Storage<'_, Physical> {
             },
         )));
         let result = self
-            .take_empty(guard, &inventory, ticket)
-            .and_then(|_| self.run_parked(guard, &mut inventory, layout, operation));
+            .take_empty(guard, inventory, ticket)
+            .and_then(|_| self.run_parked(guard, inventory, layout, operation));
         match result {
             Ok(outcome) => {
                 self.unpin();

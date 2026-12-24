@@ -3232,6 +3232,56 @@ static mut CURRENT_UVM_FILE: usize = 0;
 /// Global UVM parent indices, protected by `nv_rs_uvm_lock`.
 static mut PARENT_GPU_SLOTS: GpuSlots = GpuSlots::new();
 
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[path = "gp104_residency/uvm_inventory_tests.rs"]
+mod gp104_vacancy;
+
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+unsafe extern "C" {
+    fn nv_rs_gp104_uvm_trylock() -> i32;
+    fn nv_rs_gp104_uvm_unlock();
+}
+
+/// # Safety
+/// Caller holds the RM node mutex, outside any UVM or DMA-ledger operation.
+/// Only inspect the local records. The surrendering owner must fence any
+/// asynchronous unmaps that have already left these tables.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn check_gpu_vacancy(
+    gpus: &nv_rs_core::rmapi::system::GpuTable,
+    gpu: u32,
+) -> Result<(), i32> {
+    #[cfg(test)]
+    let _trees = tests::PAGE_TREES_LOCK.try_lock().map_err(|_| -16)?;
+    #[cfg(test)]
+    let _dma = rmapi_node::memory_os::UVM_DMA_TEST_SERIAL.try_lock().map_err(|_| -16)?;
+    #[cfg(not(test))]
+    // SAFETY: the probe owns the outer RM lock. C acquires UVM then the
+    // leaf DMA mutex, unwinding the first acquisition on contention.
+    if unsafe { nv_rs_gp104_uvm_trylock() } != 1 {
+        return Err(-16);
+    }
+    // SAFETY: all three locks remain held. No callbacks or hardware access.
+    let busy = unsafe {
+        let trees = &*ptr::addr_of!(PAGE_TREES);
+        let parents = &*ptr::addr_of!(PARENT_GPU_SLOTS);
+        trees.iter().any(|t| t.active && t.gpu_id == gpu)
+            || parents.retained_uuids().any(|uuid| {
+                // A registration left behind after PCI removal can no
+                // longer be assigned to a different GPU with certainty.
+                gpus.find_by_uuid(uuid).is_none_or(|(_, id)| id == gpu)
+            })
+            || rmapi_node::memory_os::uvm_dma_retains_gpu(gpu)
+    };
+    #[cfg(not(test))]
+    // SAFETY: exactly one matching successful trylock on this task.
+    unsafe {
+        nv_rs_gp104_uvm_unlock();
+    }
+    if busy { Err(-16) } else { Ok(()) }
+}
+
 /// Writes up to `count` contiguous 4 KiB VRAM (local or peer) PTEs within a single 2 MiB PDE0
 /// window using 64-entry DMA-batched `write64_batch` calls. Returns the exact number of 4 KiB
 /// pages published (for rollback accounting on failure).
@@ -8740,7 +8790,7 @@ mod tests {
         pools.pools.clear_and_free();
     }
 
-    static PAGE_TREES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static PAGE_TREES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Serializes host tests that mutate the process-global `PAGE_TREES` vector and clears it
     /// on drop even if a test panics, preventing aliasing `&mut PAGE_TREES` across parallel tests.

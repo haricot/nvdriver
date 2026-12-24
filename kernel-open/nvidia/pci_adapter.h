@@ -18,6 +18,17 @@ bool nv_rs_pci_gp104_maxq(struct pci_dev *pdev);
  * display users independently. Never promote a console/observation lease.
  * The host apertures and active-power pin last through the final PCI put. */
 int nv_rs_pci_open_gp104_compute(struct pci_dev *pdev, struct nv_rs_pci **out);
+/* Internal dedicated probe, under the Linux device lock, before publication.
+ * The caller excludes old clients and mappings until this call returns. The
+ * synchronous callbacks run at most once in order, first before PCI open,
+ * then with a driver-pinned KernelGpu. No node, registry or operation lock
+ * may span this call. Transfer must leave hardware quiescent, with no IRQ,
+ * DMA or engine started, and release the operation mutex before returning. */
+int nv_rs_pci_gp104_compute_probe(struct pci_dev *pdev, void *ctx,
+        int (*authorize)(void *ctx, void *pdev),
+        int (*transfer)(void *ctx, void *pdev, void *pci, void *gpu));
+/* After owner removal, with an independent PCI reference. */
+int nv_rs_pci_gp104_compute_retired(struct nv_rs_pci *pci);
 /* One registered GPU operation, process context. Keep that operation mutex
  * and this PCI lease on the same task from begin through end or abandon.
  * Begin drains inherited mastering. Current/drain do not wait for access.

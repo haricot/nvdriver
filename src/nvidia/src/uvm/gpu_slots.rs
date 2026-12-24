@@ -42,6 +42,14 @@ impl GpuSlots {
             .position(|slot| slot.retains != 0 && le::idx::eq(&slot.uuid, uuid))
     }
 
+    /// A registration can outlive the old RM minor number.
+    pub fn retained_uuids(&self) -> impl Iterator<Item = &[u8; 16]> {
+        self.slots
+            .iter()
+            .filter(|s| s.retains != 0)
+            .map(|s| &s.uuid)
+    }
+
     /// Reuse the existing index, or allocate the lowest free one.
     pub fn retain(&mut self, uuid: &[u8; 16]) -> Option<usize> {
         if let Some(index) = self.slot(uuid) {

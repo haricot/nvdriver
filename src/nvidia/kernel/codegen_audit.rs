@@ -680,7 +680,7 @@ mod gp104_video {
 mod gp104_transfer {
     use crate::{
         gpu::LockedGpuRegisters,
-        gp104_residency::compute::{physical::Physical, Inventory, Provider, Storage},
+        gp104_residency::compute::{physical::Physical, probe, Inventory, Provider, Storage},
     };
     use nv_rs_core::gpu::gp104_compute::{Error, Grants, Retained};
 
@@ -690,9 +690,21 @@ mod gp104_transfer {
         &mut Storage<'static, Physical>,
         &mut LockedGpuRegisters,
         &Grants,
-        Inventory<'_>,
+        &mut Inventory<'_>,
         Client,
     ) -> Result<(), i32> = Storage::with_transfer::<()>;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_PROBE: unsafe fn(
+        &mut probe::Ledger,
+        probe::Handover<'_, '_>,
+        Client,
+    ) -> Result<(), i32> = probe::run::<Client>;
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_ENGINE_MEMORY: fn(
+        &mut crate::rmapi_engine::LiveEngine,
+        &mut probe::RetainedGpu<'_, '_>,
+        &nv_rs_core::gpu::gp10x_activation::Plan,
+    ) -> Result<(), nv_rs_abi::NvStatus> = crate::rmapi_engine::LiveEngine::bind_gp104_memory;
     #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_GP104_RELEASE: fn(
         &mut Retained<'static, Provider<'static, Physical>>,

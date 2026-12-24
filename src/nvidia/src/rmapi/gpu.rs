@@ -5777,6 +5777,12 @@ pub struct DmaMapRecord {
     pub dma_sparse: bool,
 }
 
+impl DmaMapRecord {
+    pub(super) fn refers_to_gpu(&self, gpu: u32) -> bool {
+        self.gpu == gpu || self.phys_gpu == gpu
+    }
+}
+
 /// Returns `true` if `rec` belongs to the same hardware address space as `(gpu, space_pdb, space_id)`.
 /// On GV100's shared default root (`space_pdb == 0`), all clients on the same GPU share one
 /// physical page directory; for explicit/SplitVAS roots (`space_pdb != 0`), distinct nonzero
@@ -7616,6 +7622,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().flatten()
     }
+    /// Include peer mappings on both endpoints, even when cleanup is pending.
+    pub(super) fn retains_gpu(&self, gpu: u32) -> bool {
+        self.entries().any(|e| e.gpu_id == gpu)
+            || self.memory.retains_gpu(gpu)
+            || self.channels.retains_gpu(gpu)
+            || self.dma_maps.iter().flatten().any(|m| m.refers_to_gpu(gpu))
+            || self
+                .p2p_links
+                .iter()
+                .flatten()
+                .any(|link| link.gpu_a == gpu || link.gpu_b == gpu)
+            || self.semsurfs.iter().flatten().any(|s| s.gpu == gpu)
+            || self.semsurf_waiters.iter().flatten().any(|w| w.gpu == gpu)
+            || self.rusd.buffer(gpu).is_some()
+            || self
+                .user_shared_data_polls
+                .iter()
+                .flatten()
+                .any(|p| p.gpu_id == gpu)
+    }
+
     /// Resolves a `Kind::ContextDma` handle to its underlying `hMemory` handle and byte offset,
     /// returning `(handle, 0)` unchanged for all other handles.
     pub fn resolve_memory_with_offset(&self, client: u32, handle: u32) -> (u32, u64) {
@@ -9123,7 +9150,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.dma_maps
             .iter()
             .flatten()
-            .any(|rec| rec.client == client && (rec.gpu == gpu_id || rec.phys_gpu == gpu_id))
+            .any(|rec| rec.client == client && rec.refers_to_gpu(gpu_id))
     }
     pub fn remove_client(&mut self, os: &mut dyn OsMemory, client: u32) {
         if client == 0 {

@@ -6502,6 +6502,27 @@ impl<A: RmAlloc> Table<A> {
             .flatten()
             .any(|object| object.client == client && object.gpu == gpu_id)
     }
+    /// Read the backing records themselves, including client zero and
+    /// file-held pins. Looking at video_extent alone misses these pins,
+    /// DMA mappings, retired pages and spans held by a pending scrub.
+    pub(super) fn retains_gpu(&self, gpu: u32) -> bool {
+        self.objects.iter().flatten().any(|o| o.gpu == gpu)
+            || self.mappings.iter().flatten().any(|m| m.gpu == gpu)
+            || self
+                .dma_mappings
+                .iter()
+                .flatten()
+                .any(|m| m.gpu == gpu || m.shared_gpu.is_some_and(|(owner, _)| owner == gpu))
+            || self.export_pins.iter().flatten().any(|p| p.0 == gpu)
+            || self.cpu_map_pins.iter().flatten().any(|p| p.1 == gpu)
+            || self.retired_pages.iter().any(|p| p.0 == gpu)
+            || self.video_held(gpu)
+            || self.scrub_armed(gpu)
+            || self.scrub_dropped(gpu)
+            || self.scrub_closed(gpu)
+            || self.scrub_pending(gpu) != 0
+    }
+
     pub fn find_mut(&mut self, client: u32, handle: u32) -> Option<&mut Object> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot].as_mut()

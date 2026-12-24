@@ -5003,6 +5003,15 @@ impl UvmCpuDmaLedger {
         self.detached_count
     }
 
+    /// Detached records live in private drain chains and are no longer
+    /// indexed by GPU. Refuse a fresh probe during such a drain.
+    pub fn retains_gpu(&self, slots: &[UvmCpuDmaSlot], gpu: u32) -> bool {
+        self.detached_count() != 0
+            || slots
+                .iter()
+                .any(|slot| slot.occupied && slot.rec.gpu_id == gpu)
+    }
+
     /// Records that an allocating shrink attempt failed (e.g. OOM), suppressing immediate
     /// non-empty shrink retries until either:
     /// - `live_count` drops to at most half its current value (`O(log N)` retries during

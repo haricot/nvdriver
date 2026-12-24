@@ -465,24 +465,34 @@ impl<S: BorrowMut<residency::Residency>, D: BorrowMut<DeviceState>> Owner<S, D> 
         let capacity = init::capacity(channels, None).map_err(|_| Error::Fifo)?;
         let mut heap = InternalHeap::new(expected.main_context().end, expected.dummy().start)
             .map_err(|_| Error::Fifo)?;
-        let mut fifo = Fifo {
+        // Initialize the private slot in place. Keeping another complete
+        // FIFO (including the GR state) on the kernel stack exceeds the
+        // frame budget. Each empty interval starts at the arena floor.
+        let floor = expected.main_context().end;
+        let slot = &mut self.state.borrow_mut().fifo;
+        *slot = Some(Fifo {
             queue: LaunchQueue::default(),
             pending: Cell::new(None),
             retiring: false,
             owner: cache.owner(),
             main_bytes: expected.main_context_word(),
-            spans: [[Range { start: 0, end: 0 }; RUNLIST_BUFFERS]; 7],
+            spans: [[Range {
+                start: floor,
+                end: floor,
+            }; RUNLIST_BUFFERS]; 7],
             gr: None,
             lost: Cell::new(false),
-        };
-        let _placement =
-            Stop::reserve(cache, capacity, &mut heap, &mut fifo.spans).map_err(|_| Error::Fifo)?;
+        });
+        let fifo = slot.as_mut().ok_or(Error::Fifo)?;
+        if Stop::reserve(cache, capacity, &mut heap, &mut fifo.spans).is_err() {
+            *slot = None;
+            return Err(Error::Fifo);
+        }
         // No partially placed pair is visible on any failure. The scheduler
         // has exactly seven physical lists. All remaining slots stay unused.
         for (index, pair) in actual.runlists.iter_mut().enumerate() {
             *pair = fifo.addresses(index);
         }
-        self.state.borrow_mut().fifo = Some(fifo);
         Ok(())
     }
 
@@ -782,6 +792,22 @@ impl<'a, P: RetainedProvider> Retained<'a, P> {
     pub fn bound_layout(&mut self) -> Option<LegacyVramLayout> {
         let grants = self.admitted().ok()?;
         self.owner.bound_layout(self.layout, grants)
+    }
+
+    /// Validate the engine's controller before reading any register through
+    /// that engine. A matching BDF alone cannot bind a new PCI registration
+    /// to a retained allocator. On mismatch allow retirement only.
+    pub fn check_engine_binding(
+        &mut self,
+        plan: &Plan,
+        same_controller: impl FnOnce(&P) -> bool,
+    ) -> Result<(), Error> {
+        self.admitted()?;
+        if plan.binding() != self.layout.binding || !same_controller(self.provider) {
+            self.closing = true;
+            return Err(Error::Binding);
+        }
+        Ok(())
     }
 
     pub fn bind_runtime_memory(

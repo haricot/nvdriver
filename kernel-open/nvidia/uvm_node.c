@@ -324,6 +324,29 @@ extern void nv_rs_uvm_dma_release_storage(void);
 /* Leaf mutex serializing Rust's `UvmCpuDmaLedger` (never acquires uvm or rmapi locks). */
 static DEFINE_MUTEX(nv_rs_uvm_cpu_dma_lock);
 
+#ifndef NV_RS_PCI_TEST_EDU
+/* Private probe, already holding the RM node mutex. Keep fault service
+ * lock order and never wait under the PCI device lock. */
+int nv_rs_gp104_uvm_trylock(void);
+int nv_rs_gp104_uvm_trylock(void)
+{
+    if (!mutex_trylock(&nv_rs_uvm_lock))
+        return 0;
+    if (!mutex_trylock(&nv_rs_uvm_cpu_dma_lock)) {
+        mutex_unlock(&nv_rs_uvm_lock);
+        return 0;
+    }
+    return 1;
+}
+
+void nv_rs_gp104_uvm_unlock(void);
+void nv_rs_gp104_uvm_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+#endif
+
 void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
     struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);

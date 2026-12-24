@@ -51,6 +51,15 @@ fn board(f: impl FnOnce(&GpuLease, &mut LockedGpuRegisters)) {
 }
 
 fn board_with_writes(expected: u32, f: impl FnOnce(&GpuLease, &mut LockedGpuRegisters)) {
+    board_unlocked(expected, |_, raw| {
+        // SAFETY: the serial fixture owns the GPU through this callback.
+        let lease = unsafe { GpuLease::acquire_pinned(raw) }.unwrap();
+        let mut guard = unsafe { lease.lock_register_io() }.unwrap();
+        f(&lease, &mut guard);
+    });
+}
+
+fn board_unlocked(expected: u32, f: impl FnOnce(*mut c_void, *mut gpu::KernelGpu)) {
     unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
         0
     }
@@ -89,8 +98,6 @@ fn board_with_writes(expected: u32, f: impl FnOnce(&GpuLease, &mut LockedGpuRegi
         );
         assert_eq!(gpu::nv_rs_gpu_set_probe_identity(raw, 0, 1, 0, 0, 0), 0);
         fixture_mmio_enable();
-        let lease = GpuLease::acquire_pinned(raw).unwrap();
-        let mut guard = lease.lock_register_io().unwrap();
         for (reg, value) in [
             (0, info.boot0),
             (0x2240c, 2),
@@ -116,11 +123,9 @@ fn board_with_writes(expected: u32, f: impl FnOnce(&GpuLease, &mut LockedGpuRegi
             }
         }
         let pins = fixture_module_pins();
-        f(&lease, &mut guard);
+        f(pci, raw);
         assert_eq!(fixture_module_pins(), pins);
         assert_eq!(fixture_mmio_writes(), expected);
-        drop(guard);
-        drop(lease);
         gpu::nv_rs_gpu_release_driver(raw);
         fixture_mmio_disable();
         assert_eq!(fixture_pci_close(pci), 0);
@@ -305,7 +310,8 @@ fn explicit_drain_only_and_generation_cannot_be_replayed() {
         let mut scratch = RegionTable::new();
         for first in [true, false] {
             let mut scheduler = scheduler();
-            let mut storage = Storage::adopt(lease, &mut scheduler).unwrap();
+            let mut pin = None;
+            let mut storage = Storage::adopt(lease, &mut scheduler, &mut pin).unwrap();
             let mut input = inventory(&mut regions, &mut scratch);
             let owner = Mock::new(storage.token(), input.stage_regions().unwrap());
             let dropped = owner.dropped.clone();
@@ -338,7 +344,8 @@ fn nonowner_or_incomplete_list_grant_precedes_all_register_access() {
         let mut scratch = RegionTable::new();
         for i in 0..11 {
             let mut scheduler = scheduler();
-            let mut storage = Storage::adopt(lease, &mut scheduler).unwrap();
+            let mut pin = None;
+            let mut storage = Storage::adopt(lease, &mut scheduler, &mut pin).unwrap();
             let mut input = inventory(&mut regions, &mut scratch);
             let mut owner = Mock::new(storage.token(), input.stage_regions().unwrap());
             match i {
@@ -365,7 +372,8 @@ fn abandonment_retains_gpu_slot_table_and_independent_owner() {
         let mut regions = table();
         let mut scratch = RegionTable::new();
         let mut scheduler = scheduler();
-        let mut storage = Storage::adopt(lease, &mut scheduler).unwrap();
+        let mut pin = None;
+        let mut storage = Storage::adopt(lease, &mut scheduler, &mut pin).unwrap();
         let mut input = inventory(&mut regions, &mut scratch);
         let layout = input.stage_regions().unwrap();
         let owner = Mock::new(storage.token(), layout);
@@ -432,7 +440,8 @@ fn allocator_and_inventory_must_independently_exclude_live_regions() {
     );
     board(|lease, guard| {
         let mut scheduler = scheduler();
-        let mut storage = Storage::adopt(lease, &mut scheduler).unwrap();
+        let mut pin = None;
+        let mut storage = Storage::adopt(lease, &mut scheduler, &mut pin).unwrap();
         let mut regions = table();
         let mut input = inventory(&mut regions, &mut scratch);
         input.snapshot.inventory.other = Some(&[]);
@@ -550,7 +559,8 @@ fn rechecks_parked_routes_and_scratch_while_held() {
     for case in 0..4 {
         board(|lease, guard| {
             let mut scheduler = scheduler();
-            let mut storage = Storage::adopt(lease, &mut scheduler).unwrap();
+            let mut pin = None;
+            let mut storage = Storage::adopt(lease, &mut scheduler, &mut pin).unwrap();
             let mut regions = table();
             let mut scratch = RegionTable::new();
             let mut input = inventory(&mut regions, &mut scratch);
@@ -588,4 +598,4 @@ fn rechecks_parked_routes_and_scratch_while_held() {
 
 
 #[path = "physical_tests.rs"]
-mod transfer;
+pub(crate) mod transfer;

@@ -1578,6 +1578,44 @@ static mut DMA_MAP_NEEDS_SYNC_COUNT: usize = 0;
 static mut FILE_MAP_SLOTS: KernelVec<Option<FileMappingRecord>> = KernelVec::new();
 static mut GPU_SLOTS: GpuSlotLedger = GpuSlotLedger::new();
 
+#[cfg(test)]
+pub(crate) static RM_MAP_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+unsafe extern "C" {
+    fn nv_rs_gp104_rm_mappings_trylock(gpu: u32) -> i32;
+    fn nv_rs_gp104_rm_mappings_unlock();
+}
+
+/// # Safety
+/// Caller holds the RM node lock, outside all mapping operations.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn check_mapping_vacancy(gpu: u32) -> Result<(), i32> {
+    #[cfg(test)]
+    let _guard = RM_MAP_TEST_SERIAL.try_lock().map_err(|_| -16)?;
+    #[cfg(not(test))]
+    // SAFETY: C checks the pending queues and returns with only the
+    // allocation mutex held on success. No blocking or recursive entry.
+    if unsafe { nv_rs_gp104_rm_mappings_trylock(gpu) } != 1 {
+        return Err(-16);
+    }
+    // SAFETY: both tables are stable under the allocation mutex. Unconsumed
+    // BAR mapping contexts carry no GPU identity and cannot be excluded.
+    let busy = unsafe {
+        (*ptr::addr_of!(DMA_MAP_SLOTS))
+            .iter()
+            .flatten()
+            .any(|m| m.gpu_id == 0 || m.gpu_id == gpu)
+            || (*ptr::addr_of!(FILE_MAP_SLOTS)).iter().flatten().any(|m| m.is_io)
+    };
+    #[cfg(not(test))]
+    // SAFETY: exactly one matching successful trylock on this task.
+    unsafe {
+        nv_rs_gp104_rm_mappings_unlock();
+    }
+    if busy { Err(-16) } else { Ok(()) }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_find(
     alloc_ptr: *mut c_void,
@@ -2273,6 +2311,19 @@ pub unsafe extern "C" fn nv_rs_pinned_sources_add(
 static mut UVM_CPU_DMA_LEDGER: UvmCpuDmaLedger = UvmCpuDmaLedger::new();
 static mut UVM_CPU_DMA_SLOTS: KernelVec<UvmCpuDmaSlot> = KernelVec::new();
 
+#[cfg(test)]
+pub(crate) static UVM_DMA_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// # Safety
+/// Caller holds the UVM CPU-DMA ledger mutex.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_dma_retains_gpu(gpu: u32) -> bool {
+    // SAFETY: the same lock protects both the ledger and its slots.
+    let ledger = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_LEDGER) };
+    let slots = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_SLOTS) };
+    ledger.retains_gpu(slots.as_slice(), gpu)
+}
+
 #[inline]
 fn maybe_shrink_uvm_dma_storage(
     ledger: &mut UvmCpuDmaLedger,
@@ -2490,6 +2541,7 @@ mod tests {
 
     #[test]
     fn ffi_pool_trim_target_fresh_and_map_fresh_need_reclaim_path() {
+        let _guard = RM_MAP_TEST_SERIAL.lock().unwrap();
         unsafe {
             assert_eq!(nv_rs_alloc_reg_total_pages(), 0);
             assert_eq!(nv_rs_alloc_reg_reserved_pages(), 0);
@@ -2643,7 +2695,6 @@ mod tests {
         use nv_rs_core::rmapi::alloc_registry::{
             UVM_DMA_EMPTY_KEEP_CAP, UVM_DMA_SHRINK_FLOOR_CAP, UVM_DMA_SHRINK_RETRY_BASE_INSERTS,
         };
-        static UVM_DMA_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         struct UvmDmaTestCleanup(std::sync::MutexGuard<'static, ()>);
         impl Drop for UvmDmaTestCleanup {
             fn drop(&mut self) {
@@ -2658,7 +2709,7 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
         // SAFETY: `_cleanup` holds `UVM_DMA_TEST_SERIAL`, providing exclusive access to
-        // `UVM_CPU_DMA_LEDGER` and `UVM_CPU_DMA_SLOTS` (the only test touching them), and
+        // `UVM_CPU_DMA_LEDGER` and `UVM_CPU_DMA_SLOTS`, and
         // every output pointer passed to the `nv_rs_uvm_dma_*` FFI functions points to
         // initialized stack storage while opaque `cpu`/`page`/`dev` pointers are never
         // dereferenced by the ledger.

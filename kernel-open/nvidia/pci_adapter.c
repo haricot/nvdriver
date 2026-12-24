@@ -993,10 +993,9 @@ static void gp104_compute_finish_locked(struct nv_rs_pci *p, bool retired)
 {
     if (p->gp104_compute == COMPUTE_DONE)
         return;
-    if (p->gp104_compute == COMPUTE_HELD) {
-        p->gp104_task = NULL;
+    p->gp104_task = NULL;
+    if (p->gp104_compute == COMPUTE_HELD)
         pci_cfg_access_unlock(p->pdev);
-    }
     p->gp104_compute = retired ? COMPUTE_DONE : COMPUTE_REVOKED;
 }
 
@@ -1007,6 +1006,24 @@ void nv_rs_pci_gp104_compute_revoke(struct nv_rs_pci *p)
         gp104_compute_finish_locked(p, false);
         mutex_unlock(&p->access);
     }
+}
+
+int nv_rs_pci_gp104_compute_retired(struct nv_rs_pci *p)
+{
+    int error = 0;
+
+    if (!p || !p->gp104_ticket)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    /* A disconnected function alone is no proof of registry retirement.
+     * owner_remove marks the PCI lease only after unpublishing the key. */
+    if (!p->removed)
+        error = -EBUSY;
+    else if (p->gp104_compute != COMPUTE_DONE || p->dma_users || kref_read(&p->refs) != 1 ||
+             pci_dev_is_disconnected(p->pdev) || pci_channel_offline(p->pdev))
+        error = -ESTALE;
+    mutex_unlock(&p->access);
+    return error;
 }
 #endif
 
@@ -1034,7 +1051,7 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
 /* Probe holds the device lock and the PCI core has resumed the function.
  * Give an earlier binding its drain opportunity before taking BAR0 or
  * changing the device's resources. Its worker still owns DMA teardown. */
-static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
+static int nv_rs_pci_recover_retained(struct pci_dev *pdev, bool recover)
 {
     struct nv_rs_pci *old;
     int error = 0;
@@ -1042,6 +1059,10 @@ static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
     mutex_lock(&retained_lock);
     for (old = retained_pci; old; old = old->next_retained) {
         if (old->pdev == pdev) {
+            if (!recover) {
+                mutex_unlock(&retained_lock);
+                return -EBUSY;
+            }
             if (!nv_rs_pci_get(old)) {
                 mutex_unlock(&retained_lock);
                 return -EAGAIN;
@@ -1085,9 +1106,12 @@ static bool nv_rs_pci_bound(struct pci_dev *pdev)
     return pdev && pdev->driver && !strcmp(pdev->driver->name, "nvidia_rs");
 }
 
+enum nv_rs_pci_profile { NV_RS_NORMAL, NV_RS_GP104_OBSERVE, NV_RS_GP104_COMPUTE };
+
 static int nv_rs_pci_open_mode(struct pci_dev *pdev, struct nv_rs_pci **out,
-                               bool exclusive)
+                               enum nv_rs_pci_profile profile)
 {
+    bool exclusive = profile != NV_RS_NORMAL;
     struct nv_rs_pci *p;
     int error;
     if (!out) return -EINVAL;
@@ -1103,7 +1127,8 @@ static int nv_rs_pci_open_mode(struct pci_dev *pdev, struct nv_rs_pci **out,
         (((pdev->class >> 8) & 0xff) != 0 && ((pdev->class >> 8) & 0xff) != 2))
         return -ENODEV;
 #endif
-    error = nv_rs_pci_recover_retained(pdev);
+    /* A compute handover never drains another owner's retained DMA. */
+    error = nv_rs_pci_recover_retained(pdev, profile != NV_RS_GP104_COMPUTE);
     if (error) return error;
     if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
         !pci_resource_start(pdev, 0) || pci_resource_len(pdev, 0) < 0xa04)
@@ -1500,7 +1525,8 @@ static int nv_rs_pci_open_mode(struct pci_dev *pdev, struct nv_rs_pci **out,
     p->dma_bits = 32;
     /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
-    nv_rs_pci_configure_relaxed_ordering(p);
+    if (profile != NV_RS_GP104_COMPUTE)
+        nv_rs_pci_configure_relaxed_ordering(p);
     mutex_init(&p->access);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
@@ -1531,7 +1557,7 @@ fail_reference:
 }
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 {
-    return nv_rs_pci_open_mode(pdev, out, false);
+    return nv_rs_pci_open_mode(pdev, out, NV_RS_NORMAL);
 }
 
 int nv_rs_pci_negotiate_dma(struct nv_rs_pci *p, unsigned int bits)
@@ -1557,6 +1583,7 @@ int nv_rs_pci_dma_acquire(struct nv_rs_pci *p, unsigned int bits)
 #ifdef NV_RS_GP104_PCI
     /* Only the 32-bit preparation lease installed by KernelGpu. */
     else if (p->gp104_ticket && (p->gp104_compute != COMPUTE_READY ||
+                                p->gp104_task != (void *)current ||
                                 bits != 32 || p->dma_users)) error = -EBUSY;
 #endif
     else if (p->dma_users == UINT_MAX) error = -EOVERFLOW;
@@ -1790,7 +1817,7 @@ int nv_rs_pci_open_gp104_exclusive(struct pci_dev *pdev, struct nv_rs_pci **out)
     if (!pdev || !nv_rs_pci_gp104_handoff_allowed(pdev) ||
         !gp104_valid_bar(pdev, 0))
         return -EINVAL;
-    return nv_rs_pci_open_mode(pdev, out, true);
+    return nv_rs_pci_open_mode(pdev, out, NV_RS_GP104_OBSERVE);
 }
 
 /* Same OS data source as nv_get_screen_info on kernels exporting
@@ -2063,6 +2090,7 @@ static bool gp104_compute_active(struct pci_dev *pdev)
     return !pci_dev_is_disconnected(pdev) && nv_rs_pci_bound(pdev) && pci_is_pcie(pdev) &&
            !pci_channel_offline(pdev) && READ_ONCE(pdev->current_state) == PCI_D0 &&
            pm_runtime_active(&pdev->dev) && nv_rs_pci_gp104_handoff_allowed(pdev) &&
+           gp104_valid_bar(pdev, 0) && !nv_rs_pci_relaxed_ordering_mode() &&
            gp104_compute_display_clear(pdev);
 }
 
@@ -2134,7 +2162,7 @@ int nv_rs_pci_open_gp104_compute(struct pci_dev *pdev, struct nv_rs_pci **out)
         goto put_power;
     }
     error = gp104_compute_active(pdev) ?
-            nv_rs_pci_open_gp104_exclusive(pdev, &p) : -ESTALE;
+            nv_rs_pci_open_mode(pdev, &p, NV_RS_GP104_COMPUTE) : -ESTALE;
     if (!error) {
         error = nv_rs_pci_gp104_claim_framebuffer(p, &primary);
         if (!error)
@@ -2144,8 +2172,12 @@ int nv_rs_pci_open_gp104_compute(struct pci_dev *pdev, struct nv_rs_pci **out)
         mutex_lock(&ticket_lock);
         if (last_ticket == ~(u64)0)
             error = -EOVERFLOW;
-        else
+        else {
+            /* Bind the probe reads and DMA bootstrap before the GPU can
+             * appear in the internal registry. Never migrate this lease. */
+            p->gp104_task = (void *)current;
             p->gp104_ticket = ++last_ticket;
+        }
         mutex_unlock(&ticket_lock);
     }
     pci_cfg_access_unlock(pdev);
@@ -2163,6 +2195,8 @@ static int gp104_compute_lock_cfg(struct nv_rs_pci *p)
 {
     int error;
 
+    if (p->gp104_compute == COMPUTE_READY && p->gp104_task != (void *)current)
+        return -EACCES;
     if (p->gp104_compute != COMPUTE_READY || !pci_cfg_access_trylock(p->pdev))
         return -EBUSY;
     error = gp104_compute_owned(p, false);
@@ -2187,7 +2221,6 @@ int nv_rs_pci_gp104_compute_begin(struct nv_rs_pci *p, u64 *token)
     if (error)
         goto out;
     p->gp104_compute = COMPUTE_HELD;
-    p->gp104_task = (void *)current;
     error = nv_rs_pci_quiesce_dma_locked(p);
     if (!error)
         error = gp104_compute_owned(p, true);

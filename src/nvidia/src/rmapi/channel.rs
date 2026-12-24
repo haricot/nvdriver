@@ -2264,6 +2264,19 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Instance and USERD lifetime can extend past the last live RM handle.
+    pub(super) fn retains_gpu(&self, gpu: u32) -> bool {
+        self.groups.iter().flatten().any(|g| g.gpu == gpu)
+            || self.channels.iter().flatten().any(|c| c.gpu == gpu)
+            || self.retired_userds.iter().any(|u| u.gpu == gpu)
+            || self.uvm_pins.iter().flatten().any(|p| p.gpu == gpu)
+            || self
+                .deferred_instances
+                .iter()
+                .flatten()
+                .any(|d| d.gpu == gpu)
+    }
+
     /// Pins the instance block of channel `(client, handle)` for UVM retain `retained`.
     /// An unknown channel needs no pin (UVM then gets instance 0). Reserves the deferred
     /// release record up front so retirement while pinned cannot lose the block on OOM.

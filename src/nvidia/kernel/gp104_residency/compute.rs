@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(test, allow(unexpected_cfgs))] // Only test_kernel_unit sets feature="host".
 //! Registered GPU only. A single compute claim covers the complete layout.
 //! Exclusively owned empty lists can be transferred by the dedicated PCI
 //! owner. A parked diagnostic window can never issue these grants.
@@ -8,6 +9,10 @@ mod inventory;
 #[cfg(not(nv_rs_edu_guest))]
 #[path = "physical.rs"]
 pub(crate) mod physical;
+// gp104_first_open_inputs supplies firmware mocks only, without an RM node.
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[path = "probe.rs"]
+pub(crate) mod probe;
 use core::mem::ManuallyDrop;
 use nv_rs_core::{
     gpu::{
@@ -102,7 +107,9 @@ pub(crate) struct Storage<'a, E> {
     lease: &'a GpuLease,
     scheduler: &'a mut fifo::Storage,
     token: Owner,
-    held: Option<ManuallyDrop<(GpuLease, E)>>,
+    // Install the pin in its final location from the start. In particular,
+    // abandoning a probe cannot move or drop its parked-list receipt.
+    held: &'a mut Option<ManuallyDrop<(GpuLease, E)>>,
 }
 
 pub(crate) struct Provider<'a, E> {
@@ -202,14 +209,18 @@ impl<'a, E: Exclusion> Storage<'a, E> {
     pub(crate) fn adopt(
         lease: &'a GpuLease,
         scheduler: &'a mut fifo::Storage,
+        held: &'a mut Option<ManuallyDrop<(GpuLease, E)>>,
     ) -> Result<Self, i32> {
+        if held.is_some() {
+            return Err(-16);
+        }
         let gpu = GpuId(lease.pci_identity()?.gpu_id());
         let token = scheduler.cache.adopt(gpu).map_err(|_| -16)?;
         Ok(Self {
             lease,
             scheduler,
             token,
-            held: None,
+            held,
         })
     }
 
@@ -250,7 +261,7 @@ impl<'a, E: Exclusion> Storage<'a, E> {
         live_exclusion(&mut owner, self.lease, self.token, &layout)?;
         let fwsec = inventory.registers.fwsec_scratch.ok_or(-22)?;
         self.capture_scheduler(guard, &inventory, fifo::State::Parked { fwsec })?;
-        self.held = Some(ManuallyDrop::new((self.lease.try_clone()?, owner)));
+        *self.held = Some(ManuallyDrop::new((self.lease.try_clone()?, owner)));
         let result = self.run_parked(guard, &mut inventory, layout, operation);
         if guard.gp104_residency_io().0.occupied().is_none() {
             self.unpin();
@@ -334,8 +345,10 @@ impl<'a, E: Exclusion> Storage<'a, E> {
 }
 
 #[cfg(test)]
-#[allow(unexpected_cfgs)] // Only tools/test_kernel_unit.sh links the host PCI mock.
 mod tests {
     #[cfg(feature = "host")]
     include!("compute_tests.rs");
 }
+
+#[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+pub(crate) use tests::transfer::with_test_probe;
