@@ -44,6 +44,10 @@ fn inactive([first, last]: [u32; 2], selector: u32) -> bool {
         && first >> 4 > last >> 4
 }
 
+fn valid_vpr_word(word: u32, index: u32) -> bool {
+    !is_pri_error(word) && word & 3 == index
+}
+
 impl BootInventory {
     // Both values are read on every parked identity check. These are
     // display registers, never a translation of the host BAR3 address.
@@ -71,13 +75,15 @@ impl BootInventory {
         let after = snap.fwsec_scratch.ok_or(-5)?;
         // _nv045505rm. Scrub changes bits outside the base field.
         // Compare both decoded fields and reject failed reads on either side.
-        if before.into_iter().chain(after).any(is_pri_error)
+        if is_pri_error(before[0])
+            || is_pri_error(before[1])
+            || is_pri_error(after[0])
+            || is_pri_error(after[1])
             || (before[0] ^ after[0]) & 0xffff != 0
             || (before[1] ^ after[1]) & 0xfffff != 0
-            || [snap.vpr_start_word, snap.vpr_end_word, snap.vpr_info]
-                .into_iter()
-                .enumerate()
-                .any(|(i, v)| is_pri_error(v) || v & 3 != i as u32)
+            || !valid_vpr_word(snap.vpr_start_word, 0)
+            || !valid_vpr_word(snap.vpr_end_word, 1)
+            || !valid_vpr_word(snap.vpr_info, 2)
             || snap.vpr_locked()
             || !inactive(snap.wpr1, 2)
             || !inactive(snap.wpr2, 4)
