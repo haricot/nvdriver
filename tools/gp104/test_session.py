@@ -102,6 +102,25 @@ class Session(unittest.TestCase):
                     self.shell(command)
                 parameter.write_text(value + "\n")
 
+    def test_rm_attach_excludes_display_and_compute(self):
+        import rm_attach
+        params = rm_attach.PARAMETERS
+        for name, value in params.items():
+            (self.root / name).write_text(value + "\n")
+        command = f'bdf={gates.BDF}; fail() {{ exit 1; }}; verify_module_parameters . '
+        self.shell(command + "gp104-rm-attach")
+        for name in ("gp104_display_handoff", "gp104_dma_observe", "runtime_engines",
+                     "gp104_residency_check", "live_pci_irq", "gp104_rm_attach_check"):
+            with self.subTest(parameter=name):
+                (self.root / name).write_text("Y" if params[name] == "N" else "N")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.shell(command + "gp104-rm-attach")
+                (self.root / name).write_text(params[name])
+        for name in ("gp104_display_handoff", "gp104_dma_observe"):
+            (self.root / name).write_text("Y")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(command + "dma-observe")
+
     def test_dma_flags_disable_all_runtime_paths(self):
         parameters = dict(pci_target=gates.BDF, bringup="0", runtime_engines="N",
                           gp104_display_handoff="Y", gp104_protection_diagnostic="N",
@@ -263,6 +282,7 @@ class Session(unittest.TestCase):
 
     def test_local_confirmations_are_distinct(self):
         for mode, word in (("local", "OUI"), ("pmu-observe", "OUI PMU"),
+                           ("gp104-rm-attach", "OUI RM"),
                            ("dma-observe", "OUI DMA"), ("scan-observe", "OUI ECRAN"),
                            ("surface-observe", "OUI EVO"), ("mire-observe", "OUI MIRE"),
                            ("window-observe", "OUI LISTES"), ("nvdec-observe", "OUI NVDEC"),
@@ -272,6 +292,11 @@ class Session(unittest.TestCase):
                            ("gp104-golden-check", "OUI GOLDEN"), ("gp104-residency-check", "OUI RESIDENCE")):
             command = f'mode={mode}; fail() {{ exit 1; }}; confirm_local'
             prompt = self.shell(command + f' <<< "{word}"').stdout
+            if mode == "gp104-rm-attach":
+                self.assertIn("CONFIRMATION_RM=ACCEPTEE", prompt)
+                self.assertIn("simpledrm", prompt)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.shell(command + ' <<< "OUI RESIDENCE"')
             if mode == "gp104-residency-check":
                 self.assertIn("FECS vers PRAMIN", prompt)
                 self.assertIn("Aucune soumission CUDA", prompt)

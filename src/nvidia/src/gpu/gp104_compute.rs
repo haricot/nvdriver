@@ -10,10 +10,7 @@ use super::{
     gp10x_activation::{Binding, Plan},
     gp10x_secure_transport::{residency, Placement},
     gp10x_vpr_scrub::ProtectionSnapshot,
-    legacy_hal::{
-        chip::{profile_for_chip, ChipId},
-        mmu_v2_pascal::Bar1VramSpan as Bar1,
-    },
+    legacy_hal::{chip::ChipId, mmu_v2_pascal::Bar1VramSpan as Bar1},
 };
 use crate::{
     compute::pascal::LaunchQueue,
@@ -66,8 +63,17 @@ pub enum Error {
 
 impl From<gp10x_layout::Error> for Error {
     fn from(error: gp10x_layout::Error) -> Self {
-        Self::Layout(error)
+        match error {
+            gp10x_layout::Error::InvalidGp104Projection => Self::Protection,
+            _ => Self::Layout(error),
+        }
     }
+}
+
+pub(crate) fn valid_main_context_bytes(bytes: u32) -> bool {
+    bytes >= gp10x_layout::INTERNAL_GRANULE as u32
+        && bytes.is_multiple_of(gr::CONTEXT_ALIGNMENT)
+        && u64::from(bytes) <= gr::GOLDEN_MAX_CTX_ALLOC
 }
 
 /// Checked inputs to the FECS gate, including the BAR1 prefix that precedes
@@ -133,19 +139,7 @@ impl Layout {
             return Err(Error::Protection);
         }
         let (_, graphics) = Placement::split(heap).ok_or(Error::Protection)?;
-        let arena = graphics.internal();
-        let mut cursor = arena.end;
-        let channels = profile_for_chip(ChipId::Gp104).max_channels;
-        let bytes = Bar1::userd_pool_bytes(channels);
-        let userd = reserve(arena, &mut cursor, bytes, Resource::PascalUserd)?;
-        let tables = reserve(
-            arena,
-            &mut cursor,
-            Bar1::TABLE_BYTES + Bar1::PAGE,
-            Resource::PascalBar1Tables,
-        )?;
-        Bar1::new(tables.start, userd.start, bytes).ok_or(Error::Protection)?;
-        let projection = graphics.below(cursor).ok_or(Error::Protection)?;
+        let (projection, userd, tables) = graphics.gp104_bar1()?;
         Ok(Self {
             heap,
             binding: Binding {
@@ -186,8 +180,7 @@ impl Layout {
         }
         let initial = plan.allocations();
         let bytes = initial.main_context_word();
-        if !bytes.is_multiple_of(gr::CONTEXT_ALIGNMENT)
-            || u64::from(bytes) > gr::GOLDEN_MAX_CTX_ALLOC
+        if !valid_main_context_bytes(bytes)
             || attrib_bytes == 0
             || !attrib_bytes.is_multiple_of(128)
             || u64::from(attrib_bytes) > gr::GOLDEN_MAX_ATTRIB_ALLOC

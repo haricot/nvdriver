@@ -804,6 +804,9 @@ static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
  * node only reads (rmapi_node.h); the lease reference taken at probe is dropped by it. */
 static int nv_rs_rmapi_read32(void *cookie, u64 offset, u32 *value)
 {
+    if (nv_rs_gp104_rm_attach_check() &&
+        offset != 0 && offset != 0xa00 && offset != 0x100ce0)
+        return -EOPNOTSUPP;
     return nv_rs_pci_read32(cookie, offset, value);
 }
 static void nv_rs_rmapi_release(void *cookie)
@@ -896,7 +899,7 @@ static int nv_rs_probe_admitted(struct pci_dev *pdev)
 #ifndef NV_RS_PCI_TEST_EDU
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev);
 
-static bool gp104_competing_paths(struct pci_dev *pdev)
+static bool gp104_other_paths(struct pci_dev *pdev)
 {
     return gp104_display_handoff || gp104_pmu_observe || gp104_retained_console ||
            gp104_schedule_window || gp104_nvdec_observe || gp104_nvdec_capacity ||
@@ -908,6 +911,11 @@ static bool gp104_competing_paths(struct pci_dev *pdev)
            nv_rs_pascal_cold_post_unverified() || nv_rs_hardware_inventory() ||
            nv_rs_bringup_level() || nv_rs_bringup_bar1() ||
            nv_rs_gpu_pm_quarantine_state(nv_rs_pdev_gpu_id(pdev)) != NV_RS_PM_QUARANTINE_NONE;
+}
+
+static bool gp104_competing_paths(struct pci_dev *pdev)
+{
+    return nv_rs_gp104_rm_attach_check() || gp104_other_paths(pdev);
 }
 #endif
 
@@ -932,6 +940,16 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 #ifndef NV_RS_PCI_TEST_EDU
     error = gp104_dispatch(pdev);
     if (error) return error;
+    if (nv_rs_gp104_rm_attach_check()) {
+        if (!pci_target || strcmp(pci_target, "0000:01:00.0") ||
+            strcmp(pci_name(pdev), pci_target) || gp104_other_paths(pdev) ||
+            !nv_rs_pci_gp104_handoff_allowed(pdev))
+            return -EINVAL;
+        return nv_rs_probe_selected(pdev, NULL);
+    }
+#else
+    if (nv_rs_gp104_rm_attach_check())
+        return -EINVAL;
 #endif
     /* Never evict a console via wildcard binding, normal startup or a
      * userspace open. Validate policy before even considering ReBAR. */
@@ -1047,6 +1065,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
 {
+    const bool rm_check = nv_rs_gp104_rm_attach_check();
     struct nv_rs_gpu_owner *owner;
     struct nv_rs_pci *lease;
     struct nv_rs_probe_info info;
@@ -1054,8 +1073,8 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
 
     if (gp104_nvdec_qualify != !!fw)
         return -EINVAL;
-    error = fw ? nv_rs_pci_open_gp104_exclusive(pdev, &lease) :
-                 nv_rs_pci_open(pdev, &lease);
+    error = (fw || rm_check) ? nv_rs_pci_open_gp104_exclusive(pdev, &lease) :
+                               nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     nv_rs_sriov_maybe_unhide_msix(pdev);
 #ifdef CONFIG_PCI_IOV
@@ -1065,8 +1084,12 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
                  "verify hardware support and follow the approved SR-IOV bring-up procedure before enabling VFs\n");
     }
 #endif
-    error = nv_rs_probe_boot(lease, &info, gp104_pmu_observe || gp104_dma_observe);
+    error = nv_rs_probe_boot(lease, &info, rm_check || gp104_pmu_observe || gp104_dma_observe);
     if (error) goto fail_lease;
+    if (rm_check && (info.boot0 != 0x134000a1 || info.boot42 != 0x134a1000)) {
+        error = -ENODEV;
+        goto fail_lease;
+    }
     /* The BAR0 lease is valid but still private. No owner, RM node,
      * operation mutex or open callback can race the platform removal. */
     if (gp104_dma_observe) {
@@ -1170,13 +1193,16 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
     }
     error = nv_rs_register_probe(pdev, lease, &info, &owner);
     if (error) goto fail_lease;
-    if (nv_rs_acpi_power_register(pdev) < 0)
-        dev_warn(&pdev->dev, "failed to register ACPI power notifier\n");
-    error = nv_rs_gpu_owner_register_open(owner);
-    if (error) {
-        nv_rs_acpi_power_unregister(pdev);
-        nv_rs_gpu_owner_remove(owner);
-        return error;
+    /* No diagnostic open, sensors or power callbacks in the RM-only profile. */
+    if (!rm_check) {
+        if (nv_rs_acpi_power_register(pdev) < 0)
+            dev_warn(&pdev->dev, "failed to register ACPI power notifier\n");
+        error = nv_rs_gpu_owner_register_open(owner);
+        if (error) {
+            nv_rs_acpi_power_unregister(pdev);
+            nv_rs_gpu_owner_remove(owner);
+            return error;
+        }
     }
     pci_set_drvdata(pdev, owner);
 #ifdef CONFIG_PM_SLEEP
@@ -1197,9 +1223,14 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
         if (error < 0)
             nv_rs_pci_put(lease);
     }
+    if (error < 0 && rm_check) {
+        pci_set_drvdata(pdev, NULL);
+        nv_rs_gpu_owner_remove(owner);
+        return error;
+    }
     if (error < 0)
         dev_warn(&pdev->dev, "not listed on the RM API control node (%d)\n", error);
-    if (nv_rs_hwmon_register(pdev) < 0)
+    if (!rm_check && nv_rs_hwmon_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     dev_info(&pdev->dev,
              nv_rs_runtime_engines()

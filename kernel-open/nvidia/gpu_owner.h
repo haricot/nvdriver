@@ -41,6 +41,7 @@ unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *);
 /* Opt-in persistent runtime bring-up lifecycle (`runtime_engines=1`). */
 bool nv_rs_runtime_engines(void);
 bool nv_rs_gp104_protection_diagnostic(void);
+bool nv_rs_gp104_rm_attach_check(void);
 bool nv_rs_gp104_cold_topology(void);
 bool nv_rs_pascal_cold_post_unverified(void);
 /* Policy only; callers still require the exact target/profile/hash admission. */

@@ -50,6 +50,7 @@ if [[ $mode == prepare ]]; then
         ko=kernel-open/nvidia_rs.ko
         [[ $(modinfo -F name "$ko") == nvidia_rs ]]
         modinfo -F parm "$ko" | grep '^gp104_display_handoff:'
+        modinfo -F parm "$ko" | grep '^gp104_rm_attach_check:'
         modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
         modinfo -F parm "$ko" | grep '^gp104_dma_observe:'
         modinfo -F parm "$ko" | grep '^gp104_scan_observe:'
@@ -88,12 +89,12 @@ PY
 fi
 source tools/gp104/session.sh
 case "$mode" in
-    check|status|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check)
+    check|status|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach)
         (( EUID != 0 )) || fail "Start from an unprivileged session"
         start_user
         exit 0 ;;
     control|worker) (( EUID == 0 )) || fail "Internal mode" ;;
-    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|status|decode" ;;
+    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach|status|decode" ;;
 esac
 phase=$mode
 mode=${2:-}
@@ -117,7 +118,7 @@ uid=$6 gid=$7
 local_signal=false
 case $mode in
     local) local_signal=true; mode=handoff ;;
-    pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) local_signal=true ;;
+    pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) local_signal=true ;;
     handoff|inventory) ;;
     *) fail "Unsupported probe mode" ;;
 esac
@@ -158,7 +159,11 @@ finish() {
     {
         echo "REPORT=$out"
         echo "LIVE=PASS VALIDATION=${lab_validation_total:-36}/${lab_validation_total:-36}"
-        if [[ $mode == pmu-observe ]]; then
+        if [[ $mode == gp104-rm-attach ]]; then
+            echo "RM_BUILD=$head"
+            echo "RM_MODULE_SHA256=$digest"
+            echo "RM_KERNEL=$release"
+        elif [[ $mode == pmu-observe ]]; then
             echo "PMU_BUILD=$head"
             echo "PMU_MODULE_SHA256=$digest"
             echo "PMU_KERNEL=$release"
@@ -174,7 +179,7 @@ finish() {
         mv "$out/summary.tmp" "$out/summary" && sync -f "$out" || exit 1
     publish_result || exit 1
     if "$local_signal" && "$attempted"; then
-        if [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then
+        if [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) ]]; then
             # The first publication must survive a power loss during the
             # signal. The second reports LED readback, never visibility.
             fin=NON_CONFIRMEE
@@ -203,7 +208,16 @@ read -r vermagic _ <<< "$(modinfo -F vermagic "$ko")"
 modinfo -F parm "$ko" | grep '^gp104_display_handoff:'
 probe_args=()
 runtime=1
-if [[ $mode == pmu-observe ]]; then
+handoff=1
+resource_mode=$mode
+if [[ $mode == gp104-rm-attach ]]; then
+    modinfo -F parm "$ko" | grep '^gp104_rm_attach_check:'
+    runtime=0
+    handoff=0
+    resource_mode=--rm-attach
+    probe_args=(gp104_rm_attach_check=1 hardware_inventory=0 driver_version=580.178.04
+                strict_version_check=1 gsp_abi=580 compat_chardev_major=0 NVreg_DeviceFileMode=0600)
+elif [[ $mode == pmu-observe ]]; then
     modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
     probe_args=(gp104_pmu_observe=1)
 elif [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then
@@ -278,7 +292,7 @@ phase=before
 snapshot before
 cp "$state/receipt" "$out/receipt"
 journalctl -k -b -o cat --no-pager | grep -E "framebuffer|simpledrm|0000:01:00.0" > "$out/boot-display.log" || true
-python3 -IB tools/gp104/resources.py "$out" before "$mode"
+python3 -IB tools/gp104/resources.py "$out" before "$resource_mode"
 if [[ $mode == surface-observe ]]; then
     # resources.py just verified a single simpledrm console on this BDF.
     # fbdev may describe a shadow buffer. Missing attributes are allowed.
@@ -317,7 +331,7 @@ if [[ $mode == gp104-acr-check ]]; then limit=85s; fi
 if [[ $mode == gp104-fecs-check ]]; then limit=100s; fi
 if [[ $mode == @(gp104-golden-check|gp104-residency-check) ]]; then limit=120s; fi
 timeout -k 2s "$limit" insmod "$ko" pci_target="$bdf" bringup=0 runtime_engines="$runtime" \
-    gp104_protection_diagnostic="$runtime" gp104_display_handoff=1 gp104_cold_topology=0 \
+    gp104_protection_diagnostic="$runtime" gp104_display_handoff="$handoff" gp104_cold_topology=0 \
     enable_resizable_bar=0 live_pci_irq=0 "${probe_args[@]}" || fail "insmod failed or timed out"
 health
 phase=after
@@ -325,15 +339,27 @@ udevadm settle --timeout=10
 snapshot after
 readlink "$pci/driver" > "$out/after.driver" || true
 resources_rc=0
-python3 -IB tools/gp104/resources.py "$out" after "$mode" || resources_rc=$?
+python3 -IB tools/gp104/resources.py "$out" after "$resource_mode" || resources_rc=$?
 cmp "$out/build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id
 verify_module_parameters /sys/module/nvidia_rs/parameters "$mode"
-if [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then
+if [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) ]]; then
     [[ ! -e /dev/nvidia-rs-$bdf ]] || fail "Unexpected GPU node"
 fi
 echo verified > "$out/identity"
 (( resources_rc == 0 )) || fail "BAR resource check failed"
 [[ $(realpath -e "$pci/driver") == /sys/bus/pci/drivers/nvidia_rs ]] || fail "Probe failed"
+if [[ $mode == gp104-rm-attach ]]; then
+    phase=rm
+    health
+    timeout -k 2s 15s python3 -IB tools/gp104/rm_attach.py > "$out/rm-attach.json" ||
+        fail "Ouverture RM refusée ou interrompue. Ne pas relancer."
+    health
+    snapshot after
+    python3 -IB tools/gp104/resources.py "$out" after "$resource_mode"
+    echo verified > "$out/rm-closed"
+    phase=after
+    exit 0
+fi
 capture
 probe_mode=handoff
 if [[ $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then probe_mode=$mode; fi

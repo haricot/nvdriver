@@ -1050,10 +1050,17 @@ fn kernel_reservation_survives_firmware_failure_and_binds_prepare_to_device() {
             assert_eq!(guard.io.starts, 0);
             assert!(guard.io.descriptor.is_empty());
         }
-        assert_eq!(
-            r.verified_runtime_layout(&mut guard, 0x18_0000).is_ok(),
-            fault == 0
-        );
+        let runtime = r.verified_runtime_layout(&mut guard, 0xeb100);
+        assert_eq!(runtime.is_ok(), fault == 0);
+        if fault == 0 {
+            // USERD and its BAR1 tables must fit, but the live allocator
+            // still needs to place them immediately below the ACR shadow.
+            assert_eq!(runtime.unwrap().internal_cursor(), placement.shadow);
+            assert!(matches!(
+                r.verified_runtime_layout(&mut guard, 0x18_0000),
+                Err(nv_rs_core::gpu::gp10x_secure_transport::residency::Error::Geometry)
+            ));
+        }
         let split = |v: u64| (v as u32, (v >> 32) as u32);
         let (start_lo, start_hi) = split(placement.protected);
         let (end_lo, end_hi) = split(placement.code - 1);

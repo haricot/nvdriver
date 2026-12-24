@@ -1,4 +1,4 @@
-//! Offline projection of GP10x geometry to existing RMAPI consumers.
+//! Arithmetic projection of GP10x geometry to existing RMAPI consumers.
 //! Neither a physical allocator nor an activation/ownership capability.
 //! The initial allocation inventory is deliberately limited to the current
 //! LiveEngine::activate_legacy body. Future channel/MMU/FECS allocations
@@ -34,6 +34,7 @@ pub enum Resource {
 pub enum Error {
     UserAlignment,
     InternalAlignment,
+    InvalidGp104Projection,
     InvalidContextWord(u32),
     InsufficientSpace {
         resource: Resource,
@@ -114,6 +115,48 @@ impl Projection {
     pub const fn outside_heaps_bytes(self) -> u64 {
         let internal = self.internal();
         self.capacity().addressable_bytes() - self.user_bytes() - (internal.end - internal.start)
+    }
+
+    /// Mirror init_pascal_userd_bar1 and bind_pascal_userd_bar1. The five
+    /// table pages and instance page form one allocation below USERD.
+    pub(crate) fn gp104_bar1(self) -> Result<(Self, Range, Range), Error> {
+        use crate::gpu::legacy_hal::{
+            chip::{profile_for_chip, ChipId},
+            mmu_v2_pascal::Bar1VramSpan as Bar1,
+        };
+        let arena = self.internal();
+        let mut cursor = arena.end;
+        let channels = profile_for_chip(ChipId::Gp104).max_channels;
+        let bytes = Bar1::userd_pool_bytes(channels);
+        let userd = reserve(arena, &mut cursor, bytes, Resource::PascalUserd)?;
+        let tables = reserve(
+            arena,
+            &mut cursor,
+            Bar1::TABLE_BYTES + Bar1::PAGE,
+            Resource::PascalBar1Tables,
+        )?;
+        Bar1::new(tables.start, userd.start, bytes).ok_or(Error::InvalidGp104Projection)?;
+        let projection = self.below(cursor).ok_or(Error::InvalidGp104Projection)?;
+        Ok((projection, userd, tables))
+    }
+
+    /// Check the graphics projection from the GP104 secure claim. The
+    /// live allocator must still start at the original graphics ceiling
+    /// because it allocates USERD and the BAR1 pages itself.
+    #[inline(never)]
+    pub fn preflight_gp104_runtime(self, main_context_word: u32) -> Result<(), Error> {
+        use crate::gpu::{gp104_compute, gp10x_secure_transport::Placement};
+        // Reject an unsplit heap or a binding already narrowed for USERD.
+        let (_, graphics) =
+            Placement::split(Self::new(self.geometry)?).ok_or(Error::InvalidGp104Projection)?;
+        if self.internal_end != graphics.internal_end {
+            return Err(Error::InvalidGp104Projection);
+        }
+        if !gp104_compute::valid_main_context_bytes(main_context_word) {
+            return Err(Error::InvalidContextWord(main_context_word));
+        }
+        let (projection, _, _) = self.gp104_bar1()?;
+        projection.preflight(main_context_word).map(|_| ())
     }
 
     /// Numerically preflight the observed 32-bit FECS size word.
@@ -227,5 +270,142 @@ impl InitialAllocations {
 
     pub const fn consumed_bytes(&self) -> u64 {
         self.projection.internal().end - self.remaining.end
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        gpu::{
+            gp104_vram_check::GP104_STAGE_BASE, gp10x_secure_transport::Placement,
+            legacy_hal::chip::ChipId,
+        },
+        mmu::gp10x_geometry::{GeometryRequest, ReservationInventory},
+    };
+
+    // Arithmetic fixture with a nonzero user base and the Max-Q staging ceiling.
+    fn heap(chip: ChipId, internal_bytes: u64) -> Projection {
+        let capacity = Gp10xCapacity::from_register(chip, 0x208).unwrap();
+        let guards = [
+            Range {
+                start: 0,
+                end: 0x1_fd30_0000,
+            },
+            Range {
+                start: GP104_STAGE_BASE,
+                end: capacity.addressable_bytes(),
+            },
+        ];
+        let geometry = Gp10xGeometry::plan(
+            capacity,
+            ReservationInventory {
+                wpr: Some(&[]),
+                vpr: Some(&[]),
+                firmware: Some(&guards),
+                display: Some(&[]),
+                existing_allocations: Some(&[]),
+                other: Some(&[]),
+            },
+            GeometryRequest {
+                alignment: USER_GRANULE,
+                internal_bytes,
+                min_user_bytes: USER_GRANULE,
+            },
+        )
+        .unwrap();
+        Projection::new(geometry).unwrap()
+    }
+
+    fn graphics(internal_bytes: u64) -> Projection {
+        Placement::split(heap(ChipId::Gp104, internal_bytes))
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn gp104_prefix_and_main_fit_once() {
+        let gr = graphics(8 << 20);
+        assert_eq!(gr.preflight_gp104_runtime(0xeb100), Ok(()));
+        let (below, userd, tables) = gr.gp104_bar1().unwrap();
+        assert_eq!(userd.end, 0x1_fee4_0000);
+        assert_eq!(userd.start, 0x1_fec4_0000);
+        assert_eq!(tables.end, userd.start);
+        assert_eq!(tables.start, 0x1_fec3_a000);
+        let actual = below.preflight(0xeb100).unwrap();
+        assert_eq!(actual.dummy().end, tables.start);
+        assert_eq!(actual.main_context_word(), 0xeb100);
+        assert_eq!(actual.main_context().start, 0x1_fe74_d000);
+        assert_eq!(actual.remaining().end, GP104_STAGE_BASE - 0x7b3000);
+        assert_eq!(below.user_region(), gr.user_region());
+        // The generic preflight succeeds without the BAR1 prefix here.
+        assert!(gr.preflight(0x18_0000).is_ok());
+        assert_eq!(
+            gr.preflight_gp104_runtime(0x18_0000),
+            Err(Error::InsufficientSpace {
+                resource: Resource::MainContext,
+                required_bytes: 0x18_0000,
+                remaining_bytes: 0x13_9000,
+            })
+        );
+    }
+
+    #[test]
+    fn gp104_reports_the_first_short_allocation() {
+        for (bytes, expected) in [
+            (0x2b0000, Resource::PascalUserd),
+            (0x2c0000, Resource::PascalBar1Tables),
+            (
+                0x2d0000,
+                Resource::Runlist {
+                    index: 0,
+                    buffer: 0,
+                },
+            ),
+            (
+                0x6c0000,
+                Resource::Runlist {
+                    index: 15,
+                    buffer: 1,
+                },
+            ),
+        ] {
+            assert!(matches!(
+                graphics(bytes).preflight_gp104_runtime(0xeb100),
+                Err(Error::InsufficientSpace { resource, .. }) if resource == expected
+            ));
+        }
+        let gr = graphics(0x7c0000);
+        assert_eq!(gr.preflight_gp104_runtime(0xf9000), Ok(()));
+        assert_eq!(
+            gr.preflight_gp104_runtime(0xf9100),
+            Err(Error::InsufficientSpace {
+                resource: Resource::MainContext,
+                required_bytes: 0xfa000,
+                remaining_bytes: 0xf9000,
+            })
+        );
+    }
+
+    #[test]
+    fn gp104_rejects_foreign_or_repeated_split_and_invalid_main() {
+        let gr = graphics(16 << 20);
+        assert_eq!(gr.preflight_gp104_runtime(0x20_0000), Ok(()));
+        for wrong in [
+            heap(ChipId::Gp106, 16 << 20),
+            heap(ChipId::Gp104, 16 << 20),
+            gr.gp104_bar1().unwrap().0,
+        ] {
+            assert_eq!(
+                wrong.preflight_gp104_runtime(0xeb100),
+                Err(Error::InvalidGp104Projection)
+            );
+        }
+        for word in [0, 0xf00, 0xeb104, 0x20_0100, 0xbad0_0200, u32::MAX] {
+            assert_eq!(
+                gr.preflight_gp104_runtime(word),
+                Err(Error::InvalidContextWord(word))
+            );
+        }
     }
 }

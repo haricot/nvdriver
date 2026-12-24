@@ -6254,11 +6254,7 @@ impl LiveEngine {
         for rl in 0..MAX_RUNLISTS {
             for b in 0..2 {
                 let Some(addr) = self.alloc_vram(RUNLIST_BYTES, 0x1000) else {
-                    for clear_rl in 0..MAX_RUNLISTS {
-                        for clear_b in 0..2 {
-                            self.runlist_bufs[clear_rl][clear_b] = core::hint::black_box(0);
-                        }
-                    }
+                    self.clear_runlist_buffers();
                     self.vram_cursor = runlist_saved_cursor;
                     self.pci = core::ptr::null_mut();
                     return Err(-12);
@@ -8503,6 +8499,42 @@ impl LiveEngine {
         result
     }
 
+    // Keep scalar stores here. LLVM otherwise lowers the array clear to
+    // memset, which is not available in the freestanding kernel object.
+    fn clear_runlist_buffers(&mut self) {
+        for pair in &mut self.runlist_bufs {
+            for address in pair {
+                *address = core::hint::black_box(0);
+            }
+        }
+    }
+
+    // Nothing has been submitted. A failed BAR1 bind already attempted its
+    // own rollback. Restore a completed bind once, retaining the binding,
+    // GPU id and cursor for the pool's recovery path on uncertain teardown.
+    #[inline(never)]
+    fn abort_gp104_activation(&mut self, cause: i32) -> Result<(), i32> {
+        self.active = false;
+        if self.pascal_userd_bar1.is_some_and(|b| b.ready) {
+            if let Err(error) = self.restore_pascal_userd_bar1() {
+                // SAFETY: the caller holds the PCI lease throughout activation
+                // and rollback. The pointer is cleared after the last note.
+                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
+            }
+        }
+        if !self.has_pascal_userd_bar1() {
+            self.gpu_id = 0;
+            self.vram_cursor = self.vram_cursor_init;
+        }
+        self.pci = core::ptr::null_mut();
+        self.gp104_vpr = None;
+        self.dummy_page = 0;
+        self.gr_ctx_vram = 0;
+        self.gr_ctx_count = 0;
+        self.clear_runlist_buffers();
+        Err(cause)
+    }
+
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
     /// GPU using `nv_rs_core::gpu::legacy_hal`.
     #[inline(never)]
@@ -8514,6 +8546,18 @@ impl LiveEngine {
         main_ctx_size: u64,
         layout: nv_rs_core::mmu::vram::LegacyVramLayout,
     ) -> Result<(), i32> {
+        let gp104 = profile.id == ChipId::Gp104;
+        if gp104 {
+            if !self.available() {
+                return Err(-16);
+            }
+            if main_ctx_size == 0 || !layout.admits_chip(profile.id) {
+                return Err(-22);
+            }
+            if layout.bytes() < 256 * 1024 * 1024 {
+                return Err(-95);
+            }
+        }
         if self.pt_quiescence_unconfirmed {
             self.active = false;
             self.pci = core::ptr::null_mut();
@@ -8534,7 +8578,7 @@ impl LiveEngine {
         // Only the guarded GP104 runtime publication may reach this
         // point. Cache +ca8 once, never at ioctl time or in the PCI probe.
         self.gp104_vpr = None;
-        if profile.id == ChipId::Gp104 {
+        if gp104 {
             let capture = gp104_vpr::State::capture(|reg| {
                 self.read_pri_register(reg).ok_or(status::INVALID_STATE)
             });
@@ -8557,11 +8601,14 @@ impl LiveEngine {
         self.vram_cursor = layout.internal_cursor();
         self.vram_cursor_init = layout.internal_cursor();
         self.free_blocks.clear_and_free();
-        // Preserve the upstream minimum for BAR1 USERD. A layout is already
-        // backed by detected capacity; a small client limit is not a probe failure.
+        // GP104 requires a bound USERD. Other legacy profiles may proceed
+        // with a small client limit or a cleanly rolled back optional bind.
         if layout.bytes() >= 256 * 1024 * 1024 {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
+                if gp104 {
+                    return self.abort_gp104_activation(error);
+                }
                 // On an uncertain rollback, abort before publishing the engine.
                 if self.has_pascal_userd_bar1() {
                     let _ = self.restore_pascal_userd_bar1();
@@ -8590,8 +8637,16 @@ impl LiveEngine {
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
-            self.pramin_zero(dummy, 0x1000);
+            if gp104 {
+                if let Err(error) = self.pramin_zero_pascal_checked(dummy, 0x1000) {
+                    return self.abort_gp104_activation(error);
+                }
+            } else {
+                self.pramin_zero(dummy, 0x1000);
+            }
             self.dummy_page = dummy;
+        } else if gp104 {
+            return self.abort_gp104_activation(-12);
         }
         let runlist_saved_cursor = self.vram_cursor;
         for rl in 0..MAX_RUNLISTS {
@@ -8604,11 +8659,10 @@ impl LiveEngine {
         for rl in 0..MAX_RUNLISTS {
             for b in 0..2 {
                 let Some(addr) = self.alloc_vram(RUNLIST_BYTES, 0x1000) else {
-                    for clear_rl in 0..MAX_RUNLISTS {
-                        for clear_b in 0..2 {
-                            self.runlist_bufs[clear_rl][clear_b] = core::hint::black_box(0);
-                        }
+                    if gp104 {
+                        return self.abort_gp104_activation(-12);
                     }
+                    self.clear_runlist_buffers();
                     self.vram_cursor = runlist_saved_cursor;
                     if self.has_pascal_userd_bar1() {
                         let _ = self.restore_pascal_userd_bar1();
@@ -8641,8 +8695,16 @@ impl LiveEngine {
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
-            self.pramin_zero(ctx_vram, main_sz);
+            if gp104 {
+                if let Err(error) = self.pramin_zero_pascal_checked(ctx_vram, main_sz) {
+                    return self.abort_gp104_activation(error);
+                }
+            } else {
+                self.pramin_zero(ctx_vram, main_sz);
+            }
             self.gr_ctx_vram = ctx_vram;
+        } else if gp104 {
+            return self.abort_gp104_activation(-12);
         }
         self.active = true;
         Ok(())
@@ -11180,7 +11242,11 @@ impl LiveEnginePool {
         layout: nv_rs_core::mmu::vram::LegacyVramLayout,
     ) -> Result<(), i32> {
         if self.by_gpu(gpu_id).is_some() {
-            return Ok(());
+            return if profile.id == ChipId::Gp104 {
+                Err(-16)
+            } else {
+                Ok(())
+            };
         }
         if self.pt_quiescence_unconfirmed(gpu_id) {
             return Err(-16);

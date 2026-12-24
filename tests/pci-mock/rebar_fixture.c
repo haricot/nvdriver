@@ -20,6 +20,41 @@ static struct pci_driver own = {"nvidia_rs"};
 static unsigned int checks;
 #define CHECK(v) do { assert(v); checks++; } while (0)
 #include "gp104_probe_fixture.h"
+#include "../../../kernel-open/nvidia/gp104_rm_attach.h"
+
+struct rm_input {
+    unsigned int pos, stop;
+    int error;
+};
+
+static int sample_read(void *cookie, u64 offset, u32 *value)
+{
+    const u32 offsets[] = {0, 0xa00, 0x100ce0};
+    const u32 data[] = {0x134000a1, 0x134a1000, 0x208};
+    struct rm_input *in = cookie;
+    unsigned int i = in->pos++;
+
+    CHECK(i < 3 && offset == offsets[i]);
+    *value = i == in->stop ? 0xffffffff : data[i];
+    return i == in->stop ? in->error : 0;
+}
+
+static void check_gp104_rm_attach(void)
+{
+    struct gp104_rm_sample s;
+    struct rm_input in = {.stop = 3};
+
+    CHECK(gp104_rm_sample_bar0(NULL, &in, &s) == -ENODEV);
+    CHECK(gp104_rm_sample_bar0(sample_read, NULL, &s) == -ENODEV);
+    CHECK(!gp104_rm_sample_bar0(sample_read, &in, &s) && in.pos == 3);
+    CHECK(s.boot0 == 0x134000a1 && s.boot42 == 0x134a1000 && s.capacity == 0x208);
+    for (unsigned int i = 0; i < 3; i++) {
+        in = (struct rm_input){.stop = i, .error = -EIO};
+        CHECK(gp104_rm_sample_bar0(sample_read, &in, &s) == -EIO && in.pos == i + 1);
+        in = (struct rm_input){.stop = i};
+        CHECK(gp104_rm_sample_bar0(sample_read, &in, &s) == -ENODEV && in.pos == i + 1);
+    }
+}
 
 static void set_bar_len(struct resource *r, resource_size_t len)
 {
@@ -513,6 +548,7 @@ int main(void)
     CHECK(nv_rs_pci_open_gp104_exclusive(&p, &lease) == -EINVAL && !lease);
     enable_resizable_bar = false;
     check_gp104_compute(&p);
+    check_gp104_rm_attach();
     rebar_vga_default = &p;
     /* A failed exclusive request must never fall back to pci_request_region.
      * Fail after claiming, too, to check reverse-order cleanup. */

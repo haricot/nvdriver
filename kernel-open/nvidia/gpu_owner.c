@@ -98,6 +98,12 @@ bool nv_rs_gp104_protection_diagnostic(void)
     return gp104_protection_diagnostic;
 }
 
+static bool gp104_rm_attach_check;
+module_param(gp104_rm_attach_check, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_attach_check,
+    "Laboratory only: GP104 RM control client with exclusive BAR0 and no runtime engines");
+bool nv_rs_gp104_rm_attach_check(void) { return gp104_rm_attach_check; }
+
 static bool preserve_tu106_bar1;
 module_param(preserve_tu106_bar1, bool, 0444);
 MODULE_PARM_DESC(preserve_tu106_bar1, "Opt in to the exact verified TU106 boot-ROM BAR1 plan (default: 0)");

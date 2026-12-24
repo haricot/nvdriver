@@ -56,6 +56,30 @@ a new entry starts at SD-26.
 
 ---
 
+## RM first open
+
+### SD-32 — GP104 Laboratory control client with the firmware display still active
+
+In 580.178.04, `nv.c` installs the interrupt handler and calls `rm_init_adapter`
+on the first hardware open. Adapter initialization must succeed for that open
+to succeed. The control queries for probed IDs, attached IDs and GPU ID info
+have separate handlers (`_nv031430rm`, `_nv031389rm` and `_nv031410rm`).
+
+The optional `gp104_rm_attach_check=1` profile binds one Max-Q PCI device,
+keeps simpledrm, and checks BOOT0, BOOT42 and the capacity register on the
+exclusive BAR0 lease before admitting a user RM open. It excludes runtime
+engines, display takeover, interrupts, diagnostic opens and the general
+engine register survey. It does not establish a video heap or a FIFO grant.
+This lets the Laboratory check the lifetime of a control client without
+reprogramming the display or using memory of unknown ownership.
+
+An `RM_PCI_ATTACH=PASS` result with unavailable compute is expected here.
+The client checks the replacement's device-use bit through allocation and
+release. This is a local lifetime check, not an assertion of stock parity.
+See `kernel-open/nvidia/pci_driver.c`, `kernel-open/nvidia/rmapi_node.c` and
+`tools/gp104/rm_attach.py`. This divergence stays open until a full first
+open can retain the allocator and graphics resources through last close.
+
 ## Memory and BAR1
 
 ### SD-31 — GV100 automatic internal VRAM reserve rounds to 2 MiB (`212 MiB + FB / 512`) instead of stock's exact per-heap split

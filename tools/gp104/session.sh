@@ -40,6 +40,14 @@ lab_boot() {
 
 verify_module_parameters() {
     local directory=$1 pair expected=N runtime=Y dma=N scan=N surface=N retained=N
+    local rm=N handoff=Y
+    if [[ ${2:-} == gp104-rm-attach ]]; then
+        rm=Y runtime=N handoff=N
+        [[ $(<"$directory/hardware_inventory") == N ]] || fail "Diagnostic concurrent"
+    fi
+    if [[ $rm == Y || -e $directory/gp104_rm_attach_check ]]; then
+        [[ $(<"$directory/gp104_rm_attach_check") == "$rm" ]] || fail "Parameter gp104_rm_attach_check"
+    fi
     local window=N nvdec=N capacity=N qualify=N scrub=N vram=N acr=N fecs=N golden=N residency=N
     if [[ ${2:-} == gp104-residency-check ]]; then residency=Y; fi
     if [[ $residency == Y || -e $directory/gp104_residency_check ]]; then
@@ -102,7 +110,7 @@ verify_module_parameters() {
     if [[ $dma == Y || -e $directory/gp104_dma_observe ]]; then
         [[ $(<"$directory/gp104_dma_observe") == "$dma" ]] || fail "Parameter gp104_dma_observe"
     fi
-    for pair in "pci_target:$bdf" bringup:0 runtime_engines:$runtime gp104_display_handoff:Y \
+    for pair in "pci_target:$bdf" bringup:0 runtime_engines:$runtime gp104_display_handoff:$handoff \
         gp104_protection_diagnostic:$runtime gp104_cold_topology:N enable_resizable_bar:N live_pci_irq:N; do
         [[ $(<"$directory/${pair%%:*}") == "${pair#*:}" ]] || fail "Parameter $pair"
     done
@@ -125,7 +133,7 @@ read_receipt() {
 # The laptop's keyboard light is independent of the GPU. Test it while
 # the user can still decline. Always restore the previous brightness.
 signal_keyboard() (
-    if [[ ${mode:-} == pmu-observe || ${mode:-} == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then
+    if [[ ${mode:-} == pmu-observe || ${mode:-} == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) ]]; then
         exec /usr/bin/python3 -IB tools/gp104/keyboard_signal.py "$1"
     fi
     local old maximum i
@@ -150,6 +158,8 @@ last_status() {
     if [[ -s $path/result.log ]]; then
         cat "$path/result.log"
         if grep -q '^LAB_EXIT=' "$path/result.log"; then return 0; fi
+    elif grep -qx 'MODE=gp104-rm-attach' "$path/launch.log"; then
+        echo "Rapport RM absent. Ne pas relancer."
     elif grep -Eqx 'MODE=(nvdec-(observe|capacity|qualification|scrub-trial)|gp104-(vram|acr|fecs|golden|residency)-check)' "$path/launch.log"; then
         echo "Rapport NVDEC absent. Aucune restitution confirmée. Ne pas relancer."
     elif grep -qx 'MODE=window-observe' "$path/launch.log"; then
@@ -261,6 +271,13 @@ confirm_local() {
         echo "La carte peut rester indisponible jusqu’au redémarrage manuel, qui peut se bloquer."
         echo "Entrée seule pour annuler. Ne rien taper à l’aveugle."
         echo "CONFIRMATION_ECRAN=EN_ATTENTE"
+    elif [[ $mode == gp104-rm-attach ]]; then
+        confirmation="OUI RM"
+        echo "Ouverture RM sur la carte et lecture BAR0, avec conservation de simpledrm."
+        echo "Aucun moteur de calcul ni transfert DMA. Le pilote reste lié à la carte."
+        echo "Risque d’écran noir ou de blocage. Un redémarrage manuel peut lui aussi se bloquer."
+        echo "Entrée seule pour annuler. Ne rien taper à l’aveugle."
+        echo "CONFIRMATION_RM=EN_ATTENTE"
     elif [[ $mode == dma-observe ]]; then
         confirmation="OUI DMA"
         echo "Reprise de l'affichage, desactivation du bus master PCI et attente des transactions en cours."
@@ -282,6 +299,7 @@ confirm_local() {
     if [[ $mode == mire-observe ]]; then echo "CONFIRMATION_MIRE=ACCEPTEE"; fi
     if [[ $mode == pmu-observe ]]; then echo "CONFIRMATION_PMU=ACCEPTEE"; fi
     if [[ $mode == dma-observe ]]; then echo "CONFIRMATION_DMA=ACCEPTEE"; fi
+    if [[ $mode == gp104-rm-attach ]]; then echo "CONFIRMATION_RM=ACCEPTEE"; fi
     if [[ $mode == scan-observe ]]; then echo "CONFIRMATION_ECRAN=ACCEPTEE"; fi
     if [[ $mode == surface-observe ]]; then echo "CONFIRMATION_EVO=ACCEPTEE"; fi
 }
@@ -296,10 +314,14 @@ start_user() {
     exec 8>"$state/prepare.lock"
     flock -n 8 || fail "Concurrent preparation or attempt"
     if [[ $mode != check && -s $state/last/launch.log ]] &&
+            grep -qx 'CONFIRMATION_RM=ACCEPTEE' "$state/last/launch.log"; then
+        fail "Essai RM déjà confirmé. Conserver le rapport sans relancer."
+    fi
+    if [[ $mode != check && -s $state/last/launch.log ]] &&
             grep -Eqx 'CONFIRMATION_(NVDEC|CAPACITE|QUALIFICATION|SCRUB|VRAM|ACR|FECS|GOLDEN|RESIDENCE)=ACCEPTEE' "$state/last/launch.log"; then
         fail "Essai NVDEC déjà confirmé. Conserver le rapport sans relancer."
     fi
-    if [[ $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then
+    if [[ $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) ]]; then
         # Preserve the last report if the module predates the sampler.
         [[ $(tty) =~ ^/dev/tty[0-9]+$ ]] || fail "Utiliser la console texte locale"
         read_receipt
@@ -359,6 +381,9 @@ start_user() {
                 fi
                 [[ ! -e $state/last ]] || fail "Essai déjà enregistré. Consulter le rapport."
             fi
+        elif [[ $mode == gp104-rm-attach ]]; then
+            [[ -z ${SSH_CONNECTION:-} && -t 0 && -t 1 && -t 2 ]] || fail "Console locale requise"
+            modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_rm_attach_check:' >/dev/null || fail "Module sans test RM"
         else
             modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_pmu_observe:' >/dev/null || fail "Module sans observation PMU"
         fi
@@ -376,7 +401,7 @@ start_user() {
         printf 'RAPPORT=%s/%s\nMODE=%s\n' "$PWD" "$run" "$mode"
         lab_boot
     fi
-    if [[ $mode != pmu-observe && $mode != @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then read_receipt; fi
+    if [[ $mode != pmu-observe && $mode != @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) ]]; then read_receipt; fi
     # Collector and documentation updates do not rebuild or relabel the module.
     [[ -z $(git status --porcelain) ]] || fail "Working tree changed"
     git merge-base --is-ancestor "$head" HEAD || fail "Unknown build"
@@ -387,11 +412,11 @@ start_user() {
         python3 -IB tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out "$state/compat32-check"
         return
     fi
-    [[ $mode == live || $mode == local || $mode == handoff || $mode == inventory || $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]] || fail "Unknown mode"
+    [[ $mode == live || $mode == local || $mode == handoff || $mode == inventory || $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) ]] || fail "Unknown mode"
     if [[ $mode == local || ( $mode == handoff && -z ${SSH_CONNECTION:-} ) ]]; then
         [[ $(tty) =~ ^/dev/tty[0-9]+$ ]] || fail "Utiliser la console texte locale"
         mode=local
-    elif [[ $mode != live && $mode != pmu-observe && $mode != @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then
+    elif [[ $mode != live && $mode != pmu-observe && $mode != @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) ]]; then
         read -r peer _ _ _ <<< "${SSH_CONNECTION:-}"
         [[ -n $peer && $peer != 127.* && $peer != ::1 && $peer != ::ffff:127.* ]] || fail "External SSH required"
     fi
@@ -410,7 +435,7 @@ verified_live() {
 start_control() {
     local control="$dir/control" parent file
     [[ ${SUDO_UID:-} =~ ^[1-9][0-9]*$ && ${SUDO_GID:-} =~ ^[0-9]+$ ]] || fail "Start without sudo"
-    if [[ $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then
+    if [[ $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) ]]; then
         [[ -t 0 ]] || fail "Confirmation locale requise"
     fi
     if [[ $mode == inventory || $mode == handoff ]]; then
@@ -444,8 +469,8 @@ start_control() {
     verified_live || fail "Controle incomplet. Ne pas reessayer."
     echo "LIVE=PASS VALIDATION=${lab_validation_total}/${lab_validation_total}"
     [[ $mode != live ]] || return 0
-    if [[ $mode == local || $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then
-        if [[ $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) ]]; then
+    if [[ $mode == local || $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) ]]; then
+        if [[ $mode == pmu-observe || $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) ]]; then
             echo "Regardez le voyant Verr. Maj et le retroeclairage ASUS. Deux allumages de deux secondes."
             echo "Seul un signal vu sur le clavier compte. Les lignes de relecture ne suffisent pas."
             sleep 2
@@ -455,7 +480,7 @@ start_control() {
         signal_keyboard 2 || fail "Signal clavier non verifie. Reprise annulee."
         echo "La console peut rester noire jusqu'au redemarrage manuel. Aucun redemarrage automatique."
         echo "Attendre les 4 clignotements de fin de collecte. Ne pas relancer en cas de blocage."
-        if [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check) || $mode == pmu-observe ]]; then
+        if [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) || $mode == pmu-observe ]]; then
             echo "Signal de fin sur Verr. Maj. Deux allumages, quatre secondes de pause, deux allumages."
         fi
         confirm_local

@@ -79,6 +79,7 @@
 #include "acpi_power_adapter.h"
 #include "dmabuf_p2p.h"
 #include "gpu_owner.h"
+#include "gp104_rm_attach.h"
 #include "ioctl_policy.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
@@ -10547,6 +10548,24 @@ static int nv_rs_rmapi_open_minor_locked(struct nv_rs_rmapi_gpu_node *node,
 
     if (!node->live)
         return -ENODEV;
+    /* stock divergence SD-32. Bind the real PCI lease to the first
+     * userspace RM open. Do not feed the generic engine register cache. */
+    if (nv_rs_gp104_rm_attach_check()) {
+        struct gp104_rm_sample s;
+
+        if (display || external_client || nv_rs_runtime_engines() || !owner ||
+            !node->pdev || node->device_id != 0x1be0 || node->gpu_id != 0x100 ||
+            node->boot0 != 0x134000a1)
+            return -EOPNOTSUPP;
+        result = gp104_rm_sample_bar0(node->read32, node->cookie, &s);
+        if (result)
+            return result;
+        result = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, minor);
+        if (!result)
+            dev_info(node->dev, "gp104 rm attach minor=%u boot0=%08x boot42=%08x capacity=%08x\n",
+                     minor, s.boot0, s.boot42, s.capacity);
+        return result;
+    }
     /* A Max-Q inventory or explicit diagnostic handoff does not give KMS
      * the console. No display open until a physical return path exists.
      * This also covers runtime_engines=0, which skips runtime_start. */

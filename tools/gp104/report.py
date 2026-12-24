@@ -1,5 +1,6 @@
 """Decode a single Max-Q Laboratory attempt. No device or sysfs access."""
 import hashlib
+import json
 from pathlib import Path
 import re
 import struct
@@ -1881,6 +1882,37 @@ def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify
     return True
 
 
+def rm_verdict(read, messages, events):
+    """Require one BAR0-backed GPU open and a completed user client cycle."""
+    result = dict(RM_PCI_ATTACH="FAIL", RM_RUNTIME_ACTIVATION="NON_ATTEINT",
+                  VRAM_OWNERSHIP="NON_ETABLIE", RUNLIST_OWNERSHIP="NON_ETABLIE",
+                  COHERENCE_CUDA="NON_MESUREE")
+    if read("identity") != "verified" or read("rm-apertures") != "unchanged" or read("rm-closed") != "verified":
+        return result, False
+    prepared = "Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)"
+    opened = "gp104 rm attach minor=0 boot0=134000a1 boot42=134a1000 capacity=00000208"
+    if (events != [opened] or messages.count(prepared) != 1
+            or messages.index(prepared) > messages.index(opened)
+            or any(m.startswith("bringup note ") for m in messages)
+            or any(read(name) for name in ("detached", "claims", "console", "lsfm"))):
+        return result, False
+    # -I excludes the source directory. Use the validator shipped with this decoder.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import rm_attach
+    finally:
+        sys.path.pop(0)
+    try:
+        data = json.loads(read("rm-attach.json"))
+        rm_attach.validate(data)
+    except ValueError:
+        return result, False
+    result.update(RM_PCI_ATTACH="PASS", RM_GPU_ID=f"0x{data['gpu_id']:08x}",
+                  RM_CLIENT_IN_USE="0 1 0", RM_CLIENT_CLOSE="PASS",
+                  RM_RUNTIME_ENGINES="DESACTIVES", CONSOLE_FB="simpledrmdrmfb")
+    return result, True
+
+
 def verdict(directory, mode, *, live=False):
     def read(name):
         path = directory / name
@@ -1889,6 +1921,8 @@ def verdict(directory, mode, *, live=False):
     result = dict.fromkeys(FIELDS, "NON_ATTEINT")
     messages = [m[1] for line in read("kernel.log").splitlines() if (m := PREFIX.search(line))]
     events = [m for m in messages if m.startswith(("gp104 ", "bringup note 4c47"))]
+    if mode == "gp104-rm-attach":
+        return rm_verdict(read, messages, events)
     probe = [m for m in events if m.startswith("gp104 ")]
     notes = [(int(m[1], 16), int(m[2], 16)) for msg in events if (m := NOTE.fullmatch(msg))]
     ordered = events[:len(probe)] == probe and len(events) == len(probe) + len(notes)

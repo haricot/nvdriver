@@ -609,7 +609,7 @@ impl Reservation {
     ) -> Result<nv_rs_core::mmu::vram::LegacyVramLayout, Error> {
         let projection = self.verified_graphics(guard)?;
         projection
-            .preflight(observed_main_context_bytes)
+            .preflight_gp104_runtime(observed_main_context_bytes)
             .map_err(|_| Error::Geometry)?;
         self.claim
             .as_ref()

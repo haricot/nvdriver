@@ -295,9 +295,13 @@ struct Model<'op, 'slot, 'io> {
 
 impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
     fn maxq() -> Self {
+        Self::maxq_with_internal(32 << 20)
+    }
+
+    fn maxq_with_internal(bytes: u64) -> Self {
         let id = maxq_id(1);
         let snap = snap_after_scrub();
-        let layout = compute_layout(id, snap, 32 << 20).unwrap();
+        let layout = compute_layout(id, snap, bytes).unwrap();
         let mut cache = EngineCache::<10>::new(GpuId(GPU)).unwrap();
         cache
             .construct_gp104(cache.owner(), &gp104_fifo_topology())
@@ -965,6 +969,115 @@ fn gp104_resident_rejects_an_aliased_fifo_pair_before_scheduling() {
     ));
     assert!(tx.backend().mock.with(|io| io.runlist_writes.is_empty()));
     assert!(!tx.backend().claim.occupied());
+}
+
+fn activation_layout(model: &mut Model) -> nv_rs_core::mmu::vram::LegacyVramLayout {
+    let local = model.claim.isolated_mut();
+    let grants = local.grants.get();
+    local.owner.acquire(model.layout, grants).unwrap();
+    local.owner.bound_layout(&model.layout, grants).unwrap()
+}
+
+#[test]
+fn gp104_resident_activation_rolls_back_partial_storage() {
+    enum Fault {
+        Capacity,
+        Aperture,
+        Dummy,
+        Main,
+    }
+    let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp104);
+    // Narrow the real descending arena, keeping the secure tail and USERD.
+    // The first limit exhausts the runlist pairs, the second leaves too
+    // little for MAIN after all pairs have been allocated.
+    let sample = compute_layout(maxq_id(1), snap_after_scrub(), 32 << 20).unwrap();
+    let tail = sample.grant_range().end - sample.tables().start;
+    let through_pairs = tail + Bar1::PAGE + MAX_RUNLISTS as u64 * 2 * RUNLIST_BYTES;
+    let aligned = through_pairs.next_multiple_of(0x20000);
+    for (bytes, fault) in [
+        (aligned - 0x20000, Fault::Capacity),
+        (aligned, Fault::Capacity),
+        (32 << 20, Fault::Aperture),
+        (32 << 20, Fault::Dummy),
+        (32 << 20, Fault::Main),
+    ] {
+        let mut m = Model::maxq_with_internal(bytes);
+        let layout = activation_layout(&mut m);
+        let error = match fault {
+            Fault::Capacity => -12,
+            Fault::Aperture => {
+                m.mock.with(|io| io.bar1_bytes = None);
+                -22
+            }
+            Fault::Dummy | Fault::Main => {
+                let plan = compute_plan(m.layout, MAIN);
+                let a = plan.allocations();
+                let page = if matches!(fault, Fault::Dummy) {
+                    a.dummy()
+                } else {
+                    a.main_context()
+                };
+                m.mock.with(|io| io.fail_write_phys = Some(page.start));
+                -5
+            }
+        };
+        let engine = &mut m.engine;
+        assert_eq!(
+            engine.activate_legacy(GPU, m.mock.pci(), profile, u64::from(MAIN), layout),
+            Err(error)
+        );
+        assert!(engine.available() && engine.pci.is_null());
+        assert_eq!(engine.gpu_id, 0);
+        assert_eq!(engine.vram_cursor, layout.internal_cursor());
+        assert_eq!(
+            (engine.dummy_page, engine.gr_ctx_vram, engine.gr_ctx_count),
+            (0, 0, 0)
+        );
+        assert!(engine.runlist_bufs.iter().flatten().all(|&a| a == 0));
+        m.mock.with(|io| {
+            assert_eq!(io.bar1_block, 0);
+            assert_eq!(
+                io.plain_regs
+                    .get(&u64::from(BAR1_USERD_BASE))
+                    .copied()
+                    .unwrap_or(0),
+                0
+            );
+            assert_eq!(io.userd_fixture, Some((m.layout.userd(), false)));
+            assert!(io.runlist_writes.is_empty());
+        });
+    }
+}
+
+#[test]
+fn gp104_resident_activation_retains_unconfirmed_bar1_until_recovery() {
+    let mut m = Model::maxq();
+    let layout = activation_layout(&mut m);
+    let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp104);
+    let mut pool = LiveEnginePool::new();
+    let activate = |pool: &mut LiveEnginePool| {
+        pool.activate_legacy(GPU, m.mock.pci(), profile, u64::from(MAIN), layout)
+    };
+    m.mock.with(|io| io.fail_bar1_write = true);
+    assert_eq!(activate(&mut pool), Err(-5));
+    assert!(pool.by_gpu(GPU).is_none() && pool.retains_gpu(GPU));
+    let held = &pool.engines[0];
+    assert!(held.pci.is_null() && held.has_pascal_userd_bar1());
+    assert!(held.vram_cursor < layout.internal_cursor());
+    m.mock.with(|io| {
+        io.fail_bar1_write = false;
+        io.fail_bar1_read = true;
+    });
+    assert_eq!(activate(&mut pool), Err(-16));
+    assert!(pool.by_gpu(GPU).is_none() && pool.retains_gpu(GPU));
+    m.mock.with(|io| io.fail_bar1_read = false);
+    activate(&mut pool).unwrap();
+    let generation = pool.by_gpu(GPU).unwrap().runtime_gen;
+    assert_eq!(activate(&mut pool), Err(-16));
+    assert_eq!(pool.by_gpu(GPU).unwrap().runtime_gen, generation);
+    assert!(pool.deactivate_gpu(GPU));
+    assert!(!pool.retains_gpu(GPU));
+    pool.clear_and_free();
 }
 
 #[test]
