@@ -7,6 +7,8 @@ import report
 import test_rm_runtime_client as client
 
 PREFIX = "nvidia_rs 0000:01:00.0: "
+VPR_BOOT = (0x001d3000, 0x01eff001, 0x3a)
+VPR_CLEAR = (0x00ff0000, 1, 0x2a)
 
 
 def transcript():
@@ -42,17 +44,20 @@ def block(base, *words):
     return [sample(base + i, value) for i, value in enumerate(words)]
 
 
-def scrub_window(*, witnesses):
+def scrub_window(*, witnesses, before=VPR_BOOT, after=VPR_CLEAR):
     capture = [*block(0xd18, 0x08000000, 3), *block(0xdb0, *range(1, 16), 0),
                *block(0xdc0, 0, 1, 2, 3)]
     return [
         *capture, *capture, *block(0xd10, 1, 0x21, 0x23, 0x2b, 0x2f, 0x3f, 0x7f, 0x7f),
-        sample(0xd1a, 4096), sample(0xdf0, 1), sample(0xd4d, 4096), sample(0xd4c, 127),
+        sample(0xd1a, 4096), sample(0xdf0, 1),
+        *([*block(0xd28, *before), *block(0xd38, *before)] if witnesses else []),
+        sample(0xd4d, 4096), sample(0xd4c, 127),
         sample(0xd65, 0x40002121), *block(0xd6c, 0x40002121, 0x40002121, 0, 0),
         sample(0xd7c, 0x40002121), sample(0xe00, 1),
-        *([sample(0xeb0, 0x6f), sample(0xeb2, 0), sample(0xeb1, 0x50), sample(0xeb3, 0)]
+        *([sample(0xeb0, 0x6f), sample(0xeb2, 0), sample(0xeb1, 0x50), sample(0xeb3, 0),
+           *block(0xed1, *after, *after)]
           if witnesses else []),
-        *block(0xe01, 0, 0, 0, 0, 0x10, 0x10, 0x3002, 0x2a, 0x1ffffe04, 5, 0x40002121, 0,
+        *block(0xe01, 0, 0, 0, 0, 0x10, 0x10, 0x3002, after[2], 0x1ffffe04, 5, 0x40002121, 0,
                0x1e00, 0x206001d3, 0x1e00, 0x686001d3),
         *block(0xd50, 0x3f, 0x2f, 0x2b, 0x23, 0x21, 1, 0, 0, 0, 0, 0),
         sample(0xdf1, 0x35), sample(0xd5b, 1),
@@ -75,7 +80,7 @@ def quarantine(phase=0, reason=None):
         if reason >= 4:
             detail += block(0xec5, *((0x1e00, 0x206001d3) if reason == 4 else ca8))
         if reason >= 3:
-            detail += block(0xec7, 0x08000100, 0x08000001, 0x1ffffe02, 3,
+            detail += block(0xec7, 0x08000000 if reason == 8 else 0x08000100, 0x08000001, 0x1ffffe02, 3,
                             0x1ffffe04, 5, 0x1d3000, 0x1eff001, 0x2a)
         if reason == 7:
             detail += [sample(0xed0, 0x10)]
@@ -177,6 +182,64 @@ class RuntimeReport(unittest.TestCase):
         self.assertEqual(result["RM_WPR_REVALIDATION"], "CONFIRMEE")
         self.assertEqual(result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
 
+    def test_live_vpr_requires_both_released_captures_in_order(self):
+        start, end = transcript()[:7], transcript()[7:]
+        for after in (VPR_CLEAR, (*VPR_BOOT[:2], 0x2a)):
+            window = scrub_window(witnesses=True, after=after)
+            result, ok = self.verdict(start + window + end, live=True)
+            self.assertTrue(ok)
+            self.assertEqual(result["RM_VPR_REVALIDATION"], "CONFIRMEE")
+            self.assertEqual(result["RM_VPR_HALT"], " ".join(f"{word:08x}" for word in after))
+            self.assertEqual(result["RM_VPR_APRES_PMC"], result["RM_VPR_HALT"])
+        window = scrub_window(witnesses=True)
+        i = window.index(sample(0xed1, VPR_CLEAR[0]))
+        archive = start + window[:i] + window[i + 6:] + end
+        result, ok = self.verdict(archive)
+        self.assertTrue(ok)
+        self.assertNotIn("RM_VPR_REVALIDATION", result)
+        self.assertFalse(self.verdict(archive, live=True)[1])
+        for base, words in ((0xd28, VPR_BOOT), (0xd38, VPR_BOOT), (0xed1, VPR_CLEAR * 2)):
+            for line in block(base, *words):
+                j = window.index(line)
+                with self.subTest(line=line):
+                    for replacement in ([], [line, line], [line + "1"]):
+                        broken = start + window[:j] + replacement + window[j + 1:] + end
+                        for live in (False, True):
+                            self.assertFalse(self.verdict(broken, live=live)[1])
+                    if base == 0xed1:
+                        swapped = window[:j] + window[j:j + 2][::-1] + window[j + 2:]
+                        self.assertFalse(self.verdict(start + swapped + end, live=True)[1])
+        for line in window[i:i + 6]:
+            self.assertFalse(self.verdict([line] + start + window + end, live=True)[1])
+            self.assertFalse(self.verdict(start + window + end + [line], live=True)[1])
+        for j in range(i, i + 7):
+            self.assertFalse(self.verdict(start + window[:j] + [sample(0xdf0, 1)] + window[j:] + end,
+                                          live=True)[1])
+        for key, old, bad in ((0xd28, VPR_BOOT[0], VPR_BOOT[0] + 0x1000), (0xe08, 0x2a, 0x22),
+                              (0xed3, 0x2a, 0x22), (0xed6, 0x2a, 0x22)):
+            broken = window.copy()
+            broken[window.index(sample(key, old))] = sample(key, bad)
+            self.assertFalse(self.verdict(start + broken + end, live=True)[1])
+        split = window[:i + 3] + block(0xed4, *VPR_BOOT[:2], 0x2a) + window[i + 6:]
+        self.assertFalse(self.verdict(start + split + end, live=True)[1])
+
+    def test_vpr_duplicate_reads_do_not_make_invalid_transitions_valid(self):
+        for before, after in (
+                (VPR_BOOT, VPR_BOOT), (VPR_BOOT, (0xff0000, 1, 0x22)),
+                (VPR_BOOT, (0xff0004, 1, 0x2a)), (VPR_BOOT, (0xff0000, 0x11, 0x2a)),
+                (VPR_BOOT, (VPR_BOOT[0], 1, 0x2a)), (VPR_BOOT, (0xff0000, VPR_BOOT[1], 0x2a)),
+                ((0xff0000, VPR_BOOT[1], 0x3a), VPR_CLEAR),
+                ((*VPR_BOOT[:2], 0x2a), VPR_CLEAR), ((*VPR_BOOT[:2], 0x32), VPR_CLEAR),
+                ((0xbad00000, 0xc0000001, 0x3a), VPR_CLEAR),
+                ((0x001d3001, VPR_BOOT[1], 0x3a), VPR_CLEAR),
+                (VPR_BOOT, (*VPR_BOOT[:2], 0xbad00002))):
+            with self.subTest(before=before, after=after):
+                window = scrub_window(witnesses=True, before=before, after=after)
+                result, ok = self.verdict(transcript()[:7] + window + transcript()[7:], live=True)
+                self.assertFalse(ok)
+                self.assertEqual(result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
+                self.assertNotIn("RM_VPR_REVALIDATION", result)
+
     def test_quarantine_preserves_the_failed_check_without_guessing_a_field(self):
         lines = quarantine()
         result, ok = self.verdict(lines, live=True)
@@ -229,6 +292,52 @@ class RuntimeReport(unittest.TestCase):
         lines[lines.index(sample(0xecf, 0x2a))] = sample(0xecf, 0x3a)
         lines[lines.index(sample(0xed0, 0x10))] = sample(0xed0, 0x12)
         self.assertEqual(self.verdict(lines)[0]["RM_LIBERATION_REFUS"], "VPR_VERROUILLEE,PERMISSIONS_ACTIVES")
+
+    def test_post_pmc_divergence_requires_its_own_complete_failure_record(self):
+        lines = quarantine(1, 8)
+        result, ok = self.verdict(lines, live=True)
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
+        self.assertEqual(result["RM_REFUS"], "CONTROLE_PROTECTIONS_APRES_PMC")
+        self.assertEqual(result["RM_PROTECTION_MOTIF"], "VPR_INSTABLE_APRES_PMC")
+        self.assertEqual(result["RM_PROTECTION_RC"], -116)
+        self.assertEqual(result["RM_VPR_RELEVE"], "001d3000 01eff001 0000002a")
+        self.assertEqual(result["RM_SCRUB_LISTES_RESTITUEES"], "0/7")
+        for field in ("RM_LIBERATION_MASQUE", "RM_VPR_HALT", "RM_VPR_APRES_PMC", "RM_VPR_REVALIDATION"):
+            self.assertNotIn(field, result)
+        i = lines.index(sample(0xecd, VPR_BOOT[0]))
+        reverse = lines[:i] + block(0xecd, *VPR_CLEAR) + lines[i + 3:]
+        result, ok = self.verdict(reverse, live=True)
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_PROTECTION_MOTIF"], "VPR_INSTABLE_APRES_PMC")
+        self.assertEqual(result["RM_VPR_RELEVE"], "00ff0000 00000001 0000002a")
+        self.assertNotIn("RM_PROTECTION_MOTIF", self.verdict(quarantine(0, 8), live=True)[0])
+        for i, line in enumerate(lines):
+            if "4c470ec" in line:
+                for replacement in ([], [line, line]):
+                    self.assertNotIn("RM_PROTECTION_MOTIF",
+                                     self.verdict(lines[:i] + replacement + lines[i + 1:], live=True)[0])
+        for key, bad in ((0xec2, 0xfffffffb), (0xec7, 0x08000100), (0xec9, 2),
+                         (0xecd, 0x00ff0000), (0xecf, 0x3a)):
+            changed = [sample(key, bad) if f"4c47{key:04x}" in s else s for s in lines]
+            self.assertNotIn("RM_PROTECTION_MOTIF", self.verdict(changed, live=True)[0])
+        i = lines.index(sample(0xe01, 0))
+        for extra in ([sample(0xed0, 0)], block(0xed1, *VPR_CLEAR, *VPR_CLEAR)):
+            result, ok = self.verdict(lines[:i] + extra + lines[i:], live=True)
+            self.assertFalse(ok)
+            self.assertNotIn("RM_PROTECTION_MOTIF", result)
+
+    def test_historical_2lLfhAj2_keeps_its_original_release_mask(self):
+        lines = quarantine(0, 7)
+        lines[lines.index(sample(0xec7, 0x08000100))] = sample(0xec7, 0x08000000)
+        i = lines.index(sample(0xecd, VPR_BOOT[0]))
+        lines[i:i + 4] = block(0xecd, *VPR_CLEAR, 0x180)
+        result, ok = self.verdict(lines, live=True)
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_PROTECTION_MOTIF"], "LIBERATION")
+        self.assertEqual(result["RM_LIBERATION_MASQUE"], "00000180")
+        self.assertEqual(result["RM_LIBERATION_REFUS"], "DEBUT_VPR_MODIFIE,FIN_VPR_MODIFIEE")
+        self.assertEqual(result["RM_VPR_RELEVE"], "00ff0000 00000001 0000002a")
 
     def test_activation_and_join_require_all_observations(self):
         lines = transcript()

@@ -1968,6 +1968,22 @@ def rm_scrub_refusal(notes, result):
                   RM_SCRUB_LISTES_RESTITUEES="7/7")
 
 
+def rm_vpr_released(notes, after):
+    """Match the two cold captures and the SD-34 release policy."""
+    order = [*range(0xd28, 0xd2b), *range(0xd38, 0xd3b), 0xe00]
+    samples = [(k, v) for k, v in notes if k in order]
+    if [k for k, _ in samples] != order:
+        return False
+    before = tuple(v for _, v in samples[:3])
+    if (before != tuple(v for _, v in samples[3:6])
+            or any(_pri_bad(v) or v & 3 != i for words in (before, after) for i, v in enumerate(words))
+            or not before[2] & 0x10 or before[0] >> 4 > before[1] >> 4 or after[2] & 0x10):
+        return False
+    return (before[:2] == after[:2]
+            or (before[2] == 0x3a and after == (0x00ff0000, 1, 0x2a)
+                and before[0] != after[0] and before[1] != after[1]))
+
+
 def rm_scrub_quarantine(notes, result, position):
     """Keep the original sample error separate from the final quarantine status."""
     hold = [*enumerate(RM_HOLD, 0xd10), (0xd17, 127), (0xd1a, 4096),
@@ -1997,7 +2013,7 @@ def rm_scrub_quarantine(notes, result, position):
     echoes = [0xeb0, 0xeb2, 0xeb1, 0xeb3]
     reason = w.get(0xec1)
     names = (None, "LECTURE_CA8_AVANT", "CURSEURS", "LECTURE_CA8_APRES", "CA8_INSTABLE",
-             "PROPRIETE", "BASE_CA8_ABSENTE", "LIBERATION")
+             "PROPRIETE", "BASE_CA8_ABSENTE", "LIBERATION", "VPR_INSTABLE_APRES_PMC")
     if reason is None:
         # A legacy, complete HALT walk locates the failed check only as a group.
         if (phase == 0 and [k for k, _ in data] == echoes[:2] and w[0xeb2] == position
@@ -2006,7 +2022,7 @@ def rm_scrub_quarantine(notes, result, position):
         return
     rc = _signed_i32(w.get(0xec2, 0))
     if (not 0 < reason < len(names) or w.get(0xec0) != phase or rc >= 0
-            or reason in (4, 6, 7) and rc != -116):
+            or reason in (4, 6, 7, 8) and rc != -116 or reason == 8 and phase != 1):
         return
     # The first range read precedes the walk. A cursor failure can occur
     # before its initial echo, or after it but before the full turn completes.
@@ -2045,14 +2061,17 @@ def rm_scrub_quarantine(notes, result, position):
             if any(_pri_bad(v) or v & mask != i for i, v in enumerate(raw)):
                 return
             detail[f"RM_{name}_RELEVE"] = " ".join(f"{v:08x}" for v in raw)
+    if reason in (7, 8):
+        # Only the active fields can be recomputed from this sample alone.
+        active = (w[0xecf] & 0x10, w[0xec9] >> 4 <= w[0xeca] >> 4, w[0xecb] >> 4 <= w[0xecc] >> 4,
+                  (w[0xec7] | w[0xec8]) & 0xff0)
+        if reason == 8 and (any(active) or not rm_vpr_released(notes, (w[0xecd], w[0xece], w[0xecf]))):
+            return
     if reason == 7:
         flags = ("POSITIONS", "VPR_VERROUILLEE", "WPR1_ACTIVE", "WPR2_ACTIVE", "PERMISSIONS_ACTIVES",
                  "DEMARRAGE_INVALIDE", "WPR1_MODIFIEE", "DEBUT_VPR_MODIFIE", "FIN_VPR_MODIFIEE",
                  "PLAGE_CA8_MODIFIEE")
         mask = w[0xed0]
-        # Only the active fields can be recomputed from this sample alone.
-        active = (w[0xecf] & 0x10, w[0xec9] >> 4 <= w[0xeca] >> 4, w[0xecb] >> 4 <= w[0xecc] >> 4,
-                  (w[0xec7] | w[0xec8]) & 0xff0)
         if (not 0 < mask < 1 << len(flags)
                 or any(bool(mask & (1 << bit)) != bool(value) for bit, value in enumerate(active, 1))):
             return
@@ -2062,11 +2081,14 @@ def rm_scrub_quarantine(notes, result, position):
                   RM_PROTECTION_MOTIF=names[reason], RM_PROTECTION_RC=rc, **detail)
 
 
-def rm_scrub_wpr(notes, result, *, quarantine=False):
+def rm_scrub_wpr(notes, result, *, quarantine=False, live=False):
     """Validate the new echo witnesses against the initial and subsequent captures."""
+    # Older archives can lack the VPR witnesses. A partial set is never valid.
+    vpr = live or any(0xed1 <= k <= 0xed6 for k, _ in notes)
     order = [0xd18, 0xd19, 0xd18, 0xd19, 0xe00, 0xeb0, 0xeb2, 0xeb1, 0xeb3,
+             *(range(0xed1, 0xed7) if vpr else ()),
              *range(0xe01, 0xe11), 0xd5b, 0xd18, 0xd19, 0xeb4]
-    selected = [(k, v) for k, v in notes if k in order or k == 0xd76 or 0xeb0 <= k <= 0xed0]
+    selected = [(k, v) for k, v in notes if k in order or k == 0xd76 or 0xeb0 <= k <= 0xedf]
     result["RM_WPR_REVALIDATION"] = "NON_CONFIRMEE"
     keys = [k for k, _ in selected]
     if keys[:5] != order[:5]:
@@ -2098,6 +2120,17 @@ def rm_scrub_wpr(notes, result, *, quarantine=False):
             or not status[0xe05] & 0x10 or status[0xe08] & 0x10
             or status[0xe0a] >> 4 >= status[0xe09] >> 4 or status[0xe0b] != 0x40002121):
         return False
+    if vpr:
+        start = notes.index((0xeb3, position))
+        if [k for k, _ in notes[start:start + 8]] != [0xeb3, *range(0xed1, 0xed7), 0xe01]:
+            return False
+        halt = tuple(status[k] for k in range(0xed1, 0xed4))
+        pmc = tuple(status[k] for k in range(0xed4, 0xed7))
+        if halt != pmc or pmc[2] != status[0xe08] or not rm_vpr_released(notes, pmc):
+            return False
+        result.update(RM_VPR_HALT=" ".join(f"{v:08x}" for v in halt),
+                      RM_VPR_APRES_PMC=" ".join(f"{v:08x}" for v in pmc),
+                      RM_VPR_REVALIDATION="CONFIRMEE")
     result["RM_WPR_REVALIDATION"] = "CONFIRMEE"
     return True
 
@@ -2148,7 +2181,7 @@ def rm_runtime_verdict(read, lines, *, live=False):
             sequence.append(msg)
         elif msg.startswith(("bringup note 4c470d", "bringup note 4c470e")):
             if msg.startswith(("bringup note 4c470eb", "bringup note 4c470ec",
-                               "bringup note 4c470ed0", "bringup note 4c470d76")):
+                               "bringup note 4c470ed", "bringup note 4c470d76")):
                 has_wpr = True
                 if sequence != start:
                     bad_window = True
@@ -2160,10 +2193,10 @@ def rm_runtime_verdict(read, lines, *, live=False):
 
     if not (has_wpr or bad_window) and sequence == [*start, "gp104 rm first open rc=-95"]:
         rm_scrub_refusal(window, result)
-    # Archived runs predate the two post-scrub observations. A fresh
-    # activation must always supply both, even if all five notes are lost.
+    # A fresh activation must supply both post-scrub observations even
+    # if all cursor and VPR notes were lost.
     refusal = sequence == [*start, "gp104 rm first open rc=-116"]
-    if (live or has_wpr) and (bad_window or not rm_scrub_wpr(window, result, quarantine=refusal)):
+    if (live or has_wpr) and (bad_window or not rm_scrub_wpr(window, result, quarantine=refusal, live=live)):
         return result, False
     if context is None or not valid_fecs_size(context):
         return result, False

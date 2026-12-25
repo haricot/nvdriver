@@ -98,6 +98,14 @@ pub struct ScrubTrialReport {
     pub fwsec_after: [u32; 2],
 }
 
+/// SD-34 alone needs the stable VPR descriptor. Keep it out of the
+/// shared diagnostic return value, whose copies must stay inline in Kbuild.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitialScrubReport {
+    pub scrub: ScrubTrialReport,
+    pub vpr: [u32; 3],
+}
+
 impl ScrubTrialReport {
     pub const fn hardware_auth_verified(&self) -> bool {
         false
@@ -560,22 +568,21 @@ struct ScrubAdapter<'a, I> {
     io: &'a mut I,
 }
 
-#[derive(Clone, Copy)]
 enum ScrubMode<'a> {
     Diagnostic,
     Vram,
-    Initial(&'a handoff::ProtectionCycle),
+    Initial(&'a handoff::ProtectionCycle, &'a mut Option<[u32; 3]>),
 }
 
 impl ScrubMode<'_> {
     fn snapshot(
-        self,
+        &self,
         adapter: &mut ScrubAdapter<'_, impl ScrubIo>,
         phase: u32,
         check: &mut handoff::ScrubCheck,
     ) -> Result<crate::gpu::gp10x_vpr_scrub::ProtectionSnapshot, nv_rs_abi::NvStatus> {
         match self {
-            Self::Initial(boot) => boot.after_scrub(adapter.io, phase, check).map_err(|rc| {
+            Self::Initial(boot, _) => boot.after_scrub(adapter.io, phase, check).map_err(|rc| {
                 check.error = Some(rc);
                 crate::rmapi::status::INVALID_STATE
             }),
@@ -1269,19 +1276,27 @@ impl Storage {
         &mut self,
         io: &mut impl ScrubIo,
         blob: &[u8],
-    ) -> Result<ScrubTrialReport, i32> {
+    ) -> Result<InitialScrubReport, i32> {
         use crate::mmu::gp10x_reservations::maxq::TOP;
         self.require_unused()?;
         let boot = handoff::protection_cycle(io)?;
         if !boot.firmware_boot(TOP) {
             return Err(-16);
         }
-        let (report, _, _) =
-            self.run_scrub_trial_inner(io, blob, ScrubMode::Initial(&boot), None, None, None)?;
+        let mut observed = None;
+        let (report, _, _) = self.run_scrub_trial_inner(
+            io,
+            blob,
+            ScrubMode::Initial(&boot, &mut observed),
+            None,
+            None,
+            None,
+        )?;
+        let vpr = observed.ok_or(-116)?;
         let surfaces = identity_with_pmc(io, PMC_OFF)?;
         let cycle = handoff::protection_cycle(io)?;
         if !self.provider_retained()
-            || !cycle.released_from(&boot, TOP)
+            || !cycle.released_from(&boot, TOP, vpr)
             || boot.snapshot.fwsec_scratch != Some(report.fwsec_before)
             || cycle.snapshot.fwsec_scratch != Some(report.fwsec_after)
         {
@@ -1299,7 +1314,7 @@ impl Storage {
         )?;
         self.inventory.reserve_control(owner)?;
         io.owned()?;
-        Ok(report)
+        Ok(InitialScrubReport { scrub: report, vpr })
     }
 
     /// Runs the bounded scrub trial and, only when VPR/WPR2 are released and
@@ -1480,7 +1495,7 @@ impl Storage {
         &mut self,
         io: &mut impl ScrubIo,
         scrubber_blob: &[u8],
-        mode: ScrubMode<'_>,
+        mut mode: ScrubMode<'_>,
         acr_ctx: Option<(
             &crate::gpu::gp104_acr_lifecycle::AcrFirmwareSet<'_>,
             &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
@@ -1592,7 +1607,7 @@ impl Storage {
                     .unwrap_or(u32::MAX),
             ];
             io.scrub_note(0x00, 1);
-            let initial = matches!(mode, ScrubMode::Initial(_));
+            let initial = matches!(mode, ScrubMode::Initial(..));
             let mut check = handoff::ScrubCheck::default();
             let mut adapter = ScrubAdapter { io };
             let scrub_res =
@@ -1666,6 +1681,17 @@ impl Storage {
                 .and_then(|s| s.fwsec_scratch)
                 .unwrap_or([u32::MAX, u32::MAX]);
 
+            if let (ScrubMode::Initial(_, out), Some(halt), Some(pmc)) =
+                (&mut mode, check.halt_vpr, snap_after)
+            {
+                // Both observations were made while all seven lists were
+                // parked. Report their actual values without further I/O.
+                let returned = [pmc.vpr_start_word, pmc.vpr_end_word, pmc.vpr_info];
+                for (i, word) in halt.into_iter().chain(returned).enumerate() {
+                    io.scrub_note(0xd1 + i as u32, word);
+                }
+                **out = Some(halt);
+            }
             check.report(io);
             io.scrub_note(0x01, err_rc as u32);
             io.scrub_note(0x02, err_kind);

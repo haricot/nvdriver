@@ -1584,6 +1584,8 @@ struct ScrubSim {
     retired_falcon_reads: usize,
     post_halt_reads: Vec<(u32, u32)>,
     post_halt_writes: Vec<(u32, u32)>,
+    // Raw selector 0/1 data at HALT, at PMC return and after list restoration.
+    released_bounds: Option<[[u32; 2]; 3]>,
     vpr_info: u32,
     wpr2: [u32; 2],
     cpuctl: u32,
@@ -1672,6 +1674,15 @@ impl ScrubSim {
     fn sample(&mut self, reg: u32, mut word: u32) -> u32 {
         if !self.halted {
             return word;
+        }
+        if reg == VPR_INDEX {
+            if let Some(bounds) = self.released_bounds {
+                let phase =
+                    usize::from(self.retired_at.is_some()) + usize::from(self.inner.scheduler == 0);
+                if let Some(&raw) = bounds[phase].get((word & 3) as usize) {
+                    word = raw;
+                }
+            }
         }
         let phase = if self.retired_at.is_some() {
             WprRotation::Retire
@@ -3061,7 +3072,7 @@ fn initial_scrub_preserves_boot_positions_after_wpr_rotation() {
         assert_eq!((io.inner.wpr, io.inner.vpr), (0, 3));
         let result = slot.run_initial_scrub(&mut io, &blob);
         assert!(result.is_ok(), "{rotation:?}: {result:?}");
-        let report = result.unwrap();
+        let report = result.unwrap().scrub;
         assert_eq!(report.fwsec_before, [0x1e00, 0x2060_01d3]);
         assert_eq!(report.fwsec_after, [0x1e00, 0x6860_01d3]);
         assert!(report.halted_cleanly && report.pmc_restored && !report.quarantined);
@@ -3132,6 +3143,53 @@ fn initial_scrub_preserves_boot_positions_after_wpr_rotation() {
             .any(|&(n, _)| (0xc0..=0xd0).contains(&n)));
         assert!(slot.provider_retained());
         assert_eq!(io.inner.scheduler, 0);
+    }
+}
+
+#[test]
+fn initial_scrub_replays_cleared_vpr_and_requires_continuity() {
+    // run-2lLfhAj2 observed the cleared pair at HALT only. Subsequent
+    // observations are simulated inputs, including both directions of drift.
+    let cleared = [0x00ff_0000, 1];
+    let retained = [0x001d_3000, 0x01ef_f001];
+    let blob = ScrubSim::synthetic_scrubber();
+    for (bounds, accepted, parked) in [
+        ([cleared; 3], true, false),
+        ([retained; 3], true, false),
+        ([cleared, retained, retained], false, true),
+        ([retained, cleared, cleared], false, true),
+        ([cleared, cleared, retained], false, false),
+        ([retained, retained, cleared], false, false),
+        ([[cleared[0], retained[1]]; 3], false, true),
+        ([[retained[0], cleared[1]]; 3], false, true),
+        ([[0x00fe_0000, 1]; 3], false, true),
+        ([[0x00ff_0000, 0x11]; 3], false, true),
+        ([[0xbad0_0000, 1]; 3], false, true),
+    ] {
+        let mut io = ScrubSim::initial_boot(Some(WprRotation::Halt));
+        io.released_bounds = Some(bounds);
+        let mut slot = Model::storage();
+        let result = slot.run_initial_scrub(&mut io, &blob);
+        assert_eq!(result.is_ok(), accepted, "{bounds:x?} {result:?}");
+        assert_eq!(io.inner.scheduler, if parked { 127 } else { 0 });
+        assert_eq!(io.starts, 1);
+        assert_eq!(io.retired_falcon_reads, 0);
+        assert!(io.post_halt_writes.is_empty());
+        assert_eq!(io.scrub_notes.contains(&(0xb4, 1)), accepted);
+        if bounds[0] != bounds[1] {
+            assert!(io.scrub_notes.contains(&(0xc1, 8)));
+            assert!(io.scrub_notes.contains(&(0x0c, 1)));
+        }
+        if accepted {
+            assert_eq!(result.unwrap().vpr, [bounds[0][0], bounds[0][1], 0x2a]);
+            for (index, word) in bounds[..2]
+                .iter()
+                .flat_map(|b| [b[0], b[1], 0x2a])
+                .enumerate()
+            {
+                assert!(io.scrub_notes.contains(&(0xd1 + index as u32, word)));
+            }
+        }
     }
 }
 

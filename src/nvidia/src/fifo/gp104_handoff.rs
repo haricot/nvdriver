@@ -33,10 +33,29 @@ impl ProtectionCycle {
                 .is_some_and(|(v, fw)| v.start == fw.start && v.end <= fw.end && fw.end < bytes)
     }
 
-    /// The signed scrubber can change the protection state and FwSec
-    /// status bits. It must leave the serialized selector positions intact.
-    pub fn released_from(&self, boot: &Self, bytes: u64) -> bool {
-        self.release_faults(boot, bytes) == 0
+    fn vpr_words(&self) -> [u32; 3] {
+        let s = self.snapshot;
+        [s.vpr_start_word, s.vpr_end_word, s.vpr_info]
+    }
+
+    /// Once the two parked samples agree, later passive captures must
+    /// reproduce the very same VPR descriptor, including the status word.
+    pub fn released_from(&self, boot: &Self, bytes: u64, vpr: [u32; 3]) -> bool {
+        vpr == self.vpr_words() && self.release_faults(boot, bytes) == 0
+    }
+
+    fn vpr_faults(&self, boot: &Self) -> u32 {
+        let [lo, hi, _] = self.vpr_words();
+        let [old_lo, old_hi, info] = boot.vpr_words();
+        // _nv046026rm consumes the lock flag from _nv044833rm. SD-34
+        // additionally pins both fields. The signed scrub on GX501 can
+        // replace *both* boot bounds with the observed inactive descriptor.
+        // A partial edit or another inverted pair is not this transition.
+        const CLEARED: [u32; 3] = [0x00ff_0000, 0x0000_0001, 0x2a];
+        if info == 0x3a && self.vpr_words() == CLEARED && lo != old_lo && hi != old_hi {
+            return 0;
+        }
+        (u32::from(old_lo != lo) << 7) | (u32::from(old_hi != hi) << 8)
     }
 
     // SD-34 diagnostic bits for 4c470ed0. Multiple independent checks can
@@ -48,8 +67,7 @@ impl ProtectionCycle {
             | self.active_fields()
             | (u32::from(!boot.firmware_boot(bytes)) << 5)
             | (u32::from(before.wpr1 != after.wpr1) << 6)
-            | (u32::from(before.vpr_start_word != after.vpr_start_word) << 7)
-            | (u32::from(before.vpr_end_word != after.vpr_end_word) << 8)
+            | self.vpr_faults(boot)
             | (u32::from(
                 before.protection_envelope(bytes).ca8 != after.protection_envelope(bytes).ca8,
             ) << 9)
@@ -88,6 +106,15 @@ impl ProtectionCycle {
         if check.faults != 0 {
             return Err(-116);
         }
+        let words = observed.vpr_words();
+        match (phase, check.halt_vpr) {
+            (0, None) => check.halt_vpr = Some(words),
+            (1, Some(saved)) if saved == words => {}
+            _ => {
+                check.step = Step::VprChanged;
+                return Err(-116);
+            }
+        }
         Ok(observed.snapshot)
     }
 }
@@ -103,12 +130,14 @@ enum Step {
     Owner = 5,
     MissingBase = 6,
     Release = 7,
+    VprChanged = 8,
 }
 
 /// Keep the failure evidence until NVDEC retirement. Reporting never
 /// touches hardware and never reuses a previous phase's partial sample.
 #[derive(Default)]
 pub(super) struct ScrubCheck {
+    pub(super) halt_vpr: Option<[u32; 3]>,
     phase: u32,
     step: Step,
     pub(super) error: Option<i32>,

@@ -376,7 +376,7 @@ pub(crate) unsafe fn initial_scrub(
     storage: &mut Storage,
     records: &[u8; 960],
     blob: &[u8; 3840],
-) -> Result<nv_rs_core::fifo::load::gp104::window::ScrubTrialReport, i32> {
+) -> Result<nv_rs_core::fifo::load::gp104::window::InitialScrubReport, i32> {
     unsafe extern "C" fn current(pci: *mut c_void, _: *mut c_void) -> i32 {
         // SAFETY: this synchronous callback borrows the pinned runtime
         // lease. The PCI adapter checks task, power, BARs and DMA state.

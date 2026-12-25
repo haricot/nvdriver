@@ -228,7 +228,7 @@ impl Survey {
         &mut self,
         lease: &GpuLease,
         samples: &mut [TopologyScratch; 2],
-        run: impl FnOnce() -> Result<window::ScrubTrialReport, i32>,
+        run: impl FnOnce() -> Result<window::InitialScrubReport, i32>,
     ) -> Result<(), i32> {
         current(lease)?;
         // SAFETY: same task, continuous power and locked PCI configuration
@@ -251,7 +251,7 @@ impl Survey {
         };
         let before = handoff::protection_cycle(&mut access)?;
         self.revalidate(access.io, before)?;
-        let report = run()?;
+        let window::InitialScrubReport { scrub: report, vpr } = run()?;
         current(lease)?;
         let after = handoff::protection_cycle(&mut access)?;
         if report.quarantined
@@ -262,7 +262,7 @@ impl Survey {
             || report.wpr2_active_after
             || before.snapshot.fwsec_scratch != Some(report.fwsec_before)
             || after.snapshot.fwsec_scratch != Some(report.fwsec_after)
-            || !after.released_from(&before, maxq::TOP)
+            || !after.released_from(&before, maxq::TOP, vpr)
         {
             return Err(-116);
         }
@@ -494,7 +494,7 @@ pub(in super::super) fn exercise_initial(
     scheduler: &mut fifo::Storage,
     firmware: &mut dyn FirmwareOwner,
     after: impl FnOnce(),
-    scrub: impl FnOnce() -> Result<window::ScrubTrialReport, i32>,
+    scrub: impl FnOnce() -> Result<window::InitialScrubReport, i32>,
 ) -> Result<(), i32> {
     let pci = lease.pci_token();
     inventory::check_local_vacancy()?;

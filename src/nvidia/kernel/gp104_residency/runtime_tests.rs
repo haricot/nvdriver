@@ -117,8 +117,8 @@ fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
 #[test]
 fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
     crate::rmapi_node::with_vacant_node_for_test(|| {
-        for case in 0..=21 {
-            let accepted = case == 20;
+        for case in 0..=24 {
+            let accepted = matches!(case, 20 | 22);
             board_unlocked(if accepted { 14 } else { 0 }, |_, raw| {
                 // SAFETY: no physical PCI device and only this test has access.
                 let lease = unsafe { GpuLease::acquire_pinned(raw) }.unwrap();
@@ -156,7 +156,15 @@ fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
                     || {
                         assert!(case >= 13);
                         let mut updated = snap_after_scrub();
-                        let mut result = nv_rs_core::fifo::load::gp104::window::ScrubTrialReport {
+                        use nv_rs_core::fifo::load::gp104::window::{
+                            InitialScrubReport, ScrubTrialReport,
+                        };
+                        let mut vpr = [
+                            updated.vpr_start_word,
+                            updated.vpr_end_word,
+                            updated.vpr_info,
+                        ];
+                        let mut result = ScrubTrialReport {
                             halted_cleanly: true,
                             mailbox0: 0,
                             vpr_locked_after: false,
@@ -174,18 +182,28 @@ fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
                             17 => updated.wpr2 = snap.wpr2,
                             18 => updated.wpr1[0] = 2,
                             19 => result.mailbox0 = 1,
+                            22 | 23 => {
+                                // Keep the entire old video range reserved, even when
+                                // the firmware invalidates both live bounds.
+                                updated.vpr_start_word = 0x00ff_0000;
+                                updated.vpr_end_word = 1;
+                                if case == 22 {
+                                    vpr = [0x00ff_0000, 1, 0x2a];
+                                }
+                            }
+                            24 => vpr[2] ^= 0x20,
                             _ => {}
                         }
                         configure(0, updated);
                         set(0x10e5fc, result.fwsec_after[1]);
-                        Ok(result)
+                        Ok(InitialScrubReport { scrub: result, vpr })
                     },
                 );
                 assert_eq!(result.is_ok(), accepted, "case {case}: {result:?}");
                 // SAFETY: read the serial mock's handoff counter only.
                 assert_eq!(
                     unsafe { fixture_probe_opened() },
-                    u32::from((9..=20).contains(&case)),
+                    u32::from((9..=20).contains(&case) || case >= 22),
                     "case {case}"
                 );
                 if accepted {

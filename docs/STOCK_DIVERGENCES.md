@@ -165,6 +165,28 @@ An uncertain sample prevents list resumption. After the lists return,
 the ordinary entry checks apply again. An uncertain transfer retains
 the claim. There is no automatic switch between SD-33 and SD-34.
 
+On the GP104 MemorySystem path in 580.178.04, the post-HALT check
+in `_nv046026rm` consumes the lock flag returned by `_nv044833rm`
+through slot +ca0. It does not compare the endpoints with their boot
+values. The outer `_nv045171rm` return can hide the inner failure.
+An x86 replay with simulated transport confirmed this for all eight
+combinations of the two endpoint values and lock states seen on the
+GX501. The original executable and local traces remain private.
+
+SD-34 keeps the full boot span reserved even when the descriptor
+changes. On run-2lLfhAj2 the initial descriptor was
+`001d3000 01eff001 0000003a`. The HALT sample was
+`00ff0000 00000001 0000002a`. Requiring the initial endpoints after
+the scrub produced mask `180` and stopped the run before the PMC
+recheck. This board policy permits either unchanged endpoints or that
+specific joint invalidation from state `3a`. Every other protection check
+still applies. The two complete post-scrub VPR triplets must match
+while the lists are parked. A disagreement at this check is step 8.
+Notes `4c470ed1` through `4c470ed6` report both observations on success.
+The captures after list restoration and at return to the owner must
+match them again. A repeated cleared pair after PMC has only been
+tested in simulation. No free memory is inferred from inverted bounds.
+
 On a rejected sample the diagnostic record preserves the first failing
 check and its original error through NVDEC retirement. The final
 quarantine status can hide several distinct failures. Notes
