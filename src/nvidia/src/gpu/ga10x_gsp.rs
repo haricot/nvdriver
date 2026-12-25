@@ -9087,8 +9087,8 @@ mod tests {
         ];
         const ALLOWED: [(&str, &str, usize); 5] = [
             (
-                // The two power helpers and the GP104 compute reference.
-                // The latter is balanced on either failed open or final put.
+                // Two power helpers, failed compute open, and the final
+                // put shared by both GP104 ticket holders.
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_put_noidle(",
                 4,
@@ -9165,19 +9165,50 @@ mod tests {
         assert!(power.contains("pm_runtime_put_noidle(dev);"));
         let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
         assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
+        let ticket = glue_fn(adapter, "static int gp104_issue_ticket(");
+        assert_glue_order(
+            ticket,
+            [
+                "mutex_lock(&ticket_lock);",
+                "if (last_ticket == ~(u64)0)",
+                "error = -EOVERFLOW;",
+                "else {",
+                "p->gp104_ticket = ++last_ticket;",
+                "mutex_unlock(&ticket_lock);",
+                "return error;",
+            ],
+            4,
+        );
+        assert_eq!(adapter.matches("gp104_issue_ticket(p);").count(), 2);
         let compute = glue_fn(adapter, "int nv_rs_pci_open_gp104_compute(");
         assert_glue_order(
             compute,
             [
                 "pm_runtime_get_noresume(&pdev->dev);",
                 "pci_cfg_access_trylock(pdev)",
-                "p->gp104_ticket = ++last_ticket;",
+                "error = gp104_issue_ticket(p);",
+                "pci_cfg_access_unlock(pdev);",
                 "*out = p;",
                 "return 0;",
                 "nv_rs_pci_put(p);",
                 "put_power:\n    pm_runtime_put_noidle(&pdev->dev);",
             ],
             0,
+        );
+        // The RM probe already holds power. Transfer a no-resume pin to
+        // final release only after successful handoff and ticket issuance.
+        let runtime = glue_fn(adapter, "static int gp104_runtime_prepare(");
+        assert_glue_order(
+            runtime,
+            [
+                "pci_cfg_access_trylock(p->pdev)",
+                "if (error || !transfer)",
+                "error = nv_rs_pci_gp104_handoff(p);",
+                "if (!error)\n        error = gp104_issue_ticket(p);",
+                "if (!error)\n        pm_runtime_get_noresume(&p->pdev->dev);",
+                "out:\n    pci_cfg_access_unlock(p->pdev);",
+            ],
+            4,
         );
         let release = glue_fn(adapter, "static void nv_rs_pci_release(");
         assert_glue_order(
