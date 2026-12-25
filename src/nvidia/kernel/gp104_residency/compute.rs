@@ -7,15 +7,15 @@ use super::*;
 #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
 #[path = "cession.rs"]
 pub(crate) mod cession;
+#[path = "echo.rs"]
+pub(crate) mod echo;
 #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
 #[path = "firmware.rs"]
 pub(crate) mod firmware;
-#[path = "echo.rs"]
-pub(crate) mod echo;
-#[path = "pascal_copy.rs"]
-pub(crate) mod pascal_copy;
 #[path = "inventory.rs"]
 mod inventory;
+#[path = "pascal_copy.rs"]
+pub(crate) mod pascal_copy;
 #[cfg(not(nv_rs_edu_guest))]
 #[path = "physical.rs"]
 pub(crate) mod physical;
