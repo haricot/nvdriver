@@ -130,6 +130,15 @@ MAIN below that floor fails before engine publication. Passing a full
 13 MiB binding directly to the initial firmware check still returns
 `-ESTALE`. Neither mode enables bus mastering or user submissions.
 
+In 580.178.04, `_nv044000rm` also calls `_nv044071rm` to rebuild the
+performance-sorted free index. It reports assertion `0x61` if every
+descriptor is reserved. Our private exclusion table can reach this
+state intentionally. It must keep the last span reserved until verified
+retirement, with no general allocations admitted. Run
+`python3 tools/gp104/replay_grant.py` with the original object to
+compare all ten fields after each insertion. The emulator records
+the empty-index assertion separately and its diagnostic stub returns.
+
 **Open.** The transfer profile still requires an external allocator.
 Without an offer it returns `-EOPNOTSUPP` before display takeover.
 SD-34 handles a separate initial boot. The diagnostic loan and an
