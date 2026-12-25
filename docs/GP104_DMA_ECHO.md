@@ -18,6 +18,9 @@ NV_RS_GP104_CE_ORACLE="$PWD/target/ce.oracle" \
     sh tools/test_kernel_unit.sh --include-ignored gp104_ce_ gp104_resident_dma
 ```
 
+  Ordinary tests always check the ten vectors in
+  `src/nvidia/tests/gp104/pascal_ce_580.txt`. Supplying the environment variable
+  above additionally checks the freshly generated file byte for byte.
   The oracle covers both Pascal classes, both system operations and three
   transfers involving local video addresses. Only the system pair is built
   by the production echo path. The local-memory vectors test encoding.

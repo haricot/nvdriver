@@ -149,11 +149,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires tools/gp104/pascal_ce_580.py output"]
     fn gp104_ce_580_packets() {
-        let path = std::env::var("NV_RS_GP104_CE_ORACLE").unwrap();
-        let data = std::fs::read_to_string(path).unwrap();
-        let mut lines = data.lines();
+        // The Laboratory also runs this suite on firmware-only hosts.
+        // Keep all ten reference vectors active there. If a freshly generated
+        // oracle is supplied, require it to match the fixture byte for byte.
+        let reference = include_str!("../../tests/gp104/pascal_ce_580.txt");
+        if let Some(path) = std::env::var_os("NV_RS_GP104_CE_ORACLE") {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), reference);
+        }
+        let mut lines = reference.lines();
         for class in [Class::PascalA, Class::PascalB] {
             let echo = Echo::new(class, 0x1234_5678_0000).unwrap();
             for (i, (src, dst, size)) in [
