@@ -48,7 +48,7 @@ fn current(lease: &GpuLease) -> Result<u32, i32> {
 pub(crate) struct Active<'a> {
     id: CaptureId,
     cache: Owner,
-    pci: *mut c_void,
+    pub(super) lease: GpuLease,
     sample: &'a mut dyn FnMut() -> Result<Owner, i32>,
 }
 
@@ -61,7 +61,7 @@ impl Active<'_> {
     }
 
     pub(crate) fn matches_pci(&self, pci: *mut c_void) -> bool {
-        self.pci == pci
+        self.lease.matches_pci(pci)
     }
 
     pub(crate) fn id(&self) -> CaptureId {
@@ -138,6 +138,15 @@ pub(crate) fn with_active<A: RmAlloc, T>(
     view: &Gp104GrView<'_, A>,
     operation: impl FnOnce(&mut Active<'_>) -> Result<T, i32>,
 ) -> Result<T, i32> {
+    // Keep a pin on this exact PCI registration independently of the
+    // mutable readback closure. The retained operation guard spans both.
+    let mut pin = Err(-19);
+    held.check_engine_binding(plan, |provider| {
+        pin = provider.lease.try_clone();
+        pin.is_ok()
+    })
+    .map_err(|_| pin.as_ref().err().copied().unwrap_or(-116))?;
+    let lease = pin?;
     let mut sample = || {
         sample_instance(held, plan, view)?;
         let idle = held
@@ -151,7 +160,7 @@ pub(crate) fn with_active<A: RmAlloc, T>(
     let mut active = Active {
         cache: sample()?,
         id: plan.binding().id,
-        pci: view.engine.pci,
+        lease,
         sample: &mut sample,
     };
     let result = operation(&mut active);

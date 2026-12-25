@@ -13,9 +13,9 @@ fn gp104_resident_dma_requires_live_gr_independent_echo_and_retirement() {
                 (ForeignGeneration, -116),
                 (ChangedClass, -116),
                 (LostGrant, -116),
-                (NoProducer, -5),
+                (NoProducer, -110),
                 (ReleaseOnly, -5),
-                (NoRelease, -5),
+                (NoRelease, -110),
                 (StaleRelease, -5),
                 (StaleWords, -5),
                 (WrongData, -5),
@@ -31,5 +31,37 @@ fn gp104_resident_dma_requires_live_gr_independent_echo_and_retirement() {
             transfer::coherence::tests::exercise(active, m.mock.pci())
         })
         .unwrap();
+    });
+}
+
+#[test]
+fn gp104_resident_ce_joins_queue_before_returning_prepared_dma() {
+    use transfer::coherence::{
+        nv_rs_gp104_before_copy,
+        tests::producer::{exercise_queue, Break, Peer},
+    };
+    active_gr_tests::registered(|m, _| {
+        let ClaimSource::Registered { held, .. } = &m.claim else {
+            panic!()
+        };
+        let mut peer = active_gr_tests::with_active(m, |active| {
+            exercise_queue(active, m.mock.pci());
+            Ok(Peer::new(active, m.mock.pci(), Break::None))
+        })
+        .unwrap();
+        let mut copies = 0;
+        nv_rs_gp104_before_copy(
+            &mut held.borrow_mut(),
+            &compute_plan(m.layout, MAIN),
+            &Model::gr_view(&m.engine, &m.channels),
+            &mut peer,
+            &mut || {
+                copies += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(copies, 1);
+        peer.completed();
     });
 }

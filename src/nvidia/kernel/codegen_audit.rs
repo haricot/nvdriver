@@ -718,8 +718,8 @@ mod gp104_transfer {
         &mut probe::RetainedGpu<'_, '_>,
         &nv_rs_core::gpu::gp10x_activation::Plan,
         &View<'_>,
-        &mut dyn coherence::Device,
-        &mut dyn FnMut(&mut dyn coherence::Device) -> Result<(), i32>,
+        &mut dyn coherence::ce_owner::Scheduled,
+        &mut dyn FnMut() -> Result<(), i32>,
     ) -> Result<(), i32> = coherence::nv_rs_gp104_before_copy;
     #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_GP104_PROBE: unsafe fn(

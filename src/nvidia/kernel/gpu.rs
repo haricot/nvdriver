@@ -84,13 +84,22 @@ pub(crate) struct PendingPmuVoltRestore {
     pub target_uv: u32,
 }
 
+/// The PCI probe acquires exactly one 32-bit context. A loan keeps that
+/// context alive and records its identity until the same owner returns it.
+enum ProbeDma {
+    Prepared(LinuxDma),
+    Loaned(usize),
+    Closed,
+}
+
 pub struct KernelGpu {
     // One base reference belongs to the PCI driver until removal's last action.
     lifetime: AtomicU32,
     pm: PmState,
     cleanup: Option<Cleanup>,
     pci: NonNull<c_void>,
-    dma: Option<LinuxDma>,
+    // Only the GPU operation mutex or final exclusive teardown may mutate it.
+    dma: UnsafeCell<ProbeDma>,
     retained_devinit_dma: Cell<Option<LinuxDma>>,
     devinit_progress: Cell<DevinitProgress>,
     boot: BootRegisters,
@@ -675,6 +684,51 @@ impl GpuLease {
     }
     pub(crate) fn pci_token(&self) -> *mut c_void {
         unsafe { (*self.raw.as_ptr()).pci.as_ptr() }
+    }
+    /// Lend the preparation context without opening a second PCI lease or
+    /// changing the DMA mask. This grants no permission to enable DMA.
+    ///
+    /// # Safety
+    /// Hold this GPU's operation mutex, exclusive PCI grant and module pin
+    /// for the entire loan. Never close or abandon the lent context. Return
+    /// it only after draining all work and freeing its mappings. Quarantine
+    /// the registration and retain its pins on any unconfirmed retirement.
+    pub(crate) unsafe fn take_gp104_dma(&self) -> Result<LinuxDma, i32> {
+        if self.device()? != 0x1be0
+            || self.identity()? != (0x13, 4)
+            || self.pci_identity()?.is_virtfn
+        {
+            return Err(-19);
+        }
+        // SAFETY: the live lease pins storage and the operation guard
+        // serializes access to this cell across all clones of the lease.
+        let slot = unsafe { &mut *(*self.raw.as_ptr()).dma.get() };
+        let ProbeDma::Prepared(backend) = slot else {
+            return Err(-16);
+        };
+        let id = backend.context_id()?;
+        let dma = backend.take_context()?;
+        *slot = ProbeDma::Loaned(id);
+        Ok(dma)
+    }
+    /// # Safety
+    /// Keep the exclusions of `take_gp104_dma` held. The original C context
+    /// must still be live and empty, with all device references retired.
+    /// A failed return leaves teardown blocked and drops no PCI references.
+    pub(crate) unsafe fn return_gp104_dma(&self, dma: LinuxDma) -> Result<(), i32> {
+        if self.removed() {
+            return Err(-19);
+        }
+        // SAFETY: same retained lease and operation mutex as the loan.
+        let slot = unsafe { &mut *(*self.raw.as_ptr()).dma.get() };
+        let ProbeDma::Loaned(id) = slot else {
+            return Err(-116);
+        };
+        if dma.context_id()? != *id {
+            return Err(-116);
+        }
+        *slot = ProbeDma::Prepared(dma);
+        Ok(())
     }
     pub(crate) fn matches_storage(&self, storage: *mut KernelGpu) -> bool {
         self.raw.as_ptr() == storage
@@ -1351,8 +1405,7 @@ impl KernelGpu {
             ptr::addr_of_mut!((*storage).pci)
                 .write(NonNull::new_unchecked(pci));
 
-            ptr::addr_of_mut!((*storage).dma)
-                .write(Some(dma));
+            ptr::addr_of_mut!((*storage).dma).write(UnsafeCell::new(ProbeDma::Prepared(dma)));
 
             ptr::addr_of_mut!((*storage).retained_devinit_dma).write(Cell::new(None));
             ptr::addr_of_mut!((*storage).devinit_progress)
@@ -1420,6 +1473,9 @@ impl KernelGpu {
         result
     }
     fn close_resources(&mut self) -> Result<(), i32> {
+        if matches!(self.dma.get_mut(), ProbeDma::Loaned(_)) {
+            return Err(-16);
+        }
         let pending_hbm = self.gp100_hbm_baseline.load(Ordering::Acquire);
         if pending_hbm != 0 {
             let dsn = if self.pci_dsn != 0 {
@@ -1474,16 +1530,14 @@ impl KernelGpu {
             unsafe { dma.force_close() }.map_err(|error| error.0)?;
             self.retained_devinit_dma.set(None);
         }
-        let Some(dma) = self.dma.take() else {
-            return Ok(());
-        };
-        match dma.close() {
-            Ok(()) => Ok(()),
-            Err(failure) => {
-                self.dma = Some(failure.backend);
-                Err(failure.error.0)
-            }
+        let slot = self.dma.get_mut();
+        match slot {
+            ProbeDma::Closed => return Ok(()),
+            ProbeDma::Loaned(_) => return Err(-16),
+            ProbeDma::Prepared(dma) => dma.close_in_place().map_err(|error| error.0)?,
         }
+        *slot = ProbeDma::Closed;
+        Ok(())
     }
     pub const fn hardware_ready(&self) -> bool {
         false

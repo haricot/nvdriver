@@ -314,6 +314,19 @@ impl LinuxDma {
             .map(NonNull::as_ptr)
             .ok_or(BackendError(ENODEV))
     }
+    /// Identity of a still-live C context, valid only while its owner keeps
+    /// that context open. Never use this value for addressing memory.
+    pub(crate) fn context_id(&self) -> Result<usize, i32> {
+        self.context().map(|p| p.addr()).map_err(|e| e.0)
+    }
+    /// Move the backend out of an emptied manager without releasing the
+    /// preparation context. The old backend can neither use nor close it.
+    pub(crate) fn take_context(&mut self) -> Result<Self, i32> {
+        let context = self.context.take().ok_or(ENODEV)?;
+        Ok(Self {
+            context: Some(context),
+        })
+    }
     pub fn close_in_place(&mut self) -> Result<(), BackendError> {
         let context = self.context()?;
         status(unsafe { nv_rs_dma_context_close(context) })?;

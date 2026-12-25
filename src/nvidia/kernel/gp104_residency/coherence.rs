@@ -8,8 +8,79 @@ use super::{
     echo::Scratch,
     pascal_copy::{Class, Echo},
 };
+#[path = "ce_owner.rs"]
+pub(crate) mod ce_owner;
+use super::super::channel::{errno, manager, prepare, PROBE_DMA_BITS};
+use crate::{dma::LinuxDma, gpu::GpuLease};
 use core::ffi::c_void;
 use nv_rs_core::mmu::{engine_cache::Owner, gp10x_reservations::CaptureId};
+use nv_rs_core::{dma::Manager, mmu::v2_map::PAGE_4K};
+
+type Pool = Manager<LinuxDma, 2>;
+
+fn give_back(lease: &GpuLease, memory: &mut Pool) -> Result<(), i32> {
+    memory.release_all().map_err(errno)?;
+    let dma = memory
+        .backend_mut_if_empty()
+        .map_err(errno)?
+        .take_context()?;
+    // SAFETY: this loan is exclusive under the retained operation guard.
+    // No work pins, mappings or allocations remain on the C context.
+    unsafe { lease.return_gp104_dma(dma) }
+}
+
+// Borrow the two-slot manager in place. Moving the live pool through a
+// Result would copy the allocation table twice onto the kernel stack.
+#[inline(never)]
+fn scoped<D: Device + ?Sized, T>(
+    active: &mut Active<'_>,
+    device: &mut D,
+    outstanding: &mut bool,
+    operation: impl FnOnce(&mut Gate<'_, '_, D>) -> Result<T, i32>,
+) -> Result<T, i32> {
+    let owner = device.dma_owner()?;
+    owner.verify_gr(active)?;
+    let lease = &active.lease;
+    // SAFETY: Active holds this registration under the operation guard.
+    // Leave the loan outstanding on any ambiguous cleanup failure.
+    let dma = unsafe { lease.take_gp104_dma() }?;
+    *outstanding = true;
+    let mut memory = match manager(dma, PROBE_DMA_BITS, ce_owner::BYTES, u32::MAX.into()) {
+        Ok(m) => m,
+        Err((error, dma)) => {
+            // SAFETY: no allocation was attempted.
+            unsafe { lease.return_gp104_dma(dma) }?;
+            *outstanding = false;
+            return Err(errno(error));
+        }
+    };
+    let (handle, base) = match prepare(&mut memory, PAGE_4K, PAGE_4K) {
+        Ok(pair) => pair,
+        Err(error) => {
+            give_back(lease, &mut memory)?;
+            *outstanding = false;
+            return Err(errno(error));
+        }
+    };
+
+    let scratch = Scratch {
+        memory: &mut memory,
+        handle,
+        base,
+        flight: None,
+    };
+    let mut gate = Gate {
+        active,
+        device,
+        owner,
+        scratch,
+        attempted: false,
+        closed: false,
+    };
+    let result = operation(&mut gate);
+    *outstanding = !gate.closed;
+    result
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Binding {
@@ -46,11 +117,19 @@ impl Binding {
 /// No host or aperture fallback. Errors can mean partial submission.
 /// drain_echo must independently verify retirement on this registration,
 /// including translations, before success, even on an earlier error.
-/// Hold the mapping, module and all exclusions until successful drain.
+/// stop_queue must withdraw the channel and all translations before
+/// releasing the queue pin. Hold every exclusion until successful stop.
 pub(crate) unsafe trait Device {
     fn dma_owner(&mut self) -> Result<Binding, i32>;
-    fn submit_echo(&mut self, owner: Binding, echo: &Echo) -> Result<(), i32>;
+    fn submit_echo(
+        &mut self,
+        owner: Binding,
+        echo: &Echo,
+        memory: &mut Pool,
+        active: &mut Active<'_>,
+    ) -> Result<(), i32>;
     fn drain_echo(&mut self, owner: Binding) -> Result<(), i32>;
+    fn stop_queue(&mut self, owner: Binding, memory: &mut Pool) -> Result<(), i32>;
 }
 
 /// One admission, tied to the same GR and engine borrows throughout. A
@@ -61,28 +140,12 @@ pub(crate) struct Gate<'a, 'g, D: ?Sized> {
     active: &'a mut Active<'g>,
     device: &'a mut D,
     owner: Binding,
-    scratch: Scratch,
+    scratch: Scratch<'a, 2>,
     attempted: bool,
     closed: bool,
 }
 
 impl<'a, 'g, D: Device + ?Sized> Gate<'a, 'g, D> {
-    pub(crate) fn prepare(active: &'a mut Active<'g>, device: &'a mut D) -> Result<Self, i32> {
-        let owner = device.dma_owner()?;
-        owner.verify_gr(active)?;
-        // SAFETY: Device owns the live permission and Active pins this exact
-        // registration under the operation mutex. Linux checks DMA admission.
-        let scratch = unsafe { Scratch::allocate(owner.pci) }?;
-        Ok(Self {
-            active,
-            device,
-            owner,
-            scratch,
-            attempted: false,
-            closed: false,
-        })
-    }
-
     fn check_path(&mut self) -> Result<(), i32> {
         self.owner.verify_gr(self.active)?;
         if self.device.dma_owner()? != self.owner {
@@ -104,7 +167,7 @@ impl<'a, 'g, D: Device + ?Sized> Gate<'a, 'g, D> {
                 owner.class,
                 self.device,
                 &pattern,
-                |device, echo| device.submit_echo(owner, echo),
+                |device, echo, memory| device.submit_echo(owner, echo, memory, self.active),
                 |device| device.drain_echo(owner),
             )?;
             self.check_path()?;
@@ -121,14 +184,28 @@ impl<'a, 'g, D: Device + ?Sized> Gate<'a, 'g, D> {
         }
         self.attempted = true;
         let measured = self.measure();
-        if !self.scratch.in_flight() {
-            self.close()?;
+        if self.scratch.in_flight() {
+            // A drain failed. No automatic retry or loan return.
+            return measured.and(Err(-16));
         }
-        measured?;
-        self.check_path()?;
-        let result = copy(self.device);
-        self.check_path()?;
+        self.device.stop_queue(self.owner, self.scratch.memory)?;
+        self.scratch.memory.release_all().map_err(errno)?;
+        // Return neither the loan nor the registration to another caller
+        // during the continuation, even though its echo pages are gone.
+        let result = measured.and_then(|()| {
+            self.check_path()?;
+            let result = copy(self.device);
+            self.check_path()?;
+            result
+        });
+        self.return_loan()?;
         result
+    }
+
+    fn return_loan(&mut self) -> Result<(), i32> {
+        give_back(&self.active.lease, self.scratch.memory)?;
+        self.closed = true;
+        Ok(())
     }
 
     pub(crate) fn close(&mut self) -> Result<(), i32> {
@@ -136,34 +213,30 @@ impl<'a, 'g, D: Device + ?Sized> Gate<'a, 'g, D> {
             self.attempted = true;
             self.scratch
                 .retire_echo(|| self.device.drain_echo(self.owner))?;
-            self.scratch.close()?;
-            self.closed = true;
+            self.device.stop_queue(self.owner, self.scratch.memory)?;
+            self.return_loan()?;
         }
         Ok(())
     }
 }
 
-// Keep the gate in its own frame. If this owner cannot retire the page,
-// losing the gate also permanently bars release of this registration.
-#[inline(never)]
-fn measure(
-    active: &mut Active<'_>,
-    device: &mut dyn Device,
-    copy: &mut dyn FnMut(&mut dyn Device) -> Result<(), i32>,
-    outstanding: &mut bool,
-) -> Result<(), i32> {
-    let mut gate = Gate::prepare(active, device)?;
-    let result = gate.with_verified(|d| copy(d));
-    *outstanding = !gate.closed;
-    result
-}
-
-/// Private Rust entry for the DMA owner. Keep the promoted channel and
-/// its mappings borrowed across both rounds and the first synchronous copy.
-/// A parked PCI owner cannot implement Device. No mode switch is implicit.
+/// Keep the same promoted GR channel and PCI guard through queue stop and
+/// the synchronous continuation. The echo queue is private to this test.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub(crate) fn nv_rs_gp104_before_copy(
+    held: &mut super::probe::RetainedGpu<'_, '_>,
+    plan: &nv_rs_core::gpu::gp10x_activation::Plan,
+    view: &crate::rmapi_engine::Gp104GrView<'_, crate::rmapi_node::kernel_alloc::KernelAlloc>,
+    scheduler: &mut dyn ce_owner::Scheduled,
+    copy: &mut dyn FnMut() -> Result<(), i32>,
+) -> Result<(), i32> {
+    let mut device = ce_owner::PascalCe::reserve(scheduler)?;
+    with_device(held, plan, view, &mut device, &mut |_| copy())
+}
+
+#[inline(never)]
+pub(crate) fn with_device(
     held: &mut super::probe::RetainedGpu<'_, '_>,
     plan: &nv_rs_core::gpu::gp10x_activation::Plan,
     view: &crate::rmapi_engine::Gp104GrView<'_, crate::rmapi_node::kernel_alloc::KernelAlloc>,
@@ -172,7 +245,9 @@ pub(crate) fn nv_rs_gp104_before_copy(
 ) -> Result<(), i32> {
     let mut outstanding = false;
     let result = super::active_gr::with_active(held, plan, view, |active| {
-        measure(active, device, copy, &mut outstanding)
+        scoped(active, device, &mut outstanding, |gate| {
+            gate.with_verified(|d| copy(d))
+        })
     });
     if outstanding {
         held.quarantine_dma();

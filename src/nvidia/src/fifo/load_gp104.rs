@@ -25,15 +25,32 @@ pub enum Error {
     Memory,
 }
 
+/// _nv027760rm caches the greatest physical list ID plus one. The
+/// Max-Q topology validated below has nine engines on seven lists.
+pub const RUNLIST_COUNT: usize = 7;
+
 // _nv040411rm selects the GR list. Only that list includes groups in
 // _nv040339rm. Use the channel manager's cached count and _nv040406rm,
 // not the entry size of a GV100. No guest, SLI or size override here.
-fn request(capacity: init::Capacity, graphics: bool) -> Result<Request, Error> {
+fn entries(capacity: init::Capacity, graphics: bool) -> Result<u32, Error> {
     let count = capacity.channels;
     if count > u32::MAX / 2 || init::capacity(count, None) != Ok(capacity) {
         return Err(Error::Owner);
     }
-    let entries = count + if graphics { capacity.groups } else { 0 };
+    Ok(count + if graphics { capacity.groups } else { 0 })
+}
+
+/// Per-buffer limit after gp104_compute installs the seven pairs from
+/// Stop::reserve in place of the larger, provisional legacy allocations.
+pub fn runtime_entries(channels: u32, runlist: u32) -> Option<u32> {
+    if channels != 4096 || runlist as usize >= RUNLIST_COUNT {
+        return None;
+    }
+    entries(init::capacity(channels, None).ok()?, runlist == 0).ok()
+}
+
+fn request(capacity: init::Capacity, graphics: bool) -> Result<Request, Error> {
+    let entries = entries(capacity, graphics)?;
     Ok(Request {
         size: u64::from(entries) * u64::from(hal::runlist_entry_size(ChipId::Gp104)),
         alignment: RUNLIST_BUFFER_ALIGNMENT,
@@ -47,7 +64,7 @@ fn request(capacity: init::Capacity, graphics: bool) -> Result<Request, Error> {
 #[must_use]
 pub struct Stop<'a> {
     records: &'a [EngineRecord],
-    spans: &'a [[Range; 2]; 7],
+    spans: &'a [[Range; 2]; RUNLIST_COUNT],
     attempted: bool,
 }
 
@@ -60,7 +77,7 @@ impl<'a> Stop<'a> {
         cache: &engine_cache::Published<'a>,
         capacity: init::Capacity,
         heap: &mut InternalHeap<4>,
-        spans: &'a mut [[Range; 2]; 7],
+        spans: &'a mut [[Range; 2]; RUNLIST_COUNT],
     ) -> Result<Self, Error> {
         let records = cache.records();
         validate_records(records)?;
@@ -125,8 +142,8 @@ impl<'a> Stop<'a> {
             || inputs.gpu.byte_917
             || inputs.gpu.word_918 != 0
             || inputs.gpu.byte_926
-            || state.owners.len() < 7
-            || state.owners[7..].iter().any(Option::is_some)
+            || state.owners.len() < RUNLIST_COUNT
+            || state.owners[RUNLIST_COUNT..].iter().any(Option::is_some)
         {
             return Err(Error::Owner);
         }
@@ -144,8 +161,8 @@ impl<'a> Stop<'a> {
         // visits to list zero. Use the non-forced _nv027771rm branch for
         // each engine so a late busy transition aborts the operation.
         for index in 0..9 {
-            let status =
-                stop_engine(services, inputs, state, 7, index, false).map_err(Error::Service)?;
+            let status = stop_engine(services, inputs, state, RUNLIST_COUNT as u32, index, false)
+                .map_err(Error::Service)?;
             if status != NvStatus::OK {
                 return Err(Error::Engine { index, status });
             }
@@ -171,7 +188,7 @@ fn validate_records(records: &[EngineRecord]) -> Result<(), Error> {
         };
         let graphics = records[index as usize].descriptor() == clock_gating::GRAPHICS_DESCRIPTOR;
         if graphics != (tag == 0)
-            || list != (if tag < 7 { tag } else { 0 })
+            || list != (if tag < RUNLIST_COUNT as u32 { tag } else { 0 })
             || records[index as usize].pbdmas().len() != lanes.len()
             || records[index as usize]
                 .pbdmas()
@@ -197,6 +214,23 @@ fn gp104_stop_original_requests() {
             assert_eq!(req.size, u64::from(channels) * factor);
             assert_eq!(req.alignment, 4096);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gp104_runtime_entries_match_the_seven_grants() {
+    let capacity = init::capacity(4096, None).unwrap();
+    for list in 0..7 {
+        let count = runtime_entries(4096, list).unwrap();
+        assert_eq!(count, if list == 0 { 8192 } else { 4096 });
+        assert_eq!(
+            u64::from(count) * 8,
+            request(capacity, list == 0).unwrap().size
+        );
+    }
+    for (channels, list) in [(0, 0), (4095, 0), (4097, 0), (4096, 7), (4096, u32::MAX)] {
+        assert_eq!(runtime_entries(channels, list), None);
     }
 }
 

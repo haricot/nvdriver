@@ -72,6 +72,24 @@ fn compute_layout(
     snap: ProtectionSnapshot,
     internal_bytes: u64,
 ) -> Result<Layout, gp104_compute::Error> {
+    compute_layout_with_exclusions(
+        id,
+        snap,
+        GeometryRequest {
+            alignment: 0x20000,
+            internal_bytes,
+            min_user_bytes: 0x20_0000,
+        },
+        &[],
+    )
+}
+
+fn compute_layout_with_exclusions(
+    id: CaptureId,
+    snap: ProtectionSnapshot,
+    request: GeometryRequest,
+    excluded: &[Range],
+) -> Result<Layout, gp104_compute::Error> {
     let capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x208).unwrap();
     // Independent exclusion. Do not select either side of +ca8 from a size
     // register alone, or infer an empty inventory from the old teardown.
@@ -111,7 +129,7 @@ fn compute_layout(
                 firmware: Some(&firmware),
                 display: Some(&[maxq::SCREEN, maxq::WORK, maxq::DEST]),
                 existing_allocations: Some(&[]),
-                other: Some(&[]),
+                other: Some(excluded),
             },
         },
         ProtectionEvidence {
@@ -121,11 +139,7 @@ fn compute_layout(
             vpr: Some(&[]),
         },
         snap,
-        GeometryRequest {
-            alignment: 0x20000,
-            internal_bytes,
-            min_user_bytes: 0x20_0000,
-        },
+        request,
     )
 }
 
@@ -133,6 +147,69 @@ fn compute_plan(layout: Layout, size: u32) -> Plan {
     let binding = layout.binding();
     let (discovery, evidence) = fixture::discovery(binding, size);
     Plan::new(binding, discovery, evidence).unwrap()
+}
+
+#[test]
+fn gp104_maxq_resident_gr_requires_more_than_the_control_arena() {
+    use nv_rs_core::{
+        gpu::gp104_acr_lifecycle::MaxqAcrReservation,
+        rmapi::gp10x_layout::{Error::InsufficientSpace, Resource, USER_GRANULE},
+    };
+
+    // Mirror SD-34 with one withheld user frame below the descending heap.
+    // Larger intervals are simulated only. They authorize no physical claim
+    // and account for neither a CE channel nor its DMA buffers.
+    let preflight = |arena_bytes| {
+        let start = GP104_STAGE_BASE - arena_bytes;
+        let layout = compute_layout_with_exclusions(
+            maxq_id(1),
+            snap_after_scrub(),
+            GeometryRequest {
+                alignment: USER_GRANULE,
+                internal_bytes: arena_bytes - USER_GRANULE,
+                min_user_bytes: USER_GRANULE,
+            },
+            &[Range {
+                start: 0,
+                end: start,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            layout.grant_range(),
+            Range {
+                start,
+                end: GP104_STAGE_BASE
+            }
+        );
+        layout.resident_buffers(&compute_plan(layout, MAIN), ATTRIB)
+    };
+
+    assert_eq!(
+        preflight(MaxqAcrReservation::BOOT_BYTES),
+        Err(gp104_compute::Error::Layout(InsufficientSpace {
+            resource: Resource::Attributes,
+            required_bytes: 0x410000,
+            remaining_bytes: 0x1a000,
+        }))
+    );
+
+    // Measure the exact footprint from the last allocation in the plan.
+    // The full arena must round up to a user frame, even though the
+    // internal allocator only rounds each individual buffer to a page.
+    let minimum = 0xcf0000;
+    let buffers = preflight(minimum).unwrap();
+    let occupied = GP104_STAGE_BASE - buffers.group.1.start + USER_GRANULE;
+    assert_eq!(occupied, 0xce4000);
+    assert_eq!(occupied.next_multiple_of(USER_GRANULE), minimum);
+    assert_eq!(
+        preflight(minimum - USER_GRANULE),
+        Err(gp104_compute::Error::Layout(InsufficientSpace {
+            resource: Resource::GroupContext,
+            required_bytes: 0xec000,
+            remaining_bytes: 0xe8000,
+        }))
+    );
 }
 
 // BAR1 and PRAMIN must see the same data. The existing engine separately
@@ -1312,7 +1389,7 @@ fn gp104_resident_cession_keeps_gr_bound_through_dma_probe() {
         let m = tx.backend();
         active_gr_tests::bind(m);
         use transfer::coherence::{
-            nv_rs_gp104_before_copy,
+            with_device,
             tests::{simulated, Fault},
         };
         let ClaimSource::Registered { held, .. } = &m.claim else {
@@ -1324,7 +1401,7 @@ fn gp104_resident_cession_keeps_gr_bound_through_dma_probe() {
                 Ok(simulated(active, m.mock.pci(), fault))
             })
             .unwrap();
-            let result = nv_rs_gp104_before_copy(
+            let result = with_device(
                 &mut held.borrow_mut(),
                 &compute_plan(m.layout, MAIN),
                 &Model::gr_view(&m.engine, &m.channels),

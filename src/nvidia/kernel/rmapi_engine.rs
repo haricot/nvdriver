@@ -9,6 +9,7 @@ use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::fifo::load::gp104 as gp104_lists;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
@@ -1643,6 +1644,9 @@ pub struct LiveEngine {
     pub runlist_active: u32,
     pub runlist_write_pos: u32,
     pub runlist_entries: u32,
+    /// GP104 holds one in-progress build. Zero until begin validates the
+    /// selected buffer, and again once submit consumes it.
+    gp104_runlist_base: u64,
     /// Active PRAMIN window saved value during `instance_begin`..`instance_end`.
     pub saved_pramin: u32,
     pub pramin_depth: u32,
@@ -1915,6 +1919,7 @@ impl LiveEngine {
             runlist_active: 0,
             runlist_write_pos: 0,
             runlist_entries: 0,
+            gp104_runlist_base: 0,
             saved_pramin: 0,
             pramin_depth: 0,
             gr_ctx_sizes: [ContextBuffer {
@@ -5441,8 +5446,8 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return status::INVALID_STATE;
         }
-        if (runlist as usize) >= MAX_RUNLISTS {
-            return status::INVALID_ARGUMENT;
+        if let Err(st) = self.runlist_buffer(runlist) {
+            return st;
         }
         let rl = runlist as usize;
         let mut next = KernelVec::new();
@@ -7450,13 +7455,64 @@ impl LiveEngine {
         self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]])
     }
 
+    /// _nv028191rm / _nv028190rm reject a missing owner or out-of-range
+    /// list before issuing _nv028203rm. The latter encodes a 28-bit page
+    /// number in 0x2270. Do not truncate a malformed Max-Q grant into it.
+    fn runlist_buffer(&self, runlist: u32) -> Result<(usize, u64, u32), NvStatus> {
+        let rl = runlist as usize;
+        let pair = self.runlist_bufs.get(rl).ok_or(status::INVALID_ARGUMENT)?;
+        let idx = usize::from(self.runlist_flip[rl]);
+        let base = *pair.get(idx).ok_or(status::INVALID_STATE)?;
+        if self.arch_mode != EngineArchMode::Pascal(ChipId::Gp104) {
+            return Ok((idx, base, RUNLIST_BYTES as u32));
+        }
+        if rl >= gp104_lists::RUNLIST_COUNT {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let count = gp104_lists::runtime_entries(self.num_channels, runlist).ok_or(status::INVALID_STATE)?;
+        let bytes = count * u32::from(legacy_fifo::runlist_entry_size(ChipId::Gp104));
+        if pair[0].abs_diff(pair[1]) < u64::from(bytes)
+            || pair.iter().any(|&addr| addr == 0
+                || addr % nv_rs_core::fifo::load::RUNLIST_BUFFER_ALIGNMENT != 0
+                || addr > (1u64 << 40) - u64::from(bytes))
+        {
+            return Err(status::INVALID_STATE);
+        }
+        Ok((idx, base, bytes))
+    }
+
+    fn staged_runlist(&self, runlist: u32) -> Result<(usize, u64, u32), NvStatus> {
+        let buffer = self.runlist_buffer(runlist)?;
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+            let stride = u32::from(legacy_fifo::runlist_entry_size(ChipId::Gp104));
+            if self.runlist_active != runlist || self.gp104_runlist_base != buffer.1
+                || self.runlist_write_pos > buffer.2
+                || self.runlist_entries.checked_mul(stride) != Some(self.runlist_write_pos)
+            {
+                return Err(status::INVALID_STATE);
+            }
+        }
+        Ok(buffer)
+    }
+
     fn write_runlist_entry(&mut self, words: &[u32]) -> NvStatus {
-        let entry_bytes = (words.len() * 4) as u32;
-        if self.runlist_write_pos + entry_bytes > 0x2_0000 {
+        // A failed append must never leave a submittable partial list.
+        let selected = self.staged_runlist(self.runlist_active);
+        self.gp104_runlist_base = 0;
+        let (_, buf, limit) = match selected {
+            Ok(buffer) => buffer,
+            Err(st) => return st,
+        };
+        let entry_bytes = core::mem::size_of_val(words) as u32;
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104)
+            && entry_bytes != u32::from(legacy_fifo::runlist_entry_size(ChipId::Gp104))
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        if entry_bytes > limit.saturating_sub(self.runlist_write_pos) {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let rl = self.runlist_active as usize;
-        let base = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])] + u64::from(self.runlist_write_pos);
+        let base = buf + u64::from(self.runlist_write_pos);
         for (i, &word) in words.iter().enumerate() {
             if let Err(st) = self.pramin_write32_checked(base + 4 * i as u64, word) {
                 return st;
@@ -7464,6 +7520,7 @@ impl LiveEngine {
         }
         self.runlist_write_pos += entry_bytes;
         self.runlist_entries += 1;
+        self.gp104_runlist_base = buf;
         status::OK
     }
 
@@ -7505,6 +7562,7 @@ impl LiveEngine {
     #[inline(never)]
     pub fn deactivate(&mut self) -> bool {
         self.gp104_vpr = None;
+        self.gp104_runlist_base = 0;
         if self.active {
             self.note_internal_window();
         }
@@ -7549,7 +7607,14 @@ impl LiveEngine {
             // 3. Stop & drain all used runlists (`_nv028277rm` + `_nv028181rm` + `_nv028101rm`):
             //    disable scheduling (`0x2630`), submit empty runlists (`entries = 0`),
             //    runlist preempt (`0x2638 = mask`, poll `0x2638 & mask == 0`), re-enable `0x2630`.
-            if self.used_runlists != 0 {
+            if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+                // Empty submissions still program a buffer address. Validate
+                // the whole mask before touching the scheduler.
+                runlist_clean &= (0..u32::BITS).all(|rl| {
+                    self.used_runlists & (1 << rl) == 0 || self.runlist_buffer(rl).is_ok()
+                });
+            }
+            if runlist_clean && self.used_runlists != 0 {
                 match self.pci_read32_checked(SCHED_DISABLE_REG) {
                     Ok(sched) if sched != u32::MAX && (sched >> 20) != 0xbad => {
                         let mut submit_ok = self
@@ -10604,8 +10669,8 @@ impl Engine for LiveEngine {
     }
 
     fn runlist_wait(&mut self, _gpu: u32, runlist: u32) -> NvStatus {
-        if (runlist as usize) >= MAX_RUNLISTS {
-            return status::INVALID_ARGUMENT;
+        if let Err(st) = self.runlist_buffer(runlist) {
+            return st;
         }
         let rl = runlist as usize;
         if !self.runlist_pending[rl][0] && !self.runlist_pending[rl][1] {
@@ -10625,9 +10690,11 @@ impl Engine for LiveEngine {
     }
 
     fn runlist_begin(&mut self, gpu: u32, runlist: u32) -> NvStatus {
-        if (runlist as usize) >= MAX_RUNLISTS {
-            return status::INVALID_ARGUMENT;
-        }
+        self.gp104_runlist_base = 0;
+        let (_, base, _) = match self.runlist_buffer(runlist) {
+            Ok(buffer) => buffer,
+            Err(st) => return st,
+        };
         let rl = runlist as usize;
         if self.runlist_pending[rl][0] || self.runlist_pending[rl][1] {
             let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
@@ -10643,6 +10710,7 @@ impl Engine for LiveEngine {
         self.runlist_active = runlist;
         self.runlist_write_pos = 0;
         self.runlist_entries = 0;
+        self.gp104_runlist_base = base;
         if self.scrub_ce.active && runlist == SCRUB_RUNLIST {
             let st = self.append_single_runlist_channel(gpu, nv_rs_core::fifo::RunlistChannel {
                 tsg: SCRUB_TSG,
@@ -10684,7 +10752,11 @@ impl Engine for LiveEngine {
     }
 
     fn runlist_max_entries(&self, _gpu: u32) -> usize {
-        if self.arch_mode.is_legacy_8b_runlist() {
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+            // Queried before begin, without a list ID. Writes and submit
+            // additionally enforce the smaller grants on lists 1..=6.
+            gp104_lists::runtime_entries(self.num_channels, 0).unwrap_or(0) as usize
+        } else if self.arch_mode.is_legacy_8b_runlist() {
             0x2_0000 / 8
         } else {
             0x2_0000 / 16
@@ -10735,15 +10807,16 @@ impl Engine for LiveEngine {
     /// The UVM caller restores its active entry list on any non-OK status.
     fn runlist_submit(&mut self, gpu: u32, runlist: u32) -> NvStatus {
         let rl = runlist as usize;
-        if rl >= MAX_RUNLISTS {
-            return status::INVALID_ARGUMENT;
-        }
+        let selected = self.staged_runlist(runlist);
+        self.gp104_runlist_base = 0;
+        let (idx, buf, _) = match selected {
+            Ok(buffer) => buffer,
+            Err(st) => return st,
+        };
         if let Err(st) = self.flush_bus_checked() {
             return st;
         }
         self.used_runlists |= 1u32 << rl;
-        let idx = usize::from(self.runlist_flip[rl]);
-        let buf = self.runlist_bufs[rl][idx];
         self.runlist_pending[rl][idx] = true;
         if let Err(st) = self
             .pci_write32_checked(RUNLIST_BASE_REG, (buf >> 12) as u32)
@@ -15485,6 +15558,120 @@ mod tests {
             Err(status::INVALID_STATE)
         );
         assert_eq!(timeout_sleeps, 50_000);
+    }
+
+    #[test]
+    fn gp104_runlist_grants_bound_both_flips_before_pramin_and_submit() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        eng.pci = mock.pci();
+        eng.active = true;
+        assert_eq!(eng.runlist_max_entries(0), 8192);
+        for (rl, count) in [(0, 8192u32), (1, 4096), (6, 4096)] {
+            let pair = [0x4_0000, 0x6_0000];
+            eng.runlist_bufs[rl as usize] = pair;
+            for base in pair {
+                let end = base + u64::from(count) * 8;
+                mock.with(|m| {
+                    m.write64(end, 0xdead_beef);
+                    m.runlist_writes.clear();
+                });
+                assert_eq!(eng.runlist_begin(0, rl), status::OK);
+                eng.runlist_entries = count - 1;
+                eng.runlist_write_pos = (count - 1) * 8;
+                assert_eq!(eng.write_runlist_entry(&[3, 5]), status::OK);
+                assert_eq!(mock.with(|m| m.read64(end - 8)), 0x5_0000_0003);
+                assert_eq!(eng.write_runlist_entry(&[7, 9]), status::INSUFFICIENT_RESOURCES);
+                assert_eq!(mock.with(|m| m.read64(end)), 0xdead_beef);
+                assert_eq!(eng.runlist_submit(0, rl), status::INVALID_STATE);
+                assert!(mock.with(|m| m.runlist_writes.is_empty()));
+                assert_eq!(eng.runlist_begin(0, rl), status::OK);
+                eng.runlist_entries = count;
+                eng.runlist_write_pos = count * 8;
+                assert_eq!(eng.runlist_submit(0, rl), status::OK);
+                assert_eq!(eng.runlist_submit(0, rl), status::INVALID_STATE);
+                assert_eq!(mock.with(|m| m.runlist_writes.clone()), [
+                    (RUNLIST_BASE_REG, (base >> 12) as u32),
+                    (RUNLIST_SUBMIT_REG, (rl << 20) | count),
+                ]);
+            }
+        }
+    }
+
+    #[test]
+    fn gp104_runlist_rejects_missing_stale_or_truncated_backing_without_io() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        eng.pci = mock.pci();
+        eng.active = true;
+        for rl in [7, 15, 16, u32::MAX] {
+            assert_eq!(eng.runlist_begin(0, rl), status::INVALID_ARGUMENT);
+            assert_eq!(eng.runlist_wait(0, rl), status::INVALID_ARGUMENT);
+            assert_eq!(eng.runlist_submit(0, rl), status::INVALID_ARGUMENT);
+        }
+        for addr in [0, 1, 0x4_1000, 1 << 40, u64::MAX] {
+            eng.runlist_bufs[0] = [0x4_0000, addr];
+            eng.runlist_flip[0] = 1;
+            assert_eq!(eng.runlist_begin(0, 0), status::INVALID_STATE);
+            assert_eq!(eng.runlist_submit(0, 0), status::INVALID_STATE);
+        }
+        eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+        eng.runlist_bufs[1] = [0x8_0000, 0xa_0000];
+        eng.runlist_flip[0] = 2;
+        assert_eq!(eng.runlist_begin(0, 0), status::INVALID_STATE);
+        eng.runlist_flip[0] = 0;
+        eng.num_channels = 4095;
+        assert_eq!(eng.runlist_begin(0, 0), status::INVALID_STATE);
+        eng.num_channels = 4096;
+        assert_eq!(eng.runlist_begin(0, 0), status::OK);
+        eng.runlist_flip[0] = 1;
+        assert_eq!(eng.write_runlist_entry(&[3, 5]), status::INVALID_STATE);
+        assert_eq!(eng.runlist_submit(0, 0), status::INVALID_STATE);
+        assert_eq!(eng.runlist_begin(0, 0), status::OK);
+        assert_eq!(eng.runlist_submit(0, 1), status::INVALID_STATE);
+        for (count, bytes) in [(4097, 4097 * 8), (1, 0), (u32::MAX, u32::MAX)] {
+            assert_eq!(eng.runlist_begin(0, 1), status::OK);
+            eng.runlist_entries = count;
+            eng.runlist_write_pos = bytes;
+            assert_eq!(eng.runlist_submit(0, 1), status::INVALID_STATE);
+        }
+        assert_eq!(eng.used_runlists, 0);
+        assert!(eng.runlist_pending.iter().flatten().all(|&pending| !pending));
+        mock.with(|m| {
+            assert_eq!(m.bus_flushes, 0);
+            assert_eq!(m.runlist_status_reads, 0);
+            assert!(m.runlist_writes.is_empty());
+            assert!(m.vram.is_empty());
+        });
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        assert_eq!(eng.runlist_max_entries(0), 16384);
+        eng.runlist_bufs[7] = [0xc_0000, 0xe_0000];
+        assert_eq!(eng.runlist_begin(0, 7), status::OK);
+    }
+
+    #[test]
+    fn gp104_runlist_deactivate_retains_all_lists_if_any_grant_is_missing() {
+        let mock = MockPraminGuard::install();
+        for missing in [6, 7, 31] {
+            let mut eng = LiveEngine::new();
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+            eng.pci = mock.pci();
+            eng.active = true;
+            eng.gpu_id = 47;
+            eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+            eng.used_runlists = 1 | (1 << missing);
+            assert!(!eng.deactivate());
+            assert!(eng.pt_quiescence_unconfirmed());
+            assert_eq!(eng.used_runlists, 1 | (1 << missing));
+            assert_eq!(eng.gpu_id, 47);
+            mock.with(|m| {
+                assert!(m.runlist_writes.is_empty());
+                assert_eq!(m.sched_disabled, 0);
+            });
+            eng.clear_and_free();
+        }
     }
 
     #[test]

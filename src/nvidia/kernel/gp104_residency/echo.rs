@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! Coherent Linux DMA page shared by the GR gate and the isolated EDU test.
 //! Neither a page nor a packet grants permission to run an engine.
+#[cfg(nv_rs_edu_guest)]
+use super::super::channel::{cleanup, coherent, PROBE_DMA_BITS};
 use super::{
-    super::channel::{cleanup, coherent, errno, PROBE_DMA_BITS},
+    super::channel::errno,
     pascal_copy::{Class, Echo},
 };
 use crate::dma::LinuxDma;
+#[cfg(nv_rs_edu_guest)]
 use core::ffi::c_void;
 use nv_rs_core::{
     dma::{Handle, Manager, Pin, PinKind},
@@ -67,31 +70,14 @@ impl Pattern {
     }
 }
 
-pub(super) struct Scratch {
-    pub(super) memory: Manager<LinuxDma, 1>,
+pub(super) struct Scratch<'a, const N: usize> {
+    pub(super) memory: &'a mut Manager<LinuxDma, N>,
     pub(super) handle: Handle,
-    base: u64,
-    flight: Option<Pin>,
+    pub(super) base: u64,
+    pub(super) flight: Option<Pin>,
 }
 
-impl Scratch {
-    /// # Safety
-    /// The caller holds the powered and authorized PCI owner while sleeping.
-    // Construct the manager in its final Gate slot. Returning an opaque
-    // allocation through another stack frame would import memcpy.
-    #[inline(always)]
-    pub(super) unsafe fn allocate(pci: *mut c_void) -> Result<Self, i32> {
-        // SAFETY: the live PCI owner is pinned through explicit cleanup.
-        let (memory, handle, base) =
-            unsafe { coherent(pci, PROBE_DMA_BITS, PAGE_4K, PAGE_4K, PAGE_4K - 1) }?;
-        Ok(Self {
-            memory,
-            handle,
-            base,
-            flight: None,
-        })
-    }
-
+impl<const N: usize> Scratch<'_, N> {
     // CPU copies are possible only while the Manager has no mapping/work
     // pins. Every other byte is a guard, including the rest of the final line.
     #[inline(never)]
@@ -142,34 +128,40 @@ impl Scratch {
     fn observe_echo(&mut self, expected: u32) -> Result<(), i32> {
         // Synchronize even the release cache line for No-Snoop. Seeing the
         // signal only permits a later acquire and a full data comparison.
-        self.memory
-            .sync_for_cpu(self.handle, COMPLETION, 4)
-            .map_err(errno)?;
-        let info = self.memory.info(self.handle).map_err(errno)?;
-        let mapping = info.mapping.ok_or(-5)?;
-        // SAFETY: this dedicated, aligned coherent word is held in-flight
-        // and the sole device writer releases it after the echo payload.
-        let raw = unsafe {
+        // GET can precede CE execution. Only zero is a pending value.
+        for _ in 0..256 {
             self.memory
-                .backend()
-                .read_shared_word(&info.backing, &mapping, COMPLETION)
+                .sync_for_cpu(self.handle, COMPLETION, 4)
+                .map_err(errno)?;
+            let info = self.memory.info(self.handle).map_err(errno)?;
+            let mapping = info.mapping.ok_or(-5)?;
+            // SAFETY: this dedicated, aligned coherent word is held in-flight
+            // and the sole device writer releases it after the echo payload.
+            let raw = unsafe {
+                self.memory
+                    .backend()
+                    .read_shared_word(&info.backing, &mapping, COMPLETION)
+            }
+            .map_err(|e| e.0)?;
+            match u32::from_le(raw) {
+                0 => core::hint::spin_loop(),
+                word if word == expected => return Ok(()),
+                _ => return Err(-5),
+            }
         }
-        .map_err(|e| e.0)?;
-        if u32::from_le(raw) != expected {
-            return Err(-5);
-        }
-        Ok(())
+        Err(-110)
     }
 
     pub(super) fn in_flight(&self) -> bool {
         self.flight.is_some()
     }
 
+    #[cfg(nv_rs_edu_guest)]
     pub(super) fn close(&mut self) -> Result<(), i32> {
         if self.in_flight() {
             return Err(-16);
         }
-        cleanup(&mut self.memory)
+        cleanup(self.memory)
     }
 
     pub(super) fn retire_echo(
@@ -194,7 +186,7 @@ impl Scratch {
         class: Class,
         device: &mut D,
         pattern: &Pattern,
-        submit: impl FnOnce(&mut D, &Echo) -> Result<(), i32>,
+        submit: impl FnOnce(&mut D, &Echo, &mut Manager<LinuxDma, N>) -> Result<(), i32>,
         drain: impl FnOnce(&mut D) -> Result<(), i32>,
     ) -> Result<(), i32> {
         if self.in_flight() {
@@ -207,7 +199,8 @@ impl Scratch {
                 .pin(self.handle, PinKind::InFlight)
                 .map_err(errno)?,
         );
-        let observed = submit(device, &echo).and_then(|()| self.observe_echo(pattern.0[0]));
+        let observed =
+            submit(device, &echo, self.memory).and_then(|()| self.observe_echo(pattern.0[0]));
         self.retire_echo(|| drain(device))?;
         observed?;
         self.memory
@@ -228,8 +221,14 @@ pub(crate) unsafe fn check_edu(
     mut copy: impl FnMut(u64, u64, u32),
 ) -> Result<i32, i32> {
     // SAFETY: the C probe keeps the EDU lease through close.
-    let mut scratch = unsafe { Scratch::allocate(pci) }?;
-    let base = scratch.base;
+    let (mut memory, handle, base) =
+        unsafe { coherent(pci, PROBE_DMA_BITS, PAGE_4K, PAGE_4K, PAGE_4K - 1) }?;
+    let mut scratch = Scratch {
+        memory: &mut memory,
+        handle,
+        base,
+        flight: None,
+    };
     let result = (|| {
         let mut verified = 0;
         for second in [false, true] {
@@ -238,7 +237,7 @@ pub(crate) unsafe fn check_edu(
                 Class::PascalA,
                 &mut copy,
                 &pattern,
-                |copy, packet| {
+                |copy, packet, _| {
                     for (src, dst, bytes) in packet.transfers(base)? {
                         copy(src, dst, bytes);
                     }

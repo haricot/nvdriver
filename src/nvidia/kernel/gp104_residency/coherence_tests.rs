@@ -96,7 +96,13 @@ unsafe impl Device for Model {
         Ok(b)
     }
 
-    fn submit_echo(&mut self, owner: Binding, echo: &Echo) -> Result<(), i32> {
+    fn submit_echo(
+        &mut self,
+        owner: Binding,
+        echo: &Echo,
+        _: &mut Pool,
+        _: &mut Active<'_>,
+    ) -> Result<(), i32> {
         assert!(owner == self.owner);
         let now = counters();
         assert_eq!(now.0, self.barriers.0 + 1);
@@ -158,6 +164,10 @@ unsafe impl Device for Model {
         }
     }
 
+    fn stop_queue(&mut self, _: Binding, _: &mut Pool) -> Result<(), i32> {
+        Ok(())
+    }
+
     fn drain_echo(&mut self, owner: Binding) -> Result<(), i32> {
         assert!(owner == self.owner);
         self.drains += 1;
@@ -203,36 +213,41 @@ pub(crate) fn exercise(active: &mut Active<'_>, pci: *mut c_void) -> Result<(), 
 pub(crate) fn run(active: &mut Active<'_>, pci: *mut c_void, fault: Fault) -> Result<(), i32> {
     let before = allocations();
     let mut model = controller(active, pci, fault);
+    let registration = active.lease.try_clone().unwrap();
     if fault == Fault::Allocation {
         // SAFETY: the next allocation belongs to this single test only.
         unsafe { fixture_fail_nth_dma(1) };
     }
-    let result = match Gate::prepare(active, &mut model) {
-        Ok(mut gate) => {
-            assert_eq!(allocations(), before + 1);
-            let result = gate.with_verified(|device| {
-                assert_eq!((device.rounds, device.drains), (2, 2));
-                assert_eq!(allocations(), before);
-                device.copied = true;
-                if fault == Fault::CopyFailed {
-                    Err(-61)
-                } else {
-                    Ok(())
-                }
-            });
-            assert_eq!(gate.with_verified::<()>(|_| panic!()), Err(-16));
-            if fault == Fault::Undrained {
-                assert_eq!(allocations(), before + 1);
-                assert_eq!(
-                    gate.scratch.memory.free(gate.scratch.handle),
-                    Err(nv_rs_core::dma::Error::Busy)
-                );
+    let result = scoped(active, &mut model, &mut false, |gate| {
+        assert_eq!(allocations(), before + 1);
+        // SAFETY: same retained operation scope. The context is on loan.
+        assert!(matches!(
+            unsafe { gate.active.lease.take_gp104_dma() },
+            Err(-16)
+        ));
+        let result = gate.with_verified(|device| {
+            assert_eq!((device.rounds, device.drains), (2, 2));
+            assert_eq!(allocations(), before);
+            // SAFETY: the exclusive operation continues through copy.
+            assert!(matches!(unsafe { registration.take_gp104_dma() }, Err(-16)));
+            device.copied = true;
+            if fault == Fault::CopyFailed {
+                Err(-61)
+            } else {
+                Ok(())
             }
-            gate.close().unwrap();
-            result
+        });
+        assert_eq!(gate.with_verified::<()>(|_| panic!()), Err(-16));
+        if fault == Fault::Undrained {
+            assert_eq!(allocations(), before + 1);
+            assert_eq!(
+                gate.scratch.memory.free(gate.scratch.handle),
+                Err(nv_rs_core::dma::Error::Busy)
+            );
         }
-        Err(rc) => Err(rc),
-    };
+        gate.close().unwrap();
+        result
+    });
     assert_eq!(allocations(), before);
     assert_eq!(
         model.copied,
@@ -247,3 +262,6 @@ pub(crate) fn run(active: &mut Active<'_>, pci: *mut c_void, fault: Fault) -> Re
     );
     result
 }
+
+#[path = "ce_owner_tests.rs"]
+pub(crate) mod producer;

@@ -77,8 +77,8 @@ pub(super) fn errno(e: Error) -> i32 {
     }
 }
 
-fn prepare(
-    memory: &mut Manager<LinuxDma, 1>,
+pub(super) fn prepare<const N: usize>(
+    memory: &mut Manager<LinuxDma, N>,
     bytes: u64,
     align: u64,
 ) -> Result<(Handle, u64), Error> {
@@ -115,6 +115,23 @@ unsafe fn allocate_memory(
     Ok((memory, h, page_word(addr)))
 }
 
+#[inline(always)]
+pub(super) fn manager<const N: usize>(
+    backend: LinuxDma,
+    width: u8,
+    bytes: u64,
+    boundary: u64,
+) -> Result<Manager<LinuxDma, N>, (Error, LinuxDma)> {
+    Manager::new_retaining(
+        backend,
+        Constraints {
+            dma_bits: width,
+            max_segment_bytes: bytes,
+            segment_boundary_mask: boundary,
+        },
+    )
+}
+
 pub(super) unsafe fn coherent(
     pci: *mut core::ffi::c_void,
     width: u8,
@@ -126,14 +143,7 @@ pub(super) unsafe fn coherent(
         return Err(-22);
     }
     let backend = unsafe { LinuxDma::from_owned_pci(pci, width.into()) }.map_err(|e| e.0)?;
-    let mut memory = match Manager::new_retaining(
-        backend,
-        Constraints {
-            dma_bits: width,
-            max_segment_bytes: bytes,
-            segment_boundary_mask: boundary,
-        },
-    ) {
+    let mut memory = match manager(backend, width, bytes, boundary) {
         Ok(m) => m,
         Err((error, mut backend)) => {
             backend.close_in_place().map_err(|e| e.0)?;

@@ -241,15 +241,26 @@ bool nv_rs_clock_store_process_context(void){return event_process;}
 
 /* Device-producer model writes the real coherent allocation identified by its
  * DMA mapping, independently of Rust's unpublished CPU writer API. */
-int fixture_small_vm_produce(u64 address, unsigned index, u32 value)
+static u32 *fixture_mapped_word(u64 address, unsigned index)
 {
     for(unsigned i=0;i<256;i++) {
         struct mock_dma_record *r=&mock_dma_records[i];
-        if(r->cpu && r->address==address && (u64)index*4+4<=r->bytes) {
-            WRITE_ONCE(((u32*)r->cpu)[index],value);dma_wmb();return 0;
-        }
+        if(r->cpu && r->address==address && (u64)index*4+4<=r->bytes)
+            return &((u32*)r->cpu)[index];
     }
-    return -EINVAL;
+    return NULL;
+}
+int fixture_small_vm_produce(u64 address, unsigned index, u32 value)
+{
+    u32 *word=fixture_mapped_word(address,index);
+    if(!word)return -EINVAL;
+    WRITE_ONCE(*word,value);dma_wmb();return 0;
+}
+int fixture_small_vm_consume(u64 address, unsigned index, u32 *result)
+{
+    u32 *word=fixture_mapped_word(address,index);
+    if(!word || !result)return -EINVAL;
+    *result=READ_ONCE(*word);return 0;
 }
 
 void fixture_fail_nth_dma(unsigned n){mock_alloc_fail_at=n?mock_alloc_calls+n:0;}
