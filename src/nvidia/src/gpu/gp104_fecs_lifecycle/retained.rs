@@ -21,16 +21,42 @@ use crate::mmu::gp10x_reservations::CaptureId;
 pub struct PmuRelease {
     id: CaptureId,
     words: [u32; 2],
+    controls: [u32; 2],
 }
 
 impl PmuRelease {
-    pub(crate) fn expected(self, id: CaptureId, before: [u32; 2]) -> Result<[u32; 2], i32> {
+    #[cfg(test)]
+    pub(crate) fn for_test(id: CaptureId, words: [u32; 2], controls: [u32; 2]) -> Self {
+        Self {
+            id,
+            words,
+            controls,
+        }
+    }
+
+    /// CPUCTL and DMACTL from the final verified disable, in FIFO sample order.
+    pub fn controls(&self) -> [u32; 2] {
+        self.controls
+    }
+
+    pub(crate) fn expected(
+        self,
+        id: CaptureId,
+        before: [u32; 2],
+        controls: [u32; 2],
+    ) -> Result<[u32; 2], i32> {
         // SD-34. Only the exact inactive pair returned by the qualified
         // Linux PMU protocol can replace the firmware boot sentinel.
         if self.id != id
             || (before != self.words
                 && (before != [0x1fff_fe02, 3] || self.words != [0x00ff_fe02, 3]))
         {
+            return Err(-116);
+        }
+        // XfMMfQy8: the reset can also leave the PMU halted with DMACTL
+        // bit 0 set. Require this exact coupled transition or no change.
+        // The later FIFO sample never supplies its own expected values.
+        if self.controls != controls && (controls != [0x20, 0] || self.controls != [0x10, 1]) {
             return Err(-116);
         }
         Ok(self.words)
@@ -200,7 +226,7 @@ impl Firmware {
     ) -> Result<PmuRelease, i32> {
         self.enter(Phase::Stopped)?;
         let id = self.discovery.as_ref().ok_or(-116)?.id();
-        unload_staged(
+        let controls = unload_staged(
             io,
             self.boot0,
             claim.graphics().capacity(),
@@ -225,6 +251,7 @@ impl Firmware {
         Ok(PmuRelease {
             id,
             words: acr.wpr1_after_unload,
+            controls,
         })
     }
 }
@@ -240,16 +267,18 @@ mod tests {
         };
         let before = [0x1fff_fe02, 3];
         let after = [0x00ff_fe02, 3];
-        let receipt = |words| PmuRelease { id, words };
-        assert_eq!(receipt(before).expected(id, before), Ok(before));
-        assert_eq!(receipt(after).expected(id, before), Ok(after));
+        let controls = [0x20, 0];
+        let receipt = |words| PmuRelease::for_test(id, words, controls);
+        assert_eq!(receipt(before).expected(id, before, controls), Ok(before));
+        assert_eq!(receipt(after).expected(id, before, controls), Ok(after));
         assert!(receipt(after)
             .expected(
                 CaptureId {
                     gpu_id: 0x200,
                     ..id
                 },
-                before
+                before,
+                controls
             )
             .is_err());
         assert!(receipt(after)
@@ -258,12 +287,41 @@ mod tests {
                     generation: 2.try_into().unwrap(),
                     ..id
                 },
-                before
+                before,
+                controls
             )
             .is_err());
         for changed in [[2, 3], [0x00ff_fe02, 0x13], [0x0fff_fe02, 3]] {
-            assert!(receipt(changed).expected(id, before).is_err());
-            assert!(receipt(after).expected(id, changed).is_err());
+            assert!(receipt(changed).expected(id, before, controls).is_err());
+            assert!(receipt(after).expected(id, changed, controls).is_err());
+        }
+    }
+
+    #[test]
+    fn pmu_receipt_binds_both_full_words_and_the_generation() {
+        let id = CaptureId {
+            gpu_id: 0x100,
+            generation: core::num::NonZeroU64::MIN,
+        };
+        let before = [0x20, 0];
+        let after = [0x10, 1];
+        let wpr = [0x00ff_fe02, 3];
+        let receipt = |controls| PmuRelease::for_test(id, wpr, controls);
+        assert_eq!(receipt(after).expected(id, wpr, before), Ok(wpr));
+        assert_eq!(receipt(after).expected(id, wpr, after), Ok(wpr));
+        assert_eq!(receipt(before).expected(id, wpr, after), Err(-116));
+        let mut stale = id;
+        stale.generation = 2.try_into().unwrap();
+        assert_eq!(receipt(after).expected(stale, wpr, before), Err(-116));
+        for i in 0..2 {
+            for bit in 0..32 {
+                let mut wrong = after;
+                wrong[i] ^= 1 << bit;
+                assert_eq!(receipt(wrong).expected(id, wpr, before), Err(-116));
+                let mut wrong = before;
+                wrong[i] ^= 1 << bit;
+                assert_eq!(receipt(after).expected(id, wpr, wrong), Err(-116));
+            }
         }
     }
 }

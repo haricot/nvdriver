@@ -460,10 +460,13 @@ impl<'a, 'b> Runtime<'a, 'b> {
         *phase = Retirement::Firmware;
         if let Some(release) = self.firmware.unload(&mut guard, secure)? {
             *phase = Retirement::PmuRelease;
-            self.parked
-                .as_mut()
-                .ok_or(-116)?
-                .expect_pmu_release(self.loan.inventory.owner.id, release)?;
+            let parked = self.parked.as_mut().ok_or(-116)?;
+            let [cpu, dma] = release.controls();
+            if let Err(rc) = parked.expect_pmu_release(self.loan.inventory.owner.id, release) {
+                crate::adapter_start::gp104_rm_note(lease, 0x403, cpu);
+                crate::adapter_start::gp104_rm_note(lease, 0x404, dma);
+                return Err(rc);
+            }
         }
         *phase = Retirement::Parked;
         self.verify_parked(lease, &mut guard)?;

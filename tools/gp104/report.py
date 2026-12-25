@@ -2168,6 +2168,20 @@ def rm_quarantined_stop(tail, context, result):
             return
         detail["RM_RESTITUTION_ETAPE"] = RM_RESTORE_STEPS[step]
         words = tail[:-3]
+        # A refused PMU receipt can carry the two final reset observations.
+        # They precede the parked-list comparison and have no baseline here.
+        if step == 6 and words:
+            if len(words) != 2 or failed[1] != "-116":
+                return
+            cpu = re.fullmatch(r"bringup note 4c520403 ([0-9a-f]{8})", words[0])
+            dma = re.fullmatch(r"bringup note 4c520404 ([0-9a-f]{8})", words[1])
+            if not cpu or not dma:
+                return
+            cpuctl, dmactl = int(cpu[1], 16), int(dma[1], 16)
+            if _pri_bad(cpuctl) or _pri_bad(dmactl) or cpuctl & 2 or dmactl & 6:
+                return
+            detail.update(RM_PMU_CPUCTL_FIN=cpu[1], RM_PMU_DMACTL_FIN=dma[1])
+            words = []
         if words and (len(words) % 2 or step not in (7, 10) or failed[1] != "-116"):
             return
         previous = -1

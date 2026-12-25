@@ -374,14 +374,76 @@ class RuntimeReport(unittest.TestCase):
             self.assertNotIn("LISTES_RESTITUEES", result)
             self.assertNotIn("RM_RESTITUTION_ETAPE", result)
 
+    def test_historical_XfMMfQy8_reports_both_parked_pmu_differences(self):
+        lines = teardown_failure()
+        notes = [restore_note(0x203, 0x20), restore_note(0x303, 0x10),
+                 restore_note(0x204, 0), restore_note(0x304, 1), restore_note(0x107, -116)]
+        result, ok = self.verdict(lines[:-2] + notes + lines[-2:], live=True)
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_RESTITUTION_ETAPE"], "LISTES_SUSPENDUES")
+        self.assertEqual(result["RM_KERNEL_RC"], "-116")
+        self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+        self.assertEqual({k: v for k, v in result.items() if k.startswith("RM_ECART_")}, {
+            "RM_ECART_PMU_CPUCTL": "00000020 00000010", "RM_ECART_PMU_DMACTL": "00000000 00000001"})
+        for key in ("RM_PMU_CPUCTL_FIN", "RM_PMU_DMACTL_FIN", "LISTES_RESTITUEES"):
+            self.assertNotIn(key, result)
+
+    def test_pmu_receipt_failure_with_and_without_final_reset_observations(self):
+        lines = teardown_failure()
+        stage = restore_note(0x106, -116)
+        legacy, ok = self.verdict(lines[:-2] + [stage] + lines[-2:], live=True)
+        self.assertFalse(ok)
+        self.assertEqual(legacy["RM_RESTITUTION_ETAPE"], "PREUVE_PMU")
+        self.assertEqual(legacy["RM_KERNEL_RC"], "-116")
+        self.assertEqual(legacy["RM_QUARANTAINE"], "OUI")
+        self.assertNotIn("RM_PMU_CPUCTL_FIN", legacy)
+        self.assertNotIn("RM_PMU_DMACTL_FIN", legacy)
+        for cpu, dma in ((0x10, 1), (0x20, 0), (0, 0), (0xabc00001, 0x80000009)):
+            notes = [restore_note(0x403, cpu), restore_note(0x404, dma), stage]
+            for live in (False, True):
+                result, ok = self.verdict(lines[:-2] + notes + lines[-2:], live=live)
+                self.assertFalse(ok)
+                self.assertEqual(result, dict(legacy, RM_PMU_CPUCTL_FIN=f"{cpu:08x}",
+                                              RM_PMU_DMACTL_FIN=f"{dma:08x}"))
+
     def assert_no_teardown_diagnosis(self, lines):
         result, ok = self.verdict(lines, live=True)
         self.assertFalse(ok)
         self.assertEqual(result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
         for key in ("RM_PUBLICATION", "RM_DESACTIVATION", "RM_KERNEL_RC", "RM_RESTITUTION_ETAPE",
-                    "RM_RUNTIME_STOP", "RM_QUARANTAINE", "BAR1_USERD", "LISTES_RESTITUEES"):
+                    "RM_RUNTIME_STOP", "RM_QUARANTAINE", "BAR1_USERD", "LISTES_RESTITUEES",
+                    "RM_PMU_CPUCTL_FIN", "RM_PMU_DMACTL_FIN"):
             self.assertNotIn(key, result)
         self.assertFalse(any(key.startswith("RM_ECART_") for key in result))
+
+    def test_final_pmu_pair_requires_exact_position_status_and_idle_words(self):
+        lines = teardown_failure()
+        cpu, dma = restore_note(0x403, 0x10), restore_note(0x404, 1)
+        stage = restore_note(0x106, -116)
+        diff = [restore_note(0x203, 0x20), restore_note(0x303, 0x10)]
+        for broken in ([cpu], [dma], [dma, cpu], [cpu, cpu], [dma, dma], [cpu, dma, cpu, dma],
+                       [cpu, dma, *diff], [*diff, cpu, dma], diff, [cpu, *diff, dma],
+                       [cpu[:-1], dma], [cpu, dma + "0"], [cpu + " ", dma], [cpu, dma[:-1] + "z"]):
+            with self.subTest(broken=broken):
+                self.assert_no_teardown_diagnosis(lines[:-2] + broken + [stage] + lines[-2:])
+        for bad in (0xffffffff, 0xbad00000, 0xbadfff01, 2, 0x12):
+            self.assert_no_teardown_diagnosis(lines[:-2] + [restore_note(0x403, bad), dma, stage] + lines[-2:])
+        for bad in (0xffffffff, 0xbad00000, 0xbadfff01, 2, 4, 6, 7):
+            self.assert_no_teardown_diagnosis(lines[:-2] + [cpu, restore_note(0x404, bad), stage] + lines[-2:])
+        for step in range(1, 14):
+            if step != 6:
+                notes = [cpu, dma, restore_note(0x100 + step, -116)]
+                self.assert_no_teardown_diagnosis(lines[:-2] + notes + lines[-2:])
+        other = teardown_failure(-5)
+        self.assert_no_teardown_diagnosis(other[:-2] + [cpu, dma, restore_note(0x106, -5)] + other[-2:])
+        self.assert_no_teardown_diagnosis(lines[:-2] + [cpu, dma] + lines[-2:])
+        failure = lines[:-2] + [stage] + lines[-2:]
+        success = lines[:-2] + transcript()[-2:]
+        for log in (failure, success):
+            for i in range(len(log) + 1):
+                if log is failure and i == len(log) - 3:
+                    continue
+                self.assert_no_teardown_diagnosis(log[:i] + [cpu, dma] + log[i:])
 
     def test_teardown_requires_complete_sequence_and_matching_errno(self):
         lines = teardown_failure()

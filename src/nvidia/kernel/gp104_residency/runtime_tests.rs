@@ -64,11 +64,11 @@ fn runtime_rejects_missing_owner_without_display_or_master_changes() {
 #[test]
 fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
     crate::rmapi_node::with_vacant_node_for_test(|| {
-        for case in 0..=14 {
+        for case in 0..=15 {
             let accepted = case == 12;
             let writes = match case {
                 12 => 14,
-                13 | 14 => 7,
+                13..=15 => 7,
                 _ => 0,
             };
             board_unlocked(writes, |pci, raw| {
@@ -113,6 +113,11 @@ fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
                         // sample was recorded by the gOstfP1b module.
                         13 => set(0x10a100, 0x10),
                         14 => set(0x87100, 0x50),
+                        // XfMMfQy8 without the firmware owner's receipt.
+                        15 => {
+                            set(0x10a100, 0x10);
+                            set(0x10a10c, 1);
+                        }
                         _ => {}
                     },
                     &mut step,

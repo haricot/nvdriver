@@ -24,6 +24,7 @@ struct Model {
     sec2_cpu: u32,
     sec2_dma: [u32; 5],
     pass: usize,
+    pmu_cpu: u32,
     pmu_dma: u32,
     bit_delta: u32,
     pmc_extra: u32,
@@ -57,6 +58,7 @@ impl Model {
         Self {
             wpr: 1,
             vpr: 2,
+            pmu_cpu: 0x20,
             sec2_cpu: 0x10,
             sec2_dma: [7; 5],
             ..Self::default()
@@ -239,7 +241,7 @@ impl gp10x_probe::Io for Model {
                 u32::from(self.activity && self.scheduler == 127 && reg == 0x807ffc)
             }
             0x10a3c4 => 0x77,
-            0x10a100 => 0x20,
+            0x10a100 => self.pmu_cpu,
             0x10a108 => 0x400e0100,
             0x87108 => 0x20420100,
             0x21644 => 1,
@@ -1567,6 +1569,7 @@ enum PostScrubFault {
     Wpr1Moved,
     Wpr2Active,
     AfterRestore,
+    PmuAfterRestore,
 }
 
 #[derive(Default)]
@@ -1891,14 +1894,91 @@ impl gp10x_probe::Io for ScrubSim {
         if self.halted && matches!(reg, WPR_INDEX | VPR_INDEX) {
             self.post_halt_writes.push((reg, value));
         }
-        if self.halted
-            && reg == SCHEDULING_DISABLE
-            && value == 0
-            && self.fault == Some(PostScrubFault::AfterRestore)
-        {
-            self.inner.wpr = 15;
+        if self.halted && reg == SCHEDULING_DISABLE && value == 0 {
+            match self.fault {
+                Some(PostScrubFault::AfterRestore) => self.inner.wpr = 15,
+                Some(PostScrubFault::PmuAfterRestore) => self.inner.pmu_dma = 0,
+                _ => {}
+            }
         }
         self.inner.write32(reg, value)
+    }
+}
+
+#[test]
+fn pmu_release_revalidates_both_controls_around_all_seven_lists() {
+    use crate::gpu::gp104_fecs_lifecycle::retained::PmuRelease;
+    use crate::mmu::gp10x_reservations::CaptureId;
+
+    let id = CaptureId {
+        gpu_id: 0x100,
+        generation: core::num::NonZeroU64::MIN,
+    };
+    for case in 0..11 {
+        // XfMMfQy8 before and after the PMU unload. The signed unload
+        // itself is simulated separately in the retained firmware tests.
+        let mut io = ScrubSim::initial_boot(None);
+        io.halted = true;
+        io.vpr_info = 0x2a;
+        io.released_bounds = Some([[0x00ff_0000, 1]; 3]);
+        io.wpr2 = [0x1fff_fe04, 5];
+        let mut slot = Model::storage();
+        slot.prepare(&mut io).unwrap();
+        let token = slot.cache.owner();
+        let cache = slot.cache.published(token).unwrap();
+        let cycle = handoff::protection_cycle(&mut io).unwrap();
+        let mut parked =
+            handoff::Parked::transfer(&mut io, &cache, &mut slot.scratch, &slot.topology, cycle)
+                .unwrap();
+        assert_eq!(io.inner.scheduler, 0x7f);
+        let wpr = [0x00ff_fe02, 3];
+        let controls = match case {
+            1 => [0x10, 0],
+            2 => [0x20, 1],
+            _ => [0x10, 1],
+        };
+        let receipt = PmuRelease::for_test(id, wpr, controls);
+        if matches!(case, 1 | 2) {
+            assert_eq!(parked.expect_pmu_release(id, receipt), Err(-116));
+            // Neither WPR1 nor the old engine sample was partially updated.
+            parked.verify_quiescent(&mut io, token).unwrap();
+            continue;
+        }
+        if case != 3 {
+            parked.expect_pmu_release(id, receipt).unwrap();
+        }
+        io.acr_wpr1 = wpr;
+        io.inner.pmu_cpu = 0x10;
+        io.inner.pmu_dma = 1;
+        match case {
+            4 => io.inner.pmu_cpu = 0x20,
+            5 => io.inner.pmu_dma = 0,
+            6 => io.inner.pmu_dma = 7,
+            7 => io.inner.sec2_cpu = 0x50,
+            8 => io.acr_wpr_attr[0] ^= 0x10,
+            _ => {}
+        }
+        let rc = parked.verify_quiescent(&mut io, token);
+        if (3..=8).contains(&case) {
+            assert_eq!(rc, Err(if case == 6 { -16 } else { -116 }), "case {case}");
+            assert_eq!(io.inner.scheduler, 0x7f);
+            continue;
+        }
+        rc.unwrap();
+        if case == 9 {
+            io.inner.pmu_dma = 0;
+        } else if case == 10 {
+            io.fault = Some(PostScrubFault::PmuAfterRestore);
+        }
+        let result = parked.give_back(&mut io, token, &mut slot.scratch, &slot.topology);
+        if case >= 9 {
+            assert_eq!(result, Err(-116));
+            assert_eq!(io.inner.scheduler, if case == 9 { 0x7f } else { 0 });
+        } else {
+            result.unwrap();
+            assert_eq!(io.inner.scheduler, 0);
+            assert_eq!(io.inner.writes.len(), 14);
+        }
     }
 }
 

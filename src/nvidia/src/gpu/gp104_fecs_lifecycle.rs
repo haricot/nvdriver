@@ -1149,7 +1149,7 @@ fn unload_staged(
     unload_entry_page: u32,
     descriptor: &[u8; 0x4c],
     report: &mut FecsTrialReport,
-) {
+) -> [u32; 2] {
     if let Err(e) = run_pmu_hs_unload_once(
         io,
         boot0,
@@ -1163,9 +1163,11 @@ fn unload_staged(
             report.acr.stage_err = e;
         }
     }
-    let (pmu_ok, pmu_cpuctl) = pmu_disable_and_verify(io);
+    // Only the final disable follows the unload mailbox. Earlier resets
+    // during launch cannot supply the scheduler's return evidence.
+    let (pmu_ok, controls) = pmu_disable_and_verify(io);
     report.acr.pmu_teardown_ok = pmu_ok;
-    report.acr.pmu_cpuctl_after = pmu_cpuctl;
+    report.acr.pmu_cpuctl_after = controls[0];
     if !pmu_ok && report.acr.stage_err == AcrStageError::None {
         report.acr.stage_err = AcrStageError::PmuTeardownUnverified;
     }
@@ -1183,6 +1185,7 @@ fn unload_staged(
     let (pmc_ok, pmc_after) = sec2_disable_and_verify(io, boot0, fields);
     report.acr.sec2_pmc_after = pmc_after;
     report.acr.sec2_pmc_restored = pmc_ok;
+    controls
 }
 
 #[inline(never)]
@@ -2324,6 +2327,7 @@ mod tests {
         pmu_mbox0: u32,
         pmu_mbox1: u32,
         pmu_dmactl: u32,
+        pmu_after_unload: [u32; 2],
         pmu_bind_state: u32,
         pmu_reset_reg: u32,
         pmu_runs: u32,
@@ -2399,6 +2403,7 @@ mod tests {
                 pmu_mbox0: 0,
                 pmu_mbox1: 0,
                 pmu_dmactl: 0,
+                pmu_after_unload: [0; 2],
                 pmu_bind_state: 0,
                 pmu_reset_reg: 0,
                 pmu_runs: 0,
@@ -2776,8 +2781,11 @@ mod tests {
                 o if o == PMU_BASE + 0x3c0 => {
                     self.pmu_reset_reg = value;
                     if value & 1 == 0 {
-                        self.pmu_dmactl = 0;
-                        self.pmu_cpuctl = 0x00;
+                        [self.pmu_cpuctl, self.pmu_dmactl] = if self.pmu_runs == 0 {
+                            [0; 2]
+                        } else {
+                            self.pmu_after_unload
+                        };
                     }
                 }
                 o if o == PMU_BASE + 0x040 => self.pmu_mbox0 = value,
@@ -3016,7 +3024,7 @@ mod tests {
         let placement = claim.placement();
         assert_eq!(placement.shadow, 0x1_fee4_0000);
 
-        for case in 0..6 {
+        for case in 0..11 {
             let mut sim = FecsSim::new();
             sim.fecs_ctx_bytes = 0xeb100;
             let mut owner = retained::Firmware::fresh();
@@ -3038,6 +3046,11 @@ mod tests {
                 3 => input.projection = claim.graphics(),
                 4 => sim.unload_mbox0 = 0,
                 5 => sim.keep_wpr1_after_unload = true,
+                6 => sim.pmu_after_unload = [0x10, 1],
+                7 => sim.pmu_after_unload = [0x12, 1],
+                8 => sim.pmu_after_unload = [0x10, 7],
+                9 => sim.pmu_after_unload = [0x10, 0xbad0_0001],
+                10 => sim.pmu_after_unload = [u32::MAX, 1],
                 _ => {}
             }
             let mut rows = [0; 8];
@@ -3068,10 +3081,12 @@ mod tests {
             assert!(sim.sec2_ls_unload_seen && owner.discovery().is_err());
             assert_eq!(sim.pmc, PMC_OFF);
             let result = owner.unload(&mut sim, &claim, &[0; 512], 0xfd, &[0; 0x4c]);
-            assert_eq!(result.is_ok(), case == 0);
+            assert_eq!(result.is_ok(), matches!(case, 0 | 6), "case {case}");
             if let Ok(receipt) = result {
+                assert_eq!(receipt.controls(), sim.pmu_after_unload);
+                let boot = if case == 6 { [0x20, 0] } else { [0; 2] };
                 assert_eq!(
-                    receipt.expected(binding.id, [0x1fff_fe02, 3]),
+                    receipt.expected(binding.id, [0x1fff_fe02, 3], boot),
                     Ok([0x00ff_fe02, 3])
                 );
             }

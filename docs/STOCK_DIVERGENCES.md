@@ -171,6 +171,25 @@ engine sample comparison still stops before the protection walk.
 No new register access, retry or exception to equality is implied.
 The older run has no evidence identifying the failed operation.
 
+On the GX501, run XfMMfQy8 reached the first parked-list check after
+PMU unload (4c520107, -116). The twelve-word comparison found exactly
+two differences. PMU CPUCTL changed from 0x20 to 0x10 and DMACTL from
+0 to 1. This measurement occurred after the final reset. The old
+module did not retain the terminal DMACTL read from that reset.
+
+In 580.178.04 the reset path through `_nv052192rm` and `_nv028785rm`
+checks DMACTL bits 2 and 1 for scrubbing. `_nv028552rm` tests CPUCTL
+bit 4 for halt. Neither predicate establishes scheduler ownership.
+For the GX501 Linux firmware transaction, the verified 0x1d unload
+receipt now carries the complete final scrub and CPUCTL samples.
+The same GPU and generation must attest unchanged words or the exact
+coupled transition above. The scheduler commits WPR1 and both PMU
+expectations together. It still compares all twelve words and both
+protection cycles before drain, before list restoration and after it.
+If the receipt is rejected, 4c520403 and 4c520404 record its CPUCTL
+and DMACTL before the failure marker for step 6. No additional device
+reads, register writes or retries are introduced.
+
 The firmware branch samples WPR after NVDEC HALT and again after PMC
 restoration while all seven lists remain parked. At these two points
 the first passive echo can lie outside the six fields selected by

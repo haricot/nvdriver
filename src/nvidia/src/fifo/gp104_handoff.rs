@@ -252,9 +252,8 @@ impl Parked {
         })
     }
 
-    /// Update the expected endpoints once, only from the same verified
-    /// unload. Every subsequent passive cycle must still match in full,
-    /// including permissions, cursors, WPR2, VPR and FwSec.
+    /// Commit the WPR1 and PMU expectations together from the same verified
+    /// unload. Every subsequent passive cycle must still match in full.
     pub fn expect_pmu_release(
         &mut self,
         id: crate::mmu::gp10x_reservations::CaptureId,
@@ -263,8 +262,14 @@ impl Parked {
         if !self.protection.inactive() {
             return Err(-116);
         }
-        let pair = &mut self.protection.snapshot.wpr1;
-        *pair = release.expected(id, *pair)?;
+        let controls = release.controls();
+        let wpr1 = release.expected(
+            id,
+            self.protection.snapshot.wpr1,
+            [self.baseline[3], self.baseline[4]],
+        )?;
+        self.protection.snapshot.wpr1 = wpr1;
+        [self.baseline[3], self.baseline[4]] = controls;
         Ok(())
     }
 

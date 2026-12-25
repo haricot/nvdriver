@@ -914,7 +914,7 @@ impl<I: AcrIo> RegisterIo for PmuRelIo<'_, I> {
 }
 
 #[inline(never)]
-fn pmu_wait_scrub(io: &mut impl AcrIo) -> Result<(), AcrStageError> {
+fn pmu_wait_scrub(io: &mut impl AcrIo) -> Result<u32, AcrStageError> {
     // Matches Nouveau `gm200_flcn_reset_wait_mem_scrubbing` and `gp106_sec2_control::scrub`:
     // read/write MAILBOX0 before polling DMACTL bits 1|2 clear.
     let mb0 = io
@@ -934,7 +934,8 @@ fn pmu_wait_scrub(io: &mut impl AcrIo) -> Result<(), AcrStageError> {
             return Err(AcrStageError::RegisterFault);
         }
         if word & 0x6 == 0 {
-            return Ok(());
+            // Return the complete terminal DMACTL sample, including bit 0.
+            return Ok(word);
         }
         if io.monotonic_ns() >= deadline {
             return Err(AcrStageError::PmuResetFailed);
@@ -944,7 +945,7 @@ fn pmu_wait_scrub(io: &mut impl AcrIo) -> Result<(), AcrStageError> {
 }
 
 #[inline(never)]
-fn pmu_reset_eng(io: &mut impl AcrIo) -> Result<(), AcrStageError> {
+fn pmu_reset_eng(io: &mut impl AcrIo) -> Result<u32, AcrStageError> {
     // Matches Nouveau `gp102_flcn_reset_eng`: toggle 0x10a3c0 bit 0 (10 us), wait scrub.
     let cur = io
         .read32(PMU_ENGINE_RESET)
@@ -961,7 +962,7 @@ fn pmu_reset_eng(io: &mut impl AcrIo) -> Result<(), AcrStageError> {
 }
 
 #[inline(never)]
-pub(crate) fn pmu_disable_and_verify(io: &mut impl AcrIo) -> (bool, u32) {
+pub(crate) fn pmu_disable_and_verify(io: &mut impl AcrIo) -> (bool, [u32; 2]) {
     // Matches Nouveau `gm200_flcn_disable` for `gp102_pmu_flcn` (reset_pmc = false).
     let itfen_ok = io
         .read32(PMU_ITFEN)
@@ -969,10 +970,10 @@ pub(crate) fn pmu_disable_and_verify(io: &mut impl AcrIo) -> (bool, u32) {
         .filter(|v| !is_pri_error(*v))
         .is_some_and(|v| io.write32(PMU_ITFEN, v & !3).is_ok());
     let mask_ok = io.write32(PMU_IRQMCLR, u32::MAX).is_ok();
-    let reset_ok = pmu_reset_eng(io).is_ok();
+    let dma = pmu_reset_eng(io);
     let cpuctl = io.read32(PMU_CPUCTL).unwrap_or(u32::MAX);
-    let ok = itfen_ok && mask_ok && reset_ok && !is_pri_error(cpuctl) && (cpuctl & 0x2 == 0);
-    (ok, cpuctl)
+    let ok = itfen_ok && mask_ok && dma.is_ok() && !is_pri_error(cpuctl) && (cpuctl & 0x2 == 0);
+    (ok, [cpuctl, dma.unwrap_or(u32::MAX)])
 }
 
 #[inline(never)]
@@ -1440,7 +1441,7 @@ pub fn run_acr_load_unload_trial(
     }
 
     // Always disable/reset PMU after any PMU reset/boot attempt.
-    let (pmu_ok, pmu_cpuctl) = pmu_disable_and_verify(io);
+    let (pmu_ok, [pmu_cpuctl, _]) = pmu_disable_and_verify(io);
     report.pmu_teardown_ok = pmu_ok;
     report.pmu_cpuctl_after = pmu_cpuctl;
     if !pmu_ok && report.stage_err == AcrStageError::None {
