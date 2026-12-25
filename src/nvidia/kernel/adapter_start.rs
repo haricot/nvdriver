@@ -97,6 +97,14 @@ impl Drop for ApiGuard {
     }
 }
 
+/// SD-34. Only report completed steps, on the pinned PCI device. There
+/// are no diagnostic register reads or changes to the first-open result.
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+pub(crate) fn gp104_rm_note(lease: &GpuLease, stage: u16, value: u32) {
+    // SAFETY: the caller holds this worker's powered GPU lease.
+    unsafe { nv_rs_bringup_note(lease.pci_token(), 0x4c52_0000 | u32::from(stage), value) };
+}
+
 /// stock divergence SD-33. The engine is private until its FIFO buffers,
 /// USERD and FECS projection have all been verified. No operation or node
 /// mutex may cross the worker sleep.
@@ -115,12 +123,14 @@ pub(crate) fn publish_gp104(
     unsafe {
         let _api = ApiGuard::acquire();
         crate::rmapi_node::activate_gp104_runtime(lease, owner)?;
+        gp104_rm_note(lease, 5, 0);
         let rc = nv_rs_runtime_park(lease.pci_token());
         let current = owner.check_stop(lease).is_ok();
         crate::rmapi_node::deactivate_gp104_runtime(lease, current).map_err(|_| -116)?;
         if rc != 0 {
             return Err(rc);
         }
+        gp104_rm_note(lease, 6, 0);
     }
     Ok(())
 }

@@ -151,6 +151,7 @@ int nv_rs_pci_bar1_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 void nv_rs_pci_bar1_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar1_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_bar1_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+int nv_rs_pci_bar1_userd_echo(struct nv_rs_pci *pci, u64 offset, u32 value);
 int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 int nv_rs_pci_bar1_zero(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
@@ -175,6 +176,8 @@ int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, 
 int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci,
                                           void (*fn)(void *),
                                           void *ctx);
+/* Only for the runtime worker's non-sleeping readiness completion. */
+int nv_rs_pci_publish_runtime_ready(struct nv_rs_pci *pci, void (*fn)(void *), void *ctx);
 /* Perform a release store `*dst = value` under p->access iff the PCI lease is
  * neither removed (-ENODEV) nor suspend-DMA-revoked (-EIO), serializing shared
  * queue write-pointer commits against suspend DMA revocation. */

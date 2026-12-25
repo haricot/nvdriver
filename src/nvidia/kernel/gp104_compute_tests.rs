@@ -190,6 +190,11 @@ extern "C" fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, out: *mut u32
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn nv_rs_pci_bar1_userd_echo(pci: *mut c_void, offset: u64, value: u32) -> i32 {
+    nv_rs_pci_bar1_write32(pci, offset, value)
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32 {
     userd_word(pci, offset, Some(value));
     0

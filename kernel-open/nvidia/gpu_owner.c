@@ -1510,6 +1510,9 @@ static int runtime_kthread_fn(void *data)
     int i;
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
+        if (nv_rs_gp104_rm_runtime())
+            dev_err(nv_rs_pci_device(owner->pci), "gp104 rm first open rc=%d\n",
+                    owner->runtime_error);
         complete(&owner->runtime_ready);
     } else {
         WRITE_ONCE(owner->runtime_error, err);
@@ -1574,7 +1577,7 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
          * keep rm_api held for the caller's guard, leave runtime_parked false,
          * and let runtime_kthread_fn complete runtime_ready with the error
          * once teardown finishes. */
-        int ready_rc = nv_rs_pci_call_unless_suspend_revoked(
+        int ready_rc = nv_rs_pci_publish_runtime_ready(
             pci, nv_rs_runtime_publish_ready_cb, owner);
         if (ready_rc)
             return ready_rc;

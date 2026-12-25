@@ -144,6 +144,14 @@ before returning the lists. Only a verified unload for this generation
 can update the expected disabled WPR1 pair from `1ffffe02 00000003` to
 `00fffe02 00000003`. Both permission words, the other protections and
 the cursor positions still have to match the parking snapshot exactly.
+The private BAR1 check allows two ordered, read-matched USERD echoes on
+the owning task. Direct writes remain disabled. A stock first open can
+return success only after adapter initialization. Our worker completes
+readiness under the PCI access lock after unmapping the checked window,
+with the same live ticket and no suspend revocation. A failed echo or a
+refused readiness callback prevents a successful open. The 4c52 notes
+distinguish firmware, engine publication and verified retirement. They
+are specific to this control path and are not CUDA completion signals.
 The firmware branch uses full passive WPR
 cycles to preserve the advancing selector. An uncertain transfer retains
 the claim. There is no automatic switch between SD-33 and SD-34.

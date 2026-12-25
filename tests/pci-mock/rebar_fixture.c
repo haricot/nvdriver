@@ -1,6 +1,7 @@
 /* Host fixture exercising the production PCIe ReBAR guard, fallback, and rollback path. */
 #define NV_RS_PCI_HOST_FIXTURE
 #define NV_RS_PCI_TEST_REBAR
+#define NV_RS_PCI_MOCK_MMIO_DWORDS (0x200000/4)
 #define NV_RS_HAVE_LINUX_APERTURE_H
 #define CONFIG_APERTURE_HELPERS 1
 #ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
@@ -328,6 +329,38 @@ static void check_gp104_compute(struct pci_dev *p)
     reset_rebar_mocks(p);
 }
 
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+static void gp104_record_ready(void *ctx)
+{
+    ++*(unsigned int *)ctx;
+}
+
+static void gp104_echo_samples(struct nv_rs_pci *lease)
+{
+    unsigned int writes = mmio_writes;
+    for (unsigned int i = 0; i < 2; ++i) {
+        u64 offset = i ? 0x1ffffc : 0x400;
+        u32 value = 0, expected = 0x73c10001U + i;
+
+        mmio[offset / 4] = 0;
+        CHECK(!nv_rs_pci_bar1_read32(lease, offset, &value) && !value);
+        CHECK(nv_rs_pci_bar1_userd_echo(lease, offset, ~expected) == -EACCES);
+        mmio[offset / 4] = expected;
+        CHECK(!nv_rs_pci_bar1_read32(lease, offset, &value) && value == expected);
+        CHECK(nv_rs_pci_bar1_write32(lease, offset, ~expected) == -EACCES);
+        CHECK(nv_rs_pci_bar1_userd_echo(lease, offset - 4, ~expected) == -EACCES);
+        CHECK(nv_rs_pci_bar1_userd_echo(lease, offset, expected) == -EACCES);
+        current = NULL;
+        CHECK(nv_rs_pci_bar1_userd_echo(lease, offset, ~expected) == -EACCES);
+        current = lease->pdev;
+        CHECK(mmio_writes == writes + i && mmio[offset / 4] == expected);
+        CHECK(!nv_rs_pci_bar1_userd_echo(lease, offset, ~expected));
+        CHECK(mmio_writes == writes + i + 1 && mmio[offset / 4] == ~expected);
+        CHECK(nv_rs_pci_bar1_userd_echo(lease, offset, ~expected) == -EACCES);
+    }
+}
+#endif
+
 static void check_gp104_runtime(struct pci_dev *p)
 {
     struct nv_rs_pci *lease, retained = {.pdev = p, .removed = true};
@@ -377,6 +410,7 @@ static void check_gp104_runtime(struct pci_dev *p)
     nv_rs_pci_put(lease);
     for (int fault = 0; fault <= 8; ++fault) {
         u64 token, mapping;
+        unsigned int published = 0;
         const unsigned int before = p->master_clears;
 
         mock_children = 1;
@@ -403,6 +437,10 @@ static void check_gp104_runtime(struct pci_dev *p)
             CHECK(p->cfg_held && p->master_clears == before + 1);
             CHECK(screen.base == 0xc1000000 && screen.resource_bytes == 8294400);
             CHECK(!nv_rs_pci_gp104_runtime_current(lease) && fixture_pci_module_refs == 1);
+            CHECK(nv_rs_pci_publish_runtime_ready(lease, gp104_record_ready, &published) < 0);
+            CHECK(nv_rs_pci_call_unless_suspend_revoked(lease, gp104_record_ready, &published)
+                  == -ENODEV);
+            CHECK(!published);
             if (!fault) {
                 CHECK(nv_rs_pci_gp104_compute_end(lease, lease->gp104_ticket) == -ESTALE);
                 CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &screen) == -ESTALE);
@@ -412,6 +450,8 @@ static void check_gp104_runtime(struct pci_dev *p)
                 CHECK(nv_rs_pci_bar1_map(lease, 0, 0x200000) == -EACCES);
                 CHECK(nv_rs_pci_bar1_map(lease, 0x200000, 4096) == -EACCES);
                 CHECK(!nv_rs_pci_bar1_map(lease, 0x200000, 0x200000));
+                gp104_echo_samples(lease);
+                CHECK(nv_rs_pci_publish_runtime_ready(lease, gp104_record_ready, &published) < 0);
                 CHECK(!nv_rs_pci_bar1_read32(lease, 0, &value));
                 CHECK(nv_rs_pci_bar1_write32(lease, 0, 0) == -EACCES);
                 CHECK(nv_rs_pci_bar1_read32(lease, 0x200000, &value) == -ERANGE);
@@ -423,10 +463,20 @@ static void check_gp104_runtime(struct pci_dev *p)
                 CHECK(p->mappings == 2 && nv_rs_pci_gp104_runtime_end(lease) == -EBUSY);
                 nv_rs_pci_bar1_unmap(lease);
                 CHECK(p->mappings == 1 && nv_rs_pci_bar1_map(lease, 0x200000, 0x200000) == -EACCES);
+                current = NULL;
+                CHECK(nv_rs_pci_publish_runtime_ready(lease, gp104_record_ready, &published) == -EACCES);
+                current = p;
+                CHECK(!published);
+                CHECK(!nv_rs_pci_publish_runtime_ready(lease, gp104_record_ready, &published));
+                CHECK(nv_rs_pci_publish_runtime_ready(lease, gp104_record_ready, &published) < 0);
+                CHECK(published == 1);
                 CHECK(!nv_rs_pci_gp104_runtime_drain(lease));
                 CHECK(!nv_rs_pci_gp104_runtime_end(lease));
                 CHECK(!p->cfg_held && !fixture_pci_module_refs && acquired == 10);
             } else {
+                CHECK(!nv_rs_pci_bar1_map(lease, 0x200000, 0x200000));
+                gp104_echo_samples(lease);
+                nv_rs_pci_bar1_unmap(lease);
                 if (fault == 2) p->config_bars[1] ^= 0x1000;
                 if (fault == 3) nv_rs_pci_gp104_compute_revoke(lease);
                 if (fault == 4) nv_rs_pci_advance_suspend_dma_gen(lease);
@@ -434,6 +484,8 @@ static void check_gp104_runtime(struct pci_dev *p)
                 if (fault == 6) sysfb_primary_display.screen.lfb_base++;
                 if (fault == 7) rebar_vga_default = NULL;
                 if (fault == 8) mock_children = 1;
+                CHECK(nv_rs_pci_publish_runtime_ready(lease, gp104_record_ready, &published) < 0);
+                CHECK(!published);
                 CHECK(nv_rs_pci_gp104_runtime_current(lease) < 0);
                 CHECK(!p->cfg_held && lease->refs.count == 2 && fixture_pci_module_refs);
                 if (fault == 6) sysfb_primary_display.screen.lfb_base--;

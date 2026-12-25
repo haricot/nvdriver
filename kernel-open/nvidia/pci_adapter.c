@@ -261,6 +261,9 @@ struct nv_rs_pci {
     bool gp104_pending_enable;
 #ifdef NV_RS_GP104_PCI
     bool gp104_userd_mapped_once;
+    bool gp104_userd_sampled;
+    unsigned int gp104_userd_echoes;
+    bool gp104_runtime_published;
     enum { COMPUTE_READY, COMPUTE_HELD, COMPUTE_DONE, COMPUTE_REVOKED } gp104_compute;
     struct task_struct *gp104_task;
 #endif
@@ -2490,6 +2493,20 @@ static int gp104_compute_access_locked(struct nv_rs_pci *p)
     return error;
 }
 
+/* The full boundary check also covers readiness and the two USERD echoes.
+ * The owner retains the configuration lock across this entire interval. */
+static int gp104_compute_boundary_locked(struct nv_rs_pci *p)
+{
+    int error = gp104_compute_access_locked(p);
+
+    if (!error && p->gp104_runtime &&
+        (!gp104_config_bars_current(p->pdev) || !gp104_runtime_display_current(p))) {
+        gp104_compute_finish_locked(p, false);
+        error = -ESTALE;
+    }
+    return error;
+}
+
 enum gp104_compute_op { GP104_CHECK, GP104_DRAIN, GP104_RETIRE, GP104_ABANDON };
 
 static int gp104_compute_call(struct nv_rs_pci *p, u64 token, enum gp104_compute_op op,
@@ -2510,12 +2527,7 @@ static int gp104_compute_call(struct nv_rs_pci *p, u64 token, enum gp104_compute
         if (!error)
             gp104_compute_finish_locked(p, false);
     } else {
-        error = gp104_compute_access_locked(p);
-        if (!error && runtime &&
-            (!gp104_config_bars_current(p->pdev) || !gp104_runtime_display_current(p))) {
-            gp104_compute_finish_locked(p, false);
-            error = -ESTALE;
-        }
+        error = gp104_compute_boundary_locked(p);
         if (!error && op == GP104_RETIRE && p->bar1)
             error = -EBUSY;
         if (!error && op != GP104_CHECK) {
@@ -2961,14 +2973,37 @@ void nv_rs_pci_bar1_unmap(struct nv_rs_pci *p)
     p->bar1_length = 0;
     mutex_unlock(&p->access);
 }
-static int nv_rs_pci_bar1_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
+#ifdef NV_RS_GP104_PCI
+/* SD-34. Only the two bind_pascal_userd_bar1 samples, in order, within
+ * the single private 2 MiB mapping. The generic write API stays closed. */
+#define GP104_USERD_ECHO_COUNT 2
+static bool gp104_userd_sample_matches(struct nv_rs_pci *p, u64 offset, u32 value)
+{
+    return p->gp104_userd_echoes < GP104_USERD_ECHO_COUNT &&
+           offset == (p->gp104_userd_echoes ? GP104_USERD_BYTES - 4 : 0x400) &&
+           value == 0x73c10001U + p->gp104_userd_echoes;
+}
+#endif
+
+enum bar1_access_kind { BAR1_LOAD, BAR1_STORE, BAR1_USERD_ECHO };
+static int nv_rs_pci_bar1_access(struct nv_rs_pci *p, u64 offset, u32 *value,
+                                 enum bar1_access_kind kind)
 {
     int error = 0;
     if (!p || !value || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
 #ifdef NV_RS_GP104_PCI
     if (p->gp104_runtime) {
-        error = write ? -EACCES : gp104_compute_access_locked(p);
+        if (kind == BAR1_STORE)
+            error = -EACCES;
+        else if (kind == BAR1_USERD_ECHO) {
+            error = gp104_compute_boundary_locked(p);
+            if (!error && (!p->gp104_userd_sampled ||
+                           !gp104_userd_sample_matches(p, offset, ~*value)))
+                error = -EACCES;
+        } else {
+            error = gp104_compute_access_locked(p);
+        }
         if (error) {
             mutex_unlock(&p->access);
             return error;
@@ -2978,18 +3013,35 @@ static int nv_rs_pci_bar1_access(struct nv_rs_pci *p, u64 offset, u32 *value, bo
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (!p->bar1) error = -ENXIO;
     else if (p->bar1_length < 4 || offset > p->bar1_length - 4) error = -ERANGE;
-    else if (write) writel(*value, p->bar1 + offset);
-    else *value = readl(p->bar1 + offset);
+    else if (kind != BAR1_LOAD) {
+        writel(*value, p->bar1 + offset);
+#ifdef NV_RS_GP104_PCI
+        if (p->gp104_runtime) {
+            p->gp104_userd_sampled = false;
+            p->gp104_userd_echoes++;
+        }
+#endif
+    } else {
+        *value = readl(p->bar1 + offset);
+#ifdef NV_RS_GP104_PCI
+        if (p->gp104_runtime)
+            p->gp104_userd_sampled = gp104_userd_sample_matches(p, offset, *value);
+#endif
+    }
     mutex_unlock(&p->access);
     return error;
 }
 int nv_rs_pci_bar1_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 {
-    return nv_rs_pci_bar1_access(p, offset, value, false);
+    return nv_rs_pci_bar1_access(p, offset, value, BAR1_LOAD);
 }
 int nv_rs_pci_bar1_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
-    return nv_rs_pci_bar1_access(p, offset, &value, true);
+    return nv_rs_pci_bar1_access(p, offset, &value, BAR1_STORE);
+}
+int nv_rs_pci_bar1_userd_echo(struct nv_rs_pci *p, u64 offset, u32 value)
+{
+    return nv_rs_pci_bar1_access(p, offset, &value, BAR1_USERD_ECHO);
 }
 int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
@@ -3302,6 +3354,35 @@ int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p,
     mutex_unlock(&p->access);
     return error;
 }
+/* A dedicated GP104 lease forbids the general callback above. Only the
+ * worker that holds the verified ticket can complete runtime_ready, once,
+ * after both USERD echoes and unmap. Keep revocation serialized through
+ * the callback, including on the ordinary runtime path. */
+int nv_rs_pci_publish_runtime_ready(struct nv_rs_pci *p, void (*fn)(void *), void *ctx)
+{
+    if (!p || !fn || !ctx)
+        return -EINVAL;
+#ifdef NV_RS_GP104_PCI
+    if (p->gp104_runtime) {
+        int error;
+
+        mutex_lock(&p->access);
+        error = p->gp104_ticket ? gp104_compute_boundary_locked(p) : -ESTALE;
+        if (!error && (p->gp104_runtime_published || p->bar1 ||
+                       !p->gp104_userd_mapped_once ||
+                       p->gp104_userd_echoes != GP104_USERD_ECHO_COUNT))
+            error = -ESTALE;
+        if (!error) {
+            p->gp104_runtime_published = true;
+            fn(ctx);
+        }
+        mutex_unlock(&p->access);
+        return error;
+    }
+#endif
+    return nv_rs_pci_call_unless_suspend_revoked(p, fn, ctx);
+}
+
 static int nv_rs_pci_store_u32_release_if_dma_live(struct nv_rs_pci *p, u32 *dst,
                                                    u32 value, const u64 *generation)
 {

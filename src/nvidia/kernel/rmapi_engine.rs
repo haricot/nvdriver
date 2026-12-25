@@ -56,7 +56,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
-    fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar1_userd_echo(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
@@ -8350,7 +8350,7 @@ impl LiveEngine {
                 if rc != 0 || value != expected {
                     return Err(-5);
                 }
-                let rc = unsafe { nv_rs_pci_bar1_write32(self.pci, off, !expected) };
+                let rc = unsafe { nv_rs_pci_bar1_userd_echo(self.pci, off, !expected) };
                 if rc != 0 {
                     return Err(rc);
                 }

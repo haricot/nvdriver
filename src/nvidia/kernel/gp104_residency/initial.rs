@@ -383,6 +383,7 @@ impl Slot {
     pub(super) fn start(&'static mut self, lease: &GpuLease) -> Result<&'static mut Deposit, i32> {
         let pci = self.pci;
         self.early_pin.write(Runtime::begin_pci(lease, pci)?);
+        crate::adapter_start::gp104_rm_note(lease, 1, 0);
         let result = self.initialize(lease);
         if result.is_err() {
             // SAFETY: begin_pci succeeded. Drop only the task lock. Hardware,
@@ -429,6 +430,7 @@ impl Slot {
         owner.pin = Some(unsafe { self.early_pin.assume_init_read() });
         owner.pci = self.pci;
         owner.stage()?;
+        crate::adapter_start::gp104_rm_note(lease, 2, 0);
         Ok(owner)
     }
 }

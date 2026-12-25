@@ -1214,6 +1214,8 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
             else
                 error = nv_rs_gp104_runtime_admit(pdev, lease);
         }
+        if (gp104_rm_initial)
+            dev_info(&pdev->dev, "gp104 rm initial admission rc=%d\n", error);
         if (error) goto fail_lease;
 #else
         error = -EINVAL;

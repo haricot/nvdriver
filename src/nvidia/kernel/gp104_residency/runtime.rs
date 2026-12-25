@@ -301,6 +301,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
     #[inline(never)]
     fn boot(&mut self, lease: &GpuLease, inputs: &mut gp10x_secure::Inputs) -> Result<(), i32> {
         let modes = self.reserve(lease)?;
+        crate::adapter_start::gp104_rm_note(lease, 3, 0);
         // SAFETY: still powered, outside the register lock, same generation.
         unsafe {
             self.secure
@@ -327,7 +328,8 @@ impl<'a, 'b> Runtime<'a, 'b> {
             })?
         };
         firmware.start_graphics(&mut guard, secure, binding)?;
-        self.verified_runtime_layout(&mut guard)?;
+        let (main, _) = self.verified_runtime_layout(&mut guard)?;
+        crate::adapter_start::gp104_rm_note(lease, 4, main);
         Ok(())
     }
 
@@ -516,6 +518,9 @@ pub(crate) fn first_open(lease: &GpuLease) -> Result<(), i32> {
         return Err(-95);
     }
     let native = initial::take_pending();
+    if native.is_some() {
+        crate::adapter_start::gp104_rm_note(lease, 0, 0);
+    }
     let transfer = if native.is_none() {
         Some(take(&ARMED)?)
     } else {
@@ -538,6 +543,9 @@ pub(crate) fn first_open(lease: &GpuLease) -> Result<(), i32> {
             return active;
         }
         owner.retire(lease)?;
+        if active.is_ok() {
+            crate::adapter_start::gp104_rm_note(lease, 7, 0);
+        }
         active
     });
     if owner.loan.ledger.quarantined() {
