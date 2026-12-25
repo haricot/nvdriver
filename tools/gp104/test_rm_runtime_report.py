@@ -44,7 +44,7 @@ def block(base, *words):
     return [sample(base + i, value) for i, value in enumerate(words)]
 
 
-def scrub_window(*, witnesses, before=VPR_BOOT, after=VPR_CLEAR):
+def scrub_window(*, witnesses, before=VPR_BOOT, after=VPR_CLEAR, pmc_echo=0x50):
     capture = [*block(0xd18, 0x08000000, 3), *block(0xdb0, *range(1, 16), 0),
                *block(0xdc0, 0, 1, 2, 3)]
     return [
@@ -54,7 +54,7 @@ def scrub_window(*, witnesses, before=VPR_BOOT, after=VPR_CLEAR):
         sample(0xd4d, 4096), sample(0xd4c, 127),
         sample(0xd65, 0x40002121), *block(0xd6c, 0x40002121, 0x40002121, 0, 0),
         sample(0xd7c, 0x40002121), sample(0xe00, 1),
-        *([sample(0xeb0, 0x6f), sample(0xeb2, 0), sample(0xeb1, 0x50), sample(0xeb3, 0),
+        *([sample(0xeb0, 0x6f), sample(0xeb2, 0), sample(0xeb1, pmc_echo), sample(0xeb3, 0),
            *block(0xed1, *after, *after)]
           if witnesses else []),
         *block(0xe01, 0, 0, 0, 0, 0x10, 0x10, 0x3002, after[2], 0x1ffffe04, 5, 0x40002121, 0,
@@ -62,7 +62,7 @@ def scrub_window(*, witnesses, before=VPR_BOOT, after=VPR_CLEAR):
         *block(0xd50, 0x3f, 0x2f, 0x2b, 0x23, 0x21, 1, 0, 0, 0, 0, 0),
         sample(0xdf1, 0x35), sample(0xd5b, 1),
         # A later read can have different high bits at the restored position.
-        *block(0xd18, 0x50 if witnesses else 0x6f, 3),
+        *block(0xd18, pmc_echo if witnesses else 0x6f, 3),
         *([sample(0xeb4, 1)] if witnesses else []),
     ]
 
@@ -90,6 +90,17 @@ def quarantine(phase=0, reason=None):
             *block(0xe01, 0 if phase else 0xfffffffb, 0 if phase else 7, 0, *falcon,
                    missing, missing, missing, 0x40002121, 1, 0x1e00, 0x206001d3, missing, missing),
             sample(0xd76, 2), *block(0xd58, 0xffffff8c, 7, 0), PREFIX + "gp104 rm first open rc=-116"]
+
+
+def teardown_failure(rc=-116):
+    log = transcript()
+    return [*log[:7], *scrub_window(witnesses=True, pmc_echo=0x08000000), *log[7:-2],
+            PREFIX + f"nvidia_rs: runtime worker teardown failed ({rc}); GPU session quarantined",
+            f"nvidia_rs: gp104 rm runtime stop generation=0 rc={rc}"]
+
+
+def restore_note(key, value):
+    return PREFIX + f"bringup note 4c52{key:04x} {value & 0xffffffff:08x}"
 
 
 class RuntimeReport(unittest.TestCase):
@@ -338,6 +349,108 @@ class RuntimeReport(unittest.TestCase):
         self.assertEqual(result["RM_LIBERATION_MASQUE"], "00000180")
         self.assertEqual(result["RM_LIBERATION_REFUS"], "DEBUT_VPR_MODIFIE,FIN_VPR_MODIFIEE")
         self.assertEqual(result["RM_VPR_RELEVE"], "00ff0000 00000001 0000002a")
+
+    def test_historical_gOstfP1b_published_then_quarantined(self):
+        lines = teardown_failure()
+        for live in (False, True):
+            # A saved kernel log alone can establish these milestones.
+            result, ok = report.rm_runtime_verdict(self.fail, lines, live=live)
+            self.assertFalse(ok)
+            self.assertEqual(result["RM_PUBLICATION"], "CONFIRMEE")
+            self.assertEqual(result["RM_DESACTIVATION"], "CONFIRMEE")
+            self.assertEqual(result["RM_ETAPE"], "DESACTIVATION")
+            self.assertEqual(result["RM_RESTITUTION"], "NON_CONFIRMEE")
+            self.assertEqual(result["RM_RUNTIME_STOP"], "ECHEC")
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            self.assertEqual(result["RM_KERNEL_RC"], "-116")
+            self.assertEqual(result["FECS_CONTEXT_BYTES"], "0xeb100")
+            self.assertEqual(result["BAR1_USERD"], "PASS")
+            self.assertEqual(result["RM_WPR_ECHO_APRES_PMC"], "08000000")
+            self.assertEqual(result["RM_VPR_REVALIDATION"], "CONFIRMEE")
+            self.assertEqual(result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
+            self.assertEqual(result["RM_CLIENT_CLOSE"], "NON_CONFIRME")
+            self.assertEqual(result["RUNLIST_OWNERSHIP"], "NON_ETABLIE")
+            self.assertEqual(result["VRAM_OWNERSHIP"], "NON_ETABLIE")
+            self.assertNotIn("LISTES_RESTITUEES", result)
+            self.assertNotIn("RM_RESTITUTION_ETAPE", result)
+
+    def assert_no_teardown_diagnosis(self, lines):
+        result, ok = self.verdict(lines, live=True)
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
+        for key in ("RM_PUBLICATION", "RM_DESACTIVATION", "RM_KERNEL_RC", "RM_RESTITUTION_ETAPE",
+                    "RM_RUNTIME_STOP", "RM_QUARANTAINE", "BAR1_USERD", "LISTES_RESTITUEES"):
+            self.assertNotIn(key, result)
+        self.assertFalse(any(key.startswith("RM_ECART_") for key in result))
+
+    def test_teardown_requires_complete_sequence_and_matching_errno(self):
+        lines = teardown_failure()
+        for i, line in enumerate(lines):
+            if "4c470d" in line or "4c470e" in line:
+                continue  # Window mutations are covered separately.
+            with self.subTest(line=line):
+                for replacement in ([], [line, line], [line + "1"]):
+                    self.assert_no_teardown_diagnosis(lines[:i] + replacement + lines[i + 1:])
+        for rc in (0, 1, -4096, "-01"):
+            self.assert_no_teardown_diagnosis(teardown_failure(rc))
+        for bad in (lines[-1].replace("=0 ", "=1 "), lines[-1].replace("-116", "-5")):
+            self.assert_no_teardown_diagnosis(lines[:-1] + [bad])
+        self.assert_no_teardown_diagnosis(lines[:-2] + lines[-2:][::-1])
+        self.assert_no_teardown_diagnosis(lines[:-2] + [restore_note(7, 0)] + lines[-2:])
+        self.assert_no_teardown_diagnosis([line.replace("000eb100", "000eb101") for line in lines])
+        self.assert_no_teardown_diagnosis([line for line in lines if "4c470ed" not in line])
+        self.assert_no_teardown_diagnosis([line for line in lines if "4c470eb4" not in line])
+
+    def test_teardown_stages_and_ordered_word_pairs(self):
+        lines = teardown_failure(-5)
+        steps = ("ACCES_GPU", "PROPRIETE_PCI", "GENERATION_AVANT", "RESERVATION", "DECHARGEMENT_FIRMWARE",
+                 "PREUVE_PMU", "LISTES_SUSPENDUES", "DRAIN_PCI", "LIBERATION_RESERVATION",
+                 "RESTITUTION_LISTES", "GENERATION_APRES", "FIN_PCI", "INVENTAIRE_FINAL")
+        for i, name in enumerate(steps, 1):
+            result, ok = self.verdict(lines[:-2] + [restore_note(0x100 + i, -5)] + lines[-2:], live=True)
+            self.assertFalse(ok)
+            self.assertEqual(result["RM_KERNEL_RC"], "-5")
+            self.assertEqual(result["RM_RESTITUTION_ETAPE"], name)
+        lines = teardown_failure()
+        for step in (7, 10):
+            for base, names in (
+                    (0, "PFB_2008 PMU_10A3C0 PMU_10A3C4 PMU_CPUCTL PMU_DMACTL PMU_10A04C "
+                        "PMU_HWCFG PMU_10AC08 REG_21644 SEC2_HWCFG SEC2_CPUCTL SEC2_DMACTL"),
+                    (12, "WPR_POSITION VPR_POSITION WPR_DROITS_0 WPR_DROITS_1 WPR1_DEBUT WPR1_FIN "
+                         "WPR2_DEBUT WPR2_FIN VPR_DEBUT VPR_FIN VPR_ETAT FWSEC_TAILLE FWSEC_BASE")):
+                notes = []
+                expected = {}
+                for i, name in enumerate(names.split(), base):
+                    notes.extend([restore_note(0x200 + i, i), restore_note(0x300 + i, ~i)])
+                    expected["RM_ECART_" + name] = f"{i:08x} {0xffffffff - i:08x}"
+                notes.append(restore_note(0x100 + step, -116))
+                result, ok = self.verdict(lines[:-2] + notes + lines[-2:], live=True)
+                self.assertFalse(ok)
+                self.assertEqual(result["RM_RESTITUTION_ETAPE"], steps[step - 1])
+                self.assertEqual({k: v for k, v in result.items() if k.startswith("RM_ECART_")}, expected)
+
+    def test_invalid_teardown_details_never_fall_back_to_legacy(self):
+        lines = teardown_failure()
+        stage = restore_note(0x107, -116)
+        first = [restore_note(0x200, 1), restore_note(0x300, 2)]
+        second = [restore_note(0x20b, 3), restore_note(0x30b, 4)]
+        other = [restore_note(0x20c, 5), restore_note(0x30c, 6)]
+        for bad in ([stage, stage], [restore_note(0x100, -116)], [restore_note(0x10e, -116)],
+                    [restore_note(0x107, -5)], [*first, restore_note(0x109, -116)],
+                    first, [*first, stage, *second], [*first, *first, stage], [*second, *first, stage],
+                    [*first, *other, stage], [*first[::-1], stage], [first[0], stage], [first[1], stage],
+                    [first[0], second[1], stage], [first[0], restore_note(0x300, 1), stage],
+                    [restore_note(0x219, 1), restore_note(0x319, 2), stage]):
+            with self.subTest(bad=bad):
+                self.assert_no_teardown_diagnosis(lines[:-2] + bad + lines[-2:])
+        failure = teardown_failure(-5)
+        self.assert_no_teardown_diagnosis(failure[:-2] + first + [restore_note(0x107, -5)] + failure[-2:])
+        good = lines[:-2] + transcript()[-2:]
+        self.assertTrue(self.verdict(good, live=True)[1])
+        for extra in [*first, stage]:
+            self.assert_no_teardown_diagnosis(good[:-2] + [extra] + good[-2:])
+            self.assert_no_teardown_diagnosis(lines[:-3] + [extra] + lines[-3:])
+            self.assert_no_teardown_diagnosis(lines + [extra])
 
     def test_activation_and_join_require_all_observations(self):
         lines = transcript()

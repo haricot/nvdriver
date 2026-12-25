@@ -72,6 +72,26 @@ enum Origin<'a, 'b> {
     Initial(&'a initial::Survey),
 }
 
+// SD-34. Identify the first failed operation after RM withdrawal. These
+// codes do not describe completed stages and never authorize a retry.
+#[derive(Clone, Copy)]
+#[repr(u16)]
+enum Retirement {
+    Access = 1,
+    Owner = 2,
+    GenerationBefore = 3,
+    Reservation = 4,
+    Firmware = 5,
+    PmuRelease = 6,
+    Parked = 7,
+    Drain = 8,
+    Release = 9,
+    ReturnLists = 10,
+    GenerationAfter = 11,
+    End = 12,
+    Inventory = 13,
+}
+
 struct Resources<'a, 'b> {
     ledger: &'a mut probe::Ledger,
     inventory: &'a mut Inventory<'b>,
@@ -254,7 +274,12 @@ impl<'a, 'b> Runtime<'a, 'b> {
     }
 
     #[cfg(test)]
-    pub(super) fn exercise_reservation(&mut self, lease: &GpuLease) -> Result<(), i32> {
+    pub(super) fn exercise_reservation(
+        &mut self,
+        lease: &GpuLease,
+        before_retire: impl FnOnce(),
+        step: &mut u16,
+    ) -> Result<(), i32> {
         self.admit(lease.pci_token(), lease.pci_token())?;
         self.begin(lease)?;
         self.reserve(lease)?;
@@ -272,7 +297,15 @@ impl<'a, 'b> Runtime<'a, 'b> {
                 .verified_runtime_layout(&mut guard, 0xeb100)
                 .is_err());
         }
-        self.retire(lease)
+        before_retire();
+        let mut phase = Retirement::Access;
+        let result = self.retire(lease, &mut phase);
+        *step = phase as u16;
+        if self.loan.ledger.quarantined() {
+            // SAFETY: release only the serial fixture's simulated PCI exclusion.
+            unsafe { nv_rs_pci_gp104_compute_revoke(self.pci) };
+        }
+        result
     }
 
     #[inline(never)]
@@ -415,25 +448,34 @@ impl<'a, 'b> Runtime<'a, 'b> {
     }
 
     #[inline(never)]
-    fn retire(&mut self, lease: &GpuLease) -> Result<(), i32> {
+    fn retire(&mut self, lease: &GpuLease, phase: &mut Retirement) -> Result<(), i32> {
         // SAFETY: the engine and BAR1 have retired. No node lock held.
         let mut guard = unsafe { lease.lock_register_io()? };
+        *phase = Retirement::Owner;
         current(lease)?;
+        *phase = Retirement::GenerationBefore;
         self.generation()?;
+        *phase = Retirement::Reservation;
         let secure = self.secure.as_mut().ok_or(-116)?;
+        *phase = Retirement::Firmware;
         if let Some(release) = self.firmware.unload(&mut guard, secure)? {
+            *phase = Retirement::PmuRelease;
             self.parked
                 .as_mut()
                 .ok_or(-116)?
                 .expect_pmu_release(self.loan.inventory.owner.id, release)?;
         }
+        *phase = Retirement::Parked;
         self.verify_parked(lease, &mut guard)?;
         let token = self.token.ok_or(-116)?;
         let secure = self.secure.as_mut().ok_or(-116)?;
+        *phase = Retirement::Drain;
         // SAFETY: same task and PCI pin from begin, no consumer left.
         status(unsafe { nv_rs_pci_gp104_runtime_drain(self.pci) })?;
+        *phase = Retirement::Release;
         // SAFETY: verified unload, idle engines, stopped lists, drained PCI.
         unsafe { secure.retire(&mut guard) }.map_err(reservation_errno)?;
+        *phase = Retirement::ReturnLists;
         let s = &mut *self.loan.scheduler;
         self.parked.take().ok_or(-116)?.give_back(
             &mut Access {
@@ -445,11 +487,14 @@ impl<'a, 'b> Runtime<'a, 'b> {
             &mut s.scratch,
             &s.topology,
         )?;
+        *phase = Retirement::GenerationAfter;
         self.generation()?;
+        *phase = Retirement::End;
         // SAFETY: all seven hardware lists have been returned.
         status(unsafe { nv_rs_pci_gp104_runtime_end(self.pci) })?;
         let input = &mut *self.loan.inventory;
         input.regions.exchange_regions(input.scratch);
+        *phase = Retirement::Inventory;
         if let Err(rc) = self.recheck_offer() {
             let input = &mut *self.loan.inventory;
             input.regions.exchange_regions(input.scratch);
@@ -542,7 +587,13 @@ pub(crate) fn first_open(lease: &GpuLease) -> Result<(), i32> {
         if active == Err(-116) {
             return active;
         }
-        owner.retire(lease)?;
+        let mut phase = Retirement::Access;
+        if let Err(rc) = owner.retire(lease, &mut phase) {
+            if active.is_ok() {
+                crate::adapter_start::gp104_rm_note(lease, 0x100 + phase as u16, rc as u32);
+            }
+            return Err(rc);
+        }
         if active.is_ok() {
             crate::adapter_start::gp104_rm_note(lease, 7, 0);
         }

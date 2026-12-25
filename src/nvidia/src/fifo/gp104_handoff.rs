@@ -277,7 +277,24 @@ impl Parked {
             return Err(-116);
         }
         empty(io, 0x7f, 0x1a)?;
-        Self::verify_baseline(io, self.engines, &self.baseline, self.protection)
+        let observed = sample(io, 0x40, self.engines)?;
+        self.check_return(io, &observed)
+    }
+
+    // SD-34. The original short circuit is essential: a failed twelve-word
+    // comparison must not start another indexed WPR/VPR walk.
+    #[inline(never)]
+    fn check_return(&self, io: &mut impl Io, observed: &[u32; 12]) -> Result<(), i32> {
+        if !matches(observed, &self.baseline) {
+            report_changes(io, 0, &self.baseline, observed);
+            return Err(-116);
+        }
+        let current = protection_cycle(io)?;
+        if current != self.protection {
+            report_protection_changes(io, &self.protection, &current);
+            return Err(-116);
+        }
+        io.owned()
     }
 
     fn verify_baseline(
@@ -307,9 +324,135 @@ impl Parked {
         let mut attempted = self.masks.len() as u32;
         restore(io, &self.masks, &mut attempted, false)?;
         let restored = enabled_baseline(io, scratch, topo, self.engines)?;
-        if !matches(&restored, &self.baseline) || protection_cycle(io)? != self.protection {
-            return Err(-116);
+        self.check_return(io, &restored)
+    }
+}
+
+#[inline(never)]
+fn report_changes<const N: usize>(
+    io: &mut impl Io,
+    base: u16,
+    before: &[u32; N],
+    after: &[u32; N],
+) {
+    for (i, (&expected, &observed)) in before.iter().zip(after).enumerate() {
+        if expected != observed {
+            io.return_mismatch(base + i as u16, expected, observed);
         }
-        io.owned()
+    }
+}
+
+#[inline(never)]
+fn report_protection_changes(io: &mut impl Io, before: &ProtectionCycle, after: &ProtectionCycle) {
+    let positions = |p: &ProtectionCycle| p.positions.map(u32::from);
+    report_changes(io, 12, &positions(before), &positions(after));
+    report_changes(io, 14, &before.permissions, &after.permissions);
+    report_changes(io, 16, &before.snapshot.wpr1, &after.snapshot.wpr1);
+    report_changes(io, 18, &before.snapshot.wpr2, &after.snapshot.wpr2);
+    report_changes(io, 20, &before.vpr_words(), &after.vpr_words());
+    if let (Some(a), Some(b)) = (before.snapshot.fwsec_scratch, after.snapshot.fwsec_scratch) {
+        report_changes(io, 23, &a, &b);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+
+    #[derive(Default)]
+    struct Sink(std::vec::Vec<(u16, u32, u32)>);
+
+    impl gp10x_probe::Io for Sink {
+        type Error = i32;
+        fn read32(&mut self, _: u32) -> Result<u32, i32> {
+            panic!("diagnosis must not consume a selector")
+        }
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), i32> {
+            panic!("no writes after a mismatch")
+        }
+    }
+
+    impl Io for Sink {
+        fn owned(&mut self) -> Result<(), i32> {
+            panic!("comparison already failed")
+        }
+        fn note(&mut self, _: u32, _: u32) {
+            panic!("no new sample")
+        }
+        fn return_mismatch(&mut self, field: u16, expected: u32, observed: u32) {
+            self.0.push((field, expected, observed));
+        }
+    }
+
+    fn cycle() -> ProtectionCycle {
+        ProtectionCycle {
+            positions: [0, 3],
+            permissions: [0x0800_0000, 0x0800_0001],
+            snapshot: ProtectionSnapshot {
+                wpr1: [0x00ff_fe02, 3],
+                wpr2: [0x1fff_fe04, 5],
+                vpr_start_word: 0x00ff_0000,
+                vpr_end_word: 1,
+                vpr_info: 0x2a,
+                fwsec_scratch: Some([0x1e00, 0x6860_01d3]),
+            },
+        }
+    }
+
+    #[test]
+    fn retirement_mismatches_preserve_the_first_refusal_without_extra_io() {
+        // gOstfP1b only measured the pre-scrub sample. All differences
+        // below are injected, including the PMU status seen on older boots.
+        let baseline = [
+            0x1000, 0, 0x77, 0x20, 0, 0, 0x400e0100, 0, 1, 0x20420100, 0x10, 1,
+        ];
+        let parked = Parked {
+            cache: EngineCache::<10>::new(GpuId(0x100)).unwrap().owner(),
+            masks: [1, 0x21, 0x23, 0x2b, 0x2f, 0x3f, 0x7f],
+            engines: 0x006c_d0c0,
+            baseline,
+            protection: cycle(),
+        };
+        for i in 0..12 {
+            let mut observed = baseline;
+            observed[i] ^= 0x30;
+            let mut io = Sink::default();
+            assert_eq!(parked.check_return(&mut io, &observed), Err(-116));
+            assert_eq!(io.0, [(i as u16, baseline[i], observed[i])]);
+        }
+        let mut io = Sink::default();
+        let mut observed = baseline;
+        observed[3] = 0x10;
+        observed[10] = 0x50;
+        assert_eq!(parked.check_return(&mut io, &observed), Err(-116));
+        assert_eq!(io.0, [(3, 0x20, 0x10), (10, 0x10, 0x50)]);
+    }
+
+    #[test]
+    fn retirement_protection_fields_keep_their_order_and_raw_values() {
+        let mut io = Sink::default();
+        let before = cycle();
+        report_protection_changes(&mut io, &before, &before);
+        assert!(io.0.is_empty());
+        let after = ProtectionCycle {
+            positions: [12, 13],
+            permissions: [14, 15],
+            snapshot: ProtectionSnapshot {
+                wpr1: [16, 17],
+                wpr2: [18, 19],
+                vpr_start_word: 20,
+                vpr_end_word: 21,
+                vpr_info: 22,
+                fwsec_scratch: Some([23, 24]),
+            },
+        };
+        report_protection_changes(&mut io, &before, &after);
+        assert_eq!(io.0.len(), 13);
+        for (i, &(field, expected, observed)) in io.0.iter().enumerate() {
+            assert_eq!(field as usize, 12 + i);
+            assert_eq!(observed, u32::from(field));
+            assert_ne!(expected, observed);
+        }
     }
 }

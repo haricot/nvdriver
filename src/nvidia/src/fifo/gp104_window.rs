@@ -68,6 +68,8 @@ pub trait Io: gp10x_probe::Io<Error = i32> {
     /// Same private PCI lease, D0, BARs, DMA drain and registered console.
     fn owned(&mut self) -> Result<(), i32>;
     fn note(&mut self, index: u32, value: u32);
+    /// SD-34. An already rejected comparison, never a request for fresh I/O.
+    fn return_mismatch(&mut self, _field: u16, _expected: u32, _observed: u32) {}
     /// Emit a dedicated `0x4c470e00 + index` note for `nvdec-scrub-trial`.
     fn scrub_note(&mut self, _index: u32, _value: u32) {}
 }

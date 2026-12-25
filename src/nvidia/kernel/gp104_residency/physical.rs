@@ -61,8 +61,17 @@ impl window::Io for Access<'_> {
         }
     }
 
-    // The registered owner has no Laboratory note stream.
+    // Keep the register stream private. Only the powered RM worker may
+    // identify a mismatch that has already prevented a clean handoff.
     fn note(&mut self, _: u32, _: u32) {}
+
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    fn return_mismatch(&mut self, field: u16, expected: u32, observed: u32) {
+        if self.ticket.is_none() && field <= 24 {
+            crate::adapter_start::gp104_rm_note(self.lease, 0x200 + field, expected);
+            crate::adapter_start::gp104_rm_note(self.lease, 0x300 + field, observed);
+        }
+    }
 }
 
 fn check_ticket(lease: &GpuLease, ticket: u64) -> Result<(), i32> {

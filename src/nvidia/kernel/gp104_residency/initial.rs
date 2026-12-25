@@ -545,7 +545,9 @@ pub(in super::super) fn exercise_initial(
         .regions()
         .iter()
         .all(|r| r.reserved));
-    owner.retire(lease)?;
+    let mut phase = Retirement::Access;
+    owner.retire(lease, &mut phase)?;
+    assert!(matches!(phase, Retirement::Inventory));
     assert!(!ledger.quarantined());
     assert_eq!(regions.regions().len(), 3);
     assert!(!regions.regions()[1].reserved);

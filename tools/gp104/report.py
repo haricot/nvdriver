@@ -1926,9 +1926,20 @@ def rm_verdict(read, messages, events):
 
 RM_STEPS = ("OUVERTURE", "DRAIN_PCI", "INVENTAIRE", "RESERVATION", "FECS",
             "ACTIVATION", "DESACTIVATION", "RESTITUTION")
-RM_STOP = "nvidia_rs: gp104 rm runtime stop generation=0 rc=0"
+RM_STOP_PREFIX = "nvidia_rs: gp104 rm runtime stop generation=0 rc="
+RM_STOP = RM_STOP_PREFIX + "0"
 RM_ARMED = "Rust PCI/DMA preparation complete; runtime engines armed for first open"
 RM_HOLD = [1, 0x21, 0x23, 0x2b, 0x2f, 0x3f, 0x7f]
+RM_RESTORE_STEPS = (None, "ACCES_GPU", "PROPRIETE_PCI", "GENERATION_AVANT", "RESERVATION",
+                    "DECHARGEMENT_FIRMWARE", "PREUVE_PMU", "LISTES_SUSPENDUES", "DRAIN_PCI",
+                    "LIBERATION_RESERVATION", "RESTITUTION_LISTES", "GENERATION_APRES",
+                    "FIN_PCI", "INVENTAIRE_FINAL")
+RM_SAMPLE_WORDS = ("PFB_2008", "PMU_10A3C0", "PMU_10A3C4", "PMU_CPUCTL", "PMU_DMACTL",
+                   "PMU_10A04C", "PMU_HWCFG", "PMU_10AC08", "REG_21644", "SEC2_HWCFG",
+                   "SEC2_CPUCTL", "SEC2_DMACTL")
+RM_RESTORE_WORDS = RM_SAMPLE_WORDS + (
+    "WPR_POSITION", "VPR_POSITION", "WPR_DROITS_0", "WPR_DROITS_1", "WPR1_DEBUT", "WPR1_FIN",
+    "WPR2_DEBUT", "WPR2_FIN", "VPR_DEBUT", "VPR_FIN", "VPR_ETAT", "FWSEC_TAILLE", "FWSEC_BASE")
 
 
 def rm_scrub_refusal(notes, result):
@@ -2135,6 +2146,48 @@ def rm_scrub_wpr(notes, result, *, quarantine=False, live=False):
     return True
 
 
+def rm_quarantined_stop(tail, context, result):
+    """Preserve verified kernel milestones even when the last close fails."""
+    if len(tail) < 2:
+        return
+    failed = re.fullmatch(re.escape(f"nvidia_rs {BDF}: nvidia_rs: ") +
+                          r"runtime worker teardown failed \((-[1-9][0-9]{0,3})\); GPU session quarantined",
+                          tail[-2])
+    if not failed or int(failed[1]) < -4095 or tail[-1] != RM_STOP_PREFIX + failed[1]:
+        return
+
+    # run-gOstfP1b predates the stage and difference notes. Once any
+    # diagnostic appears, the exact stage and matching errno are mandatory.
+    detail = {}
+    if len(tail) > 2:
+        stage = re.fullmatch(r"bringup note 4c5201([0-9a-f]{2}) ([0-9a-f]{8})", tail[-3])
+        if not stage or _signed_i32(int(stage[2], 16)) != int(failed[1]):
+            return
+        step = int(stage[1], 16)
+        if not 0 < step < len(RM_RESTORE_STEPS):
+            return
+        detail["RM_RESTITUTION_ETAPE"] = RM_RESTORE_STEPS[step]
+        words = tail[:-3]
+        if words and (len(words) % 2 or step not in (7, 10) or failed[1] != "-116"):
+            return
+        previous = -1
+        for i in range(0, len(words), 2):
+            before = re.fullmatch(r"bringup note 4c5202([0-9a-f]{2}) ([0-9a-f]{8})", words[i])
+            after = re.fullmatch(r"bringup note 4c5203([0-9a-f]{2}) ([0-9a-f]{8})", words[i + 1])
+            if not before or not after or before[1] != after[1] or before[2] == after[2]:
+                return
+            index = int(before[1], 16)
+            # The second comparison only runs if the first one matched.
+            if not previous < index < len(RM_RESTORE_WORDS) or 0 <= previous < len(RM_SAMPLE_WORDS) <= index:
+                return
+            detail["RM_ECART_" + RM_RESTORE_WORDS[index]] = f"{before[2]} {after[2]}"
+            previous = index
+
+    result.update(RM_PUBLICATION="CONFIRMEE", RM_DESACTIVATION="CONFIRMEE", RM_RUNTIME_STOP="ECHEC",
+                  RM_RESTITUTION="NON_CONFIRMEE", RM_QUARANTAINE="OUI", RM_KERNEL_RC=failed[1],
+                  FECS_CONTEXT_BYTES=f"{context:#x}", BAR1_USERD="PASS", **detail)
+
+
 def rm_runtime_verdict(read, lines, *, live=False):
     """Cross-check the pinned module's messages, worker and completed client.
 
@@ -2157,10 +2210,10 @@ def rm_runtime_verdict(read, lines, *, live=False):
     bad_window = False
     context = None
     for line in lines:
-        if "gp104 rm runtime stop" in line:
+        if "gp104 rm runtime stop" in line or "runtime worker teardown failed" in line:
             sequence.append(line)
             continue
-        if "runtime worker teardown failed" in line or "runtime stop timed out" in line:
+        if "runtime stop timed out" in line:
             sequence.append("error")
         if not (match := PREFIX.search(line)):
             continue
@@ -2219,11 +2272,18 @@ def rm_runtime_verdict(read, lines, *, live=False):
         step(4, context), sample(0x7a, 1), sample(0x7b, 0),
         sample(0x72, 0x73c10001), sample(0x72, 0x73c10002),
         sample(0x73, 0x8c3efffe), sample(0x73, 0x8c3efffd), sample(0x75, 0x10000200),
-        step(5), step(6), step(7), RM_STOP,
+        step(5), step(6),
     ]
+    if sequence[:len(expected)] != expected:
+        return result, False
+    tail = sequence[len(expected):]
+    if tail != [step(7), RM_STOP]:
+        if result.get("RM_VPR_REVALIDATION") == "CONFIRMEE":
+            rm_quarantined_stop(tail, context, result)
+        return result, False
     markers = {"identity": "verified", "rm-closed": "verified", "rm-apertures": "runtime",
                "claims": "0 1 3", "detached": BDF, "fb.aperture": f"3 {0xc1000000} {0xc17e8fff}"}
-    if (sequence != expected or any(read(key) != val for key, val in markers.items())
+    if (any(read(key) != val for key, val in markers.items())
             or any(read(name) for name in ("lsfm", "console", "rm-attach.json"))):
         return result, False
     try:

@@ -64,9 +64,14 @@ fn runtime_rejects_missing_owner_without_display_or_master_changes() {
 #[test]
 fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
     crate::rmapi_node::with_vacant_node_for_test(|| {
-        for case in 0..=12 {
+        for case in 0..=14 {
             let accepted = case == 12;
-            board_unlocked(if accepted { 14 } else { 0 }, |pci, raw| {
+            let writes = match case {
+                12 => 14,
+                13 | 14 => 7,
+                _ => 0,
+            };
+            board_unlocked(writes, |pci, raw| {
                 // SAFETY: the serial fixture owns the GPU through this callback.
                 let lease = unsafe { GpuLease::acquire_pinned(raw) }.unwrap();
                 let mut scheduler = scheduler();
@@ -75,6 +80,7 @@ fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
                 let mut input = inventory(&mut regions, &mut scratch);
                 let layout = input.stage_regions().unwrap();
                 configure(0, input.registers);
+                set(0x10a100, 0x20);
                 let mut ledger = Ledger::new();
                 let mut rights = grants();
                 let generation = AtomicU64::new(1);
@@ -99,9 +105,28 @@ fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
                 };
                 let mut firmware = NoLaunch(case != 11);
                 let mut held = Runtime::new(loan, &mut firmware);
-                let result = held.exercise_reservation(&lease);
+                let mut step = 0;
+                let result = held.exercise_reservation(
+                    &lease,
+                    || match case {
+                        // Synthetic register changes after parking. No final
+                        // sample was recorded by the gOstfP1b module.
+                        13 => set(0x10a100, 0x10),
+                        14 => set(0x87100, 0x50),
+                        _ => {}
+                    },
+                    &mut step,
+                );
                 assert_eq!(result.is_ok(), accepted, "case {case}: {result:?}");
-                assert!(held.exercise_reservation(&lease).is_err());
+                if case >= 13 {
+                    assert_eq!(result, Err(-116));
+                    assert_eq!(step, 7);
+                    assert!(ledger.quarantined());
+                    outcome(2, 7);
+                    return;
+                }
+                assert_eq!(step, if accepted { 13 } else { 0 });
+                assert!(held.exercise_reservation(&lease, || {}, &mut step).is_err());
                 // SAFETY: read the serial mock's handoff counter only.
                 assert_eq!(unsafe { fixture_probe_opened() }, u32::from(accepted));
                 assert!(!ledger.quarantined());

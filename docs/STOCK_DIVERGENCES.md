@@ -153,6 +153,24 @@ refused readiness callback prevents a successful open. The 4c52 notes
 distinguish firmware, engine publication and verified retirement. They
 are specific to this control path and are not CUDA completion signals.
 
+Run gOstfP1b on the GX501 completed both publication (4c520005) and
+withdrawal (4c520006). The worker then returned -116 and retained the
+claim. A successful userspace close cannot attest final fput or hardware
+retirement. The diagnostic only recognizes this partial result with
+the complete ordered opening evidence and matching negative worker
+and stop statuses. Verified retirement still requires 4c520007 and
+a successful join.
+
+On retirement failure after withdrawal, 4c520101 through 4c52010d
+identify the operation and carry its original signed error. If a
+scheduler comparison fails, preceding 4c5202xx and 4c5203xx pairs
+give the expected and observed words in field order. The first twelve
+fields are the engine sample. The next thirteen cover both selector
+positions, both permission words, WPR1, WPR2, VPR and FwSec. A failed
+engine sample comparison still stops before the protection walk.
+No new register access, retry or exception to equality is implied.
+The older run has no evidence identifying the failed operation.
+
 The firmware branch samples WPR after NVDEC HALT and again after PMC
 restoration while all seven lists remain parked. At these two points
 the first passive echo can lie outside the six fields selected by
