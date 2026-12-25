@@ -388,6 +388,103 @@ class RuntimeReport(unittest.TestCase):
         for key in ("RM_PMU_CPUCTL_FIN", "RM_PMU_DMACTL_FIN", "LISTES_RESTITUEES"):
             self.assertNotIn(key, result)
 
+    def test_historical_tfp4XxN4_refused_wpr_position_before_realignment(self):
+        lines = teardown_failure()
+        notes = [restore_note(0x20c, 0), restore_note(0x30c, 2), restore_note(0x107, -116)]
+        result, ok = self.verdict(lines[:-2] + notes + lines[-2:], live=True)
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_RESTITUTION_ETAPE"], "LISTES_SUSPENDUES")
+        self.assertEqual(result["RM_KERNEL_RC"], "-116")
+        self.assertEqual({k: v for k, v in result.items() if k.startswith("RM_ECART_")}, {
+            "RM_ECART_WPR_POSITION": "00000000 00000002"})
+        for key in ("RM_WPR_ECHO_DECHARGEMENT", "RM_WPR_POSITION_RESTITUEE_FIN", "LISTES_RESTITUEES"):
+            self.assertNotIn(key, result)
+
+    def test_unload_echo_conflict_must_fail_at_parked_comparison(self):
+        lines = teardown_failure()
+        stage = restore_note(0x107, -116)
+        pair = [restore_note(0x502, 0x08000000), restore_note(0x503, 0x00fffe02)]
+        pos = [restore_note(0x20c, 0), restore_note(0x30c, 2)]
+        result, ok = self.verdict(lines[:-2] + pos + pair + [stage] + lines[-2:], live=True)
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_WPR_ECHO_DECHARGEMENT"], "08000000")
+        self.assertEqual(result["RM_WPR_ECHO_SUSPENSION"], "00fffe02")
+        self.assertEqual(result["RM_ECART_WPR_POSITION"], "00000000 00000002")
+        self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+        self.assertNotIn("RM_WPR_POSITION_RESTITUEE_FIN", result)
+        for bad in ([*pair, restore_note(0x10a, -116)], [*pair[::-1], stage], [pair[0], stage],
+                    [*pair, *pair, stage], [*pair, *pos, stage],
+                    [restore_note(0x203, 0), restore_note(0x303, 1), *pair, stage],
+                    [pair[0], restore_note(0x503, 0x08000000), stage],
+                    [restore_note(0x502, 0xbad00002), pair[1], stage],
+                    [pair[0], restore_note(0x503, 6), stage]):
+            self.assert_no_teardown_diagnosis(lines[:-2] + bad + lines[-2:])
+        self.assertFalse(self.verdict(lines[:-2] + pair + transcript()[-2:], live=True)[1])
+
+    def test_wpr_realignment_requires_the_full_stop_or_a_later_quarantine(self):
+        lines = teardown_failure()
+        pair = [restore_note(0x500, 0x00fffe02), restore_note(0x501, 0)]
+        success = lines[:-2] + transcript()[-2:]
+        for live in (False, True):
+            previous, ok = self.verdict(success, live=live)
+            self.assertTrue(ok)
+            self.assertNotIn("RM_WPR_ECHO_DECHARGEMENT", previous)
+            self.assertNotIn("RM_WPR_POSITION_RESTITUEE_FIN", previous)
+            aligned = success[:-2] + pair + success[-2:]
+            result, ok = self.verdict(aligned, live=live)
+            self.assertTrue(ok)
+            self.assertEqual(result, dict(previous, RM_WPR_ECHO_DECHARGEMENT="00fffe02",
+                                          RM_WPR_POSITION_RESTITUEE_FIN=0))
+            for key in self.files:
+                self.assertFalse(self.verdict(aligned, live=live, **{key: ""})[1])
+        for stage in range(8, 14):
+            detail = [restore_note(0x100 + stage, -116)]
+            if stage == 10:
+                detail[:0] = [restore_note(0x20c, 0), restore_note(0x30c, 2)]
+            failed = lines[:-2] + pair + detail + lines[-2:]
+            result, ok = report.rm_runtime_verdict(self.fail, failed, live=True)
+            self.assertFalse(ok)
+            self.assertEqual(result["RM_WPR_ECHO_DECHARGEMENT"], "00fffe02")
+            self.assertEqual(result["RM_WPR_POSITION_RESTITUEE_FIN"], 0)
+            self.assertEqual(result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
+            self.assertEqual(result["RM_RESTITUTION"], "NON_CONFIRMEE")
+            self.assertEqual(result["RM_KERNEL_RC"], "-116")
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            self.assertNotIn("LISTES_RESTITUEES", result)
+            if stage == 10:
+                self.assertEqual(result["RM_ECART_WPR_POSITION"], "00000000 00000002")
+
+    def test_wpr_realignment_rejects_malformed_or_misplaced_notes(self):
+        lines = teardown_failure()
+        echo, pos = restore_note(0x500, 0x00fffe02), restore_note(0x501, 0)
+        stage = restore_note(0x108, -116)
+        for trailer in (transcript()[-2:], [stage, *lines[-2:]]):
+            for broken in ([echo], [pos], [pos, echo], [echo, echo, pos], [echo, pos, pos],
+                           [echo, pos, echo, pos], [echo, sample(0x123, 0), pos],
+                           [echo, restore_note(0x502, 0), pos], [echo[:-1], pos], [echo, pos + "0"],
+                           [restore_note(0x500, 0x1ffffe02), pos], [echo, restore_note(0x501, 2)]):
+                with self.subTest(broken=broken):
+                    self.assert_no_teardown_diagnosis(lines[:-2] + broken + trailer)
+            log = lines[:-2] + trailer
+            for i in range(len(log) + 1):
+                if i != len(lines) - 2:
+                    self.assert_no_teardown_diagnosis(log[:i] + [echo, pos] + log[i:])
+        prefix = lines[:-2] + [echo, pos]
+        for step in range(1, 8):
+            self.assert_no_teardown_diagnosis(prefix + [restore_note(0x100 + step, -116)] + lines[-2:])
+        self.assert_no_teardown_diagnosis(prefix + lines[-2:])
+        self.assert_no_teardown_diagnosis(prefix + [stage] + lines[-1:])
+        self.assert_no_teardown_diagnosis(prefix + transcript()[-2:-1])
+        no_window = transcript()[:-2] + [echo, pos] + transcript()[-2:]
+        self.assertFalse(self.verdict(no_window)[1])
+        # A consistent earlier capture at position 1 cannot attest return to 0.
+        shifted = {sample(0xd18, 0x08000000): sample(0xd18, 0x08000001),
+                   sample(0xeb2, 0): sample(0xeb2, 1), sample(0xeb3, 0): sample(0xeb3, 1)}
+        start = [shifted.get(s, s) for s in lines[:-2]]
+        self.assertTrue(self.verdict(start + transcript()[-2:], live=True)[1])
+        self.assert_no_teardown_diagnosis(start + [echo, pos] + transcript()[-2:])
+        self.assert_no_teardown_diagnosis(start + [echo, pos, stage] + lines[-2:])
+
     def test_pmu_receipt_failure_with_and_without_final_reset_observations(self):
         lines = teardown_failure()
         stage = restore_note(0x106, -116)
@@ -412,7 +509,8 @@ class RuntimeReport(unittest.TestCase):
         self.assertEqual(result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
         for key in ("RM_PUBLICATION", "RM_DESACTIVATION", "RM_KERNEL_RC", "RM_RESTITUTION_ETAPE",
                     "RM_RUNTIME_STOP", "RM_QUARANTAINE", "BAR1_USERD", "LISTES_RESTITUEES",
-                    "RM_PMU_CPUCTL_FIN", "RM_PMU_DMACTL_FIN"):
+                    "RM_PMU_CPUCTL_FIN", "RM_PMU_DMACTL_FIN",
+                    "RM_WPR_ECHO_DECHARGEMENT", "RM_WPR_POSITION_RESTITUEE_FIN"):
             self.assertNotIn(key, result)
         self.assertFalse(any(key.startswith("RM_ECART_") for key in result))
 

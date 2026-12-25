@@ -22,6 +22,7 @@ pub struct PmuRelease {
     id: CaptureId,
     words: [u32; 2],
     controls: [u32; 2],
+    pub(crate) wpr_echo: u32,
 }
 
 impl PmuRelease {
@@ -31,6 +32,7 @@ impl PmuRelease {
             id,
             words,
             controls,
+            wpr_echo: 0x0800_0000,
         }
     }
 
@@ -226,7 +228,7 @@ impl Firmware {
     ) -> Result<PmuRelease, i32> {
         self.enter(Phase::Stopped)?;
         let id = self.discovery.as_ref().ok_or(-116)?.id();
-        let controls = unload_staged(
+        let (controls, wpr_echo) = unload_staged(
             io,
             self.boot0,
             claim.graphics().capacity(),
@@ -247,11 +249,13 @@ impl Firmware {
         {
             return Err(-116);
         }
+        let wpr_echo = wpr_echo.ok_or(-116)?;
         self.phase = Phase::Unloaded;
         Ok(PmuRelease {
             id,
             words: acr.wpr1_after_unload,
             controls,
+            wpr_echo,
         })
     }
 }

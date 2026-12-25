@@ -188,7 +188,30 @@ expectations together. It still compares all twelve words and both
 protection cycles before drain, before list restoration and after it.
 If the receipt is rejected, 4c520403 and 4c520404 record its CPUCTL
 and DMACTL before the failure marker for step 6. No additional device
-reads, register writes or retries are introduced.
+reads, register writes or retries are introduced by the PMU control check.
+
+Run tfp4XxN4 passed that comparison and failed at the next check
+(4c52020c/030c, step 7, -116). Only the WPR position differed, 0 to 2.
+This does not identify which reader moved it. The module did not log
+the first word of the indexed WPR check at unload. In 580.178.04,
+`_nv016745rm` explicitly selects 2,3,0,1 then 4,5,0,1 and
+`_nv016948rm` checks the low four echo bits. Neither proves which
+position this firmware leaves for a subsequent passive reader.
+
+The following is a local GX501 guard. Retain the first WPR word before
+explicit selection, require its full value again at the selected index
+and tie it to the same unload receipt. At the single pre-drain check,
+require a matching passive entry word. Only 0x00fffe02 with inactive
+WPR1 [0x00fffe02, 3], saved position 0, current position 2 and equality
+of every other protection field can start a passive realignment. Check
+the 14 reads through index 15 against the measured cycle, verify all
+16 words from 0 and repeat the entire protection comparison at the
+original positions. No selector write is added. Only then emit
+4c520500/0501 with the entry word and restored position. Subsequent
+checks on both sides of list restoration still require exact equality.
+Different unload and parked entry words instead produce 4c520502/0503
+and a step 7 refusal before alignment. These notes alone establish
+neither successful teardown nor CUDA.
 
 The firmware branch samples WPR after NVDEC HALT and again after PMC
 restoration while all seven lists remain parked. At these two points

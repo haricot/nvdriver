@@ -687,11 +687,16 @@ fn flush_fb_and_invalidate_tlb(
 pub(crate) fn read_wpr_observations(
     io: &mut impl AcrIo,
     capacity: Gp10xCapacity,
-) -> Result<(Gp104WprObservations, Option<WprBounds>, [u32; 2]), AcrStageError> {
-    let saved_sel = io
+) -> Result<(Gp104WprObservations, Option<WprBounds>, u32), AcrStageError> {
+    // Keep the entry word independently of the six explicit selections.
+    // A PRI error must never supply a selector for the restore write.
+    let first = io
         .read32(gp10x_vpr_scrub::WPR_INFO)
-        .map_err(|_| AcrStageError::RegisterFault)?
-        & 0xf;
+        .map_err(|_| AcrStageError::RegisterFault)?;
+    let saved_sel = first & 0xf;
+    if is_pri_error(first) || saved_sel > 5 {
+        return Err(AcrStageError::RegisterFault);
+    }
     let mut raw = [0u32; 6];
     let read_res = (|| {
         for (sel, slot) in raw.iter_mut().enumerate() {
@@ -709,7 +714,7 @@ pub(crate) fn read_wpr_observations(
     })();
     let restore_ok = io.write32(gp10x_vpr_scrub::WPR_INFO, saved_sel).is_ok();
     read_res?;
-    if !restore_ok {
+    if !restore_ok || raw[saved_sel as usize] != first {
         return Err(AcrStageError::RegisterFault);
     }
     let data = |index: u32| -> Result<u32, AcrStageError> { Ok(raw[index as usize] >> 4) };
@@ -724,7 +729,7 @@ pub(crate) fn read_wpr_observations(
             raw[2], raw[3], raw[0], raw[1], raw[4], raw[5], raw[0], raw[1],
         ],
     };
-    Ok((obs, wpr1_bounds, [raw[2], raw[3]]))
+    Ok((obs, wpr1_bounds, first))
 }
 
 #[inline(never)]
@@ -1361,7 +1366,7 @@ pub fn run_acr_load_unload_trial(
 
     // Always inspect WPR1/WPR2 via real indexed selectors 0..=5 if SEC2 load halted.
     if report.load_halted {
-        if let Ok((obs, wpr1_bounds, _raw_wpr1)) = read_wpr_observations(io, capacity) {
+        if let Ok((obs, wpr1_bounds, _)) = read_wpr_observations(io, capacity) {
             if let Some(b) = wpr1_bounds {
                 report.wpr1_start = b.start;
                 report.wpr1_end = b.end;
@@ -1449,8 +1454,8 @@ pub fn run_acr_load_unload_trial(
     }
 
     // Independently verify WPR1 is released after unload (reversed bounds AND cleared mask).
-    if let Ok((obs_end, wpr1_bounds_end, raw_wpr1_end)) = read_wpr_observations(io, capacity) {
-        report.wpr1_after_unload = raw_wpr1_end;
+    if let Ok((obs_end, wpr1_bounds_end, _)) = read_wpr_observations(io, capacity) {
+        report.wpr1_after_unload = [obs_end.raw_reads[0], obs_end.raw_reads[1]];
         report.wpr1_released_after_unload = wpr1_bounds_end.is_none()
             && obs_end.regions[0].third == 0
             && obs_end.regions[0].fourth == 0;
@@ -1506,6 +1511,34 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
     use std::vec::Vec;
+
+    #[test]
+    fn pmu_cursor_entry_must_agree_with_the_selected_word() {
+        let capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x208).unwrap();
+        let mut sim = AcrSim::new();
+        for sel in 0..=5 {
+            sim.wpr_sel = sel;
+            let (obs, _, echo) = read_wpr_observations(&mut sim, capacity).unwrap();
+            assert_eq!(echo, obs.raw_reads[[2, 3, 0, 1, 4, 5][sel as usize]]);
+            assert_eq!(sim.wpr_sel, sel);
+        }
+        // The simulator echoes unselected values verbatim. No selector
+        // write may follow a failed entry read or an unknown index.
+        for first in [u32::MAX, 0xbad0_0002, 0x6f, 6] {
+            sim.wpr_sel = first;
+            assert!(matches!(
+                read_wpr_observations(&mut sim, capacity),
+                Err(AcrStageError::RegisterFault)
+            ));
+            assert_eq!(sim.wpr_sel, first);
+        }
+        sim.wpr_sel = sim.wpr1[0] ^ 0x100;
+        assert!(matches!(
+            read_wpr_observations(&mut sim, capacity),
+            Err(AcrStageError::RegisterFault)
+        ));
+        assert_eq!(sim.wpr_sel, 2);
+    }
 
     struct AcrSim {
         now_ns: u64,

@@ -72,6 +72,22 @@ impl window::Io for Access<'_> {
             crate::adapter_start::gp104_rm_note(self.lease, 0x300 + field, observed);
         }
     }
+
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    fn pmu_wpr_restored(&mut self, echo: u32, position: u8) {
+        if self.ticket.is_none() {
+            crate::adapter_start::gp104_rm_note(self.lease, 0x500, echo);
+            crate::adapter_start::gp104_rm_note(self.lease, 0x501, u32::from(position));
+        }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    fn pmu_wpr_mismatch(&mut self, unload: u32, parked: u32) {
+        if self.ticket.is_none() {
+            crate::adapter_start::gp104_rm_note(self.lease, 0x502, unload);
+            crate::adapter_start::gp104_rm_note(self.lease, 0x503, parked);
+        }
+    }
 }
 
 fn check_ticket(lease: &GpuLease, ticket: u64) -> Result<(), i32> {

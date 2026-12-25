@@ -1149,7 +1149,7 @@ fn unload_staged(
     unload_entry_page: u32,
     descriptor: &[u8; 0x4c],
     report: &mut FecsTrialReport,
-) -> [u32; 2] {
+) -> ([u32; 2], Option<u32>) {
     if let Err(e) = run_pmu_hs_unload_once(
         io,
         boot0,
@@ -1171,8 +1171,10 @@ fn unload_staged(
     if !pmu_ok && report.acr.stage_err == AcrStageError::None {
         report.acr.stage_err = AcrStageError::PmuTeardownUnverified;
     }
-    if let Ok((obs_end, wpr1_bounds_end, raw_wpr1_end)) = read_wpr_observations(io, capacity) {
-        report.acr.wpr1_after_unload = raw_wpr1_end;
+    let mut wpr_echo = None;
+    if let Ok((obs_end, wpr1_bounds_end, first)) = read_wpr_observations(io, capacity) {
+        wpr_echo = Some(first);
+        report.acr.wpr1_after_unload = [obs_end.raw_reads[0], obs_end.raw_reads[1]];
         report.acr.wpr1_released_after_unload = wpr1_bounds_end.is_none()
             && obs_end.regions[0].third == 0
             && obs_end.regions[0].fourth == 0;
@@ -1185,7 +1187,7 @@ fn unload_staged(
     let (pmc_ok, pmc_after) = sec2_disable_and_verify(io, boot0, fields);
     report.acr.sec2_pmc_after = pmc_after;
     report.acr.sec2_pmc_restored = pmc_ok;
-    controls
+    (controls, wpr_echo)
 }
 
 #[inline(never)]
@@ -1251,7 +1253,7 @@ fn fecs_teardown_and_unload(
         }
         return;
     }
-    unload_staged(
+    let _ = unload_staged(
         io,
         boot0,
         capacity,
@@ -3080,10 +3082,22 @@ mod tests {
             owner.stop(&mut sim).unwrap();
             assert!(sim.sec2_ls_unload_seen && owner.discovery().is_err());
             assert_eq!(sim.pmc, PMC_OFF);
+            if case == 6 {
+                sim.wpr_sel = 2;
+            }
             let result = owner.unload(&mut sim, &claim, &[0; 512], 0xfd, &[0; 0x4c]);
             assert_eq!(result.is_ok(), matches!(case, 0 | 6), "case {case}");
             if let Ok(receipt) = result {
                 assert_eq!(receipt.controls(), sim.pmu_after_unload);
+                assert_eq!(
+                    receipt.wpr_echo,
+                    if case == 6 {
+                        0x00ff_fe02
+                    } else {
+                        sim.wpr_attr[0]
+                    }
+                );
+                assert_eq!(sim.wpr_sel, receipt.wpr_echo & 15);
                 let boot = if case == 6 { [0x20, 0] } else { [0; 2] };
                 assert_eq!(
                     receipt.expected(binding.id, [0x1fff_fe02, 3], boot),

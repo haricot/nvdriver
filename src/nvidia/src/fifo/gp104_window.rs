@@ -70,6 +70,9 @@ pub trait Io: gp10x_probe::Io<Error = i32> {
     fn note(&mut self, index: u32, value: u32);
     /// SD-34. An already rejected comparison, never a request for fresh I/O.
     fn return_mismatch(&mut self, _field: u16, _expected: u32, _observed: u32) {}
+    /// SD-34. Only after a complete passive return to the original position.
+    fn pmu_wpr_restored(&mut self, _echo: u32, _position: u8) {}
+    fn pmu_wpr_mismatch(&mut self, _unload: u32, _parked: u32) {}
     /// Emit a dedicated `0x4c470e00 + index` note for `nvdec-scrub-trial`.
     fn scrub_note(&mut self, _index: u32, _value: u32) {}
 }

@@ -192,6 +192,31 @@ impl Cursors {
         ]
     }
 
+    pub(super) fn wpr_entry(&self) -> u32 {
+        self.wpr.words[0]
+    }
+
+    /// SD-34, tfp4XxN4. The caller has already checked the complete
+    /// protection sample and the independent post-unload echo. Advance
+    /// only by reading the measured prefix, then verify a full turn at 0.
+    #[inline(never)]
+    pub(super) fn restore_pmu_wpr(&self, io: &mut impl Io) -> Result<u32, i32> {
+        if !self.full_cycles() || self.positions()[0] != 2 {
+            return Err(-116);
+        }
+        io.owned()?;
+        let skip = self.wpr.period - 2;
+        for &word in &self.wpr.words[..skip] {
+            expect(io, WPR_INDEX, word)?;
+        }
+        let head = self.wpr.verify_from(io, WPR_INDEX, &mut [], skip)?;
+        if head & 15 != 0 {
+            return Err(-116);
+        }
+        io.owned()?;
+        Ok(head)
+    }
+
     pub(super) fn full_cycles(&self) -> bool {
         self.wpr.period == self.wpr.words.len() && self.vpr.period == self.vpr.words.len()
     }

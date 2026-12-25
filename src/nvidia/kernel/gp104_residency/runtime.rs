@@ -462,14 +462,25 @@ impl<'a, 'b> Runtime<'a, 'b> {
             *phase = Retirement::PmuRelease;
             let parked = self.parked.as_mut().ok_or(-116)?;
             let [cpu, dma] = release.controls();
-            if let Err(rc) = parked.expect_pmu_release(self.loan.inventory.owner.id, release) {
-                crate::adapter_start::gp104_rm_note(lease, 0x403, cpu);
-                crate::adapter_start::gp104_rm_note(lease, 0x404, dma);
-                return Err(rc);
-            }
+            let after = parked
+                .expect_pmu_release(self.loan.inventory.owner.id, release)
+                .inspect_err(|_| {
+                    crate::adapter_start::gp104_rm_note(lease, 0x403, cpu);
+                    crate::adapter_start::gp104_rm_note(lease, 0x404, dma);
+                })?;
+            *phase = Retirement::Parked;
+            after.verify(
+                &mut Access {
+                    lease,
+                    io: guard.gp104_residency_io().1,
+                    ticket: None,
+                },
+                self.token.ok_or(-116)?,
+            )?;
+        } else {
+            *phase = Retirement::Parked;
+            self.verify_parked(lease, &mut guard)?;
         }
-        *phase = Retirement::Parked;
-        self.verify_parked(lease, &mut guard)?;
         let token = self.token.ok_or(-116)?;
         let secure = self.secure.as_mut().ok_or(-116)?;
         *phase = Retirement::Drain;

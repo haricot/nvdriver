@@ -2146,9 +2146,9 @@ def rm_scrub_wpr(notes, result, *, quarantine=False, live=False):
     return True
 
 
-def rm_quarantined_stop(tail, context, result):
+def rm_quarantined_stop(tail, context, result, *, wpr_return):
     """Preserve verified kernel milestones even when the last close fails."""
-    if len(tail) < 2:
+    if len(tail) < 2 or (wpr_return and len(tail) == 2):
         return
     failed = re.fullmatch(re.escape(f"nvidia_rs {BDF}: nvidia_rs: ") +
                           r"runtime worker teardown failed \((-[1-9][0-9]{0,3})\); GPU session quarantined",
@@ -2158,13 +2158,14 @@ def rm_quarantined_stop(tail, context, result):
 
     # run-gOstfP1b predates the stage and difference notes. Once any
     # diagnostic appears, the exact stage and matching errno are mandatory.
-    detail = {}
+    detail = dict(wpr_return)
     if len(tail) > 2:
         stage = re.fullmatch(r"bringup note 4c5201([0-9a-f]{2}) ([0-9a-f]{8})", tail[-3])
         if not stage or _signed_i32(int(stage[2], 16)) != int(failed[1]):
             return
         step = int(stage[1], 16)
-        if not 0 < step < len(RM_RESTORE_STEPS):
+        # The WPR return pair is emitted only after the parked check (7).
+        if not 0 < step < len(RM_RESTORE_STEPS) or (wpr_return and step <= 7):
             return
         detail["RM_RESTITUTION_ETAPE"] = RM_RESTORE_STEPS[step]
         words = tail[:-3]
@@ -2182,6 +2183,17 @@ def rm_quarantined_stop(tail, context, result):
                 return
             detail.update(RM_PMU_CPUCTL_FIN=cpu[1], RM_PMU_DMACTL_FIN=dma[1])
             words = []
+        # A disagreement at the start of the passive check rules out
+        # realignment. These two words follow any protection differences.
+        if step == 7 and len(words) >= 2 and failed[1] == "-116":
+            unload = re.fullmatch(r"bringup note 4c520502 ([0-9a-f]{8})", words[-2])
+            parked = re.fullmatch(r"bringup note 4c520503 ([0-9a-f]{8})", words[-1])
+            if unload and parked:
+                a, b = int(unload[1], 16), int(parked[1], 16)
+                if a == b or any(_pri_bad(v) or (v & 15) > 5 for v in (a, b)):
+                    return
+                detail.update(RM_WPR_ECHO_DECHARGEMENT=unload[1], RM_WPR_ECHO_SUSPENSION=parked[1])
+                words = words[:-2]
         if words and (len(words) % 2 or step not in (7, 10) or failed[1] != "-116"):
             return
         previous = -1
@@ -2191,6 +2203,8 @@ def rm_quarantined_stop(tail, context, result):
             if not before or not after or before[1] != after[1] or before[2] == after[2]:
                 return
             index = int(before[1], 16)
+            if "RM_WPR_ECHO_SUSPENSION" in detail and index < len(RM_SAMPLE_WORDS):
+                return
             # The second comparison only runs if the first one matched.
             if not previous < index < len(RM_RESTORE_WORDS) or 0 <= previous < len(RM_SAMPLE_WORDS) <= index:
                 return
@@ -2218,6 +2232,7 @@ def rm_runtime_verdict(read, lines, *, live=False):
         return f"bringup note 4c52{n:04x} {value:08x}"
 
     start = [*PROBE, "gp104 rm initial admission rc=0", RM_ARMED, step(0), step(1)]
+    wpr_pair = [step(0x500, 0x00fffe02), step(0x501)]
     sequence = []
     window = []
     has_wpr = False
@@ -2232,6 +2247,10 @@ def rm_runtime_verdict(read, lines, *, live=False):
         if not (match := PREFIX.search(line)):
             continue
         msg = match[1]
+        if sequence and sequence[-1] == wpr_pair[0] and msg != wpr_pair[1]:
+            return result, False
+        if sequence and sequence[-1].startswith("bringup note 4c520502 ") and not msg.startswith("bringup note 4c520503 "):
+            return result, False
         if msg.startswith(("gp104 ", "Rust PCI/DMA preparation complete")):
             sequence.append(msg)
             if refusal := re.fullmatch(r"gp104 rm (?:initial admission|first open) rc=(-[1-9][0-9]*)", msg):
@@ -2291,9 +2310,18 @@ def rm_runtime_verdict(read, lines, *, live=False):
     if sequence[:len(expected)] != expected:
         return result, False
     tail = sequence[len(expected):]
+    # Optional after withdrawal. The two words attest only the completed
+    # parked check and must agree with the original selector position.
+    wpr_return = {}
+    if tail[:2] == wpr_pair:
+        if (result.get("RM_VPR_REVALIDATION") != "CONFIRMEE"
+                or result.get("RM_WPR_POSITION_RESTITUEE_APRES_PMC") != 0):
+            return result, False
+        wpr_return.update(RM_WPR_ECHO_DECHARGEMENT="00fffe02", RM_WPR_POSITION_RESTITUEE_FIN=0)
+        tail = tail[2:]
     if tail != [step(7), RM_STOP]:
         if result.get("RM_VPR_REVALIDATION") == "CONFIRMEE":
-            rm_quarantined_stop(tail, context, result)
+            rm_quarantined_stop(tail, context, result, wpr_return=wpr_return)
         return result, False
     markers = {"identity": "verified", "rm-closed": "verified", "rm-apertures": "runtime",
                "claims": "0 1 3", "detached": BDF, "fb.aperture": f"3 {0xc1000000} {0xc17e8fff}"}
@@ -2311,7 +2339,7 @@ def rm_runtime_verdict(read, lines, *, live=False):
                   HOST_APERTURES="PASS", PCI_DMA_DRAIN="PASS", ACR_SEC2_BOOT="PASS",
                   ACR_WPR_READBACK="PASS", FECS_READY="PASS", FECS_CONTEXT_BYTES=f"{context:#x}",
                   BAR1_USERD="PASS", VRAM_OWNERSHIP="CONTROLE_PUIS_LIBEREE",
-                  RUNLIST_OWNERSHIP="CONTROLE_PUIS_RESTITUEE", LISTES_RESTITUEES="7/7")
+                  RUNLIST_OWNERSHIP="CONTROLE_PUIS_RESTITUEE", LISTES_RESTITUEES="7/7", **wpr_return)
     return result, True
 
 

@@ -222,6 +222,20 @@ pub struct Parked {
     protection: ProtectionCycle,
 }
 
+/// One pre-drain check, bound to this scheduler. Nothing carried through
+/// the drain authorizes a second alignment or changes the saved positions.
+#[must_use]
+pub struct AfterPmu<'a> {
+    parked: &'a Parked,
+    echo: u32,
+}
+
+impl AfterPmu<'_> {
+    pub fn verify(self, io: &mut impl Io, cache: Owner) -> Result<(), i32> {
+        self.parked.verify(io, cache, Some(self.echo))
+    }
+}
+
 impl Parked {
     /// Consume the same nine-engine publication used by the allocator.
     /// Never issue PREEMPT, RUNLIST_BASE, SUBMIT or any CCSR write.
@@ -258,11 +272,12 @@ impl Parked {
         &mut self,
         id: crate::mmu::gp10x_reservations::CaptureId,
         release: crate::gpu::gp104_fecs_lifecycle::retained::PmuRelease,
-    ) -> Result<(), i32> {
+    ) -> Result<AfterPmu<'_>, i32> {
         if !self.protection.inactive() {
             return Err(-116);
         }
         let controls = release.controls();
+        let echo = release.wpr_echo;
         let wpr1 = release.expected(
             id,
             self.protection.snapshot.wpr1,
@@ -270,7 +285,7 @@ impl Parked {
         )?;
         self.protection.snapshot.wpr1 = wpr1;
         [self.baseline[3], self.baseline[4]] = controls;
-        Ok(())
+        Ok(AfterPmu { parked: self, echo })
     }
 
     /// The caller checks the immutable engine cache against the live PTOP
@@ -278,22 +293,76 @@ impl Parked {
     /// all 4096 unbound channels, and the same independent WPR/VPR evidence.
     #[inline(never)]
     pub fn verify_quiescent(&self, io: &mut impl Io, cache: Owner) -> Result<(), i32> {
+        self.verify(io, cache, None)
+    }
+
+    fn verify(&self, io: &mut impl Io, cache: Owner, echo: Option<u32>) -> Result<(), i32> {
         if cache != self.cache {
             return Err(-116);
         }
         empty(io, 0x7f, 0x1a)?;
         let observed = sample(io, 0x40, self.engines)?;
-        self.check_return(io, &observed)
+        self.check_return(io, &observed, echo)
     }
 
     // SD-34. The original short circuit is essential: a failed twelve-word
     // comparison must not start another indexed WPR/VPR walk.
     #[inline(never)]
-    fn check_return(&self, io: &mut impl Io, observed: &[u32; 12]) -> Result<(), i32> {
+    fn check_return(
+        &self,
+        io: &mut impl Io,
+        observed: &[u32; 12],
+        echo: Option<u32>,
+    ) -> Result<(), i32> {
         if !matches(observed, &self.baseline) {
             report_changes(io, 0, &self.baseline, observed);
             return Err(-116);
         }
+        if let Some(first) = echo {
+            return self.check_pmu_return(io, first);
+        }
+        self.compare_protection(io)
+    }
+
+    #[inline(never)]
+    fn check_pmu_return(&self, io: &mut impl Io, first: u32) -> Result<(), i32> {
+        let mut captured = None;
+        let current = sample_protection(io, &mut ScrubCheck::default(), |io| {
+            let saved = captured.insert(Cursors::capture(io)?);
+            Ok((saved.readback(io, None)?, saved.positions()))
+        })?;
+        let saved = captured.as_ref().ok_or(-116)?;
+        if first != saved.wpr_entry() {
+            report_protection_changes(io, &self.protection, &current);
+            io.pmu_wpr_mismatch(first, saved.wpr_entry());
+            return Err(-116);
+        }
+        if current == self.protection {
+            return io.owned();
+        }
+        // tfp4XxN4 measured position 2 at the parked comparison, but
+        // did not record the pre-selection echo. Require it independently
+        // and reject any other difference before moving the cursor.
+        let mut shifted = self.protection;
+        shifted.positions[0] = 2;
+        if self.protection.positions[0] != 0
+            || first != 0x00ff_fe02
+            || self.protection.snapshot.wpr1 != [first, 3]
+            || current != shifted
+        {
+            report_protection_changes(io, &self.protection, &current);
+            return Err(-116);
+        }
+        let head = saved.restore_pmu_wpr(io)?;
+        if head != self.protection.permissions[0] {
+            return Err(-116);
+        }
+        self.compare_protection(io)?;
+        io.pmu_wpr_restored(first, (head & 15) as u8);
+        Ok(())
+    }
+
+    fn compare_protection(&self, io: &mut impl Io) -> Result<(), i32> {
         let current = protection_cycle(io)?;
         if current != self.protection {
             report_protection_changes(io, &self.protection, &current);
@@ -329,7 +398,7 @@ impl Parked {
         let mut attempted = self.masks.len() as u32;
         restore(io, &self.masks, &mut attempted, false)?;
         let restored = enabled_baseline(io, scratch, topo, self.engines)?;
-        self.check_return(io, &restored)
+        self.check_return(io, &restored, None)
     }
 }
 
@@ -423,14 +492,14 @@ mod tests {
             let mut observed = baseline;
             observed[i] ^= 0x30;
             let mut io = Sink::default();
-            assert_eq!(parked.check_return(&mut io, &observed), Err(-116));
+            assert_eq!(parked.check_return(&mut io, &observed, None), Err(-116));
             assert_eq!(io.0, [(i as u16, baseline[i], observed[i])]);
         }
         let mut io = Sink::default();
         let mut observed = baseline;
         observed[3] = 0x10;
         observed[10] = 0x50;
-        assert_eq!(parked.check_return(&mut io, &observed), Err(-116));
+        assert_eq!(parked.check_return(&mut io, &observed, None), Err(-116));
         assert_eq!(io.0, [(3, 0x20, 0x10), (10, 0x10, 0x50)]);
     }
 
