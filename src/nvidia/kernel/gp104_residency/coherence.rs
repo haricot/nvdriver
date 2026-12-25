@@ -18,6 +18,7 @@ use nv_rs_core::{dma::Manager, mmu::v2_map::PAGE_4K};
 
 type Pool = Manager<LinuxDma, 2>;
 
+#[inline(never)]
 fn give_back(lease: &GpuLease, memory: &mut Pool) -> Result<(), i32> {
     memory.release_all().map_err(errno)?;
     let dma = memory
@@ -154,6 +155,7 @@ impl<'a, 'g, D: Device + ?Sized> Gate<'a, 'g, D> {
         Ok(())
     }
 
+    #[inline(never)]
     fn measure(&mut self) -> Result<(), i32> {
         for second in [false, true] {
             let pattern = self.scratch.stage_echo(
@@ -175,6 +177,7 @@ impl<'a, 'g, D: Device + ?Sized> Gate<'a, 'g, D> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn with_verified<T>(
         &mut self,
         copy: impl FnOnce(&mut D) -> Result<T, i32>,
