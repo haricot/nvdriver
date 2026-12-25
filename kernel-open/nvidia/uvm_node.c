@@ -788,6 +788,9 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     struct nv_rs_uvm_handle *handle;
     int err;
     (void)inode;
+    /* SD-33. No UVM handle, including on the compat path. */
+    if (nv_rs_gp104_rm_runtime())
+        return -EOPNOTSUPP;
     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_uvm_file_size() > 4 * 1024 * 1024)
         return -EINVAL;

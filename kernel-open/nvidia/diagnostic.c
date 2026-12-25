@@ -70,6 +70,9 @@ static int nv_rs_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_file *context;
     int result;
+    /* SD-33. Keep the independent diagnostic ioctl dispatcher closed. */
+    if (nv_rs_gp104_rm_runtime())
+        return -EOPNOTSUPP;
     context = kzalloc(sizeof(*context), GFP_KERNEL);
     if (!context)
         return -ENOMEM;

@@ -254,10 +254,13 @@ struct nv_rs_pci {
     bool gp104_bar0_lost;
     bool gp104_probe_claim;
     bool gp104_console_owner;
-    /* Immutable after publication. Only dedicated compute opens have a
-     * ticket and an independent active-power pin, even before begin. */
+    /* Immutable after publication. A ticket pins active power even
+     * before begin. The RM probe transfers it to the first-open task. */
     u64 gp104_ticket;
+    bool gp104_runtime;
+    bool gp104_pending_enable;
 #ifdef NV_RS_GP104_PCI
+    bool gp104_userd_mapped_once;
     enum { COMPUTE_READY, COMPUTE_HELD, COMPUTE_DONE, COMPUTE_REVOKED } gp104_compute;
     struct task_struct *gp104_task;
 #endif
@@ -652,7 +655,7 @@ static void nv_rs_pci_release(struct kref *ref)
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
     bool pinned = p->dma_module_pin;
     /* Retained DMA was drained or disconnected. A new driver may own MASTER. */
-    if (!p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev))
+    if (!p->gp104_pending_enable && !p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev))
         pci_clear_master(p->pdev);
     if (p->bar2) pci_iounmap(p->pdev, p->bar2);
     if (p->bar1_wc) iounmap(p->bar1_wc);
@@ -669,7 +672,8 @@ static void nv_rs_pci_release(struct kref *ref)
         release_mem_region(p->gp104_fb_start[0], p->gp104_fb_size[0]);
 #endif
     nv_rs_pci_restore_relaxed_ordering(p);
-    pci_disable_device(p->pdev);
+    if (!p->gp104_pending_enable)
+        pci_disable_device(p->pdev);
     pci_release_region(p->pdev, 0);
 #ifdef NV_RS_GP104_PCI
     if (p->gp104_ticket)
@@ -714,11 +718,16 @@ bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
     return !p || READ_ONCE(p->removed) || pci_dev_is_disconnected(p->pdev);
 }
 
-/* Dedicated leases admit checked process-context BAR0 accesses only. No
- * raw mapping export, aperture aliases, bulk/IRQ or DMA publication path. */
+static bool gp104_restricted(struct nv_rs_pci *p)
+{
+    return p->gp104_ticket || p->gp104_runtime;
+}
+
+/* Dedicated leases admit checked process-context I/O only. No raw
+ * mapping export, aperture aliases, bulk/IRQ or DMA publication path. */
 static bool pci_direct_io_unavailable(struct nv_rs_pci *p)
 {
-    return nv_rs_pci_is_removed(p) || p->gp104_ticket;
+    return nv_rs_pci_is_removed(p) || gp104_restricted(p);
 }
 
 int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes)
@@ -1106,12 +1115,29 @@ static bool nv_rs_pci_bound(struct pci_dev *pdev)
     return pdev && pdev->driver && !strcmp(pdev->driver->name, "nvidia_rs");
 }
 
-enum nv_rs_pci_profile { NV_RS_NORMAL, NV_RS_GP104_OBSERVE, NV_RS_GP104_COMPUTE };
+enum nv_rs_pci_profile {
+    NV_RS_NORMAL, NV_RS_GP104_OBSERVE, NV_RS_GP104_COMPUTE, NV_RS_GP104_RUNTIME
+};
+
+static int nv_rs_pci_prepare_dma(struct nv_rs_pci *p)
+{
+    /* Matches original probe's conservative initial addressability. A chip/HAL
+     * must request a proven wider mask before wider DMA addresses are used. */
+    int error = dma_set_mask_and_coherent(&p->pdev->dev, DMA_BIT_MASK(32));
+
+    if (error)
+        return error;
+    p->dma_bits = 32;
+    /* As in 620.73.04 nv-pci.c:1277, allow full-length DMA segments. */
+    dma_set_max_seg_size(&p->pdev->dev, U32_MAX);
+    return 0;
+}
 
 static int nv_rs_pci_open_mode(struct pci_dev *pdev, struct nv_rs_pci **out,
                                enum nv_rs_pci_profile profile)
 {
     bool exclusive = profile != NV_RS_NORMAL;
+    bool transfer = profile == NV_RS_GP104_COMPUTE || profile == NV_RS_GP104_RUNTIME;
     struct nv_rs_pci *p;
     int error;
     if (!out) return -EINVAL;
@@ -1128,7 +1154,7 @@ static int nv_rs_pci_open_mode(struct pci_dev *pdev, struct nv_rs_pci **out,
         return -ENODEV;
 #endif
     /* A compute handover never drains another owner's retained DMA. */
-    error = nv_rs_pci_recover_retained(pdev, profile != NV_RS_GP104_COMPUTE);
+    error = nv_rs_pci_recover_retained(pdev, !transfer);
     if (error) return error;
     if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
         !pci_resource_start(pdev, 0) || pci_resource_len(pdev, 0) < 0xa04)
@@ -1496,8 +1522,15 @@ static int nv_rs_pci_open_mode(struct pci_dev *pdev, struct nv_rs_pci **out,
     p = kzalloc(sizeof(*p), GFP_KERNEL);
     if (!p) return -ENOMEM;
     p->pdev = pci_dev_get(pdev);
-    error = pci_enable_device_mem(pdev);
-    if (error) goto fail_reference;
+    /* A rejected RM grant must not even balance an enable with
+     * pci_disable_device(), which can clear inherited Bus Master.
+     * The private probe reads only firmware-enabled memory in D0. */
+    p->gp104_runtime = profile == NV_RS_GP104_RUNTIME;
+    p->gp104_pending_enable = p->gp104_runtime;
+    if (!p->gp104_pending_enable) {
+        error = pci_enable_device_mem(pdev);
+        if (error) goto fail_reference;
+    }
     /* A single BAR, released by pci_release_region(..., 0) on every exit.
      * Mark it exclusive before the first mapping, never upgrade in place. */
     if (exclusive) {
@@ -1518,14 +1551,11 @@ static int nv_rs_pci_open_mode(struct pci_dev *pdev, struct nv_rs_pci **out,
     if (!gp104_bar0_current(p)) { error = -ESTALE; goto fail_region; }
     p->bar0 = pci_iomap(pdev, 0, 0);
     if (!p->bar0) { error = -ENOMEM; goto fail_region; }
-    /* Matches original probe's conservative initial addressability. A chip/HAL
-     * must request a proven wider mask before wider DMA addresses are used. */
-    error = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
-    if (error) goto fail_mapping;
-    p->dma_bits = 32;
-    /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
-    dma_set_max_seg_size(&pdev->dev, U32_MAX);
-    if (profile != NV_RS_GP104_COMPUTE)
+    if (!p->gp104_pending_enable) {
+        error = nv_rs_pci_prepare_dma(p);
+        if (error) goto fail_mapping;
+    }
+    if (!transfer)
         nv_rs_pci_configure_relaxed_ordering(p);
     mutex_init(&p->access);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
@@ -1549,7 +1579,8 @@ fail_mapping:
 fail_region:
     pci_release_region(pdev, 0);
 fail_enable:
-    pci_disable_device(pdev);
+    if (!p->gp104_pending_enable)
+        pci_disable_device(pdev);
 fail_reference:
     pci_dev_put(p->pdev);
     kfree(p);
@@ -1582,9 +1613,10 @@ int nv_rs_pci_dma_acquire(struct nv_rs_pci *p, unsigned int bits)
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
 #ifdef NV_RS_GP104_PCI
     /* Only the 32-bit preparation lease installed by KernelGpu. */
-    else if (p->gp104_ticket && (p->gp104_compute != COMPUTE_READY ||
-                                p->gp104_task != (void *)current ||
-                                bits != 32 || p->dma_users)) error = -EBUSY;
+    else if (gp104_restricted(p) &&
+             (!p->gp104_ticket || p->gp104_compute != COMPUTE_READY ||
+              (!p->gp104_runtime && p->gp104_task != (void *)current) ||
+              bits != 32 || p->dma_users)) error = -EBUSY;
 #endif
     else if (p->dma_users == UINT_MAX) error = -EOVERFLOW;
     else if (p->dma_users && p->dma_bits != bits) error = -EBUSY;
@@ -1647,7 +1679,7 @@ void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
     mutex_lock(&p->access);
     p->suspend_dma_gen++;
     WRITE_ONCE(p->suspend_dma_revoked, true);
-    if (!READ_ONCE(p->removed))
+    if (!READ_ONCE(p->removed) && !p->gp104_pending_enable)
         pci_clear_master(p->pdev);
     mutex_unlock(&p->access);
 }
@@ -1683,7 +1715,8 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
 
     if (nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
-    } else if (enable && (p->gp104_ticket || READ_ONCE(p->suspend_dma_revoked))) {
+    } else if (p->gp104_pending_enable ||
+               (enable && (gp104_restricted(p) || READ_ONCE(p->suspend_dma_revoked)))) {
         error = -EACCES;
     } else if (enable) {
         u16 cmd;
@@ -1771,6 +1804,8 @@ static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
 {
     u16 command, status;
 
+    if (p->gp104_pending_enable)
+        return -EACCES;
     if (!pci_is_pcie(p->pdev))
         return -ENODEV;
     pci_clear_master(p->pdev);
@@ -1867,6 +1902,37 @@ static int gp104_boot_child(struct device *dev, void *data)
     s->resource_bytes = resource_size(r);
     return 0;
 }
+
+/* The GX501VIK boot surface is the VESA view at IMEM BAR + 16 MiB.
+ * Both the passive check and the last check before removal must see the
+ * exact same kind of platform resource. This identifies no VRAM range. */
+static int gp104_capture_screen(struct pci_dev *pdev, struct nv_rs_gp104_screen *s)
+{
+    int fb = nv_rs_pci_bar_index(pdev, 1);
+    int imem = nv_rs_pci_bar_index(pdev, 2);
+    resource_size_t bar3 = pci_resource_start(pdev, imem);
+
+    gp104_boot_screen(s);
+    s->bar1 = pci_resource_start(pdev, fb);
+    if (!nv_rs_pci_is_primary_display(pdev) ||
+        s->type != VIDEO_TYPE_VLFB || s->width != 1920 ||
+        s->height != 1080 || s->depth != 32 || s->pitch != 7680 ||
+        pci_resource_len(pdev, imem) != (32ULL << 20) ||
+        s->base < bar3 || s->base - bar3 != (16ULL << 20) ||
+        device_for_each_child(&pdev->dev, s, gp104_boot_child) ||
+        !s->resource_bytes ||
+        s->bar1 >= bar3 || pci_resource_len(pdev, fb) > bar3 - s->bar1)
+        return -ESTALE;
+    return 0;
+}
+#endif
+
+#if defined(NV_RS_HAVE_LINUX_APERTURE_H) && IS_ENABLED(CONFIG_APERTURE_HELPERS)
+static bool gp104_framebuffer_busy(struct nv_rs_pci *p)
+{
+    return p->bar1 || p->bar1_wc || p->bar2 || p->gp104_console_owner ||
+           p->gp104_fb_size[0] || p->gp104_fb_size[1] || p->gp104_backup;
+}
 #endif
 
 /* No access mutex across the synchronous sysfb/platform removal. The
@@ -1882,37 +1948,25 @@ int nv_rs_pci_gp104_handoff(struct nv_rs_pci *p)
     u32 primary;
 #endif
     int error;
-    if (!p || !nv_rs_pci_gp104_handoff_allowed(p->pdev) || p->gp104_probe_claim)
+    if (!p || p->gp104_pending_enable || !nv_rs_pci_gp104_handoff_allowed(p->pdev) ||
+        p->gp104_probe_claim)
         return -EINVAL;
     if (nv_rs_pci_is_removed(p) || !nv_rs_pci_bound(p->pdev))
         return -ENODEV;
     if (!gp104_bar0_current(p))
         return -ESTALE;
-    if (p->bar1 || p->bar1_wc || p->bar2 || p->gp104_console_owner ||
-        p->gp104_fb_size[0] || p->gp104_fb_size[1] || p->gp104_backup)
+    if (gp104_framebuffer_busy(p))
         return -EBUSY;
-    gp104_boot_screen(&screen);
 #ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
-    /* The GX501VIK boot surface is the VESA view at IMEM BAR + 16 MiB.
-     * Refuse a different console before the irreversible platform removal.
-     * A successful check alone cannot authorize a VRAM transfer. */
-    if (!nv_rs_pci_is_primary_display(p->pdev) ||
-        screen.type != VIDEO_TYPE_VLFB || screen.width != 1920 ||
-        screen.height != 1080 || screen.depth != 32 || screen.pitch != 7680 ||
-        pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 2)) != (32ULL << 20) ||
-        screen.base < pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 2)) ||
-        screen.base - pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 2)) != (16ULL << 20) ||
-        device_for_each_child(&p->pdev->dev, &screen, gp104_boot_child) ||
-        !screen.resource_bytes)
-        return -ESTALE;
+    error = gp104_capture_screen(p->pdev, &screen);
+    if (error)
+        return error;
 
     /* BOOTFB lies wholly in BAR3. Check BAR1 and reserve recovery RAM
      * while Linux can still keep the console on any early failure. */
-    start = pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1));
+    start = screen.bar1;
     size = pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1));
     bar3 = pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 2));
-    if (start >= bar3 || size > bar3 - start)
-        return -ESTALE;
     if (!request_mem_region_exclusive(start, size, "nvidia_rs_gp104_fb"))
         return -EBUSY;
     p->gp104_fb_start[0] = start;
@@ -1923,7 +1977,6 @@ int nv_rs_pci_gp104_handoff(struct nv_rs_pci *p)
         p->gp104_fb_size[0] = 0;
         return -ENOMEM;
     }
-    screen.bar1 = start;
     p->gp104_screen = screen;
 #endif
     error = aperture_remove_conflicting_pci_devices(p->pdev, "nvidia_rs");
@@ -1975,7 +2028,7 @@ int nv_rs_pci_gp104_claim_framebuffer(struct nv_rs_pci *p, u32 *primary)
     struct pci_dev *pdev;
     int i, error = 0;
 
-    if (!p || !primary)
+    if (!p || !primary || p->gp104_pending_enable)
         return -EINVAL;
     *primary = U32_MAX;
     mutex_lock(&p->access);
@@ -2082,16 +2135,19 @@ static bool gp104_compute_display_clear(struct pci_dev *pdev)
     return true;
 }
 
-/* A dedicated probe never detaches a display and never upgrades the
- * diagnostic lease. Only the Linux-side constraints are verified here.
- * The display engine, GPU allocator and runlists have separate owners. */
-static bool gp104_compute_active(struct pci_dev *pdev)
+static bool gp104_pci_active(struct pci_dev *pdev)
 {
     return !pci_dev_is_disconnected(pdev) && nv_rs_pci_bound(pdev) && pci_is_pcie(pdev) &&
            !pci_channel_offline(pdev) && READ_ONCE(pdev->current_state) == PCI_D0 &&
            pm_runtime_active(&pdev->dev) && nv_rs_pci_gp104_handoff_allowed(pdev) &&
-           gp104_valid_bar(pdev, 0) && !nv_rs_pci_relaxed_ordering_mode() &&
-           gp104_compute_display_clear(pdev);
+           gp104_valid_bar(pdev, 0) && !nv_rs_pci_relaxed_ordering_mode();
+}
+
+/* The lender's dedicated probe never detaches a display and never
+ * upgrades a diagnostic lease. Keep the primary-device refusal here. */
+static bool gp104_compute_active(struct pci_dev *pdev)
+{
+    return gp104_pci_active(pdev) && gp104_compute_display_clear(pdev);
 }
 
 /* Linux's resource tree alone cannot detect a BAR moved in config space.
@@ -2121,20 +2177,73 @@ static bool gp104_config_bars_current(struct pci_dev *pdev)
     return true;
 }
 
+static int gp104_screen_current(struct nv_rs_pci *p)
+{
+    struct nv_rs_gp104_screen now = {0};
+
+    gp104_boot_screen(&now);
+    if (!now.type || !now.height || !now.pitch)
+        return -EOPNOTSUPP;
+    if (now.base != p->gp104_screen.base || now.type != p->gp104_screen.type ||
+        now.width != p->gp104_screen.width || now.height != p->gp104_screen.height ||
+        now.depth != p->gp104_screen.depth || now.pitch != p->gp104_screen.pitch ||
+        !p->gp104_screen.resource_bytes)
+        return -ESTALE;
+    return 0;
+}
+
+/* Bar1VramSpan::VA and 4096 GP104 channels of 512 bytes. The PCI layer
+ * bounds the one internal mapping independently of the GPU page tables. */
+#define GP104_USERD_VA (2ULL << 20)
+#define GP104_USERD_BYTES (4096ULL * 512)
+
 /* Under access, or while the lease is unpublished. The very first
  * suspended generation invalidates this one-shot probe permanently. */
+static bool gp104_pci_current(struct nv_rs_pci *p, bool check_bars)
+{
+    u32 sample;
+
+    return !p->removed && !p->suspend_dma_revoked && !p->suspend_dma_gen &&
+           !p->retained_dma && p->bar0 && p->gp104_exclusive_bar0 &&
+           gp104_pci_active(p->pdev) && gp104_bar0_current(p) &&
+           (p->gp104_pending_enable ? !nv_rs_dma_pci_sample(p->pdev, &sample) :
+                                      pci_is_enabled(p->pdev)) &&
+           (!check_bars || gp104_config_bars_current(p->pdev));
+}
+
+/* At each ownership boundary the cached child must still be the only
+ * one we ever saw. Starting with the captured extent makes the collector
+ * reject any reappearing simple-framebuffer, including an exact match. */
+static bool gp104_runtime_display_current(struct nv_rs_pci *p)
+{
+#if defined(NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY) && defined(NV_RS_HAVE_LINUX_APERTURE_H) && IS_ENABLED(CONFIG_APERTURE_HELPERS)
+    struct nv_rs_gp104_screen captured = p->gp104_screen;
+
+    return captured.resource_bytes && nv_rs_pci_is_primary_display(p->pdev) &&
+           !device_for_each_child(&p->pdev->dev, &captured, gp104_boot_child);
+#else
+    (void)p;
+    return false;
+#endif
+}
+
 static int gp104_compute_owned(struct nv_rs_pci *p, bool parked)
 {
     u32 sample;
 
-    if (p->removed || p->suspend_dma_revoked || p->suspend_dma_gen ||
-        p->retained_dma || !p->bar0 || !p->gp104_exclusive_bar0 ||
-        p->gp104_probe_claim || p->gp104_console_owner || p->gp104_backup ||
-        p->bar1 || p->bar1_wc || p->bar2 ||
-        !gp104_compute_active(p->pdev) || !pci_is_enabled(p->pdev) ||
-        !gp104_bar0_current(p) || !gp104_apertures_current(p) ||
-        (!parked && !gp104_config_bars_current(p->pdev)))
+    if (!gp104_pci_current(p, !parked) || p->gp104_probe_claim || p->bar1_wc ||
+        p->bar2 || !gp104_apertures_current(p))
         return -ESTALE;
+    if (p->gp104_runtime) {
+        if (!p->gp104_console_owner || !p->gp104_backup ||
+            p->gp104_state != IMAGE_EMPTY || gp104_screen_current(p) ||
+            (!parked && !gp104_runtime_display_current(p)) ||
+            (p->bar1 && (!p->gp104_userd_mapped_once || p->bar1_length != GP104_USERD_BYTES)))
+            return -ESTALE;
+    } else if (p->gp104_console_owner || p->gp104_backup || p->bar1 ||
+               !gp104_compute_display_clear(p->pdev)) {
+        return -ESTALE;
+    }
     if (nv_rs_dma_pci_sample(p->pdev, &sample))
         return -EIO;
     if (parked && !gp104_dma_parked(sample))
@@ -2142,10 +2251,27 @@ static int gp104_compute_owned(struct nv_rs_pci *p, bool parked)
     return 0;
 }
 
-int nv_rs_pci_open_gp104_compute(struct pci_dev *pdev, struct nv_rs_pci **out)
+static int gp104_issue_ticket(struct nv_rs_pci *p)
 {
     static DEFINE_MUTEX(ticket_lock);
     static u64 last_ticket;
+    int error = 0;
+
+    mutex_lock(&ticket_lock);
+    if (last_ticket == ~(u64)0)
+        error = -EOVERFLOW;
+    else {
+        /* Only the lender runs on the probe task. RM takes its task
+         * identity under access on the first (and only) begin. */
+        p->gp104_task = p->gp104_runtime ? NULL : (void *)current;
+        p->gp104_ticket = ++last_ticket;
+    }
+    mutex_unlock(&ticket_lock);
+    return error;
+}
+
+int nv_rs_pci_open_gp104_compute(struct pci_dev *pdev, struct nv_rs_pci **out)
+{
     struct nv_rs_pci *p = NULL;
     u32 primary;
     int error;
@@ -2168,18 +2294,8 @@ int nv_rs_pci_open_gp104_compute(struct pci_dev *pdev, struct nv_rs_pci **out)
         if (!error)
             error = primary ? -EBUSY : gp104_compute_owned(p, false);
     }
-    if (!error) {
-        mutex_lock(&ticket_lock);
-        if (last_ticket == ~(u64)0)
-            error = -EOVERFLOW;
-        else {
-            /* Bind the probe reads and DMA bootstrap before the GPU can
-             * appear in the internal registry. Never migrate this lease. */
-            p->gp104_task = (void *)current;
-            p->gp104_ticket = ++last_ticket;
-        }
-        mutex_unlock(&ticket_lock);
-    }
+    if (!error)
+        error = gp104_issue_ticket(p);
     pci_cfg_access_unlock(pdev);
     if (!error) {
         *out = p;
@@ -2191,11 +2307,97 @@ put_power:
     return error;
 }
 
+/* stock divergence SD-33. The Linux RM owner accepts a transferred
+ * BOOTFB, never an overlapping unowned display. The opt-in probe must
+ * obtain the independent GPU grants before it requests this transfer. */
+int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out)
+{
+    u32 sample;
+    int error;
+
+    if (!out)
+        return -EINVAL;
+    *out = NULL;
+    if (!pdev || !gp104_pci_active(pdev) || !nv_rs_pci_is_primary_display(pdev))
+        return -ENODEV;
+    if (!pci_cfg_access_trylock(pdev))
+        return -EBUSY;
+    /* No ReBAR, relaxed ordering change or earlier binding's DMA drain. */
+    error = gp104_config_bars_current(pdev) && !nv_rs_dma_pci_sample(pdev, &sample) ?
+            nv_rs_pci_open_mode(pdev, out, NV_RS_GP104_RUNTIME) : -ESTALE;
+    pci_cfg_access_unlock(pdev);
+    return error;
+}
+
+/* Still private, under the probe's device lock and active power reference.
+ * No resource claims, DMA writes or platform removal on a passive check. */
+static int gp104_runtime_prepare(struct nv_rs_pci *p, bool transfer)
+{
+#if defined(NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY) && defined(NV_RS_HAVE_LINUX_APERTURE_H) && IS_ENABLED(CONFIG_APERTURE_HELPERS)
+    struct nv_rs_gp104_screen screen = {0};
+    u32 primary;
+    int error;
+
+    if (!p || !p->gp104_pending_enable || p->gp104_ticket || p->gp104_probe_claim ||
+        p->dma_users || gp104_framebuffer_busy(p))
+        return -EINVAL;
+    if (!pci_cfg_access_trylock(p->pdev))
+        return -EBUSY;
+    error = -ESTALE;
+    if (!gp104_pci_current(p, true))
+        goto out;
+    error = gp104_capture_screen(p->pdev, &screen);
+    if (error || !transfer)
+        goto out;
+    error = pci_enable_device_mem(p->pdev);
+    if (error)
+        goto out;
+    p->gp104_pending_enable = false;
+    error = nv_rs_pci_prepare_dma(p);
+    if (error)
+        goto out;
+    if (!gp104_pci_current(p, true)) {
+        error = -ESTALE;
+        goto out;
+    }
+    /* The shared handoff checks the platform child immediately before
+     * eviction. A successful removal must also leave no such child. */
+    error = nv_rs_pci_gp104_handoff(p);
+    if (error)
+        goto out;
+    error = nv_rs_pci_gp104_claim_framebuffer(p, &primary);
+    if (!error)
+        error = primary ? gp104_compute_owned(p, false) : -ESTALE;
+    if (!error)
+        error = gp104_issue_ticket(p);
+    if (!error)
+        pm_runtime_get_noresume(&p->pdev->dev);
+out:
+    pci_cfg_access_unlock(p->pdev);
+    return error;
+#else
+    (void)p;
+    (void)transfer;
+    return -EOPNOTSUPP;
+#endif
+}
+
+int nv_rs_pci_gp104_runtime_ready(struct nv_rs_pci *p)
+{
+    return gp104_runtime_prepare(p, false);
+}
+
+int nv_rs_pci_gp104_runtime_handoff(struct nv_rs_pci *p)
+{
+    return gp104_runtime_prepare(p, true);
+}
+
 static int gp104_compute_lock_cfg(struct nv_rs_pci *p)
 {
     int error;
 
-    if (p->gp104_compute == COMPUTE_READY && p->gp104_task != (void *)current)
+    if (!p->gp104_runtime && p->gp104_compute == COMPUTE_READY &&
+        p->gp104_task != (void *)current)
         return -EACCES;
     if (p->gp104_compute != COMPUTE_READY || !pci_cfg_access_trylock(p->pdev))
         return -EBUSY;
@@ -2207,19 +2409,25 @@ static int gp104_compute_lock_cfg(struct nv_rs_pci *p)
     return error;
 }
 
-int nv_rs_pci_gp104_compute_begin(struct nv_rs_pci *p, u64 *token)
+static int gp104_begin(struct nv_rs_pci *p, u64 *token, struct nv_rs_gp104_screen *s)
 {
     int error;
 
     if (!token)
         return -EINVAL;
     *token = 0;
-    if (!p || !p->gp104_ticket)
+    if (!p || !p->gp104_ticket || p->gp104_runtime != !!s)
         return -ENODEV;
     mutex_lock(&p->access);
+    if (s && (p->dma_users != 1 || p->dma_bits != 32)) {
+        error = -EBUSY;
+        goto out;
+    }
     error = gp104_compute_lock_cfg(p);
     if (error)
         goto out;
+    if (s)
+        p->gp104_task = (void *)current;
     p->gp104_compute = COMPUTE_HELD;
     error = nv_rs_pci_quiesce_dma_locked(p);
     if (!error)
@@ -2233,10 +2441,27 @@ int nv_rs_pci_gp104_compute_begin(struct nv_rs_pci *p, u64 *token)
          * The caller's GPU reference pins its own independent inventory. */
         kref_get(&p->refs);
         *token = p->gp104_ticket;
+        if (s)
+            *s = p->gp104_screen;
     }
 out:
     mutex_unlock(&p->access);
     return error;
+}
+
+int nv_rs_pci_gp104_compute_begin(struct nv_rs_pci *p, u64 *token)
+{
+    return gp104_begin(p, token, NULL);
+}
+
+int nv_rs_pci_gp104_runtime_begin(struct nv_rs_pci *p, struct nv_rs_gp104_screen *s)
+{
+    u64 token;
+
+    if (!s)
+        return -EINVAL;
+    *s = (struct nv_rs_gp104_screen){0};
+    return gp104_begin(p, &token, s);
 }
 
 static int gp104_compute_task_locked(struct nv_rs_pci *p)
@@ -2267,11 +2492,12 @@ static int gp104_compute_access_locked(struct nv_rs_pci *p)
 
 enum gp104_compute_op { GP104_CHECK, GP104_DRAIN, GP104_RETIRE, GP104_ABANDON };
 
-static int gp104_compute_call(struct nv_rs_pci *p, u64 token, enum gp104_compute_op op)
+static int gp104_compute_call(struct nv_rs_pci *p, u64 token, enum gp104_compute_op op,
+                              bool runtime)
 {
     int error;
 
-    if (!p || !token || p->gp104_ticket != token)
+    if (!p || !token || p->gp104_ticket != token || p->gp104_runtime != runtime)
         return -ESTALE;
     if (op == GP104_CHECK || op == GP104_DRAIN) {
         if (!mutex_trylock(&p->access))
@@ -2285,6 +2511,13 @@ static int gp104_compute_call(struct nv_rs_pci *p, u64 token, enum gp104_compute
             gp104_compute_finish_locked(p, false);
     } else {
         error = gp104_compute_access_locked(p);
+        if (!error && runtime &&
+            (!gp104_config_bars_current(p->pdev) || !gp104_runtime_display_current(p))) {
+            gp104_compute_finish_locked(p, false);
+            error = -ESTALE;
+        }
+        if (!error && op == GP104_RETIRE && p->bar1)
+            error = -EBUSY;
         if (!error && op != GP104_CHECK) {
             /* The owner never permits MASTER. Verify it and TRPND before
              * and after the existing non-sleeping disable/readback path. */
@@ -2307,22 +2540,37 @@ static int gp104_compute_call(struct nv_rs_pci *p, u64 token, enum gp104_compute
 
 int nv_rs_pci_gp104_compute_current(struct nv_rs_pci *p, u64 token)
 {
-    return gp104_compute_call(p, token, GP104_CHECK);
+    return gp104_compute_call(p, token, GP104_CHECK, false);
 }
 
 int nv_rs_pci_gp104_compute_drain(struct nv_rs_pci *p, u64 token)
 {
-    return gp104_compute_call(p, token, GP104_DRAIN);
+    return gp104_compute_call(p, token, GP104_DRAIN, false);
 }
 
 int nv_rs_pci_gp104_compute_end(struct nv_rs_pci *p, u64 token)
 {
-    return gp104_compute_call(p, token, GP104_RETIRE);
+    return gp104_compute_call(p, token, GP104_RETIRE, false);
 }
 
 int nv_rs_pci_gp104_compute_abandon(struct nv_rs_pci *p, u64 token)
 {
-    return gp104_compute_call(p, token, GP104_ABANDON);
+    return gp104_compute_call(p, token, GP104_ABANDON, false);
+}
+
+int nv_rs_pci_gp104_runtime_current(struct nv_rs_pci *p)
+{
+    return gp104_compute_call(p, p ? p->gp104_ticket : 0, GP104_CHECK, true);
+}
+
+int nv_rs_pci_gp104_runtime_drain(struct nv_rs_pci *p)
+{
+    return gp104_compute_call(p, p ? p->gp104_ticket : 0, GP104_DRAIN, true);
+}
+
+int nv_rs_pci_gp104_runtime_end(struct nv_rs_pci *p)
+{
+    return gp104_compute_call(p, p ? p->gp104_ticket : 0, GP104_RETIRE, true);
 }
 
 /* No new claim. Only a successfully consumed primary-display handoff
@@ -2331,32 +2579,22 @@ int nv_rs_pci_gp104_compute_abandon(struct nv_rs_pci *p, u64 token)
 static int gp104_owned_locked(struct nv_rs_pci *p, u64 bar3,
                               struct nv_rs_gp104_screen *screen)
 {
-    struct nv_rs_gp104_screen now = {0};
     struct pci_dev *pdev;
     int error = -ESTALE;
 
-    *screen = now;
+    *screen = (struct nv_rs_gp104_screen){0};
     pdev = p->pdev;
-    if (nv_rs_pci_is_removed(p) || !nv_rs_pci_bound(pdev) || !p->gp104_console_owner ||
+    if (nv_rs_pci_is_removed(p) || gp104_restricted(p) ||
+        !nv_rs_pci_bound(pdev) || !p->gp104_console_owner ||
         !nv_rs_pci_gp104_handoff_allowed(pdev) || !gp104_bar0_current(p) ||
         p->gp104_probe_claim ||
         p->bar1 || p->bar1_wc || p->bar2 ||
         p->gp104_fb_start[1] != bar3 || p->gp104_fb_size[1] != (32ULL << 20) ||
         !gp104_apertures_current(p))
         goto out;
-    gp104_boot_screen(&now);
-    if (!now.type || !now.height || !now.pitch) {
-        error = -EOPNOTSUPP;
-        goto out;
-    }
-    if (now.base != p->gp104_screen.base || now.type != p->gp104_screen.type ||
-        now.width != p->gp104_screen.width || now.height != p->gp104_screen.height ||
-        now.depth != p->gp104_screen.depth || now.pitch != p->gp104_screen.pitch)
-        goto out;
-    if (!p->gp104_screen.resource_bytes)
-        goto out;
-    *screen = p->gp104_screen;
-    error = 0;
+    error = gp104_screen_current(p);
+    if (!error)
+        *screen = p->gp104_screen;
 out:
     return error;
 }
@@ -2563,6 +2801,17 @@ static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool wr
         } else {
             error = gp104_compute_access_locked(p);
         }
+    } else if (p->gp104_runtime) {
+        /* Pre-transfer probe reads only, on the live BAR0 mapping. */
+        if (write)
+            error = -EACCES;
+        else if (!pci_cfg_access_trylock(p->pdev))
+            error = -EBUSY;
+        else {
+            unlock_cfg = true;
+            if (!gp104_pci_current(p, true))
+                error = -ESTALE;
+        }
     } else
 #endif
     {
@@ -2663,8 +2912,20 @@ int nv_rs_pci_bar1_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
     return -ENODEV;
 #else
     mutex_lock(&p->access);
+#ifdef NV_RS_GP104_PCI
+    /* The first-open task alone may map the Rust USERD span once. This
+     * never publishes an address or enables generic BAR1 operations. */
+    if (p->gp104_runtime) {
+        error = gp104_compute_access_locked(p);
+        if (!error && (p->gp104_userd_mapped_once || offset != GP104_USERD_VA ||
+                       bytes != GP104_USERD_BYTES))
+            error = -EACCES;
+    } else
+#endif
     if (pci_direct_io_unavailable(p)) error = -ENODEV;
-    else if (p->bar1) error = -EBUSY;
+    if (error)
+        goto out;
+    if (p->bar1) error = -EBUSY;
     else if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) ||
              !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) || pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) < bytes ||
              offset > pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) - bytes)
@@ -2672,8 +2933,15 @@ int nv_rs_pci_bar1_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
     else {
         p->bar1 = pci_iomap_range(p->pdev, nv_rs_pci_bar_index(p->pdev, 1), offset, bytes);
         if (!p->bar1) error = -ENOMEM;
-        else p->bar1_length = bytes;
+        else {
+            p->bar1_length = bytes;
+#ifdef NV_RS_GP104_PCI
+            if (p->gp104_runtime)
+                p->gp104_userd_mapped_once = true;
+#endif
+        }
     }
+out:
     mutex_unlock(&p->access);
     return error;
 #endif
@@ -2682,6 +2950,12 @@ void nv_rs_pci_bar1_unmap(struct nv_rs_pci *p)
 {
     if (!p) return;
     mutex_lock(&p->access);
+#ifdef NV_RS_GP104_PCI
+    if (p->gp104_runtime && gp104_compute_task_locked(p)) {
+        mutex_unlock(&p->access);
+        return;
+    }
+#endif
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     p->bar1 = NULL;
     p->bar1_length = 0;
@@ -2692,6 +2966,15 @@ static int nv_rs_pci_bar1_access(struct nv_rs_pci *p, u64 offset, u32 *value, bo
     int error = 0;
     if (!p || !value || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
+#ifdef NV_RS_GP104_PCI
+    if (p->gp104_runtime) {
+        error = write ? -EACCES : gp104_compute_access_locked(p);
+        if (error) {
+            mutex_unlock(&p->access);
+            return error;
+        }
+    }
+#endif
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (!p->bar1) error = -ENXIO;
     else if (p->bar1_length < 4 || offset > p->bar1_length - 4) error = -ERANGE;

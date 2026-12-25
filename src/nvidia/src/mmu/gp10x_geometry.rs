@@ -143,12 +143,23 @@ fn union_at(groups: &[(ReservationKind, &[Range])], cursor: u64, limit: u64) -> 
 /// Both ranges are half-open, aligned and nonempty. They are contiguous
 /// within a single free interval; all other free intervals are left unused.
 /// The user range need not begin at zero. Do not reconstruct capacity from it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct Gp10xGeometry {
     capacity: Gp10xCapacity,
     user: Range,
     internal: Range,
     alignment: u64,
+}
+
+// Keep the full comparison when revalidating a live grant. Combining the
+// adjacent ranges and alignment into memcmp emits an unsupported GOT entry.
+impl PartialEq for Gp10xGeometry {
+    fn eq(&self, other: &Self) -> bool {
+        self.capacity == other.capacity
+            && self.user == core::hint::black_box(other.user)
+            && self.internal == core::hint::black_box(other.internal)
+            && self.alignment == other.alignment
+    }
 }
 
 impl Gp10xGeometry {

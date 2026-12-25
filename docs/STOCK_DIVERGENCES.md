@@ -80,6 +80,43 @@ See `kernel-open/nvidia/pci_driver.c`, `kernel-open/nvidia/rmapi_node.c` and
 `tools/gp104/rm_attach.py`. This divergence stays open until a full first
 open can retain the allocator and graphics resources through last close.
 
+### SD-33 — GP104 control engine under an independent hardware owner
+
+The 580.178.04 PCI probe in `nv-pci.c` enables bus mastering.
+In `nv.c` the adapter starts after interrupt setup. The original memory
+manager constructs its region table before placing the heaps
+(`_nv043995rm`, `_nv043988rm`, `_nv044084rm`, `_nv044071rm`).
+`_nv040427rm` propagates a failed USERD allocation before publication
+and `_nv040400rm` unwinds partial runlist allocations. This sequence
+lets the original driver serve normal hardware clients under its own
+allocator, scheduler and firmware lifecycle.
+
+Our one-shot Max-Q control profile requires separate opt-in for the
+display handoff, the engine and the exact device. Only an in-kernel
+allocator can issue a pinned offer. The probe checks the physical
+descriptors, all six reservation classes, eight grants, absence of prior
+clients, display exclusions and firmware owner before evicting simpledrm.
+Linux console removal leaves the firmware scanout exclusions in force.
+The powered RM worker drains PCI mastering and parks seven empty lists.
+It retains the narrowed table, the secure claim and the private USERD
+mapping through stop. Publication requires verified WPR, current FECS
+discovery and a match of the actual engine allocations. Only the control
+client is allowed. UVM, KMS, client video allocations and DMA submissions
+remain unavailable. A single GPU open consumes this attempt. Final file
+release joins the worker outside the node mutex, as does a failed RM open
+after a successful engine start. The log records the stop result because
+the last `fput` can occur after `close` returns. Loss of continuity
+prevents reuse.
+
+**Open.** This checkout has no physical issuer of
+`nv_rs_gp104_runtime_offer` and no qualified implementation of
+`FirmwareOwner` for the retained Max-Q load and unload. Expect
+`-EOPNOTSUPP` before display takeover on an ordinary boot. The shorter
+diagnostic loan and the already unloaded Golden Context cannot issue
+this grant. A successful control attachment under SD-32 has no bearing
+on this requirement. See `gp104_residency/runtime.rs`, `adapter_start.rs`,
+`rmapi_node.rs`, `pci_driver.c` and `pci_adapter.c`.
+
 ## Memory and BAR1
 
 ### SD-31 — GV100 automatic internal VRAM reserve rounds to 2 MiB (`212 MiB + FB / 512`) instead of stock's exact per-heap split

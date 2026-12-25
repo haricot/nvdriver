@@ -8513,7 +8513,7 @@ impl LiveEngine {
     // own rollback. Restore a completed bind once, retaining the binding,
     // GPU id and cursor for the pool's recovery path on uncertain teardown.
     #[inline(never)]
-    fn abort_gp104_activation(&mut self, cause: i32) -> Result<(), i32> {
+    fn withdraw_gp104_activation(&mut self) {
         self.active = false;
         if self.pascal_userd_bar1.is_some_and(|b| b.ready) {
             if let Err(error) = self.restore_pascal_userd_bar1() {
@@ -8532,7 +8532,53 @@ impl LiveEngine {
         self.gr_ctx_vram = 0;
         self.gr_ctx_count = 0;
         self.clear_runlist_buffers();
+    }
+
+    fn abort_gp104_activation(&mut self, cause: i32) -> Result<(), i32> {
+        self.withdraw_gp104_activation();
         Err(cause)
+    }
+
+    /// Withdraw from dispatch without touching a stale BAR or releasing
+    /// its backing. The outstanding USERD binding keeps this slot pinned.
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    fn quarantine_gp104_control(&mut self) {
+        self.active = false;
+        self.pci = core::ptr::null_mut();
+    }
+
+    /// Only the RM control session can use this short teardown. There are
+    /// no user mappings, runnable channels, KMS or UVM clients to revoke.
+    /// A foreign binding or any sign of submission forbids reclamation.
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    #[inline(never)]
+    pub(crate) fn retire_gp104_control(
+        &mut self,
+        pci: *mut c_void,
+        current: bool,
+    ) -> Result<(), i32> {
+        if !self.active
+            || pci.is_null()
+            || self.pci != pci
+            || self.arch_mode != EngineArchMode::Pascal(ChipId::Gp104)
+        {
+            return Err(-19);
+        }
+        if !current
+            || self.used_runlists != 0
+            || !self.tracked_channels.is_empty()
+            || !self.tracked_tsgs.is_empty()
+            || self.pt_quiescence_unconfirmed()
+            || self.live_pascal_userd().is_none()
+        {
+            self.quarantine_gp104_control();
+            return Err(-116);
+        }
+        self.withdraw_gp104_activation();
+        if self.has_retirement_work() {
+            return Err(-116);
+        }
+        Ok(())
     }
 
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
@@ -11106,6 +11152,57 @@ impl LiveEnginePool {
         self.engines
             .iter_mut()
             .find(|e| e.active && e.gpu_id == gpu_id)
+    }
+
+    /// Called under the RM node lock. Keep the newly activated engine
+    /// private until its actual buffers match the grant. Never retire
+    /// an older engine on a duplicate open or retry a quarantined BAR1.
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    #[inline(never)]
+    pub(crate) fn activate_gp104_control(
+        &mut self,
+        gpu_id: u32,
+        pci: *mut c_void,
+        main_ctx_size: u32,
+        layout: nv_rs_core::mmu::vram::LegacyVramLayout,
+        bind: impl FnOnce(&mut LiveEngine) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        if pci.is_null() || gpu_id == 0 {
+            return Err(-19);
+        }
+        if self.retains_gpu(gpu_id) {
+            return Err(-16);
+        }
+        let profile = nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(ChipId::Gp104);
+        if let Err(error) =
+            self.activate_legacy(gpu_id, pci, profile, u64::from(main_ctx_size), layout)
+        {
+            return Err(if self.retains_gpu(gpu_id) { -116 } else { error });
+        }
+        let engine = self.by_gpu_mut(gpu_id).ok_or(-116)?;
+        match bind(engine) {
+            Ok(()) => Ok(()),
+            Err(-116) => {
+                engine.quarantine_gp104_control();
+                Err(-116)
+            }
+            Err(error) => {
+                engine.retire_gp104_control(pci, true).map_err(|_| -116)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Also works after removal has invalidated the inventory and the
+    /// lease's BDF accessor. The pinned PCI pointer cannot be recycled.
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    pub(crate) fn gp104_control_by_pci(&mut self, pci: *mut c_void) -> Option<&mut LiveEngine> {
+        self.engines.iter_mut().find(|engine| {
+            engine.active
+                && !pci.is_null()
+                && engine.pci == pci
+                && engine.arch_mode == EngineArchMode::Pascal(ChipId::Gp104)
+        })
     }
 
     /// Releases dynamic BAR1 `cookie` on any active or retained-recovery engine matching `gpu_id`.
@@ -14686,6 +14783,91 @@ mod tests {
     mod gp104_compute {
         use super::*;
         include!("gp104_compute_tests.rs");
+
+        #[test]
+        fn gp104_control_binds_real_allocations_and_retires_without_submission() {
+            let mut model = Model::maxq();
+            let layout = activation_layout(&mut model);
+            let plan = compute_plan(model.layout, MAIN);
+            let pci = model.mock.pci();
+            let claim = model.claim.isolated_mut();
+            let mut pool = LiveEnginePool::new();
+            pool.activate_gp104_control(GPU, pci, MAIN, layout, |engine| {
+                let (actual, channels) = engine.gp104_memory().unwrap();
+                let cache = fixture_cache(&claim.cache).unwrap();
+                claim
+                    .owner
+                    .bind_runtime_memory(&plan, claim.grants.get(), actual, &cache, channels)
+                    .map_err(|_| -22)
+            })
+            .unwrap();
+            assert_eq!(
+                pool.activate_gp104_control(GPU, pci, MAIN, layout, |_| unreachable!()),
+                Err(-16)
+            );
+            let engine = pool.by_gpu_mut(GPU).unwrap();
+            assert_eq!(
+                engine.retire_gp104_control(core::ptr::null_mut(), true),
+                Err(-19)
+            );
+            assert!(engine.active);
+            engine.retire_gp104_control(pci, true).unwrap();
+            assert!(!pool.retains_gpu(GPU));
+            model.mock.with(|io| {
+                assert_eq!(io.bar1_block, 0);
+                assert!(io.runlist_writes.is_empty() && io.ccsr_writes.is_empty());
+                assert!(!io.reg_writes.iter().any(|&(reg, _)| reg == 0x200));
+            });
+            pool.clear_and_free();
+        }
+
+        #[test]
+        fn gp104_control_lost_lease_withdraws_without_register_access() {
+            let mut model = Model::maxq();
+            let layout = activation_layout(&mut model);
+            let pci = model.mock.pci();
+            let mut pool = LiveEnginePool::new();
+            pool.activate_gp104_control(GPU, pci, MAIN, layout, |_| Ok(()))
+                .unwrap();
+            assert!(pool.gp104_control_by_pci(core::ptr::null_mut()).is_none());
+            // The mock is exclusively borrowed, so even a register
+            // read on the stale token would fail this test.
+            model.mock.with(|_| {
+                let engine = pool.gp104_control_by_pci(pci).unwrap();
+                assert_eq!(engine.retire_gp104_control(pci, false), Err(-116));
+            });
+            assert!(pool.by_gpu(GPU).is_none());
+            assert!(pool.retains_gpu(GPU));
+            pool.clear_and_free();
+        }
+
+        #[test]
+        fn gp104_control_rejects_bad_binding_and_quarantines_uncertain_bar1() {
+            for (cause, fail_restore) in [(-22, false), (-22, true), (-116, false)] {
+                let mut model = Model::maxq();
+                let layout = activation_layout(&mut model);
+                let pci = model.mock.pci();
+                let mut pool = LiveEnginePool::new();
+                let result = pool.activate_gp104_control(GPU, pci, MAIN, layout, |_| {
+                    model.mock.with(|io| io.fail_bar1_write = fail_restore);
+                    Err(cause)
+                });
+                let quarantine = fail_restore || cause == -116;
+                assert_eq!(result, Err(if quarantine { -116 } else { cause }));
+                assert!(pool.by_gpu(GPU).is_none());
+                assert_eq!(pool.retains_gpu(GPU), quarantine);
+                if cause == -116 {
+                    model.mock.with(|io| assert_ne!(io.bar1_block, 0));
+                }
+                if quarantine {
+                    assert_eq!(
+                        pool.activate_gp104_control(GPU, pci, MAIN, layout, |_| unreachable!()),
+                        Err(-16)
+                    );
+                }
+                pool.clear_and_free();
+            }
+        }
     }
 
     struct MockPraminGuard(*mut c_void);

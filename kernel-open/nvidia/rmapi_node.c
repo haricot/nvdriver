@@ -791,6 +791,8 @@ struct nv_rs_rmapi_file {
     u32 event_queue_len;
     /* Deferred free so hardirq fast-post can drop `nv_rs_fast_nonstall_lock` before waking. */
     struct rcu_head rcu;
+    /* SD-33 identity only. Removal can retire the owner before final fput. */
+    struct nv_rs_gpu_owner *gp104_trial_owner;
 };
 #define NV_RS_RMAPI_GCX_GC6 0x1   /* PDB_PROP_GPU_RTD3_GC6_SUPPORTED */
 #define NV_RS_RMAPI_GCX_GCOFF 0x2 /* PDB_PROP_GPU_RTD3_GCOFF_SUPPORTED or _LEGACY_GCOFF_SUPPORTED */
@@ -10533,6 +10535,37 @@ static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *node,
     nv_rs_rmapi_gpu_attach_registers(nv_rs_rmapi_state, gpu, values, count);
 }
 
+/* SD-33. The module admits one GP104 runtime attempt. Claim it under
+ * nv_rs_rmapi_lock before sleeping, never rearm it on failure or reprobe. */
+static bool gp104_rm_trial_used;
+
+/* The worker unpublishes RM under nv_rs_rmapi_lock. Use the same removal
+ * barrier as first open while joining it outside that lock. An invalidated
+ * probe belongs to remove, which waits for this pin before its own join. */
+static noinline int gp104_rm_trial_stop_locked(struct nv_rs_rmapi_gpu_node *node,
+                                              unsigned int generation,
+                                              struct nv_rs_gpu_owner *owner)
+{
+    int result;
+
+    if (!node->live || node->generation != generation || !owner || node->owner != owner)
+        return -ENODEV;
+    atomic_inc(&node->runtime_start_users);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    result = nv_rs_gpu_owner_runtime_stop(owner);
+    nv_rs_rmapi_lock_acquire();
+    if (!result && (!node->live || node->generation != generation || node->owner != owner))
+        result = -ENODEV;
+    if (atomic_dec_and_test(&node->runtime_start_users))
+        wake_up_all(&nv_rs_rmapi_owner_wq);
+    /* close(2) does not report the result of the final fput. */
+    if (result)
+        pr_err("nvidia_rs: gp104 rm runtime stop generation=%u rc=%d\n", generation, result);
+    else
+        pr_info("nvidia_rs: gp104 rm runtime stop generation=%u rc=0\n", generation);
+    return result;
+}
+
 /* Device node. The open succeeds without engine initialization and attaches the GPU: it is
  * then listed as attached and device objects can be made on it, but only the controls that
  * need no engine state answer (see the implementation notes). The original runs the whole
@@ -10544,13 +10577,27 @@ static int nv_rs_rmapi_open_minor_locked(struct nv_rs_rmapi_gpu_node *node,
 {
     struct nv_rs_gpu_owner *owner = node->owner;
     unsigned int generation = node->generation;
+    bool trial = nv_rs_gp104_rm_runtime();
     int result;
 
     if (!node->live)
         return -ENODEV;
+    /* Stock divergence SD-33. Only the Max-Q trial may start the engine
+     * with this restricted client. Keep the existing pin/wait/revalidation
+     * sequence and reject a conflicting control-only profile. */
+    if (trial && (display || external_client || !owner || !node->pdev ||
+                  node->device_id != 0x1be0 || node->gpu_id != 0x100 ||
+                  node->boot0 != 0x134000a1 || !nv_rs_runtime_engines() ||
+                  nv_rs_gp104_rm_attach_check()))
+        return -EOPNOTSUPP;
+    if (trial) {
+        if (gp104_rm_trial_used)
+            return -EBUSY;
+        gp104_rm_trial_used = true;
+    }
     /* stock divergence SD-32. Bind the real PCI lease to the first
      * userspace RM open. Do not feed the generic engine register cache. */
-    if (nv_rs_gp104_rm_attach_check()) {
+    if (!trial && nv_rs_gp104_rm_attach_check()) {
         struct gp104_rm_sample s;
 
         if (display || external_client || nv_rs_runtime_engines() || !owner ||
@@ -10572,7 +10619,7 @@ static int nv_rs_rmapi_open_minor_locked(struct nv_rs_rmapi_gpu_node *node,
     if (display && node->pdev && node->pdev->vendor == 0x10de &&
         node->device_id == 0x1be0)
         return -EOPNOTSUPP;
-    if (owner && nv_rs_runtime_engines()) {
+    if (trial || (owner && nv_rs_runtime_engines())) {
         atomic_inc(&node->runtime_start_users);
         mutex_unlock(&nv_rs_rmapi_lock);
         result = nv_rs_gpu_owner_runtime_start(owner);
@@ -10585,7 +10632,9 @@ static int nv_rs_rmapi_open_minor_locked(struct nv_rs_rmapi_gpu_node *node,
             return -ENODEV;
     }
     result = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, minor);
-    if (!result)
+    if (result && trial)
+        gp104_rm_trial_stop_locked(node, generation, owner);
+    if (!result && !trial)
         nv_rs_rmapi_read_attach_registers(node, minor);
     /* nvidia_dev_get (615.71.09 nv.c:5488-5491): after the open, an external kernel client is counted. */
     if (!result && external_client)
@@ -10611,6 +10660,8 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     nv_rs_rmapi_lock_acquire();
     result = nv_rs_rmapi_open_minor_locked(node, (u32)gpu, false, false);
     context->generation = node->generation;
+    if (!result && nv_rs_gp104_rm_runtime())
+        context->gp104_trial_owner = node->owner;
     mutex_unlock(&nv_rs_rmapi_lock);
     if (result) {
         kfree(context);
@@ -10643,12 +10694,14 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     struct nv_rs_file_map_record removed;
-    bool had_map;
+    bool had_map, gpu_live;
+    int stop_err = 0;
     (void)inode;
     nv_rs_rmapi_lock_acquire();
     nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
-    if (context->gpu >= 0 &&
-        nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
+    gpu_live = context->gpu >= 0 &&
+               nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation);
+    if (gpu_live)
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
     /* The final file reference implies no VMA, but a revoker may still be zapping. */
     mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
@@ -10665,6 +10718,9 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
         else
             nv_rs_rmapi_alloc_put(removed.alloc_ptr);
     }
+    if (gpu_live && context->gp104_trial_owner)
+        stop_err = gp104_rm_trial_stop_locked(&nv_rs_rmapi_gpu_nodes[context->gpu],
+                                             context->generation, context->gp104_trial_owner);
     mutex_unlock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_dyn_bar1_release_file(context);
     nv_rs_rmapi_plat_io_release_file(file);
@@ -10691,7 +10747,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     /* Return pooled system pages to the OS after client teardown (both control-fd
      * and per-GPU device-fd closes run through here), outside nv_rs_rmapi_lock. */
     nv_rs_rmapi_trim_page_pools_on_client_close();
-    return 0;
+    return stop_err;
 }
 
 /* nv_is_gpu_accessible of the original's open layer: the device nodes the calling process
@@ -11351,7 +11407,6 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     struct nv_rs_request request;
-    struct nv_rs_xfer xfer;
     struct nv_rs_rmapi_write writes[3];
     struct nv_rs_os_desc_pin pp = {0};
     size_t build_reservation = SIZE_MAX;
@@ -11365,6 +11420,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     u32 write_count = 0, index, build_major = 0;
     bool reply_copied = true;
     bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
+    bool trial = nv_rs_gp104_rm_runtime();
     bool owner_resolved = false;
     struct nv_rs_rmapi_access access = { 0 };
     struct nv_rs_dmabuf_pending dmabuf_pending = { 0 };
@@ -11380,7 +11436,13 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, taken) != 29);
 
     result = nv_rs_plan(command, argument, NULL, &request);
+    /* SD-33. In particular a positive plan result would require XFER.
+     * Reject before dereferencing even the outer transfer pointer. */
+    if (trial && (result || !gp104_rm_runtime_wire(control_node, request.command, request.size)))
+        return -EOPNOTSUPP;
     if (result == 1) {
+        struct nv_rs_xfer xfer;
+
         if (copy_from_user(&xfer, (void __user *)argument, sizeof(xfer)))
             return -EFAULT;
         result = nv_rs_plan(command, argument, &xfer, &request);
@@ -11397,6 +11459,10 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     }
     if (copy_from_user(top, user, request.size)) {
         result = -EFAULT;
+        goto out;
+    }
+    if (trial && !gp104_rm_runtime_top(request.command, top)) {
+        result = -EOPNOTSUPP;
         goto out;
     }
     if (request.command == NV_RS_ESC_REGISTER_FD) {
@@ -11560,8 +11626,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             length = 0;
             goto copy_top;
         }
-        if (nv_rs_rmapi_nested_plan(top, request.size, params, length, &nested_in, &nested_out,
-                                    &nested_len) == 1 && nested_len) {
+        if (!trial && nv_rs_rmapi_nested_plan(top, request.size, params, length, &nested_in,
+                                              &nested_out, &nested_len) == 1 && nested_len) {
             nested = kvmalloc(nested_len, GFP_KERNEL_ACCOUNT);
             if (!nested) {
                 if (request.command == 0x2a) {
@@ -11602,6 +11668,10 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 goto copy_top;
             }
         }
+    }
+    if (trial && !gp104_rm_runtime_params(request.command, top, params, length)) {
+        result = -EOPNOTSUPP;
+        goto out;
     }
     if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, &pp))
         pp.status = nv_rs_rmapi_os_lock_user_pages(pp.address, pp.pages, pp.writable, &pp.token);
@@ -11762,6 +11832,8 @@ out:
 #ifdef CONFIG_COMPAT
 static long nv_rs_rmapi_compat_ioctl(struct file *file, unsigned int command, unsigned long arg)
 {
+    if (nv_rs_gp104_rm_runtime())
+        return -EOPNOTSUPP;
     return nv_rs_rmapi_ioctl(file, command, (unsigned long)compat_ptr(arg));
 }
 #endif
@@ -12488,6 +12560,8 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     bool has_map;
     int dyn_rc;
 
+    if (nv_rs_gp104_rm_runtime())
+        return -EOPNOTSUPP;
     if (vma->vm_pgoff != 0 || !(vma->vm_flags & VM_SHARED))
         return -EINVAL;
 
@@ -13299,8 +13373,9 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
             pr_warn("nvidia_rs: compat /dev/nvidia%d device_create failed (%ld)\n",
                     minor, PTR_ERR(cdev_dev));
     }
-    nv_rs_modeset_register_gpu(((gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot,
-                               gpu.domain, gpu.bus, gpu.slot, gpu.function, desc->dev);
+    if (!nv_rs_gp104_rm_runtime())
+        nv_rs_modeset_register_gpu(((gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot,
+                                   gpu.domain, gpu.bus, gpu.slot, gpu.function, desc->dev);
 #ifdef CONFIG_PROC_FS
     if (nv_rs_proc_gpus) {
         snprintf(node->bdf, sizeof(node->bdf), "%04x:%02x:%02x.%u",
@@ -13548,7 +13623,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
      * (nv-pci.c:2822-2858), the removal then waits until the GPU's modeset opens,
      * and closes still releasing one, are gone, so no successor at this address
      * can be handed an open or a close of this one. */
-    if (nv_rs_modeset_unregister_gpu(remove_gpu_id)) {
+    if (!nv_rs_gp104_rm_runtime() && nv_rs_modeset_unregister_gpu(remove_gpu_id)) {
         bool waited = false;
 
         while (!nv_rs_modeset_retire_gpu(remove_gpu_id)) {
@@ -14654,7 +14729,7 @@ int nv_rs_rmapi_node_init(void)
         }
         kvfree(state);
     } else {
-        if (compat_chardev_major) {
+        if (compat_chardev_major && !nv_rs_gp104_rm_runtime()) {
             dev_t ctl_dev = MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR);
             dev_t gpu_dev = MKDEV(NV_RS_COMPAT_MAJOR, 0);
 #if defined(NV_RS_CLASS_CREATE_NO_OWNER) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
@@ -14699,7 +14774,7 @@ int nv_rs_rmapi_node_init(void)
                             NV_RS_RMAPI_MAX_GPUS - 1);
                 }
             }
-        } else if (nv_rs_runtime_engines()) {
+        } else if (nv_rs_runtime_engines() && !nv_rs_gp104_rm_runtime()) {
             /* Claim standard major 195 when stock nvidia.ko is not loaded so NVML/Vulkan
              * userspace sees native device numbers; skip silently on -EBUSY to preserve
              * Dual-GPU coexistence when stock nvidia.ko owns major 195. Reserve both

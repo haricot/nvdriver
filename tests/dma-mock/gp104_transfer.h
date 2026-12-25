@@ -122,3 +122,40 @@ int nv_rs_pci_gp104_compute_abandon(struct nv_rs_pci *p, u64 ticket)
     transfer.abandoned = true;
     return 0;
 }
+
+/* The host bridge has no framebuffer and never runs a real RM thread.
+ * Only explicitly staged, client-free transfer fixtures reach begin. */
+int nv_rs_pci_gp104_runtime_handoff(struct nv_rs_pci *p)
+{
+    assert(p == mock_pci);
+    transfer.opened++;
+    return transfer.ready ? 0 : -ENODEV;
+}
+
+int nv_rs_pci_gp104_runtime_begin(struct nv_rs_pci *p, void *screen)
+{
+    u64 ticket;
+    assert(screen);
+    return nv_rs_pci_gp104_compute_begin(p, &ticket);
+}
+
+int nv_rs_pci_gp104_runtime_current(struct nv_rs_pci *p)
+{
+    return nv_rs_pci_gp104_compute_current(p, 42);
+}
+
+int nv_rs_pci_gp104_runtime_drain(struct nv_rs_pci *p)
+{
+    return nv_rs_pci_gp104_compute_drain(p, 42);
+}
+
+int nv_rs_pci_gp104_runtime_end(struct nv_rs_pci *p)
+{
+    return nv_rs_pci_gp104_compute_end(p, 42);
+}
+
+void nv_rs_pci_gp104_compute_revoke(struct nv_rs_pci *p)
+{
+    if (transfer.held)
+        assert(!nv_rs_pci_gp104_compute_abandon(p, 42));
+}

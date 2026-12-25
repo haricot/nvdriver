@@ -703,3 +703,16 @@ bool nv_rs_pci_relaxed_ordering_active(void *pci)
     (void)pci;
     return false;
 }
+
+/* The GP104 control transfer test exercises the secure reservation only.
+ * No firmware handle or ROM buffer may exist before firmware preparation. */
+void nv_rs_firmware_release(void *handle)
+{
+    (void)handle;
+    abort();
+}
+void nv_rs_rom_buffer_free(void *buffer)
+{
+    (void)buffer;
+    abort();
+}

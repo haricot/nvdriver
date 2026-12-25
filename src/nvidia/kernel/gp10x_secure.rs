@@ -176,15 +176,18 @@ impl AcrFiles {
 /// The retained lease distinguishes a new probe at the same PCI address.
 pub(crate) struct Inputs {
     gpu: GpuLease,
-    shadow: gp107_wpr::RelativeShadow<Buffer>,
-    load: AcrFiles,
-    unload: AcrFiles,
-    gr: NonContextInit,
+    // Consume the owned pieces in place. Moving the entire snapshot
+    // through the first-open and firmware frames emits a kernel memcpy.
+    shadow: Option<gp107_wpr::RelativeShadow<Buffer>>,
+    load: Option<AcrFiles>,
+    unload: Option<AcrFiles>,
+    gr: Option<NonContextInit>,
+    sizes: [u32; 3],
 }
 
 impl Inputs {
     pub(crate) fn sizes(&self) -> [u32; 3] {
-        [REGION, self.load.size, self.unload.size]
+        self.sizes
     }
 }
 
@@ -206,10 +209,11 @@ pub(crate) unsafe fn first_open_inputs(lease: &GpuLease) -> Result<Inputs, i32> 
     let gr = unsafe { NonContextInit::request(pci, true)? };
     Ok(Inputs {
         gpu,
-        shadow,
-        load,
-        unload,
-        gr,
+        sizes: [REGION, load.size, unload.size],
+        shadow: Some(shadow),
+        load: Some(load),
+        unload: Some(unload),
+        gr: Some(gr),
     })
 }
 
@@ -263,18 +267,27 @@ impl PreparedSecure {
 /// Signature modes must match this powered generation (Reservation::prepare).
 #[inline(never)]
 pub(super) fn prepare_gp104(
+    destination: &mut Option<PreparedSecure>,
     lease: &GpuLease,
-    inputs: Inputs,
+    inputs: &mut Inputs,
     placement: Placement,
     modes: SignatureModes,
-) -> Result<PreparedSecure, i32> {
+) -> Result<(), i32> {
     if !lease.same_owner(&inputs.gpu) {
         return Err(-19);
     }
     let shadow_address = placement.shadow;
     let protected_address = placement.protected;
-    let shadow = inputs.shadow.bind(protected_address).map_err(|_| -22)?;
-    let acr = inputs.load.parse()?;
+    let shadow = inputs
+        .shadow
+        .take()
+        .ok_or(-116)?
+        .bind(protected_address)
+        .map_err(|_| -22)?;
+    let load_files = inputs.load.take().ok_or(-116)?;
+    let unload_files = inputs.unload.take().ok_or(-116)?;
+    let gr = inputs.gr.take().ok_or(-116)?;
+    let acr = load_files.parse()?;
     let mut load = Buffer::new(acr.image_size())?;
     acr.prepare_load(
         shadow_address,
@@ -284,7 +297,7 @@ pub(super) fn prepare_gp104(
         load.bytes_mut(),
     )
     .map_err(|_| -22)?;
-    let acr = inputs.unload.parse()?;
+    let acr = unload_files.parse()?;
     let mut unload = Buffer::new(acr.image_size())?;
     acr.prepare_unload(modes.pmu_debug, unload.bytes_mut())
         .map_err(|_| -22)?;
@@ -300,14 +313,17 @@ pub(super) fn prepare_gp104(
             return Err(-22);
         }
     }
-    Ok(PreparedSecure {
+    // Write directly to the pinned reservation. An aggregate return
+    // followed by a move into Option emits a kernel memcpy.
+    *destination = Some(PreparedSecure {
         shadow,
         load,
         unload,
-        load_files: inputs.load,
-        unload_files: inputs.unload,
-        gr: inputs.gr,
+        load_files,
+        unload_files,
+        gr,
         placement,
         tables,
-    })
+    });
+    Ok(())
 }

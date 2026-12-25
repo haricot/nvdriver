@@ -379,27 +379,38 @@ fn gp104_rm_publication_cannot_use_unverified_geometry_or_legacy_pma() {
     // Source inventory: covers the kernel entry points which the pure
     // geometry tests cannot execute. This is not hardware ownership proof.
     let node = include_str!("../kernel/rmapi_node.rs");
-    let start = node.find("unsafe fn activate_legacy_runtime(").unwrap();
+    let start = node.find("fn publish_gp104_control(").unwrap();
     let end = node.find("/// Deactivates the live").unwrap();
     let activation = &node[start..end];
-    let (legacy, native) = activation
+    let (native, legacy) = activation
+        .split_once("unsafe fn activate_legacy_runtime(")
+        .unwrap();
+    let (publisher, worker) = native
         .split_once("unsafe fn activate_gp104_runtime(")
         .unwrap();
-    let (native, publisher) = native
-        .split_once("unsafe fn publish_legacy_runtime(")
-        .unwrap();
     assert!(legacy.contains("profile.id == ChipId::Gp104 || !layout.admits_chip(profile.id)"));
-    assert!(native.contains(".verified_runtime_layout(guard, observed_main_context_bytes)"));
-    assert!(native.contains("guard.pci_token()"));
-    let (checks, writes) = publisher.split_once(").activate_legacy(").unwrap();
-    assert!(checks.contains(".by_gpu(gpu_id).is_some()"));
+    let (checks, writes) = publisher.split_once("match activate()").unwrap();
     assert!(checks.contains("facts.video.is_some()"));
-    assert!(checks.contains("node.classes.memory.video_extent(gpu_id, 0).is_some()"));
+    assert!(checks.contains("memory.video_extent(gpu_id, 0).is_some()"));
+    assert!(checks.contains("memory.hold_video(gpu_id)"));
     assert!(writes.contains("base: layout.user_base()"));
     assert!(writes.contains("last: layout.user_last()"));
-    let (_, unbounded) = writes.split_once("if !gp104 {").unwrap();
-    let block = unbounded.split_once("\n        }").unwrap().0;
-    assert!(block.contains("register_live_legacy_gpu("));
-    assert!(block.contains("register_live_gpu("));
+    let (verified, bind) = worker
+        .split_once("engines.activate_gp104_control(")
+        .unwrap();
+    assert!(verified.contains("runtime.verified_runtime_layout(&mut guard)?"));
+    assert!(bind.contains("guard.pci_token()"));
+    assert!(bind.contains("runtime.bind_engine(&mut guard, engine)"));
+    let pool = include_str!("../kernel/rmapi_engine.rs");
+    let control = pool.split_once("fn activate_gp104_control(").unwrap().1;
+    let (before, _) = control.split_once("self.activate_legacy(").unwrap();
+    assert!(before.contains("self.retains_gpu(gpu_id)"));
+    for register in ["register_live_legacy_gpu(", "register_live_gpu("] {
+        assert!(legacy.contains(register));
+        assert!(!native.contains(register));
+    }
     assert_eq!(node.matches(").activate_legacy(").count(), 1);
+    let adapter = include_str!("../kernel/adapter_start.rs");
+    assert!(adapter.contains("crate::rmapi_node::activate_gp104_runtime(lease, owner)?"));
+    assert!(adapter.contains("compute::runtime::first_open(lease)"));
 }

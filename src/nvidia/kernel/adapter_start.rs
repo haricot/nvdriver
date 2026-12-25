@@ -97,6 +97,34 @@ impl Drop for ApiGuard {
     }
 }
 
+/// stock divergence SD-33. The engine is private until its FIFO buffers,
+/// USERD and FECS projection have all been verified. No operation or node
+/// mutex may cross the worker sleep.
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[inline(never)]
+pub(crate) fn publish_gp104(
+    lease: &GpuLease,
+    owner: &mut crate::gp104_residency::compute::runtime::Runtime,
+) -> Result<(), i32> {
+    unsafe extern "C" {
+        fn nv_rs_runtime_park(pci: *mut core::ffi::c_void) -> i32;
+    }
+    // SAFETY: the powered runtime worker owns the transfer and enters
+    // without an RM, inventory or GPU operation lock. Park reacquires
+    // rm_api before returning, including an error publishing readiness.
+    unsafe {
+        let _api = ApiGuard::acquire();
+        crate::rmapi_node::activate_gp104_runtime(lease, owner)?;
+        let rc = nv_rs_runtime_park(lease.pci_token());
+        let current = owner.check_stop(lease).is_ok();
+        crate::rmapi_node::deactivate_gp104_runtime(lease, current).map_err(|_| -116)?;
+        if rc != 0 {
+            return Err(rc);
+        }
+    }
+    Ok(())
+}
+
 // The ordinary startup path has no diagnostic callbacks. If configuration
 // requests one, return the service error rather than claiming it executed.
 struct UnavailableDiagnostics;
@@ -2734,8 +2762,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     // GP104 runtime must not enter the historical ACR/FECS path: that
     // path tolerates ACR failure and substitutes a synthetic context size.
-    // Until the native transaction owns resident resources and recovery,
-    // refuse runtime admission before enabling bus mastering here.
+    // Only the private, one-shot PCI transfer may reach the control
+    // engine. Unowned first opens stop before enabling bus mastering.
     // Keep the explicit protection diagnostic available.
     if runtime
         && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
@@ -2745,6 +2773,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             return Err(-95);
         }
         let pci = lease.pci_token();
+        #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+        if lease.device()? == 0x1be0 {
+            unsafe extern "C" {
+                fn nv_rs_gp104_rm_runtime() -> bool;
+            }
+            // SAFETY: read-only module policy. The grant comes separately
+            // from the allocator and the registered PCI owner.
+            if unsafe { nv_rs_gp104_rm_runtime() } {
+                return crate::gp104_residency::compute::runtime::first_open(lease);
+            }
+        }
         // Keep firmware requests outside the register lock. These notes
         // describe host buffers only. No Falcon has consumed them yet.
         // Borrow the result in place. Moving the whole snapshot here
@@ -2777,10 +2816,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 },
             }
         }
-        // ReservationProvider reports candidates; it cannot exclusively
-        // reserve Placement yet. Never stage into that unowned interval.
-        // A successful owner will consume these same inputs in Reservation::prepare.
-        // Distinguish the intentionally closed gate from a Falcon error.
+        // Distinguish lack of a transfer from a Falcon error.
         unsafe { nv_rs_bringup_note(pci, 0x4c47_0304, 1) };
         return Err(-95);
     }

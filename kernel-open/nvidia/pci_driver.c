@@ -26,6 +26,7 @@
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
 extern int nv_rs_gp104_fifo_observe(struct nv_rs_pci *lease, void *scratch);
+extern int nv_rs_gp104_runtime_admit(struct pci_dev *pdev, struct nv_rs_pci *pci);
 extern int nv_rs_gp104_scan_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
 extern int nv_rs_gp104_surface_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
 #include "gp104_dma_observe.h"
@@ -804,7 +805,7 @@ static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
  * node only reads (rmapi_node.h); the lease reference taken at probe is dropped by it. */
 static int nv_rs_rmapi_read32(void *cookie, u64 offset, u32 *value)
 {
-    if (nv_rs_gp104_rm_attach_check() &&
+    if ((nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime()) &&
         offset != 0 && offset != 0xa00 && offset != 0x100ce0)
         return -EOPNOTSUPP;
     return nv_rs_pci_read32(cookie, offset, value);
@@ -899,14 +900,14 @@ static int nv_rs_probe_admitted(struct pci_dev *pdev)
 #ifndef NV_RS_PCI_TEST_EDU
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev);
 
-static bool gp104_other_paths(struct pci_dev *pdev)
+static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
 {
-    return gp104_display_handoff || gp104_pmu_observe || gp104_retained_console ||
+    return gp104_display_handoff != runtime || gp104_pmu_observe || gp104_retained_console ||
            gp104_schedule_window || gp104_nvdec_observe || gp104_nvdec_capacity ||
            gp104_nvdec_qualify || gp104_nvdec_scrub || gp104_vram_check ||
            gp104_acr_check || gp104_fecs_check || gp104_golden_check ||
            gp104_residency_check || gp104_dma_observe || gp104_scan_observe ||
-           gp104_surface_observe || nv_rs_runtime_engines() || nv_rs_live_pci_irq() ||
+           gp104_surface_observe || nv_rs_runtime_engines() != runtime || nv_rs_live_pci_irq() ||
            nv_rs_gp104_cold_topology() || nv_rs_gp104_protection_diagnostic() ||
            nv_rs_pascal_cold_post_unverified() || nv_rs_hardware_inventory() ||
            nv_rs_bringup_level() || nv_rs_bringup_bar1() ||
@@ -915,7 +916,8 @@ static bool gp104_other_paths(struct pci_dev *pdev)
 
 static bool gp104_competing_paths(struct pci_dev *pdev)
 {
-    return nv_rs_gp104_rm_attach_check() || gp104_other_paths(pdev);
+    return nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime() ||
+           gp104_other_paths(pdev, false);
 }
 #endif
 
@@ -940,15 +942,17 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 #ifndef NV_RS_PCI_TEST_EDU
     error = gp104_dispatch(pdev);
     if (error) return error;
-    if (nv_rs_gp104_rm_attach_check()) {
+    if (nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime()) {
         if (!pci_target || strcmp(pci_target, "0000:01:00.0") ||
-            strcmp(pci_name(pdev), pci_target) || gp104_other_paths(pdev) ||
+            strcmp(pci_name(pdev), pci_target) ||
+            (nv_rs_gp104_rm_attach_check() && nv_rs_gp104_rm_runtime()) ||
+            gp104_other_paths(pdev, nv_rs_gp104_rm_runtime()) ||
             !nv_rs_pci_gp104_handoff_allowed(pdev))
             return -EINVAL;
         return nv_rs_probe_selected(pdev, NULL);
     }
 #else
-    if (nv_rs_gp104_rm_attach_check())
+    if (nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime())
         return -EINVAL;
 #endif
     /* Never evict a console via wildcard binding, normal startup or a
@@ -1065,7 +1069,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
 {
-    const bool rm_check = nv_rs_gp104_rm_attach_check();
+    const bool rm_runtime = nv_rs_gp104_rm_runtime();
+    const bool rm_check = nv_rs_gp104_rm_attach_check() || rm_runtime;
     struct nv_rs_gpu_owner *owner;
     struct nv_rs_pci *lease;
     struct nv_rs_probe_info info;
@@ -1073,10 +1078,16 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
 
     if (gp104_nvdec_qualify != !!fw)
         return -EINVAL;
-    error = (fw || rm_check) ? nv_rs_pci_open_gp104_exclusive(pdev, &lease) :
-                               nv_rs_pci_open(pdev, &lease);
+#ifndef NV_RS_PCI_TEST_EDU
+    if (rm_runtime)
+        error = nv_rs_pci_open_gp104_runtime(pdev, &lease);
+    else
+#endif
+        error = (fw || rm_check) ? nv_rs_pci_open_gp104_exclusive(pdev, &lease) :
+                                   nv_rs_pci_open(pdev, &lease);
     if (error) return error;
-    nv_rs_sriov_maybe_unhide_msix(pdev);
+    if (!rm_runtime)
+        nv_rs_sriov_maybe_unhide_msix(pdev);
 #ifdef CONFIG_PCI_IOV
     if (nv_rs_sriov_is_armed() && nv_rs_sriov_is_target_dev(pdev) && !pdev->is_physfn) {
         dev_warn(&pdev->dev,
@@ -1170,7 +1181,19 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
          * success is never evidence that the measurement succeeded. */
         return 0;
     }
-    if (gp104_display_handoff) {
+    if (rm_runtime) {
+#ifndef NV_RS_PCI_TEST_EDU
+        /* stock divergence SD-33. BAR0 is still private. The Rust owner
+         * preflights its complete grant before removing simpledrm. */
+        error = nv_rs_pci_gp104_runtime_ready(lease);
+        if (!error)
+            error = nv_rs_gp104_runtime_admit(pdev, lease);
+        if (error) goto fail_lease;
+#else
+        error = -EINVAL;
+        goto fail_lease;
+#endif
+    } else if (gp104_display_handoff) {
         error = nv_rs_pci_gp104_handoff(lease);
         if (error) goto fail_lease;
         if (gp104_pmu_observe) {

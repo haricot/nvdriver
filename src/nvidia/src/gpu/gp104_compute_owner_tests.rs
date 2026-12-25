@@ -391,3 +391,44 @@ fn retained_closes_producers_and_waits_for_the_published_release() {
         assert!(!held.owner.occupied());
     }
 }
+
+#[test]
+fn rm_control_binds_the_secure_claim_once_and_rejects_foreign_fecs() {
+    let offered = layout(1);
+    let mut slot = residency::Residency::new();
+    let claim = slot
+        .reserve_capture(offered.heap, offered.binding.id.generation)
+        .unwrap();
+    let mut state = DeviceState::default();
+    let c = cache();
+    let cache = c.published(c.owner()).unwrap();
+    let (observed, _) = fixture::discovery(offered.binding, 0xeb100);
+    let (stale, _) = fixture::discovery(layout(2).binding, 0xeb100);
+    let a = observed.allocations();
+    let initial = a.runlists().map(|pair| pair.map(|r| r.start));
+    let mut bases = initial;
+    let mut bind = |words| {
+        state.bind_control(
+            &offered,
+            &claim,
+            words,
+            EngineMemory {
+                userd: offered.userd,
+                dummy: a.dummy().start,
+                runlists: &mut bases,
+                main: a.main_context().start,
+                main_bytes: u64::from(a.main_context_word()),
+                cursor: a.remaining().end,
+            },
+            &cache,
+            4096,
+        )
+    };
+    assert_eq!(bind(&stale), Err(Error::Binding));
+    assert_eq!(bind(&observed), Ok(()));
+    assert_eq!(bind(&observed), Err(Error::Busy));
+    assert!(slot.occupied().is_some());
+    assert!(state.current.is_none());
+    assert!(bases[..7].iter().flatten().all(|&address| address != 0));
+    assert!(bases[7..].iter().flatten().all(|&address| address == 0));
+}

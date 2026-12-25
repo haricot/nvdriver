@@ -104,6 +104,14 @@ MODULE_PARM_DESC(gp104_rm_attach_check,
     "Laboratory only: GP104 RM control client with exclusive BAR0 and no runtime engines");
 bool nv_rs_gp104_rm_attach_check(void) { return gp104_rm_attach_check; }
 
+/* stock divergence SD-33. Policy only. Neither this switch nor a PCI
+ * binding can create a lender's grant or authorize a DMA submission. */
+static bool gp104_rm_runtime;
+module_param(gp104_rm_runtime, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_runtime,
+    "GP104 control-only RM engine under a native allocator and firmware owner");
+bool nv_rs_gp104_rm_runtime(void) { return gp104_rm_runtime; }
+
 static bool preserve_tu106_bar1;
 module_param(preserve_tu106_bar1, bool, 0444);
 MODULE_PARM_DESC(preserve_tu106_bar1, "Opt in to the exact verified TU106 boot-ROM BAR1 plan (default: 0)");

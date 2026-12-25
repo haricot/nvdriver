@@ -3192,6 +3192,34 @@ pub(crate) fn check_runtime_recovery(
 mod recovery_tests {
     use super::{check_runtime_recovery, deactivate_runtime_gpu, LiveEnginePool};
 
+    #[cfg(feature = "host")]
+    #[test]
+    fn gp104_control_rejects_stale_node_and_never_advertises_failed_activation() {
+        use super::{add_test_gpu, lock_test_engine_pool, publish_gp104_control, test_rmapi_node};
+        let _lock = lock_test_engine_pool();
+        let owner = test_rmapi_node();
+        let boot = 0x1340_00a1;
+        let gpu = add_test_gpu(owner.node, 1, 0x1be0, boot);
+        // SAFETY: this test owns the only reference to its private RM node.
+        let node = unsafe { &mut *owner.node };
+        assert_eq!(
+            publish_gp104_control(node, gpu, boot ^ 1, || unreachable!()),
+            Err(-19)
+        );
+        assert_eq!(publish_gp104_control(node, gpu, boot, || Err(-5)), Err(-5));
+        assert!(!node.classes.memory.video_held(gpu));
+        assert_eq!(
+            publish_gp104_control(node, gpu, boot, || Err(-116)),
+            Err(-116)
+        );
+        assert!(node.classes.memory.video_held(gpu));
+        assert_eq!(
+            publish_gp104_control(node, gpu, boot, || unreachable!()),
+            Err(-16)
+        );
+        assert!(node.gpus.facts(gpu).unwrap().video.is_none());
+    }
+
     #[test]
     fn runtime_recovery_blocks_only_the_gpu_with_retained_state() {
         let mut engines = LiveEnginePool::new();
@@ -3841,6 +3869,134 @@ unsafe fn read_p4_ce_topology(
     unsafe { crate::gpu::with_pci_registers(pci, |io| Gp104Topology::read(io, table).ok()) }
 }
 
+/// The control session owns the entire grant. Keep user allocations
+/// blocked even after the narrowed video range becomes visible to RM.
+/// The caller excludes all node users until binding and publication finish.
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[inline(never)]
+fn publish_gp104_control(
+    node: &mut Node,
+    gpu_id: u32,
+    boot0: u32,
+    activate: impl FnOnce() -> Result<nv_rs_core::mmu::vram::LegacyVramLayout, i32>,
+) -> Result<(), i32> {
+    let facts = node.gpus.facts_mut(gpu_id).ok_or(-19)?;
+    if facts.boot0 != boot0 || facts.pci_device_id != 0x1be0_10de {
+        return Err(-19);
+    }
+    let memory = &mut node.classes.memory;
+    if facts.video.is_some()
+        || memory.video_held(gpu_id)
+        || memory.video_extent(gpu_id, 0).is_some()
+    {
+        return Err(-16);
+    }
+    if !memory.hold_video(gpu_id) {
+        return Err(-12);
+    }
+    let layout = match activate() {
+        Ok(layout) => layout,
+        Err(error) => {
+            if error != -116 {
+                memory.clear_video_hold(gpu_id);
+            }
+            return Err(error);
+        }
+    };
+    facts.vram_total_bytes = layout.bytes();
+    facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
+        base: layout.user_base(),
+        last: layout.user_last(),
+    });
+    if let Some(instance) = node.gpus.instance_of(gpu_id) {
+        node.cache.flush(instance as u8);
+    }
+    Ok(())
+}
+
+/// Activate only the RM control session. Do not register UVM, KMS or
+/// userspace USERD mappings. The physical owner supplies both the FECS
+/// measurement and the heap, then checks the exact live allocations.
+///
+/// # Safety
+/// The caller holds ApiGuard and continuous power on the runtime worker.
+/// Retain the physical grant and exclusive selector access through stop.
+/// On -ESTALE the grant must remain quarantined. No other thread may
+/// submit work, reset the device or change power during this session.
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[inline(never)]
+pub(crate) unsafe fn activate_gp104_runtime(
+    lease: &crate::gpu::GpuLease,
+    runtime: &mut crate::gp104_residency::compute::runtime::Runtime,
+) -> Result<(), i32> {
+    // SAFETY: ApiGuard is held, with no node or GPU operation lock.
+    let _node = unsafe { RmapiNodeLockGuard::acquire() };
+    // SAFETY: the powered worker takes the operation lock last.
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let identity = lease.pci_identity()?;
+    if identity.is_virtfn || identity.function != 0 || lease.device()? != 0x1be0 {
+        return Err(-19);
+    }
+    let gpu_id = identity.gpu_id();
+    let boot0 = lease.boot()?.boot0;
+    let (main, layout) = runtime.verified_runtime_layout(&mut guard)?;
+    // SAFETY: the node lock protects the live allocation through publication.
+    let node = unsafe { live_rmapi_node_mut() }.ok_or(-19)?;
+    // SAFETY: the API and node locks exclude all other pool users.
+    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    publish_gp104_control(node, gpu_id, boot0, || {
+        engines.activate_gp104_control(gpu_id, guard.pci_token(), main, layout, |engine| {
+            runtime.bind_engine(&mut guard, engine)
+        })?;
+        Ok(layout)
+    })
+}
+
+/// Withdraw a control session before the owner can release any buffers.
+/// Removal may already have detached the GPU facts while joining this
+/// worker. The engine is still tied to the same powered PCI lease.
+///
+/// # Safety
+/// The successful caller of activate_gp104_runtime holds ApiGuard again
+/// and keeps the physical grant quarantined on any error. `current` is
+/// true only for the continuously verified PCI and allocator generation.
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[inline(never)]
+pub(crate) unsafe fn deactivate_gp104_runtime(
+    lease: &crate::gpu::GpuLease,
+    current: bool,
+) -> Result<(), i32> {
+    // SAFETY: the worker has reacquired ApiGuard before withdrawal.
+    let _node = unsafe { RmapiNodeLockGuard::acquire() };
+    // Even when the operation lock can no longer be taken, remove the
+    // software publication. Do not touch the lost device in that case.
+    let guard = if current {
+        // SAFETY: the worker still has power and holds the outer RM locks.
+        unsafe { lease.lock_register_io() }.ok()
+    } else {
+        None
+    };
+    let pci = lease.pci_token();
+    // SAFETY: both RM locks are held until engine retirement or quarantine.
+    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    let engine = engines.gp104_control_by_pci(pci).ok_or(-116)?;
+    let gpu_id = engine.gpu_id;
+    // SAFETY: the node lock pins the node independently of the engine pool.
+    let Some(node) = (unsafe { live_rmapi_node_mut() }) else {
+        return engine.retire_gp104_control(pci, false);
+    };
+    if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+        facts.video = None;
+    }
+    if let Some(instance) = node.gpus.instance_of(gpu_id) {
+        node.cache.flush(instance as u8);
+    }
+    let may_restore = guard.is_some() && node.classes.memory.video_extent(gpu_id, 0).is_none();
+    engine.retire_gp104_control(pci, may_restore)?;
+    node.classes.memory.clear_video_hold(gpu_id);
+    Ok(())
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using a validated layout derived from real hardware-probed VRAM.
 #[cfg(not(nv_rs_edu_guest))]
@@ -3855,52 +4011,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
     if profile.id == ChipId::Gp104 || !layout.admits_chip(profile.id) {
         return Err(-95);
     }
-    unsafe { publish_legacy_runtime(pci, profile, main_ctx_size, layout) }
-}
-
-/// GP104's only RM publication entry accepts the live reservation, not
-/// caller-supplied geometry. No first-open caller is enabled yet.
-///
-/// # Safety
-/// Caller holds continuous power and the physical grant and keeps the
-/// reservation until runtime teardown. Transfer exclusive VPR selector
-/// access to the published LiveEngine for this entire interval. No other
-/// selector users, reset or power transition may overlap the publication.
-/// Caller has serialized RM publication
-/// and verified FECS context sizing. Lock ordering must be established before
-/// wiring a caller; neither this routine nor its callees may reacquire the
-/// supplied GPU operation guard.
-#[cfg(not(nv_rs_edu_guest))]
-#[allow(dead_code)]
-pub(crate) unsafe fn activate_gp104_runtime(
-    guard: &mut crate::gpu::LockedGpuRegisters,
-    reservation: &crate::gp104_residency::Reservation,
-    observed_main_context_bytes: u32,
-) -> Result<(), i32> {
-    use nv_rs_core::gpu::legacy_hal::chip::{profile_for_chip, ChipId};
-    let layout = reservation
-        .verified_runtime_layout(guard, observed_main_context_bytes)
-        .map_err(|_| -95)?;
-    unsafe {
-        publish_legacy_runtime(
-            guard.pci_token(),
-            profile_for_chip(ChipId::Gp104),
-            u64::from(observed_main_context_bytes),
-            layout,
-        )
-    }
-}
-
-/// Caller holds the applicable RM locks and has validated the heap for the
-/// exact GPU. Keep this private so the GP104 proof cannot be skipped.
-#[cfg(not(nv_rs_edu_guest))]
-unsafe fn publish_legacy_runtime(
-    pci: *mut core::ffi::c_void,
-    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
-    main_ctx_size: u64,
-    layout: nv_rs_core::mmu::vram::LegacyVramLayout,
-) -> Result<(), i32> {
-    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -3915,18 +4025,6 @@ unsafe fn publish_legacy_runtime(
         if gpu_id == u32::MAX {
             return Err(-19);
         }
-        let gp104 = profile.id == ChipId::Gp104;
-        if gp104 {
-            let facts = node.gpus.facts_mut(gpu_id).ok_or(-19)?;
-            // A duplicate legacy activation can otherwise return success
-            // while retaining the previous engine's wider internal cursor.
-            if facts.video.is_some()
-                || (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some()
-                || node.classes.memory.video_extent(gpu_id, 0).is_some()
-            {
-                return Err(-16);
-            }
-        }
         let total_vram = layout.bytes();
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
             gpu_id,
@@ -3940,7 +4038,7 @@ unsafe fn publish_legacy_runtime(
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
         let (legacy_video_last, legacy_pma_base, legacy_pma_limit) =
             nv_rs_core::mmu::vram::uvm_pma_layout(
-                !gp104 && nv_rs_uvm_pma_window_enabled(),
+                nv_rs_uvm_pma_window_enabled(),
                 legacy_floor,
                 legacy_video_last,
             );
@@ -4248,33 +4346,27 @@ unsafe fn publish_legacy_runtime(
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
-        if !gp104 {
-            let legacy_family = nv_rs_core::gpu::chip_arch::ArchFamily::from_boot0_arch(legacy_arch)
-                .unwrap_or(if profile.id.is_pascal() {
-                    nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
-                } else {
-                    nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
-                });
-            let (legacy_pdev_cookie, legacy_bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
-            crate::uvm_interface_ffi::register_live_legacy_gpu(
-                gpu_id,
-                legacy_uuid,
-                legacy_pci_dev_id,
-                total_vram,
-                legacy_family,
-                legacy_arch,
-                legacy_impl,
-                legacy_ecc,
-                legacy_pdev_cookie,
-                legacy_bar0_vaddr,
-                (legacy_pma_base, legacy_pma_limit),
-            );
-            crate::modeset_ffi::register_live_gpu(gpu_id);
-        }
-        // The legacy UVM PMA cursor has an independent physical address
-        // range based on total capacity. Never publish that allocator for
-        // GP104 until it uses bounded, disjoint ownership. Likewise do not
-        // advertise GP104 scanout from this path until display handoff exists.
+        let legacy_family = nv_rs_core::gpu::chip_arch::ArchFamily::from_boot0_arch(legacy_arch)
+            .unwrap_or(if profile.id.is_pascal() {
+                nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
+            } else {
+                nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
+            });
+        let (legacy_pdev_cookie, legacy_bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
+        crate::uvm_interface_ffi::register_live_legacy_gpu(
+            gpu_id,
+            legacy_uuid,
+            legacy_pci_dev_id,
+            total_vram,
+            legacy_family,
+            legacy_arch,
+            legacy_impl,
+            legacy_ecc,
+            legacy_pdev_cookie,
+            legacy_bar0_vaddr,
+            (legacy_pma_base, legacy_pma_limit),
+        );
+        crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
             .is_some_and(|engine| engine.has_pascal_userd_bar1())

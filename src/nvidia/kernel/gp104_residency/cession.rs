@@ -35,7 +35,7 @@ pub(crate) struct Departing<'a> {
 }
 
 impl Departing<'_> {
-    fn check(&self, id: CaptureId) -> Result<Range, i32> {
+    pub(super) fn check(&self, id: CaptureId) -> Result<Range, i32> {
         if self.pdev.is_null() || id.gpu_id != inventory::target_gpu() {
             return Err(-19);
         }
@@ -69,6 +69,21 @@ pub(crate) struct Loan<'a, 'b> {
 }
 
 pub(crate) type Client<'a> = dyn FnMut(&mut probe::RetainedGpu<'_, '_>) -> Result<(), i32> + 'a;
+
+impl Loan<'_, '_> {
+    /// Validate before touching PCI or the display, with the original
+    /// allocator still pinned. Both consumers share the replay ledger.
+    pub(super) fn preflight(&mut self) -> Result<(), i32> {
+        let id = self.inventory.owner.id;
+        self.ledger.consume(id.generation.get())?;
+        let range = self.sender.check(id)?;
+        self.records.collect(self.inventory)?;
+        if self.inventory.check_regions()?.grant_range() != range {
+            return Err(-116);
+        }
+        inventory::check_local_vacancy()
+    }
+}
 
 struct Request<'a, 'b, 'c> {
     loan: &'a mut Loan<'b, 'c>,
@@ -149,14 +164,7 @@ pub(crate) unsafe fn nv_rs_gp104_cede(
     loan: &mut Loan<'_, '_>,
     client: &mut Client<'_>,
 ) -> Result<(), i32> {
-    let id = loan.inventory.owner.id;
-    loan.ledger.consume(id.generation.get())?;
-    let range = loan.sender.check(id)?;
-    loan.records.collect(loan.inventory)?;
-    if loan.inventory.check_regions()?.grant_range() != range {
-        return Err(-116);
-    }
-    inventory::check_local_vacancy()?;
+    loan.preflight()?;
     let pdev = loan.sender.pdev;
     let mut request = Request {
         loan,

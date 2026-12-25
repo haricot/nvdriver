@@ -151,6 +151,18 @@ impl Layout {
         })
     }
 
+    /// Record the projection separately from the grant to keep the kernel
+    /// object free of out-of-line aggregate copies.
+    #[inline(never)]
+    pub fn retain_control(&self, destination: &mut Option<Self>) {
+        *destination = Some(Self {
+            heap: core::hint::black_box(self.heap),
+            binding: core::hint::black_box(self.binding),
+            userd: self.userd,
+            tables: self.tables,
+        });
+    }
+
     pub const fn binding(self) -> Binding {
         self.binding
     }
@@ -386,6 +398,98 @@ pub struct DeviceState {
     fifo: Option<Fifo>,
 }
 
+impl DeviceState {
+    /// Control-only first open uses the secure loader's existing claim.
+    /// Never acquire a second claim on its GPU or enable a launch queue.
+    pub fn bind_control(
+        &mut self,
+        held: &Layout,
+        claim: &residency::Claim,
+        fecs: &super::gp10x_fecs::Discovery,
+        actual: EngineMemory<'_>,
+        cache: &engine_cache::Published<'_>,
+        channels: u32,
+    ) -> Result<(), Error> {
+        if self.current.is_some() || self.fifo.is_some() {
+            return Err(Error::Busy);
+        }
+        let (projection, userd, tables) = claim.graphics().gp104_bar1()?;
+        if (projection, userd, tables) != (held.binding.projection, held.userd, held.tables)
+            || fecs.id() != held.binding.id
+            || fecs.allocations().projection() != projection
+        {
+            return Err(Error::Binding);
+        }
+        bind_fifo(
+            &mut self.fifo,
+            held,
+            fecs.allocations(),
+            actual,
+            cache,
+            channels,
+        )
+    }
+}
+
+#[inline(never)]
+fn bind_fifo(
+    slot: &mut Option<Fifo>,
+    held: &Layout,
+    expected: &gp10x_layout::InitialAllocations,
+    actual: EngineMemory<'_>,
+    cache: &engine_cache::Published<'_>,
+    channels: u32,
+) -> Result<(), Error> {
+    if held.userd != actual.userd
+        || expected.dummy().start != actual.dummy
+        || expected.main_context().start != actual.main
+        || u64::from(expected.main_context_word()) != actual.main_bytes
+        || expected.remaining().end != actual.cursor
+        || expected
+            .runlists()
+            .as_flattened()
+            .iter()
+            .zip(actual.runlists.as_flattened())
+            .any(|(span, &address)| span.start != address)
+    {
+        return Err(Error::AllocationMismatch);
+    }
+    if cache.owner().gpu().0 != held.binding.id.gpu_id || channels != 4096 {
+        return Err(Error::Fifo);
+    }
+    let capacity = init::capacity(channels, None).map_err(|_| Error::Fifo)?;
+    let mut heap = InternalHeap::new(expected.main_context().end, expected.dummy().start)
+        .map_err(|_| Error::Fifo)?;
+    // Initialize the private slot in place. Keeping another complete
+    // FIFO (including the GR state) on the kernel stack exceeds the
+    // frame budget. Each empty interval starts at the arena floor.
+    let floor = expected.main_context().end;
+    *slot = Some(Fifo {
+        queue: LaunchQueue::default(),
+        pending: Cell::new(None),
+        retiring: false,
+        owner: cache.owner(),
+        main_bytes: expected.main_context_word(),
+        spans: [[Range {
+            start: floor,
+            end: floor,
+        }; RUNLIST_BUFFERS]; 7],
+        gr: None,
+        lost: Cell::new(false),
+    });
+    let fifo = slot.as_mut().ok_or(Error::Fifo)?;
+    if Stop::reserve(cache, capacity, &mut heap, &mut fifo.spans).is_err() {
+        *slot = None;
+        return Err(Error::Fifo);
+    }
+    // No partially placed pair is visible on any failure. The scheduler
+    // has exactly seven physical lists. All remaining slots stay unused.
+    for (index, pair) in actual.runlists.iter_mut().enumerate() {
+        *pair = fifo.addresses(index);
+    }
+    Ok(())
+}
+
 pub struct Owner<S = residency::Residency, D = DeviceState> {
     gpu_id: u32,
     residency: S,
@@ -454,63 +558,22 @@ impl<S: BorrowMut<residency::Residency>, D: BorrowMut<DeviceState>> Owner<S, D> 
         cache: &engine_cache::Published<'_>,
         channels: u32,
     ) -> Result<(), Error> {
-        if self.state.borrow().fifo.is_some() {
+        let state = self.state.borrow_mut();
+        if state.fifo.is_some() {
             return Err(Error::Busy);
         }
-        let (held, _) = self.state.borrow().current.as_ref().ok_or(Error::Binding)?;
+        let (held, _) = state.current.as_ref().ok_or(Error::Binding)?;
         if plan.binding() != held.binding || !grants.covers(held.binding.id) {
             return Err(Error::Binding);
         }
-        let expected = plan.allocations();
-        if held.userd != actual.userd
-            || expected.dummy().start != actual.dummy
-            || expected.main_context().start != actual.main
-            || u64::from(expected.main_context_word()) != actual.main_bytes
-            || expected.remaining().end != actual.cursor
-            || expected
-                .runlists()
-                .as_flattened()
-                .iter()
-                .zip(actual.runlists.as_flattened())
-                .any(|(span, &address)| span.start != address)
-        {
-            return Err(Error::AllocationMismatch);
-        }
-        if cache.owner().gpu().0 != self.gpu_id || channels != 4096 {
-            return Err(Error::Fifo);
-        }
-        let capacity = init::capacity(channels, None).map_err(|_| Error::Fifo)?;
-        let mut heap = InternalHeap::new(expected.main_context().end, expected.dummy().start)
-            .map_err(|_| Error::Fifo)?;
-        // Initialize the private slot in place. Keeping another complete
-        // FIFO (including the GR state) on the kernel stack exceeds the
-        // frame budget. Each empty interval starts at the arena floor.
-        let floor = expected.main_context().end;
-        let slot = &mut self.state.borrow_mut().fifo;
-        *slot = Some(Fifo {
-            queue: LaunchQueue::default(),
-            pending: Cell::new(None),
-            retiring: false,
-            owner: cache.owner(),
-            main_bytes: expected.main_context_word(),
-            spans: [[Range {
-                start: floor,
-                end: floor,
-            }; RUNLIST_BUFFERS]; 7],
-            gr: None,
-            lost: Cell::new(false),
-        });
-        let fifo = slot.as_mut().ok_or(Error::Fifo)?;
-        if Stop::reserve(cache, capacity, &mut heap, &mut fifo.spans).is_err() {
-            *slot = None;
-            return Err(Error::Fifo);
-        }
-        // No partially placed pair is visible on any failure. The scheduler
-        // has exactly seven physical lists. All remaining slots stay unused.
-        for (index, pair) in actual.runlists.iter_mut().enumerate() {
-            *pair = fifo.addresses(index);
-        }
-        Ok(())
+        bind_fifo(
+            &mut state.fifo,
+            held,
+            plan.allocations(),
+            actual,
+            cache,
+            channels,
+        )
     }
 
     /// Revalidate the retained assignments before publication and data I/O.

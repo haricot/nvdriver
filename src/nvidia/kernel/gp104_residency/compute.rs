@@ -15,6 +15,9 @@ pub(crate) mod physical;
 #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
 #[path = "regions.rs"]
 pub(crate) mod regions;
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[path = "runtime.rs"]
+pub(crate) mod runtime;
 // gp104_first_open_inputs supplies firmware mocks only, without an RM node.
 #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
 #[path = "active_gr.rs"]

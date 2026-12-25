@@ -88,11 +88,18 @@ pub(crate) struct Reservation {
 #[inline(never)]
 fn check_maxq_engines(io: &mut GpuRegisters) -> Result<(), i32> {
     use nv_rs_core::gpu::{gp104_fifo_observe, gp104_nvdec_ownership::TopologyScratch};
-    let mut scratch = TopologyScratch {
-        masks: [0; 16],
-        words: [0; 64],
+    let mut storage = core::mem::MaybeUninit::<TopologyScratch>::uninit();
+    // SAFETY: TopologyScratch consists entirely of two u32 arrays.
+    // Initialize every word in place before forming any reference. An
+    // array temporary here becomes a 256-byte stack-to-stack copy.
+    let scratch = unsafe {
+        let words = storage.as_mut_ptr().cast::<u32>();
+        for i in 0..core::mem::size_of::<TopologyScratch>() / core::mem::size_of::<u32>() {
+            words.add(i).write(core::hint::black_box(0));
+        }
+        storage.assume_init_mut()
     };
-    gp104_fifo_observe::check_parked(&mut scratch, |r| RegisterIo::read32(io, r).map_err(|_| -5))?;
+    gp104_fifo_observe::check_parked(scratch, |r| RegisterIo::read32(io, r).map_err(|_| -5))?;
     scanout::check_bases(io).map_err(|_| -116)
 }
 
@@ -371,6 +378,42 @@ impl Reservation {
         protections: ProtectionEvidence<'_>,
         request: GeometryRequest,
     ) -> Result<Self, i32> {
+        let mut slot = None;
+        // SAFETY: identical exclusion contract, with a fresh destination.
+        unsafe {
+            Self::install(
+                &mut slot,
+                lease,
+                guard,
+                owner,
+                &snapshot,
+                protections,
+                request,
+            )?
+        };
+        slot.ok_or(-19)
+    }
+
+    /// # Safety
+    /// Same as acquire. Build in place so the kernel never has a second
+    /// stack-sized copy of the secure loader and its GR buffers.
+    #[inline(never)]
+    unsafe fn install(
+        slot: &mut Option<Self>,
+        lease: &GpuLease,
+        guard: &mut LockedGpuRegisters,
+        owner: OwnershipReport,
+        snapshot: &ReservationSnapshot<'_>,
+        protections: ProtectionEvidence<'_>,
+        request: GeometryRequest,
+    ) -> Result<(), i32> {
+        if slot.is_some() {
+            return Err(-16);
+        }
+        let snapshot = ReservationSnapshot {
+            inventory: core::hint::black_box(snapshot.inventory),
+            ..*snapshot
+        };
         let heap = checked_heap(lease, guard, owner, snapshot, protections, request)?;
         let gpu = lease.try_clone()?;
         let claim = guard
@@ -379,12 +422,13 @@ impl Reservation {
             .reserve_capture(heap, owner.id.generation)
             .map_err(reservation_errno)?;
         let placement = claim.placement();
-        let reservation = Self {
+        *slot = Some(Self {
             gpu,
             launch: LaunchState::New,
             claim: Some(claim),
             firmware: None,
-        };
+        });
+        let reservation = slot.as_ref().ok_or(-19)?;
         // Half-open grant includes any alignment gap at the top. Record
         // protected bounds separately from the complete exclusion interval.
         for (i, address) in [
@@ -400,7 +444,7 @@ impl Reservation {
             reservation.note(guard, code, address as u32);
             reservation.note(guard, code + 1, (address >> 32) as u32);
         }
-        Ok(reservation)
+        Ok(())
     }
 
     /// # Safety
@@ -408,7 +452,18 @@ impl Reservation {
     /// to the corresponding Falcons in this GPU's current powered generation.
     pub(crate) unsafe fn prepare(
         &mut self,
-        inputs: gp10x_secure::Inputs,
+        mut inputs: gp10x_secure::Inputs,
+        modes: SignatureModes,
+    ) -> Result<(), i32> {
+        // SAFETY: the same inputs and the same powered generation.
+        unsafe { self.prepare_in_place(&mut inputs, modes) }
+    }
+
+    /// # Safety
+    /// Same as prepare. The first attempt consumes the firmware handles.
+    unsafe fn prepare_in_place(
+        &mut self,
+        inputs: &mut gp10x_secure::Inputs,
         modes: SignatureModes,
     ) -> Result<(), i32> {
         let claim = self.claim.as_ref().ok_or(-19)?;
@@ -416,13 +471,13 @@ impl Reservation {
             return Err(-16);
         }
         self.gpu.identity()?;
-        self.firmware = Some(gp10x_secure::prepare_gp104(
+        gp10x_secure::prepare_gp104(
+            &mut self.firmware,
             &self.gpu,
             inputs,
             claim.placement(),
             modes,
-        )?);
-        Ok(())
+        )
     }
 
     /// # Safety

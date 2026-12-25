@@ -28,10 +28,10 @@ unsafe extern "C" {
 
 /// No generic BAR writer during transfer. Linux also checks the owning
 /// task, power and register aperture under the PCI access lock on each I/O.
-struct Access<'a> {
-    lease: &'a GpuLease,
-    ticket: u64,
-    io: &'a mut GpuRegisters,
+pub(super) struct Access<'a> {
+    pub(super) lease: &'a GpuLease,
+    pub(super) ticket: Option<u64>,
+    pub(super) io: &'a mut GpuRegisters,
 }
 
 impl gp10x_probe::Io for Access<'_> {
@@ -52,7 +52,13 @@ impl gp10x_probe::Io for Access<'_> {
 
 impl window::Io for Access<'_> {
     fn owned(&mut self) -> Result<(), i32> {
-        check_ticket(self.lease, self.ticket)
+        match self.ticket {
+            Some(ticket) => check_ticket(self.lease, ticket),
+            #[cfg(any(not(test), feature = "host"))]
+            None => super::runtime::current(self.lease),
+            #[cfg(all(test, not(feature = "host")))]
+            None => Err(-95),
+        }
     }
 
     // The registered owner has no Laboratory note stream.
@@ -120,7 +126,7 @@ unsafe impl Exclusion for Physical {
         };
         let mut access = Access {
             lease,
-            ticket: self.ticket,
+            ticket: Some(self.ticket),
             io,
         };
         // Retained has closed the only borrower before entering here.
@@ -164,7 +170,7 @@ unsafe impl Exclusion for Physical {
         }
         let mut access = Access {
             lease,
-            ticket: self.ticket,
+            ticket: Some(self.ticket),
             io,
         };
         self.parked
@@ -269,7 +275,7 @@ impl Storage<'_, Physical> {
         let io = guard.gp104_residency_io().1;
         let mut access = Access {
             lease: self.lease,
-            ticket,
+            ticket: Some(ticket),
             io,
         };
         let cycle = handoff::protection_cycle(&mut access)?;

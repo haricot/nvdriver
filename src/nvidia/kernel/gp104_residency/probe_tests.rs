@@ -4,6 +4,8 @@ use super::*;
 use probe::{Handover, Ledger};
 
 include!("cession_tests.rs");
+#[path = "runtime_tests.rs"]
+mod runtime_tests;
 
 unsafe extern "C" {
     fn fixture_probe_gpu(gpu: *mut c_void, fault: u32);

@@ -51,6 +51,7 @@ if [[ $mode == prepare ]]; then
         [[ $(modinfo -F name "$ko") == nvidia_rs ]]
         modinfo -F parm "$ko" | grep '^gp104_display_handoff:'
         modinfo -F parm "$ko" | grep '^gp104_rm_attach_check:'
+        modinfo -F parm "$ko" | grep '^gp104_rm_runtime:'
         modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
         modinfo -F parm "$ko" | grep '^gp104_dma_observe:'
         modinfo -F parm "$ko" | grep '^gp104_scan_observe:'

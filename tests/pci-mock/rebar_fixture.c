@@ -124,6 +124,14 @@ static void reset_rebar_mocks(struct pci_dev *p)
     dev_errs = 0;
 }
 
+static void gp104_config_bars(struct pci_dev *p)
+{
+    p->config_bars[0] = pci_bus_address(p, 0);
+    p->config_bars[1] = pci_bus_address(p, 1) | PCI_BASE_ADDRESS_MEM_TYPE_64;
+    p->config_bars[2] = pci_bus_address(p, 1) >> 32;
+    p->config_bars[3] = pci_bus_address(p, 3);
+}
+
 static void check_gp104_compute(struct pci_dev *p)
 {
     const int original_handoffs = handoffs;
@@ -134,10 +142,7 @@ static void check_gp104_compute(struct pci_dev *p)
     p->pcie = true;
     p->resource[1].start += 1ULL << 32;
     set_bar_len(&p->resource[1], 256ULL << 20);
-    p->config_bars[0] = pci_bus_address(p, 0);
-    p->config_bars[1] = pci_bus_address(p, 1) | PCI_BASE_ADDRESS_MEM_TYPE_64;
-    p->config_bars[2] = pci_bus_address(p, 1) >> 32;
-    p->config_bars[3] = pci_bus_address(p, 3);
+    gp104_config_bars(p);
     rebar_vga_default = p;
     CHECK(nv_rs_pci_open_gp104_compute(p, &lease) == -ENODEV && !lease);
     rebar_vga_default = NULL;
@@ -320,6 +325,134 @@ static void check_gp104_compute(struct pci_dev *p)
     p->resource[1].start -= 1ULL << 32;
     set_bar_len(&p->resource[1], 256ULL << 20);
     p->pcie = false;
+    reset_rebar_mocks(p);
+}
+
+static void check_gp104_runtime(struct pci_dev *p)
+{
+    struct nv_rs_pci *lease, retained = {.pdev = p, .removed = true};
+    struct nv_rs_gp104_screen screen = {.base = 1};
+    const unsigned int clears = p->master_clears;
+    const int initial = handoffs;
+    u32 value;
+
+    p->pcie = true;
+    gp104_config_bars(p);
+    CHECK(nv_rs_pci_open_gp104_runtime(p, &lease) == -ENODEV && !lease);
+    rebar_vga_default = p;
+    retained_pci = &retained;
+    CHECK(nv_rs_pci_open_gp104_runtime(p, &lease) == -EBUSY && !lease);
+    retained_pci = NULL;
+    rebar_pci_cmd = PCI_COMMAND_MASTER;
+    CHECK(nv_rs_pci_open_gp104_runtime(p, &lease) == -ESTALE && !lease);
+    rebar_pci_cmd |= PCI_COMMAND_MEMORY;
+    CHECK(!nv_rs_pci_open_gp104_runtime(p, &lease));
+    CHECK(!p->enables && p->region == 2 && !mock_pm_pins && !acquired);
+    CHECK(!nv_rs_pci_read32(lease, 0, &value) && !p->cfg_held);
+    CHECK(nv_rs_pci_write32(lease, 0, 0) == -EACCES);
+    CHECK(nv_rs_pci_bus_master(lease, false) == -EACCES);
+    CHECK(nv_rs_pci_quiesce_dma(lease) == -EACCES);
+    CHECK(nv_rs_pci_dma_acquire(lease, 32) == -EBUSY);
+    CHECK(nv_rs_pci_gp104_runtime_begin(lease, &screen) == -ENODEV && !screen.base);
+    CHECK(nv_rs_pci_gp104_handoff(lease) == -EINVAL);
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    CHECK(!nv_rs_pci_gp104_runtime_ready(lease));
+    p->config_bars[3] ^= 0x1000;
+    CHECK(nv_rs_pci_gp104_runtime_handoff(lease) == -ESTALE);
+    gp104_config_bars(p);
+    mock_children = 2;
+    CHECK(nv_rs_pci_gp104_runtime_ready(lease) == -ESTALE);
+    mock_children = 1;
+#else
+    CHECK(nv_rs_pci_gp104_runtime_ready(lease) == -EOPNOTSUPP);
+    CHECK(nv_rs_pci_gp104_runtime_handoff(lease) == -EOPNOTSUPP);
+#endif
+    /* No independent grant. Unwind the actual unpublished probe. */
+    nv_rs_gp104_release_private(lease);
+    CHECK(handoffs == initial && !acquired && !p->region && !p->enables);
+    CHECK(p->master_clears == clears && (rebar_pci_cmd & PCI_COMMAND_MASTER));
+#ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
+    CHECK(!nv_rs_pci_open_gp104_exclusive(p, &lease));
+    CHECK(nv_rs_pci_gp104_runtime_handoff(lease) == -EINVAL && handoffs == initial);
+    nv_rs_pci_put(lease);
+    for (int fault = 0; fault <= 8; ++fault) {
+        u64 token, mapping;
+        const unsigned int before = p->master_clears;
+
+        mock_children = 1;
+        rebar_pci_cmd |= PCI_COMMAND_MASTER;
+        CHECK(!nv_rs_pci_open_gp104_runtime(p, &lease));
+        CHECK(!nv_rs_pci_gp104_runtime_ready(lease));
+        CHECK(!nv_rs_pci_gp104_runtime_handoff(lease));
+        CHECK(!mock_children && p->enables == 1 && acquired == 10 && mock_pm_pins == 1);
+        CHECK(p->master_clears == before && (rebar_pci_cmd & PCI_COMMAND_MASTER));
+        CHECK(nv_rs_pci_gp104_runtime_handoff(lease) == -EINVAL);
+        CHECK(nv_rs_pci_gp104_compute_begin(lease, &token) == -ENODEV && !token);
+        CHECK(nv_rs_pci_gp104_runtime_begin(lease, &screen) == -EBUSY && !screen.base);
+        CHECK(!nv_rs_pci_dma_acquire(lease, 32));
+        CHECK(nv_rs_pci_dma_acquire(lease, 32) == -EBUSY);
+        CHECK(!lease->gp104_task && !nv_rs_pci_read32(lease, 0, &value));
+        if (fault == 1) {
+            sysfb_primary_display.screen.lfb_width--;
+            CHECK(nv_rs_pci_gp104_runtime_begin(lease, &screen) == -ESTALE);
+            sysfb_primary_display.screen.lfb_width++;
+            CHECK(!screen.base && !p->cfg_held && p->master_clears == before);
+            CHECK(nv_rs_pci_gp104_runtime_begin(lease, &screen) == -EBUSY);
+        } else {
+            CHECK(!nv_rs_pci_gp104_runtime_begin(lease, &screen));
+            CHECK(p->cfg_held && p->master_clears == before + 1);
+            CHECK(screen.base == 0xc1000000 && screen.resource_bytes == 8294400);
+            CHECK(!nv_rs_pci_gp104_runtime_current(lease) && fixture_pci_module_refs == 1);
+            if (!fault) {
+                CHECK(nv_rs_pci_gp104_compute_end(lease, lease->gp104_ticket) == -ESTALE);
+                CHECK(nv_rs_pci_gp104_bootfb_owned(lease, 0xc0000000, &screen) == -ESTALE);
+                CHECK(nv_rs_pci_bar0_info(lease, &mapping, &mapping, &mapping) == -ENODEV);
+                CHECK(nv_rs_pci_bus_master(lease, true) == -EACCES);
+                CHECK(nv_rs_pci_bar2_map(lease, 4096) == -ENODEV);
+                CHECK(nv_rs_pci_bar1_map(lease, 0, 0x200000) == -EACCES);
+                CHECK(nv_rs_pci_bar1_map(lease, 0x200000, 4096) == -EACCES);
+                CHECK(!nv_rs_pci_bar1_map(lease, 0x200000, 0x200000));
+                CHECK(!nv_rs_pci_bar1_read32(lease, 0, &value));
+                CHECK(nv_rs_pci_bar1_write32(lease, 0, 0) == -EACCES);
+                CHECK(nv_rs_pci_bar1_read32(lease, 0x200000, &value) == -ERANGE);
+                current = NULL;
+                CHECK(nv_rs_pci_bar1_read32(lease, 0, &value) == -EACCES);
+                nv_rs_pci_bar1_unmap(lease);
+                CHECK(nv_rs_pci_gp104_runtime_end(lease) == -EACCES);
+                current = p;
+                CHECK(p->mappings == 2 && nv_rs_pci_gp104_runtime_end(lease) == -EBUSY);
+                nv_rs_pci_bar1_unmap(lease);
+                CHECK(p->mappings == 1 && nv_rs_pci_bar1_map(lease, 0x200000, 0x200000) == -EACCES);
+                CHECK(!nv_rs_pci_gp104_runtime_drain(lease));
+                CHECK(!nv_rs_pci_gp104_runtime_end(lease));
+                CHECK(!p->cfg_held && !fixture_pci_module_refs && acquired == 10);
+            } else {
+                if (fault == 2) p->config_bars[1] ^= 0x1000;
+                if (fault == 3) nv_rs_pci_gp104_compute_revoke(lease);
+                if (fault == 4) nv_rs_pci_advance_suspend_dma_gen(lease);
+                if (fault == 5) rebar_pci_cmd |= PCI_COMMAND_MASTER;
+                if (fault == 6) sysfb_primary_display.screen.lfb_base++;
+                if (fault == 7) rebar_vga_default = NULL;
+                if (fault == 8) mock_children = 1;
+                CHECK(nv_rs_pci_gp104_runtime_current(lease) < 0);
+                CHECK(!p->cfg_held && lease->refs.count == 2 && fixture_pci_module_refs);
+                if (fault == 6) sysfb_primary_display.screen.lfb_base--;
+                rebar_vga_default = p;
+                gp104_config_bars(p);
+                CHECK(nv_rs_pci_gp104_runtime_end(lease) == -ESTALE);
+                /* Test-only destruction of the quarantined pins. */
+                nv_rs_pci_put(lease);
+                module_put(THIS_MODULE);
+            }
+        }
+        CHECK(nv_rs_pci_gp104_runtime_current(lease) == -ESTALE);
+        drop_preparation(lease);
+        CHECK(!acquired && !p->region && !mock_pm_pins && !p->enables && !backups);
+    }
+    mock_children = 1;
+#endif
+    p->pcie = false;
+    requests = handoffs = 0;
     reset_rebar_mocks(p);
 }
 
@@ -548,6 +681,7 @@ int main(void)
     CHECK(nv_rs_pci_open_gp104_exclusive(&p, &lease) == -EINVAL && !lease);
     enable_resizable_bar = false;
     check_gp104_compute(&p);
+    check_gp104_runtime(&p);
     check_gp104_rm_attach();
     rebar_vga_default = &p;
     /* A failed exclusive request must never fall back to pci_request_region.

@@ -161,6 +161,9 @@ impl Projection {
 
     /// Numerically preflight the observed 32-bit FECS size word.
     /// No implicit default, no readiness proof, no MMIO or state mutation.
+    // Let the runtime's validation-only caller discard the 512-byte runlist
+    // array before code generation. An out-of-line return calls memcpy.
+    #[inline(always)]
     pub fn preflight(self, main_context_word: u32) -> Result<InitialAllocations, Error> {
         if main_context_word < INTERNAL_GRANULE as u32
             || main_context_word == u32::MAX
