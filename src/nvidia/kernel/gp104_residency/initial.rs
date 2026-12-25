@@ -6,16 +6,11 @@ use crate::pci::LinuxPci;
 use core::{mem::MaybeUninit, num::NonZeroU64};
 use nv_rs_core::{
     fifo::load::gp104::window,
-    gpu::{
-        gp104_acr_lifecycle::MaxqAcrReservation, gp104_vram_check::GP104_STAGE_BASE,
-        vbios_devinit::gp104_posted_capacity,
-    },
+    gpu::{gp104_acr_lifecycle::MaxqAcrReservation, gp104_vram_check::GP104_STAGE_BASE},
     mmu::{
         gp10x_geometry::ReservationInventory,
         gp10x_probe,
         gp10x_reservations::{maxq, CaptureId, Evidence::Confirmed, Wpr1Observation},
-        gp10x_vram::Gp10xCapacity,
-        placement,
         vram::Range,
     },
     rmapi::gp10x_layout::USER_GRANULE,
@@ -45,58 +40,25 @@ const REQUEST: GeometryRequest = GeometryRequest {
     min_user_bytes: USER_GRANULE,
 };
 
-struct Passive<'a>(&'a mut LinuxPci);
-
-impl gp10x_probe::Io for Passive<'_> {
-    type Error = i32;
-    fn read32(&mut self, offset: u32) -> Result<u32, i32> {
-        self.0.read(u64::from(offset))
-    }
-    fn write32(&mut self, _: u32, _: u32) -> Result<(), i32> {
-        Err(-13)
-    }
-}
-impl window::Io for Passive<'_> {
-    fn owned(&mut self) -> Result<(), i32> {
-        // Exclusive BAR0. The adapter checks PCI, power and configuration
-        // inside each read. No access to the framebuffer in this phase.
-        gp104_posted_capacity(self.0).map(|_| ())
-    }
-    fn note(&mut self, _: u32, _: u32) {}
-}
-
 pub(super) struct Survey {
-    capacity: Gp10xCapacity,
-    ltc: u32,
-    cycle: handoff::ProtectionCycle,
+    pub(super) posted: posted::Posted,
     fwsec: Range,
     vpr: Range,
     firmware: [Range; 2],
     withheld: [Range; 2],
 }
 
-fn descriptor(io: &mut impl RegisterIo) -> Result<(Gp10xCapacity, u32, Region), i32> {
-    scanout::check_bases(io).map_err(|_| -116)?;
-    let capacity = gp104_posted_capacity(io)?;
-    let ltc = io.read32(placement::LTC_COUNT).map_err(|_| -5)?;
-    let raw = io.read32(placement::FRAMEBUFFER_RANGE).map_err(|_| -5)?;
-    let original = placement::gp104_initial_region(ltc, raw).map_err(|_| -5)?;
-    if raw != 0x208
-        || capacity.raw() != raw
-        || capacity.addressable_bytes() != maxq::TOP
-        || original.base != 0
-        || original.limit != maxq::TOP - 1
-    {
-        return Err(-116);
-    }
-    Ok((capacity, ltc, original))
-}
-
 impl Survey {
     #[inline(never)]
-    fn capture(io: &mut LinuxPci, table: &mut RegionTable) -> Result<Self, i32> {
-        let (capacity, ltc, original) = descriptor(io)?;
-        let cycle = handoff::protection_cycle(&mut Passive(io))?;
+    fn capture<'a>(
+        io: &mut LinuxPci,
+        ledger: &mut probe::Ledger,
+        table: &mut RegionTable,
+        slot: &'a mut MaybeUninit<Self>,
+    ) -> Result<&'a mut Self, i32> {
+        let (posted, original) = posted::Posted::capture(io, ledger)?;
+        let capacity = posted.capacity;
+        let cycle = posted.cycle;
         let regs = cycle.snapshot;
         let envelope = regs.protection_envelope(maxq::TOP);
         if !cycle.firmware_boot(maxq::TOP)
@@ -177,15 +139,15 @@ impl Survey {
                 })
                 .map_err(|_| -28)?;
         }
-        Ok(Self {
-            capacity,
-            ltc,
-            cycle,
+        // Construct the survey in its final slot. Returning the aggregate
+        // through the probe would require a kernel memcpy.
+        Ok(slot.write(Self {
+            posted,
             fwsec,
             vpr,
             firmware,
             withheld,
-        })
+        }))
     }
 
     fn id(&self) -> CaptureId {
@@ -199,25 +161,13 @@ impl Survey {
 
     pub(super) fn check(&self, input: &Inventory<'_>) -> Result<Range, i32> {
         if input.owner.id != self.id()
-            || input.registers != self.cycle.snapshot
-            || input.snapshot.capacity != self.capacity
+            || input.registers != self.posted.cycle.snapshot
+            || input.snapshot.capacity != self.posted.capacity
             || input.request != REQUEST
         {
             return Err(-116);
         }
         Ok(ARENA)
-    }
-
-    pub(super) fn revalidate(
-        &self,
-        io: &mut GpuRegisters,
-        cycle: handoff::ProtectionCycle,
-    ) -> Result<(), i32> {
-        let (capacity, ltc, _) = descriptor(io)?;
-        if capacity != self.capacity || self.ltc != ltc || self.cycle != cycle {
-            return Err(-116);
-        }
-        Ok(())
     }
 
     // A cold firmware image still has its locked, aligned WPR2/VPR.
@@ -250,7 +200,7 @@ impl Survey {
             ticket: None,
         };
         let before = handoff::protection_cycle(&mut access)?;
-        self.revalidate(access.io, before)?;
+        self.posted.revalidate(access.io, before)?;
         let window::InitialScrubReport { scrub: report, vpr } = run()?;
         current(lease)?;
         let after = handoff::protection_cycle(&mut access)?;
@@ -266,7 +216,7 @@ impl Survey {
         {
             return Err(-116);
         }
-        self.cycle = after;
+        self.posted.cycle = after;
         Ok(())
     }
 
@@ -293,12 +243,12 @@ impl Survey {
             io,
             ticket: None,
         })?;
-        self.revalidate(io, cycle)?;
+        self.posted.revalidate(io, cycle)?;
         if !cycle.inactive() {
             return Err(-16);
         }
         current(lease)?;
-        let capacity = self.capacity;
+        let capacity = self.posted.capacity;
         let registers = cycle.snapshot;
         let vpr = Some(core::slice::from_ref(&self.vpr));
         // Only this fresh allocator can have clients in the boot arena.
@@ -367,10 +317,12 @@ impl Slot {
     unsafe fn admit(&mut self, pci: *mut c_void) -> Result<(), i32> {
         inventory::check_local_vacancy()?;
         // SAFETY: caller provides the private live BAR0 lease through return.
-        let survey =
-            unsafe { LinuxPci::with_probe_bar(pci, |io| Survey::capture(io, &mut self.regions))? };
+        let survey = unsafe {
+            LinuxPci::with_probe_bar(pci, |io| {
+                Survey::capture(io, &mut self.ledger, &mut self.regions, &mut self.survey)
+            })?
+        };
         self.ledger.consume(survey.id().generation.get())?;
-        self.survey.write(survey);
         self.ledger.quarantined = true;
         // SAFETY: only the exact, separately requested firmware handoff.
         // The adapter rechecks the primary child before removing it.
@@ -504,8 +456,13 @@ pub(in super::super) fn exercise_initial(
     let mut ledger = probe::Ledger::new();
     // SAFETY: synthetic serial device and plain u32 sampling arrays.
     let mut samples = unsafe { MaybeUninit::zeroed().assume_init() };
-    let mut survey =
-        unsafe { LinuxPci::with_probe_bar(pci, |io| Survey::capture(io, &mut regions))? };
+    let mut slot = MaybeUninit::uninit();
+    // SAFETY: this fixture holds the live mock BAR through the capture.
+    let survey = unsafe {
+        LinuxPci::with_probe_bar(pci, |io| {
+            Survey::capture(io, &mut ledger, &mut regions, &mut slot)
+        })?
+    };
     ledger.consume(survey.id().generation.get())?;
     ledger.quarantined = true;
     // SAFETY: the serial fixture owns the PCI mock for this callback.
@@ -525,7 +482,7 @@ pub(in super::super) fn exercise_initial(
             ledger: &mut ledger,
             inventory,
             scheduler,
-            origin: Origin::Initial(&survey),
+            origin: Origin::Initial(survey),
         },
         firmware,
     );

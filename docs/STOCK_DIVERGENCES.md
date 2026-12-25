@@ -108,6 +108,28 @@ after a successful engine start. The log records the stop result because
 the last `fput` can occur after `close` returns. Loss of continuity
 prevents reuse.
 
+For the GX501 transfer profile the lender supplies a pinned allocation
+and its records. The recipient owns the signed firmware lifecycle. Stock
+builds the descriptor before splitting it for reservations. In particular
+`_nv043988rm` reports capacity and properties, and `_nv044000rm` finds
+one containing entry. Neither operation transfers a previous owner's
+resources. Before removing the console we compare the free descriptor
+with the posted board, require inactive protections and check the raw
+FwSec and protection words. Under the powered PCI lock we compare the
+entire cycle including selector positions and permissions before parking.
+An interrupted indexed read can advance a selector even before handoff.
+An unverified cycle keeps the lender in quarantine with no offer replay.
+
+The only accepted transfer for this profile covers 13 MiB ending at
+`GP104_STAGE_BASE`. Its upper 8 MiB retain the SD-34 boot geometry.
+The extra 5 MiB cover the resident GR and CE placement measured in the
+host model. One claim and one generation exclude the entire allocation
+through retirement. ACR, BAR1, runlists, MAIN and the control engine
+remain bounded by the original boot floor. A FECS size that pushes
+MAIN below that floor fails before engine publication. Passing a full
+13 MiB binding directly to the initial firmware check still returns
+`-ESTALE`. Neither mode enables bus mastering or user submissions.
+
 **Open.** The transfer profile still requires an external allocator.
 Without an offer it returns `-EOPNOTSUPP` before display takeover.
 SD-34 handles a separate initial boot. The diagnostic loan and an

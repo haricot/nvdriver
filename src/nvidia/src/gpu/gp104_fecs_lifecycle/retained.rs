@@ -113,6 +113,18 @@ impl Firmware {
         Ok(())
     }
 
+    /// SD-33. The PCI recipient has validated a separate allocator's
+    /// complete grant. Never infer that grant from a boot binding.
+    pub fn preflight_transfer(
+        &self,
+        layout: &crate::gpu::gp104_compute::Layout,
+    ) -> Result<(), i32> {
+        if self.phase != Phase::Fresh || !layout.maxq_transfer() {
+            return Err(-116);
+        }
+        Ok(())
+    }
+
     fn enter(&mut self, from: Phase) -> Result<(), i32> {
         if self.phase != from {
             return Err(-116);

@@ -4,6 +4,7 @@
 //! register writes, scheduling, native publication or implicit release here.
 use super::{
     bar0_poll::is_pri_fault_word,
+    gp104_acr_lifecycle::MaxqAcrReservation,
     gp104_fecs_lifecycle as gr,
     gp104_nvdec_ownership::{Observation, Origin},
     gp104_vram_check::GP104_STAGE_BASE,
@@ -87,6 +88,12 @@ pub struct Layout {
 }
 
 impl Layout {
+    // Stock divergence SD-33. This is the size of one independently
+    // transferred allocation, never an extension of the boot allocator.
+    const RESIDENT_BYTES: u64 = 13 << 20;
+    const BOOT_FLOOR: u64 =
+        GP104_STAGE_BASE - MaxqAcrReservation::BOOT_BYTES + gp10x_layout::USER_GRANULE;
+
     pub fn from_inventory(
         capacity: Gp10xCapacity,
         owner: OwnershipReport,
@@ -181,6 +188,62 @@ impl Layout {
     }
     pub const fn tables(self) -> Range {
         self.tables
+    }
+
+    // A transfer covers the entire descending arena, including its
+    // secure tail. Keep the original boot floor for ACR, BAR1 and the
+    // initial engine allocations. Only later consumers may descend lower.
+    pub(super) fn maxq_transfer(&self) -> bool {
+        let span = self.grant_range();
+        if span.end != GP104_STAGE_BASE
+            || span.start != GP104_STAGE_BASE - Self::RESIDENT_BYTES
+            || self.heap.user_bytes() != gp10x_layout::USER_GRANULE
+            || self.heap.internal().start != span.start + gp10x_layout::USER_GRANULE
+        {
+            return false;
+        }
+        let Some((placement, graphics)) = Placement::split(self.heap) else {
+            return false;
+        };
+        Some(placement) == Placement::place(Self::BOOT_FLOOR, GP104_STAGE_BASE)
+            && self.tables.start >= Self::BOOT_FLOOR
+            && self.matches_bar1(graphics)
+    }
+
+    fn matches_bar1(&self, graphics: Projection) -> bool {
+        graphics.gp104_bar1() == Ok((self.binding.projection, self.userd, self.tables))
+    }
+
+    /// Validate the installed secure reservation before the first firmware
+    /// store. A matching GPU and an occupied slot alone are insufficient.
+    pub fn matches_claim(&self, claim: &residency::Claim) -> bool {
+        Placement::split(self.heap) == Some((claim.placement(), claim.graphics()))
+            && self.matches_bar1(claim.graphics())
+    }
+
+    /// MAIN is allocated last, after the dummy page and all runlist pairs.
+    /// Compare the actual rounded cursor, retaining the control profile's
+    /// one-frame guard even when the transferred heap extends below it.
+    pub fn fits_maxq_boot(&self, initial: &gp10x_layout::InitialAllocations) -> bool {
+        initial.projection() == self.binding.projection
+            && initial.remaining().end >= Self::BOOT_FLOOR
+            && self.heap.internal().end == GP104_STAGE_BASE
+    }
+
+    /// Keep the full claim private. The RM control engine receives the
+    /// original 8 MiB bounds even on a separately attested 13 MiB grant.
+    pub fn maxq_control_layout(
+        &self,
+        verified: LegacyVramLayout,
+        initial: &gp10x_layout::InitialAllocations,
+    ) -> Option<LegacyVramLayout> {
+        let (_, graphics) = Placement::split(self.heap)?;
+        if !self.fits_maxq_boot(initial)
+            || LegacyVramLayout::from_gp104_projection(graphics)? != verified
+        {
+            return None;
+        }
+        verified.gp104_boot_tail(Self::BOOT_FLOOR)
     }
 
     /// Keep all three global buffers mapped for as long as any copy of MAIN
@@ -413,10 +476,9 @@ impl DeviceState {
         if self.current.is_some() || self.fifo.is_some() {
             return Err(Error::Busy);
         }
-        let (projection, userd, tables) = claim.graphics().gp104_bar1()?;
-        if (projection, userd, tables) != (held.binding.projection, held.userd, held.tables)
+        if !held.matches_claim(claim)
             || fecs.id() != held.binding.id
-            || fecs.allocations().projection() != projection
+            || fecs.allocations().projection() != held.binding.projection
         {
             return Err(Error::Binding);
         }

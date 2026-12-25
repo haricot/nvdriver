@@ -16,6 +16,10 @@ unsafe impl FirmwareOwner for NoLaunch {
             Err(-95)
         }
     }
+    fn preflight_transfer(&self, layout: &Layout) -> Result<(), i32> {
+        self.preflight(layout.binding())?;
+        firmware::MaxqFirmware::init(&mut MaybeUninit::uninit()).preflight_transfer(layout)
+    }
     fn modes(&mut self, _: &mut LockedGpuRegisters) -> Result<SignatureModes, i32> {
         Ok(SignatureModes {
             sec2_debug: false,
@@ -63,36 +67,130 @@ fn runtime_rejects_missing_owner_without_display_or_master_changes() {
 
 #[test]
 fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum SampleDrift {
+        Ltc,
+        Posted,
+        Capacity,
+        FwSec,
+        Wpr,
+        Vpr,
+        Scanout,
+        Unreadable,
+        InterruptedVpr,
+        InvalidCursor,
+        Generation,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum TransferCase {
+        Fifo(usize),
+        Vram,
+        Display,
+        FirmwareList,
+        NoRecovery,
+        Before(SampleDrift),
+        After(SampleDrift),
+        RotateWpr,
+        RotateVpr,
+        Revoked,
+        Success,
+        RetireGeneration,
+        Pmu,
+        Sec2,
+        PmuDma,
+    }
+    use TransferCase::*;
+    // Repeat the same discrepancies on either side of the PCI handoff.
+    // Only the second set must retain the lease in quarantine.
+    let samples = [
+        SampleDrift::Ltc,
+        SampleDrift::Posted,
+        SampleDrift::Capacity,
+        SampleDrift::FwSec,
+        SampleDrift::Wpr,
+        SampleDrift::Vpr,
+        SampleDrift::Scanout,
+        SampleDrift::Unreadable,
+        SampleDrift::InterruptedVpr,
+        SampleDrift::InvalidCursor,
+        SampleDrift::Generation,
+    ];
+    let cases = (0..7)
+        .map(Fifo)
+        .chain([
+            Vram,
+            Display,
+            FirmwareList,
+            NoRecovery,
+            RotateWpr,
+            RotateVpr,
+            Revoked,
+            Success,
+            RetireGeneration,
+            Pmu,
+            Sec2,
+            PmuDma,
+        ])
+        .chain(samples.into_iter().flat_map(|x| [Before(x), After(x)]));
     crate::rmapi_node::with_vacant_node_for_test(|| {
-        for case in 0..=15 {
-            let accepted = case == 12;
-            let writes = match case {
-                12 => 14,
-                13..=15 => 7,
-                _ => 0,
+        for case in cases {
+            let (opened, writes, expected_step) = match case {
+                Success => (1, 14, 13),
+                RetireGeneration => (1, 7, 3),
+                Pmu | Sec2 | PmuDma => (1, 7, 7),
+                After(_) | RotateWpr | RotateVpr | Revoked => (1, 0, 0),
+                _ => (0, 0, 0),
             };
             board_unlocked(writes, |pci, raw| {
                 // SAFETY: the serial fixture owns the GPU through this callback.
                 let lease = unsafe { GpuLease::acquire_pinned(raw) }.unwrap();
                 let mut scheduler = scheduler();
-                let mut regions = table();
+                let mut regions = resident_table();
+                let original = regions;
                 let mut scratch = RegionTable::new();
-                let mut input = inventory(&mut regions, &mut scratch);
+                let mut input = resident_inventory(&mut regions, &mut scratch);
                 let layout = input.stage_regions().unwrap();
+                assert_eq!(layout.grant_range(), RESIDENT);
+                assert_eq!(RESIDENT.end - RESIDENT.start, 13 << 20);
                 configure(0, input.registers);
+                set(0x12006c, 4);
                 set(0x10a100, 0x20);
                 let mut ledger = Ledger::new();
                 let mut rights = grants();
                 let generation = AtomicU64::new(1);
+                let disturb = |change| match change {
+                    SampleDrift::Ltc => set(0x12006c, 5),
+                    SampleDrift::Posted => set(0x2240c, 0),
+                    SampleDrift::Capacity => set(0x100ce0, 0x109),
+                    // Same decoded FwSec extent, different raw base word.
+                    SampleDrift::FwSec => set(0x10e5fc, 0x2060_01d3),
+                    SampleDrift::Wpr | SampleDrift::Vpr => {
+                        let mut snap = snap_after_scrub();
+                        if change == SampleDrift::Wpr {
+                            snap.wpr1[0] = 0x00ff_fe02;
+                        } else {
+                            snap.vpr_info |= 0x10;
+                        }
+                        configure(0, snap);
+                    }
+                    SampleDrift::Scanout => set(0x619f04, 0x1fffe09),
+                    // SAFETY: inject a BAR0 read failure on the synthetic device.
+                    SampleDrift::Unreadable => unsafe { fixture_mmio_fail_read(0x100cd4) },
+                    // SAFETY: WPR has advanced on this mock when the VPR read fails.
+                    SampleDrift::InterruptedVpr => unsafe { fixture_mmio_fail_read(0x100cd0) },
+                    // SAFETY: only the serial PCI fixture's WPR position changes.
+                    SampleDrift::InvalidCursor => unsafe { fixture_transfer_rotate(6, 0) },
+                    SampleDrift::Generation => generation.store(2, Ordering::Release),
+                };
                 match case {
-                    0..=6 => rights.fifo[case] = None,
-                    7 => rights.vram = None,
-                    8 => generation.store(2, Ordering::Release),
-                    9 => input.owner.display_detached = Evidence::Unknown,
+                    Fifo(i) => rights.fifo[i] = None,
+                    Vram => rights.vram = None,
+                    Before(change) => disturb(change),
+                    Display => input.owner.display_detached = Evidence::Unknown,
                     _ => {}
                 }
                 let mut records = Source::for_test(&input);
-                if case == 10 {
+                if case == FirmwareList {
                     records.lists[2] = Observation::Unknown;
                 }
                 let sender = departing(pci, &rights, layout, &generation);
@@ -103,18 +201,32 @@ fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
                     inventory: &mut input,
                     scheduler: &mut scheduler,
                 };
-                let mut firmware = NoLaunch(case != 11);
+                let mut firmware = NoLaunch(case != NoRecovery);
                 let mut held = Runtime::new(loan, &mut firmware);
                 let mut step = 0;
-                let result = held.exercise_reservation(
+                let result = held.exercise_transfer(
                     &lease,
+                    || {
+                        assert_eq!(opened, 1, "{case:?}");
+                        // SAFETY: this test is the only user of the mock BAR.
+                        assert_eq!(unsafe { fixture_mmio_writes() }, 0, "{case:?}");
+                        match case {
+                            After(change) => disturb(change),
+                            // SAFETY: only the serial mock's PCI state changes.
+                            RotateWpr => unsafe { fixture_transfer_rotate(1, 0) },
+                            RotateVpr => unsafe { fixture_transfer_rotate(0, 1) },
+                            Revoked => unsafe { fixture_transfer_revoke() },
+                            _ => {}
+                        }
+                    },
                     || match case {
+                        RetireGeneration => disturb(SampleDrift::Generation),
                         // Synthetic register changes after parking. No final
                         // sample was recorded by the gOstfP1b module.
-                        13 => set(0x10a100, 0x10),
-                        14 => set(0x87100, 0x50),
+                        Pmu => set(0x10a100, 0x10),
+                        Sec2 => set(0x87100, 0x50),
                         // XfMMfQy8 without the firmware owner's receipt.
-                        15 => {
+                        PmuDma => {
                             set(0x10a100, 0x10);
                             set(0x10a10c, 1);
                         }
@@ -122,23 +234,45 @@ fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
                     },
                     &mut step,
                 );
-                assert_eq!(result.is_ok(), accepted, "case {case}: {result:?}");
-                if case >= 13 {
-                    assert_eq!(result, Err(-116));
-                    assert_eq!(step, 7);
-                    assert!(ledger.quarantined());
-                    outcome(2, 7);
-                    return;
+                assert_eq!(result.is_ok(), case == Success, "{case:?}: {result:?}");
+                assert_eq!(step, expected_step, "{case:?}");
+                if case == NoRecovery {
+                    assert_eq!(result, Err(-95));
                 }
-                assert_eq!(step, if accepted { 13 } else { 0 });
-                assert!(held.exercise_reservation(&lease, || {}, &mut step).is_err());
+                if writes == 7 {
+                    assert_eq!(result, Err(-116), "{case:?}");
+                }
+                if opened == 0 || case == Success {
+                    assert!(held.exercise_reservation(&lease, || {}, &mut step).is_err());
+                }
                 // SAFETY: read the serial mock's handoff counter only.
-                assert_eq!(unsafe { fixture_probe_opened() }, u32::from(accepted));
-                assert!(!ledger.quarantined());
-                assert_eq!(input.regions.regions(), table().regions());
-                if accepted {
-                    outcome(1, 14);
+                assert_eq!(unsafe { fixture_probe_opened() }, opened, "{case:?}");
+                let incomplete_cycle = matches!(
+                    case,
+                    Before(
+                        SampleDrift::Unreadable
+                            | SampleDrift::InterruptedVpr
+                            | SampleDrift::InvalidCursor
+                    )
+                );
+                assert_eq!(
+                    ledger.quarantined(),
+                    incomplete_cycle || (opened == 1 && case != Success),
+                    "{case:?}"
+                );
+                if writes == 7 {
+                    assert!(input.regions.regions().iter().all(|r| r.reserved));
+                } else {
+                    assert_eq!(input.regions.regions(), original.regions(), "{case:?}");
                 }
+                outcome(
+                    if opened == 1 && ledger.quarantined() {
+                        2
+                    } else {
+                        opened
+                    },
+                    writes as usize,
+                );
             });
         }
     });

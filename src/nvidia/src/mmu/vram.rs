@@ -575,6 +575,26 @@ impl LegacyVramLayout {
         self.gp104_projection == (chip == crate::gpu::legacy_hal::chip::ChipId::Gp104)
     }
 
+    /// Restrict first open to the upper portion of a GP104 claim. Keep
+    /// its single held user frame adjacent to the restricted heap, so
+    /// raising the allocator floor cannot expose a larger client interval.
+    pub(crate) fn gp104_boot_tail(self, floor: u64) -> Option<Self> {
+        let frame = crate::rmapi::gp10x_layout::USER_GRANULE;
+        if !self.gp104_projection
+            || self.user_base.checked_add(frame) != Some(self.floor)
+            || floor < self.floor
+            || floor >= self.cursor
+            || !floor.is_multiple_of(frame)
+        {
+            return None;
+        }
+        Some(Self {
+            user_base: floor - frame,
+            floor,
+            ..self
+        })
+    }
+
     pub const fn bytes(self) -> u64 {
         self.bytes
     }

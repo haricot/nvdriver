@@ -4,11 +4,14 @@
 //! No rights come from module parameters, a boot trial or measured capacity.
 #[path = "initial.rs"]
 pub(super) mod initial;
+#[path = "posted.rs"]
+mod posted;
 use super::{super::retained::status, cession::Loan, physical::Access, *};
 use crate::pci::gp104_window::nv_rs_pci_gp104_runtime_current;
 use crate::{gp10x_reservation_audit::ReservationAudit, rmapi_engine::LiveEngine};
 use core::{
     ffi::c_void,
+    mem::MaybeUninit,
     ptr,
     sync::atomic::{AtomicBool, AtomicPtr, Ordering},
 };
@@ -45,6 +48,7 @@ pub(super) fn current(lease: &GpuLease) -> Result<(), i32> {
 /// selector users. On uncertainty retain all state for recovery.
 pub(crate) unsafe trait FirmwareOwner {
     fn preflight(&self, binding: Binding) -> Result<(), i32>;
+    fn preflight_transfer(&self, layout: &Layout) -> Result<(), i32>;
     fn modes(&mut self, guard: &mut LockedGpuRegisters) -> Result<SignatureModes, i32>;
     fn publish_and_reset(
         &mut self,
@@ -104,6 +108,7 @@ pub(crate) struct Runtime<'a, 'b> {
     loan: Resources<'a, 'b>,
     firmware: &'a mut dyn FirmwareOwner,
     pci: *mut c_void,
+    transferred: Option<posted::Posted>,
     layout: Option<Layout>,
     token: Option<Owner>,
     pin: Option<GpuLease>,
@@ -112,7 +117,8 @@ pub(crate) struct Runtime<'a, 'b> {
 }
 
 impl<'a, 'b> Runtime<'a, 'b> {
-    pub(crate) fn new(loan: Loan<'a, 'b>, firmware: &'a mut dyn FirmwareOwner) -> Self {
+    #[inline(always)]
+    pub(super) fn new(loan: Loan<'a, 'b>, firmware: &'a mut dyn FirmwareOwner) -> Self {
         Self::from_resources(
             Resources {
                 ledger: loan.ledger,
@@ -129,6 +135,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             loan,
             firmware,
             pci: ptr::null_mut(),
+            transferred: None,
             layout: None,
             token: None,
             pin: None,
@@ -140,6 +147,15 @@ impl<'a, 'b> Runtime<'a, 'b> {
     #[inline(never)]
     fn admit(&mut self, pdev: *mut c_void, pci: *mut c_void) -> Result<(), i32> {
         self.preflight(pdev)?;
+        let layout = self.layout.as_ref().ok_or(-116)?;
+        // SAFETY: the calling PCI probe has pinned this exact adapter and
+        // its private BAR0. No ticket, device enable or console handoff yet.
+        self.transferred = Some(unsafe {
+            crate::pci::LinuxPci::with_probe_bar(pci, |io| {
+                posted::Posted::transfer(io, self.loan.ledger, self.loan.inventory, layout)
+            })?
+        });
+        self.recheck_offer()?;
         self.loan.ledger.quarantined = true;
         // SAFETY: preflight validated all grant classes, display ranges,
         // lender generation, prior users and recovery before any eviction.
@@ -176,7 +192,10 @@ impl<'a, 'b> Runtime<'a, 'b> {
         let pending = self.loan.inventory.check_regions();
         let layout = pending.as_ref().map_err(|rc| *rc)?;
         self.loan.inventory.stage_span(layout.grant_range())?;
-        self.firmware.preflight(layout.binding())?;
+        match self.loan.origin {
+            Origin::Initial(_) => self.firmware.preflight(layout.binding())?,
+            Origin::Transfer(..) => self.firmware.preflight_transfer(layout)?,
+        }
         layout.retain_control(&mut self.layout);
         self.recheck_offer()
     }
@@ -189,6 +208,18 @@ impl<'a, 'b> Runtime<'a, 'b> {
             Origin::Initial(survey) => survey.check(self.loan.inventory)?,
         };
         if id != layout.binding().id || range != layout.grant_range() {
+            return Err(-116);
+        }
+        // While parked the mutable table holds the entire grant, including
+        // the lower extension. The secure slot covers only its upper tail.
+        if self.parked.is_some()
+            && !self.loan.inventory.regions.regions().iter().any(|r| {
+                r.base == range.start
+                    && r.limit == range.end - 1
+                    && r.reserved
+                    && r.reserved_bytes == range.end - range.start
+            })
+        {
             return Err(-116);
         }
         Ok(())
@@ -231,9 +262,11 @@ impl<'a, 'b> Runtime<'a, 'b> {
             ticket: None,
         };
         let cycle = handoff::protection_cycle(&mut access)?;
-        if let Origin::Initial(survey) = self.loan.origin {
-            survey.revalidate(access.io, cycle)?;
-        }
+        let posted = match self.loan.origin {
+            Origin::Initial(survey) => &survey.posted,
+            Origin::Transfer(..) => self.transferred.as_ref().ok_or(-116)?,
+        };
+        posted.revalidate(access.io, cycle)?;
         input.verify_audit(&ReservationAudit::from_snapshot(capacity, cycle.snapshot))?;
         self.token = Some(token);
         self.parked = Some(handoff::Parked::transfer(
@@ -280,9 +313,25 @@ impl<'a, 'b> Runtime<'a, 'b> {
         before_retire: impl FnOnce(),
         step: &mut u16,
     ) -> Result<(), i32> {
+        self.exercise_transfer(lease, || {}, before_retire, step)
+    }
+
+    #[cfg(test)]
+    pub(super) fn exercise_transfer(
+        &mut self,
+        lease: &GpuLease,
+        after_handoff: impl FnOnce(),
+        before_retire: impl FnOnce(),
+        step: &mut u16,
+    ) -> Result<(), i32> {
         self.admit(lease.pci_token(), lease.pci_token())?;
         self.begin(lease)?;
-        self.reserve(lease)?;
+        after_handoff();
+        if let Err(rc) = self.reserve(lease) {
+            // SAFETY: mirror first_open's revocation on the serial mock.
+            unsafe { nv_rs_pci_gp104_compute_revoke(self.pci) };
+            return Err(rc);
+        }
         // The mock has no authenticated firmware. Verify that an occupied
         // live slot on its own cannot bootstrap the control engine.
         {
@@ -328,6 +377,15 @@ impl<'a, 'b> Runtime<'a, 'b> {
                 input.request,
             )?
         };
+        let layout = self.layout.as_ref().ok_or(-116)?;
+        let claim = self
+            .secure
+            .as_ref()
+            .and_then(|s| s.claim.as_ref())
+            .ok_or(-116)?;
+        if !layout.matches_claim(claim) {
+            return Err(-116);
+        }
         self.firmware.modes(&mut guard)
     }
 
@@ -376,10 +434,10 @@ impl<'a, 'b> Runtime<'a, 'b> {
         }
         current(lease)?;
         self.generation()?;
-        let binding = self.layout.as_ref().ok_or(-116)?.binding();
+        let held = self.layout.as_ref().ok_or(-116)?;
         let discovery = self.firmware.discovery()?;
         let allocations = discovery.allocations();
-        if discovery.id() != binding.id || allocations.projection() != binding.projection {
+        if discovery.id() != held.binding().id {
             return Err(-116);
         }
         let size = allocations.main_context_word();
@@ -389,7 +447,8 @@ impl<'a, 'b> Runtime<'a, 'b> {
             .ok_or(-116)?
             .verified_runtime_layout(guard, size)
             .map_err(reservation_errno)?;
-        Ok((size, layout))
+        let control = held.maxq_control_layout(layout, allocations).ok_or(-116)?;
+        Ok((size, control))
     }
 
     #[inline(never)]
@@ -398,10 +457,15 @@ impl<'a, 'b> Runtime<'a, 'b> {
         guard: &mut LockedGpuRegisters,
         engine: &mut LiveEngine,
     ) -> Result<(), i32> {
-        self.verified_runtime_layout(guard).map_err(|_| -116)?;
+        let (_, control) = self.verified_runtime_layout(guard).map_err(|_| -116)?;
         let layout = self.layout.as_ref().ok_or(-116)?;
         if engine.pci != self.pci || engine.gpu_id != layout.binding().id.gpu_id {
             return Err(-19);
+        }
+        if engine.vram_floor != control.internal_floor()
+            || engine.vram_cursor_init != control.internal_cursor()
+        {
+            return Err(-116);
         }
         let claim = self
             .secure
@@ -529,16 +593,28 @@ static ISSUED: AtomicBool = AtomicBool::new(false);
 static OFFER: AtomicPtr<Deposit> = AtomicPtr::new(ptr::null_mut());
 static ARMED: AtomicPtr<Deposit> = AtomicPtr::new(ptr::null_mut());
 
+// SD-33. The receiving driver supplies the firmware owner and retains the
+// loan in module storage. An allocator cannot install callbacks that would
+// reinterpret the boot limits, approve its own firmware or skip unloading.
+static mut TRANSFER_FW: MaybeUninit<firmware::MaxqFirmware> = MaybeUninit::uninit();
+static mut TRANSFER_OWNER: MaybeUninit<Deposit> = MaybeUninit::uninit();
+
 /// # Safety
 /// Only the actual allocator may surrender these resources. Pin the pdev,
 /// the previous producer exclusions and all backing storage for this module
 /// lifetime, across tasks and even if probe or removal fails. No other user
 /// of the storage. The typed Rust entry is not a Linux export or an ioctl.
 #[unsafe(no_mangle)]
-pub(crate) unsafe fn nv_rs_gp104_runtime_offer(owner: &'static mut Deposit) -> Result<(), i32> {
+pub(crate) unsafe fn nv_rs_gp104_runtime_offer(loan: Loan<'static, 'static>) -> Result<(), i32> {
     if ISSUED.swap(true, Ordering::AcqRel) {
         return Err(-16);
     }
+    // SAFETY: the unique successful issuer has exclusive access to both
+    // slots before publication. Neither can be reinitialized after a failure.
+    let owner = unsafe {
+        let firmware = firmware::MaxqFirmware::init(&mut *(&raw mut TRANSFER_FW));
+        (*(&raw mut TRANSFER_OWNER)).write(Runtime::new(loan, firmware))
+    };
     OFFER.store(owner, Ordering::Release);
     Ok(())
 }

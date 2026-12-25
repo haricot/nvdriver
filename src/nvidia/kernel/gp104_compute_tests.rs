@@ -154,29 +154,109 @@ fn compute_plan(layout: Layout, size: u32) -> Plan {
 // the simulator can use that frame for the channel's nine packet pages.
 // Enlarging this fixture grants no VRAM to the driver.
 fn maxq_arena(bytes: u64) -> Layout {
-    let start = GP104_STAGE_BASE - bytes;
+    maxq_arena_at(GP104_STAGE_BASE, bytes, USER_GRANULE)
+}
+
+fn maxq_arena_at(end: u64, bytes: u64, user_bytes: u64) -> Layout {
+    let start = end - bytes;
     let layout = compute_layout_with_exclusions(
         maxq_id(1),
         snap_after_scrub(),
         GeometryRequest {
             alignment: USER_GRANULE,
-            internal_bytes: bytes - USER_GRANULE,
-            min_user_bytes: USER_GRANULE,
+            internal_bytes: bytes - user_bytes,
+            min_user_bytes: user_bytes,
         },
-        &[Range {
-            start: 0,
-            end: start,
-        }],
+        &[
+            Range {
+                start: 0,
+                end: start,
+            },
+            Range {
+                start: end,
+                end: maxq::TOP,
+            },
+        ],
     )
     .unwrap();
-    assert_eq!(
-        layout.grant_range(),
-        Range {
-            start,
-            end: GP104_STAGE_BASE
-        }
-    );
+    assert_eq!(layout.grant_range(), Range { start, end });
+    assert_eq!(layout.binding().projection.user_bytes(), user_bytes);
     layout
+}
+
+#[test]
+fn gp104_maxq_resident_firmware_requires_the_exact_transfer_geometry() {
+    use nv_rs_core::gpu::{
+        gp104_acr_lifecycle::MaxqAcrReservation, gp104_fecs_lifecycle::retained::Firmware,
+    };
+
+    let firmware = Firmware::fresh();
+    let boot = MaxqAcrReservation::BOOT_BYTES;
+    let bytes = 13 << 20;
+    let control = maxq_arena(boot);
+    let extended = maxq_arena(boot + USER_GRANULE);
+    let resident = maxq_arena(bytes);
+    assert_eq!(firmware.preflight(control.binding()), Ok(()));
+    assert_eq!(firmware.preflight(extended.binding()), Err(-116));
+    assert_eq!(firmware.preflight(resident.binding()), Err(-116));
+    assert_eq!(firmware.preflight_transfer(&resident), Ok(()));
+
+    // The aligned secure image still lands at the same address when the
+    // upper granule disappears. Check the original ceiling as well.
+    let shifted = maxq_arena_at(GP104_STAGE_BASE - USER_GRANULE, bytes, USER_GRANULE);
+    assert_eq!(shifted.userd(), resident.userd());
+    for other in [
+        control,
+        extended,
+        shifted,
+        maxq_arena(bytes - USER_GRANULE),
+        maxq_arena(bytes + USER_GRANULE),
+        maxq_arena_at(GP104_STAGE_BASE, bytes, 2 * USER_GRANULE),
+    ] {
+        assert_eq!(firmware.preflight_transfer(&other), Err(-116), "{other:?}");
+    }
+}
+
+#[test]
+fn gp104_maxq_resident_startup_stays_in_the_original_boot_heap() {
+    use nv_rs_core::gpu::gp104_acr_lifecycle::MaxqAcrReservation;
+
+    let control = maxq_arena(MaxqAcrReservation::BOOT_BYTES);
+    let resident = maxq_arena(13 << 20);
+    let boot = compute_plan(control, MAIN);
+    let live = compute_plan(resident, MAIN);
+    let a = boot.allocations();
+    let b = live.allocations();
+    assert_eq!(resident.userd(), control.userd());
+    assert_eq!(resident.tables(), control.tables());
+    assert_eq!(b.dummy(), a.dummy());
+    assert_eq!(b.runlists(), a.runlists());
+    assert_eq!(b.main_context(), a.main_context());
+    assert_eq!(b.main_context().start, 0x1_fe74_d000);
+    assert!(control.fits_maxq_boot(a));
+    assert!(resident.fits_maxq_boot(b));
+    // Equal addresses do not make the two projections interchangeable.
+    assert!(!resident.fits_maxq_boot(a));
+
+    let original = activation_layout(&mut Model::isolated(control));
+    let full = activation_layout(&mut Model::isolated(resident));
+    assert_eq!(original.internal_floor() - full.internal_floor(), 5 << 20);
+    assert_eq!(control.maxq_control_layout(original, a), Some(original));
+    assert_eq!(resident.maxq_control_layout(full, b), Some(original));
+    assert_eq!(resident.maxq_control_layout(original, b), None);
+    assert_eq!(resident.maxq_control_layout(full, a), None);
+
+    // MAIN may reach the bottom of the original internal heap. The next
+    // aligned FECS word consumes a page from the withheld user frame.
+    let floor = control.binding().projection.internal().start;
+    let limit = 0x12_9000;
+    let edge = compute_plan(resident, limit);
+    let over = compute_plan(resident, limit + 0x100);
+    assert_eq!(edge.allocations().main_context().start, floor);
+    assert_eq!(over.allocations().main_context().start, floor - Bar1::PAGE);
+    assert!(resident.fits_maxq_boot(edge.allocations()));
+    assert!(!resident.fits_maxq_boot(over.allocations()));
+    assert_eq!(resident.maxq_control_layout(full, over.allocations()), None);
 }
 
 #[test]

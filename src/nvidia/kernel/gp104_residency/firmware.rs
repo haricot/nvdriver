@@ -44,6 +44,10 @@ unsafe impl FirmwareOwner for MaxqFirmware {
         self.0.preflight(binding)
     }
 
+    fn preflight_transfer(&self, layout: &Layout) -> Result<(), i32> {
+        self.0.preflight_transfer(layout)
+    }
+
     fn modes(&mut self, guard: &mut LockedGpuRegisters) -> Result<SignatureModes, i32> {
         self.0.production_pair(guard)?;
         Ok(SignatureModes {

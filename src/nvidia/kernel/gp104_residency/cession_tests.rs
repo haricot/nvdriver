@@ -58,11 +58,8 @@ const OUTSIDE: [Range; 2] = [
 ];
 
 fn resident_table() -> RegionTable {
-    let mut whole = RegionTable::from_regions(&[Region {
-        limit: maxq::TOP - 1,
-        ..Region::default()
-    }])
-    .unwrap();
+    let original = nv_rs_core::mmu::placement::gp104_initial_region(4, 0x208).unwrap();
+    let mut whole = RegionTable::from_regions(&[original]).unwrap();
     for r in OUTSIDE {
         whole
             .insert(Region {
