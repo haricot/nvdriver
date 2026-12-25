@@ -401,8 +401,21 @@ fn maxq_exclusivity_display_and_contract_guards_intact() {
     assert!(rmapi_node_c.contains("0x1be0"));
 
     let rmapi_node_rs = include_str!("../kernel/rmapi_node.rs");
-    assert!(rmapi_node_rs.contains("if !gp104 {"));
-    assert!(rmapi_node_rs.contains("register_live_legacy_gpu("));
+    // The control path is now separate. Keep GP104 out of the legacy
+    // engine before it can register a UVM device or publish user memory.
+    let (control, legacy) = rmapi_node_rs
+        .split_once("unsafe fn activate_legacy_runtime(")
+        .unwrap();
+    let control = control.split_once("fn publish_gp104_control(").unwrap().1;
+    assert!(control.contains("facts.pci_device_id != 0x1be0_10de"));
+    assert!(control.contains("!memory.hold_video(gpu_id)"));
+    assert!(!control.contains("register_live_legacy_gpu("));
+    let (guard, activated) = legacy.split_once(").activate_legacy(").unwrap();
+    assert!(guard.contains(
+        "if profile.id == ChipId::Gp104 || !layout.admits_chip(profile.id) {\n        return Err(-95);"
+    ));
+    assert!(!guard.contains("register_live_legacy_gpu("));
+    assert!(activated.contains("register_live_legacy_gpu("));
 
     let gp104_wpr = include_str!("../src/gpu/gp104_wpr.rs");
     assert!(gp104_wpr.contains("wpr_blob::stage_gp104"));
