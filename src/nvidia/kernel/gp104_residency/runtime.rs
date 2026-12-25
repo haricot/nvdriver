@@ -12,6 +12,7 @@ use core::{
     ptr,
     sync::atomic::{AtomicBool, AtomicPtr, Ordering},
 };
+use nv_rs_core::gpu::gp104_fecs_lifecycle::retained::PmuRelease;
 use nv_rs_core::{
     fifo::load::gp104::window::handoff,
     gpu::{gp10x_activation::Binding, gp10x_fecs::Discovery},
@@ -61,7 +62,7 @@ pub(crate) unsafe trait FirmwareOwner {
         &mut self,
         guard: &mut LockedGpuRegisters,
         secure: &mut Reservation,
-    ) -> Result<(), i32>;
+    ) -> Result<Option<PmuRelease>, i32>;
 }
 
 // A native first owner has no departing client or transferable grant.
@@ -418,7 +419,12 @@ impl<'a, 'b> Runtime<'a, 'b> {
         current(lease)?;
         self.generation()?;
         let secure = self.secure.as_mut().ok_or(-116)?;
-        self.firmware.unload(&mut guard, secure)?;
+        if let Some(release) = self.firmware.unload(&mut guard, secure)? {
+            self.parked
+                .as_mut()
+                .ok_or(-116)?
+                .expect_pmu_release(self.loan.inventory.owner.id, release)?;
+        }
         self.verify_parked(lease, &mut guard)?;
         let token = self.token.ok_or(-116)?;
         let secure = self.secure.as_mut().ok_or(-116)?;

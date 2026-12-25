@@ -4,8 +4,11 @@ use super::{runtime::FirmwareOwner, *};
 use crate::pci::gp104_window::{nv_rs_os_busy_us, nv_rs_os_sleep_us};
 use core::mem::MaybeUninit;
 use nv_rs_core::gpu::{
-    gp104_acr_lifecycle::AcrIo, gp104_fecs_lifecycle::retained::Firmware,
-    gp10x_activation::Binding, gp10x_fecs::Discovery, gp10x_secure_transport::CODE_VA,
+    gp104_acr_lifecycle::AcrIo,
+    gp104_fecs_lifecycle::retained::{Firmware, PmuRelease},
+    gp10x_activation::Binding,
+    gp10x_fecs::Discovery,
+    gp10x_secure_transport::CODE_VA,
 };
 
 impl AcrIo for LockedGpuRegisters {
@@ -84,7 +87,7 @@ unsafe impl FirmwareOwner for MaxqFirmware {
         &mut self,
         guard: &mut LockedGpuRegisters,
         secure: &mut Reservation,
-    ) -> Result<(), i32> {
+    ) -> Result<Option<PmuRelease>, i32> {
         secure.verified_graphics(guard).map_err(|_| -116)?;
         self.0.stop(guard)?;
         // SAFETY: GR disabled, LS halt and SEC2 shutdown verified above.
@@ -95,12 +98,14 @@ unsafe impl FirmwareOwner for MaxqFirmware {
         let mut descriptor = [0; 0x4c];
         acr.boot_descriptor(CODE_VA, &mut descriptor)
             .map_err(|_| -22)?;
-        self.0.unload(
-            guard,
-            claim,
-            acr.bootloader,
-            acr.boot_address >> 8,
-            &descriptor,
-        )
+        self.0
+            .unload(
+                guard,
+                claim,
+                acr.bootloader,
+                acr.boot_address >> 8,
+                &descriptor,
+            )
+            .map(Some)
     }
 }

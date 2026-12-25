@@ -3069,6 +3069,12 @@ mod tests {
             assert_eq!(sim.pmc, PMC_OFF);
             let result = owner.unload(&mut sim, &claim, &[0; 512], 0xfd, &[0; 0x4c]);
             assert_eq!(result.is_ok(), case == 0);
+            if let Ok(receipt) = result {
+                assert_eq!(
+                    receipt.expected(binding.id, [0x1fff_fe02, 3]),
+                    Ok([0x00ff_fe02, 3])
+                );
+            }
             assert_eq!(sim.pmu_runs, 1);
             assert!(owner.stop(&mut sim).is_err());
             assert!(slot.occupied().is_some());

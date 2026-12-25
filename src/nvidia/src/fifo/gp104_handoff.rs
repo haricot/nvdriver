@@ -117,6 +117,22 @@ impl Parked {
         })
     }
 
+    /// Update the expected endpoints once, only from the same verified
+    /// unload. Every subsequent passive cycle must still match in full,
+    /// including permissions, cursors, WPR2, VPR and FwSec.
+    pub fn expect_pmu_release(
+        &mut self,
+        id: crate::mmu::gp10x_reservations::CaptureId,
+        release: crate::gpu::gp104_fecs_lifecycle::retained::PmuRelease,
+    ) -> Result<(), i32> {
+        if !self.protection.inactive() {
+            return Err(-116);
+        }
+        let pair = &mut self.protection.snapshot.wpr1;
+        *pair = release.expected(id, *pair)?;
+        Ok(())
+    }
+
     /// The caller checks the immutable engine cache against the live PTOP
     /// on both sides of the drain. Require the previous gated engine state,
     /// all 4096 unbound channels, and the same independent WPR/VPR evidence.

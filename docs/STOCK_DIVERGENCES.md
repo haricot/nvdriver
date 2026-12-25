@@ -140,7 +140,11 @@ imports an earlier owner's clients or accepts a warm takeover.
 Preallocated storage retains the reservation, firmware and SEC2 queues
 through FECS discovery and RM shutdown. The production Linux image pair
 requires the PMU unload reply `0x1d`, released WPR1 and verified retirement
-before returning the lists. The firmware branch uses full passive WPR
+before returning the lists. Only a verified unload for this generation
+can update the expected disabled WPR1 pair from `1ffffe02 00000003` to
+`00fffe02 00000003`. Both permission words, the other protections and
+the cursor positions still have to match the parking snapshot exactly.
+The firmware branch uses full passive WPR
 cycles to preserve the advancing selector. An uncertain transfer retains
 the claim. There is no automatic switch between SD-33 and SD-34.
 

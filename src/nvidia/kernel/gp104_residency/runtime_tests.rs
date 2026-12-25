@@ -40,9 +40,13 @@ unsafe impl FirmwareOwner for NoLaunch {
     fn discovery(&self) -> Result<&Discovery, i32> {
         Err(-95)
     }
-    fn unload(&mut self, _: &mut LockedGpuRegisters, secure: &mut Reservation) -> Result<(), i32> {
+    fn unload(
+        &mut self,
+        _: &mut LockedGpuRegisters,
+        secure: &mut Reservation,
+    ) -> Result<Option<nv_rs_core::gpu::gp104_fecs_lifecycle::retained::PmuRelease>, i32> {
         assert!(secure.firmware().is_none());
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -113,7 +117,7 @@ fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
 #[test]
 fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
     crate::rmapi_node::with_vacant_node_for_test(|| {
-        for case in 0..=20 {
+        for case in 0..=21 {
             let accepted = case == 20;
             board_unlocked(if accepted { 14 } else { 0 }, |_, raw| {
                 // SAFETY: no physical PCI device and only this test has access.
@@ -133,6 +137,7 @@ fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
                     6 => snap.wpr2[0] = 4,
                     7 => set(0x10e5f4, 0x1e1c),
                     8 => snap.vpr_end_word = 0x01fe_f001,
+                    21 => set(0x100ce0, 0x109),
                     _ => {}
                 }
                 configure(0, snap);
@@ -180,7 +185,7 @@ fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
                 // SAFETY: read the serial mock's handoff counter only.
                 assert_eq!(
                     unsafe { fixture_probe_opened() },
-                    u32::from(case >= 9),
+                    u32::from((9..=20).contains(&case)),
                     "case {case}"
                 );
                 if accepted {

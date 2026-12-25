@@ -13,6 +13,30 @@ use crate::gpu::{
     legacy_hal::chip::ChipId,
 };
 
+use crate::mmu::gp10x_reservations::CaptureId;
+
+/// One successful PMU shutdown, consumed by the parked scheduler.
+/// The boot and post-unload disabled WPR1 encodings can differ on Max-Q.
+#[must_use]
+pub struct PmuRelease {
+    id: CaptureId,
+    words: [u32; 2],
+}
+
+impl PmuRelease {
+    pub(crate) fn expected(self, id: CaptureId, before: [u32; 2]) -> Result<[u32; 2], i32> {
+        // SD-34. Only the exact inactive pair returned by the qualified
+        // Linux PMU protocol can replace the firmware boot sentinel.
+        if self.id != id
+            || (before != self.words
+                && (before != [0x1fff_fe02, 3] || self.words != [0x00ff_fe02, 3]))
+        {
+            return Err(-116);
+        }
+        Ok(self.words)
+    }
+}
+
 #[derive(PartialEq, Eq)]
 enum Phase {
     Fresh,
@@ -173,8 +197,9 @@ impl Firmware {
         bootloader: &[u8],
         entry_page: u32,
         descriptor: &[u8; 0x4c],
-    ) -> Result<(), i32> {
+    ) -> Result<PmuRelease, i32> {
         self.enter(Phase::Stopped)?;
+        let id = self.discovery.as_ref().ok_or(-116)?.id();
         unload_staged(
             io,
             self.boot0,
@@ -197,6 +222,48 @@ impl Firmware {
             return Err(-116);
         }
         self.phase = Phase::Unloaded;
-        Ok(())
+        Ok(PmuRelease {
+            id,
+            words: acr.wpr1_after_unload,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_verified_release_can_change_the_disabled_wpr1_sentinel() {
+        let id = CaptureId {
+            gpu_id: 0x100,
+            generation: core::num::NonZeroU64::MIN,
+        };
+        let before = [0x1fff_fe02, 3];
+        let after = [0x00ff_fe02, 3];
+        let receipt = |words| PmuRelease { id, words };
+        assert_eq!(receipt(before).expected(id, before), Ok(before));
+        assert_eq!(receipt(after).expected(id, before), Ok(after));
+        assert!(receipt(after)
+            .expected(
+                CaptureId {
+                    gpu_id: 0x200,
+                    ..id
+                },
+                before
+            )
+            .is_err());
+        assert!(receipt(after)
+            .expected(
+                CaptureId {
+                    generation: 2.try_into().unwrap(),
+                    ..id
+                },
+                before
+            )
+            .is_err());
+        for changed in [[2, 3], [0x00ff_fe02, 0x13], [0x0fff_fe02, 3]] {
+            assert!(receipt(changed).expected(id, before).is_err());
+            assert!(receipt(after).expected(id, changed).is_err());
+        }
     }
 }

@@ -9,11 +9,14 @@ use crate::{
     gpu::{
         gp104_acr_lifecycle::MaxqAcrReservation,
         gp104_fecs_lifecycle::GoldenTrialReport,
-        gp104_vram_check::GP104_STAGE_BASE,
+        gp104_vram_check::{GP104_STAGE_BASE, GP104_STAGE_BYTES},
         gp10x_vpr_scrub::ProtectionSnapshot,
         gr_golden::{bound_video_instance, context_retired, is_pri_error},
     },
-    mmu::{gp10x_reservations::maxq, vram::Range},
+    mmu::{
+        gp10x_reservations::{maxq, VBIOS_GUARD_BYTES},
+        vram::Range,
+    },
 };
 
 // Zero-initialized in the PCI provider's devres allocation. The slot is
@@ -101,8 +104,7 @@ impl BootInventory {
             .checked_add(1)
             .ok_or(-16)?
             .max(maxq::SCREEN.end)
-            .max(maxq::WORK.end)
-            .max(GP104_STAGE_BASE - MaxqAcrReservation::BOOT_BYTES);
+            .max(maxq::WORK.end);
         if floor >= tail.start || tail.end != GP104_STAGE_BASE || tail.end > maxq::DEST.start {
             return Err(-16);
         }
@@ -121,11 +123,20 @@ impl BootInventory {
     // Golden image. Exclude its whole heap and secure tail, including
     // padding, from the independently established boot floor to staging.
     pub(super) fn reserve_control(&mut self, owner: Owner) -> Result<(), i32> {
+        // The hardware protection floor above is independent of the
+        // requested size. Nouveau gp102_ram_new reserves the final MiB.
+        // On this boot keep the entire GP104 staging area below it too.
+        let top = crate::mmu::vram::usable_bytes(self.capacity);
+        let ceiling = top
+            .checked_sub(VBIOS_GUARD_BYTES + GP104_STAGE_BYTES)
+            .ok_or(-16)?;
+        let base = ceiling
+            .checked_sub(MaxqAcrReservation::BOOT_BYTES)
+            .ok_or(-16)?;
         if owner.cache_generation().ok_or(-116)?.get() != self.generation
-            || self.floor != GP104_STAGE_BASE - MaxqAcrReservation::BOOT_BYTES
-            || self.end != GP104_STAGE_BASE
+            || self.end != ceiling
             || !self.reserve_contiguous(Range {
-                start: self.floor,
+                start: base,
                 end: self.shadow,
             })
         {
@@ -135,7 +146,8 @@ impl BootInventory {
     }
 
     pub(super) fn reserve_gr(&mut self, span: Range) -> bool {
-        self.reserve_contiguous(span)
+        span.start >= GP104_STAGE_BASE - MaxqAcrReservation::BOOT_BYTES
+            && self.reserve_contiguous(span)
     }
 
     fn reserve_contiguous(&mut self, span: Range) -> bool {
@@ -326,6 +338,24 @@ mod tests {
     }
 
     #[test]
+    fn control_reservation_refuses_a_firmware_claim_below_the_secure_tail() {
+        let owner = EngineCache::<10>::new(GpuId(0x100)).unwrap().owner();
+        // Increase the independently sampled FwSec extent by enough to
+        // cover the first MiB of the heap, leaving the SEC2 tail intact.
+        for size in [0x1e00, 0x1e15] {
+            let mut inv = BootInventory::default();
+            inv.observe_surfaces(SURFACES).unwrap();
+            let mut snap = snapshot();
+            let words = [size, BEFORE[1]];
+            snap.fwsec_scratch = Some(words);
+            inv.reserve_acr(owner, 0x208, maxq::TOP, words, &snap)
+                .unwrap();
+            assert_eq!(inv.reserve_control(owner).is_ok(), size == 0x1e00);
+            assert!(inv.reserve_control(owner).is_err());
+        }
+    }
+
+    #[test]
     fn check_gr_lease_and_both_first_save_outcomes() {
         let owner = EngineCache::<10>::new(GpuId(0x100)).unwrap().owner();
         for retired in [false, true] {
@@ -333,7 +363,8 @@ mod tests {
             inv.observe_surfaces(SURFACES).unwrap();
             inv.reserve_acr(owner, 0x208, maxq::TOP, BEFORE, &snapshot())
                 .unwrap();
-            let start = inv.floor;
+            let start = GP104_STAGE_BASE - MaxqAcrReservation::BOOT_BYTES;
+            assert!(inv.floor < start);
             let scratch = Range {
                 start,
                 end: inv.shadow,

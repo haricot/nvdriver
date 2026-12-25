@@ -71,6 +71,8 @@ pub(super) struct Survey {
     cycle: handoff::ProtectionCycle,
     fwsec: Range,
     vpr: Range,
+    firmware: [Range; 2],
+    withheld: [Range; 2],
 }
 
 fn descriptor(io: &mut impl RegisterIo) -> Result<(Gp10xCapacity, u32, Region), i32> {
@@ -79,7 +81,8 @@ fn descriptor(io: &mut impl RegisterIo) -> Result<(Gp10xCapacity, u32, Region), 
     let ltc = io.read32(placement::LTC_COUNT).map_err(|_| -5)?;
     let raw = io.read32(placement::FRAMEBUFFER_RANGE).map_err(|_| -5)?;
     let original = placement::gp104_initial_region(ltc, raw).map_err(|_| -5)?;
-    if capacity.raw() != raw
+    if raw != 0x208
+        || capacity.raw() != raw
         || capacity.addressable_bytes() != maxq::TOP
         || original.base != 0
         || original.limit != maxq::TOP - 1
@@ -124,6 +127,41 @@ impl Survey {
         {
             return Err(-16);
         }
+        // Reconstruct the firmware exclusions separately from the table.
+        // gp102_ram_new leaves the last MiB to the VBIOS. Keep the 16 MiB
+        // staging buffer and the entire console prefix reserved as well.
+        // Never present either uncharacterized gap to RM as user memory.
+        let top = capacity.addressable_bytes();
+        let staging = top
+            - gp10x_reservations::VBIOS_GUARD_BYTES
+            - nv_rs_core::gpu::gp104_vram_check::GP104_STAGE_BYTES;
+        if fwsec.start <= maxq::WORK.end
+            || fwsec.end >= ARENA.start
+            || staging != ARENA.end
+            || staging > maxq::DEST.start
+        {
+            return Err(-16);
+        }
+        let firmware = [
+            Range {
+                start: 0,
+                end: maxq::WORK.end,
+            },
+            Range {
+                start: staging,
+                end: top,
+            },
+        ];
+        let withheld = [
+            Range {
+                start: maxq::WORK.end,
+                end: fwsec.start,
+            },
+            Range {
+                start: fwsec.end,
+                end: ARENA.start,
+            },
+        ];
         if !table.regions().is_empty() {
             return Err(-116);
         }
@@ -145,6 +183,8 @@ impl Survey {
             cycle,
             fwsec,
             vpr,
+            firmware,
+            withheld,
         })
     }
 
@@ -283,8 +323,8 @@ impl Survey {
                 inventory: ReservationInventory {
                     wpr: Some(&[]),
                     vpr,
-                    existing_allocations: Some(&[]),
-                    firmware: Some(&EXCLUDED),
+                    existing_allocations: Some(&self.withheld),
+                    firmware: Some(&self.firmware),
                     display: Some(&[maxq::SCREEN, maxq::WORK, maxq::DEST]),
                     other: Some(core::slice::from_ref(&self.fwsec)),
                 },
