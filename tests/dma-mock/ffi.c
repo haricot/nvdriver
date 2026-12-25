@@ -135,8 +135,8 @@ int nv_rs_pci_read32(struct nv_rs_pci *p,u64 offset,u32 *value)
  if(fixture_mmio_enabled) {
   if((fixture_mmio_fail_read_enabled&&offset==fixture_mmio_fail_read_offset)||
      (fixture_mmio_fail_read_again_enabled&&offset==fixture_mmio_fail_read_again_offset))return -EIO;
-  if(transfer.held && offset==0x100cd4){*value=transfer.wpr[transfer.wcursor++ % 16];return 0;}
-  if(transfer.held && offset==0x100cd0){*value=transfer.vpr[transfer.vcursor++ % 4];return 0;}
+  if((transfer.held || transfer.ready) && offset==0x100cd4){*value=transfer.wpr[transfer.wcursor++ % 16];return 0;}
+  if((transfer.held || transfer.ready) && offset==0x100cd0){*value=transfer.vpr[transfer.vcursor++ % 4];return 0;}
   for(unsigned i=0;i<sizeof(fixture_mmio_regs)/sizeof(fixture_mmio_regs[0]);i++)
    if(fixture_mmio_regs[i].used&&fixture_mmio_regs[i].offset==offset){*value=fixture_mmio_regs[i].value;return 0;}
   *value=0;return 0;

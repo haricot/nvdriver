@@ -425,6 +425,81 @@ impl gp10x_probe::Io for Model {
 }
 
 #[test]
+fn initial_inventory_brackets_every_channel_and_stops_at_first_fault() {
+    let mut scratch = core::array::from_fn(|_| Model::storage().scratch);
+    let mut model = Model::new();
+    let mut regs = Vec::new();
+    inspect_initial(&mut scratch, |reg| {
+        regs.push(reg);
+        gp10x_probe::Io::read32(&mut model, reg)
+    })
+    .unwrap();
+    assert!(model.writes.is_empty() && model.reads.is_empty());
+    assert_eq!(scratch[0].words, scratch[1].words);
+    let start = regs.iter().position(|&reg| reg == 0x800000).unwrap();
+    let end = start + 8192;
+    for (index, &reg) in regs[start..end].iter().enumerate() {
+        assert_eq!(reg, 0x800000 + 4 * index as u32);
+    }
+    let mut fail = |at: usize, fault, expected| {
+        let mut calls = 0;
+        let mut model = Model::new();
+        let rc = inspect_initial(&mut scratch, |reg| {
+            calls += 1;
+            if calls == at + 1 {
+                return fault;
+            }
+            gp10x_probe::Io::read32(&mut model, reg)
+        });
+        assert_eq!((rc, calls), (Err(expected), at + 1), "at {at}");
+    };
+    for list in 0..7 {
+        let reg = 0x2284 + 8 * list as u32;
+        for at in [start - 7 + list, end + 3 + list] {
+            assert_eq!(regs[at], reg);
+            fail(at, Ok(1 << 20), -116);
+        }
+    }
+    fail(
+        regs.iter().position(|&reg| reg == 0x2004).unwrap(),
+        Ok(5),
+        -116,
+    );
+    fail(start - 8, Ok(4095), -116);
+    fail(start, Ok(1), -116);
+    fail(start + 1, Ok(0xbad00001), -5);
+    fail(end - 2, Ok(u32::MAX), -5);
+    fail(end - 1, Ok(1), -116);
+    fail(end, Ok(4095), -116);
+    let last = |reg| regs.iter().rposition(|&r| r == reg).unwrap();
+    fail(last(0x308c), Ok(1 << 15), -16);
+    fail(last(0x2680), Ok(1 << 31), -16);
+    fail(last(PREEMPT), Ok(1), -16);
+    fail(last(SCHEDULING_DISABLE), Ok(1), -16);
+    fail(last(0x200), Ok(PMC_ON), -116);
+    fail(regs.len() - 1, Err(-19), -19);
+}
+
+#[test]
+fn initial_inventory_rejects_different_stable_tables() {
+    let mut scratch = core::array::from_fn(|_| Model::storage().scratch);
+    let mut model = Model::new();
+    let mut late = false;
+    let rc = inspect_initial(&mut scratch, |reg| {
+        late |= reg == 0x807ffc;
+        let value = gp10x_probe::Io::read32(&mut model, reg)?;
+        // Change a reset field across the scan, preserving the routes.
+        Ok(if late && reg == 0x22700 {
+            value ^ (1 << 9)
+        } else {
+            value
+        })
+    });
+    assert_eq!(rc, Err(-116));
+    assert_eq!(scratch[0].words[0] ^ scratch[1].words[0], 1 << 9);
+}
+
+#[test]
 fn reversible_schedule_window() {
     let mut m = Model::new();
     m.run().unwrap();
@@ -540,6 +615,73 @@ fn vpr_three_is_only_a_saved_cursor() {
                     assert_eq!(first, [0x0800_0000, 3]);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn acr_wpr_keeps_the_cursor_after_the_restore_read() {
+    let make = |wpr| Model {
+        scheduler: 0x7f,
+        wpr,
+        ..Model::capacity()
+    };
+    for wpr in 0..16 {
+        let mut io = make(wpr);
+        let mut probe = Probe::new();
+        let result = observe_acr_wpr(&mut probe, &mut io);
+        assert_eq!((io.wpr, io.vpr), (wpr, 3));
+        assert!(io.reads.iter().all(|&(_, r, _)| r == WPR_INDEX));
+        assert!(!probe.recovery_required());
+        if wpr > 5 {
+            assert!(result.is_err() && io.writes.is_empty());
+            continue;
+        }
+        let order = [2, 3, 0, 1, 4, 5, 0, 1];
+        assert_eq!(result.unwrap().raw_reads.map(|v| v & 15), order);
+        assert_eq!(io.reads.len(), 32 + 8 + 16);
+        assert!(io.writes.iter().all(|&(_, r, _)| r == WPR_INDEX));
+        assert!(io
+            .writes
+            .iter()
+            .map(|w| w.2)
+            .eq(order.into_iter().chain([wpr])));
+    }
+    for period in [0, 6, 15] {
+        let mut io = Model {
+            wpr_period: period,
+            ..make(0)
+        };
+        assert!(observe_acr_wpr(&mut Probe::new(), &mut io).is_err());
+        assert!(io.writes.is_empty());
+    }
+}
+
+#[test]
+fn acr_wpr_requires_all_passive_and_indexed_words_to_match() {
+    for index in 0..56 {
+        let mut io = Model {
+            scheduler: 0x7f,
+            drift: Some((index, 0x10)),
+            ..Model::capacity()
+        };
+        let mut probe = Probe::new();
+        assert!(
+            observe_acr_wpr(&mut probe, &mut io).is_err(),
+            "word {index}"
+        );
+        assert_eq!(probe.recovery_required(), index >= 40);
+        if index < 32 {
+            assert!(io.writes.is_empty());
+        } else if index < 40 {
+            assert_eq!(io.wpr, 0);
+        } else {
+            let calls = io.calls;
+            assert_eq!(
+                observe_acr_wpr(&mut probe, &mut io),
+                Err(gp10x_probe::Error::RecoveryRequired)
+            );
+            assert_eq!(calls, io.calls);
         }
     }
 }
@@ -1401,6 +1543,7 @@ struct ScrubSim {
     now_ns: u64,
     scrub_notes: Vec<(u32, u32)>,
     scrub_pmc: u32,
+    initial: bool,
     vpr_info: u32,
     wpr2: [u32; 2],
     cpuctl: u32,
@@ -1469,6 +1612,7 @@ impl ScrubSim {
         Self {
             inner: Model::qualification(),
             scrub_pmc: PMC_OFF,
+            initial: false,
             vpr_info: 0x0000_0032, // bit 4 locked
             wpr2: [0x001d_3004, 0x01ef_fe05],
             cpuctl: 0x10,
@@ -1574,6 +1718,30 @@ impl Io for ScrubSim {
 impl gp10x_probe::Io for ScrubSim {
     type Error = i32;
     fn read32(&mut self, reg: u32) -> Result<u32, i32> {
+        // The firmware and the passive path share the same indexed
+        // register contents during the initial control transaction.
+        if self.initial {
+            match reg {
+                0x10e5f4 => return Ok(0x1e00),
+                0x10e5fc => return Ok(0x2060_01d3),
+                WPR_INDEX => {
+                    let i = self.inner.wpr;
+                    self.inner.wpr = (i + 1) % 16;
+                    return Ok(match i {
+                        0 | 1 => self.acr_wpr_attr[i as usize],
+                        2 => 0x1fff_fe02,
+                        4 | 5 => self.wpr2[i as usize - 4],
+                        _ => i,
+                    });
+                }
+                VPR_INDEX => {
+                    let i = self.inner.vpr;
+                    self.inner.vpr = (i + 1) % 4;
+                    return Ok([0x001d_3000, 0x01ef_f001, self.vpr_info, 3][i as usize]);
+                }
+                _ => {}
+            }
+        }
         let word = self.inner.read32(reg)?;
         Ok(match reg {
             0x200 if self.fecs_mode => self.scrub_pmc,
@@ -2716,5 +2884,35 @@ fn golden_check_trial_success_sparse_and_quarantine() {
         assert_eq!(q_sim.inner.scheduler, 127, "case {case}");
         assert!(q_sim.scrub_notes.contains(&(0x5d, 1)), "case {case}");
         assert!(q_sim.inner.notes.contains(&(0x76, 2)), "case {case}");
+    }
+}
+
+#[test]
+fn initial_scrub_requires_cold_protection_and_both_release_masks() {
+    let blob = ScrubSim::synthetic_scrubber();
+    for case in 0..=7 {
+        let mut io = ScrubSim::new();
+        io.initial = true;
+        let mut slot = Model::storage();
+        match case {
+            0 => io.vpr_info &= !16,
+            1 => io.wpr2[0] += 0x1000,
+            2 => io.acr_wpr_attr[0] |= 0x10,
+            3 => io.acr_wpr_attr[1] |= 0x20,
+            4 => io.acr_wpr_attr[0] |= 0x100,
+            5 => io.acr_wpr_attr[1] |= 0x200,
+            6 => io.release_wpr2 = false,
+            _ => {}
+        }
+        let result = slot.run_initial_scrub(&mut io, &blob);
+        assert_eq!(result.is_ok(), case == 7, "case {case}: {result:?}");
+        if case < 4 {
+            assert!(io.inner.writes.is_empty());
+        }
+        if case == 7 {
+            assert!(slot.provider_retained());
+            assert_eq!(io.inner.scheduler, 0);
+            assert!(slot.run_initial_scrub(&mut io, &blob).is_err());
+        }
     }
 }

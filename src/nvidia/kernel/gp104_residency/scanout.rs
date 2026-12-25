@@ -13,7 +13,7 @@ const FRAME: usize = 1080 * 7680;
 
 // _nv060352rm / _nv060370rm. Valid local target, no unknown bits.
 // Strictly qualify this profile before and after the operation.
-pub(crate) fn check_bases(io: &mut GpuRegisters) -> Result<(), Failure> {
+pub(crate) fn check_bases(io: &mut impl RegisterIo) -> Result<(), Failure> {
     for _ in 0..2 {
         expect(io, 0x619f00, 9)?;
         expect(io, 0x619f04, ((WORK.start >> 8) as u32) | 9)?;

@@ -48,6 +48,11 @@ impl NonContextInit {
         }
     }
 
+    /// Borrow the already validated rows for the shared Max-Q GR sequence.
+    pub(crate) fn registers(&self) -> &[u8] {
+        self.registers.bytes()
+    }
+
     /// Caller must own GR and establish secure FECS/GPCCS and context buffers.
     pub(crate) fn initialize_context(
         &self,

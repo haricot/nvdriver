@@ -266,23 +266,11 @@ fn prepare_table<const N: usize>(
     if seed != table.regions().is_empty() {
         return Err(p::Error::Regions);
     }
-    let ltc_count = inputs.ltc_count & 0x1f;
-    if ltc_count == 0 {
-        return Err(p::Error::Asserted(0x3f1));
-    }
-    let usable = vram::usable_bytes(inputs.framebuffer_range);
-    if usable == 0 {
-        return Err(p::Error::Regions);
-    }
-    let megabytes = usable.div_ceil(0x10_0000);
+    let (initial, usable, megabytes) =
+        p::initial_region(inputs.ltc_count, inputs.framebuffer_range)?;
+    let ltc_count = initial.performance;
     if seed {
-        table.push(p::Region {
-            limit: usable - 1,
-            performance: ltc_count,
-            compressed: true,
-            iso: true,
-            ..p::Region::default()
-        })?;
+        table.push(initial)?;
     }
     let geometry = p::comptag_geometry(inputs.ltc_geometry)?;
     let ranges = p::hidden_range(

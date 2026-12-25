@@ -893,8 +893,10 @@ impl LockedGpuRegisters {
     pub(crate) unsafe fn gp104_wpr_after_acr(
         &mut self,
     ) -> Result<gp10x_probe::Gp104WprObservations, gp10x_probe::Error<i32>> {
-        let probe = unsafe { (*self.registers.gpu.raw.as_ptr()).gp10x_probe.get() };
-        unsafe { (&mut *probe).observe_gp104_wpr(ChipId::Gp104, &mut Gp10xRegisterIo(self)) }
+        // SAFETY: the retained operation guard serializes this disjoint
+        // probe cell. The register backend cannot re-enter the probe.
+        let probe = unsafe { &mut *(*self.registers.gpu.raw.as_ptr()).gp10x_probe.get() };
+        nv_rs_core::fifo::load::gp104::window::observe_acr_wpr(probe, &mut Gp10xRegisterIo(self))
     }
 
     /// Experimental grouped protection observation.
@@ -1142,6 +1144,20 @@ impl gp10x_probe::Io for Gp10xRegisterIo<'_> {
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), i32> {
         self.0.write(offset, value)
     }
+}
+
+// Only gp104_wpr_after_acr uses the cursor adapter. All generic GP10x
+// captures and the independent diagnostic transport remain unchanged.
+impl nv_rs_core::fifo::load::gp104::window::Io for Gp10xRegisterIo<'_> {
+    fn owned(&mut self) -> Result<(), i32> {
+        if self.0.registers.gpu.boot()?.boot0 >> 20 != 0x134 {
+            return Err(-19);
+        }
+        Ok(())
+    }
+
+    // The retained owner has no Laboratory note stream.
+    fn note(&mut self, _: u32, _: u32) {}
 }
 
 impl Drop for LockedGpuRegisters {

@@ -14,6 +14,48 @@ use crate::{
 pub struct ProtectionCycle {
     pub snapshot: ProtectionSnapshot,
     positions: [u8; 2],
+    permissions: [u32; 2],
+}
+
+impl ProtectionCycle {
+    /// Initial firmware display only. WPR1 must independently be off.
+    /// WPR2 and the locked VPR must describe the same physical interval.
+    pub fn firmware_boot(&self, bytes: u64) -> bool {
+        let [a, b] = self.permissions;
+        let env = self.snapshot.protection_envelope(bytes);
+        env.wpr1.is_none()
+            && (a | b) & 0xf0 == 0
+            && env.vpr.is_some()
+            && env.vpr_wpr2_aligned
+            && env
+                .vpr
+                .zip(env.ca8)
+                .is_some_and(|(v, fw)| v.start == fw.start && v.end <= fw.end && fw.end < bytes)
+    }
+
+    /// The signed scrubber can change the protection state and FwSec
+    /// status bits. It must leave the serialized selector positions intact.
+    pub fn released_from(&self, boot: &Self, bytes: u64) -> bool {
+        let before = boot.snapshot;
+        let after = self.snapshot;
+        self.positions == boot.positions
+            && self.inactive()
+            && boot.firmware_boot(bytes)
+            && before.wpr1 == after.wpr1
+            && before.vpr_start_word == after.vpr_start_word
+            && before.vpr_end_word == after.vpr_end_word
+            && before.protection_envelope(bytes).ca8 == after.protection_envelope(bytes).ca8
+    }
+
+    /// _nv016745rm reads the two permission nibbles per WPR independently
+    /// of its endpoints. Only meaningful under the exclusive selector lock.
+    pub fn inactive(&self) -> bool {
+        let [a, b] = self.permissions;
+        !self.snapshot.vpr_locked()
+            && self.snapshot.wpr1_bounds().is_none()
+            && self.snapshot.wpr2_bounds().is_none()
+            && ((a | b) >> 4) & 0xff == 0
+    }
 }
 
 /// Complete passive cycles preserve both cursor positions. A single
@@ -30,6 +72,7 @@ pub fn protection_cycle(io: &mut impl Io) -> Result<ProtectionCycle, i32> {
     Ok(ProtectionCycle {
         snapshot: data.snapshot([size, base.ok_or(-116)?]),
         positions: saved.positions(),
+        permissions: data.wpr_permissions(),
     })
 }
 

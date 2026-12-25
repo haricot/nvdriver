@@ -95,6 +95,10 @@ pub(super) struct Cursors {
 pub(super) struct Readback([u32; 10]);
 
 impl Readback {
+    pub(super) fn wpr_permissions(&self) -> [u32; 2] {
+        [self.0[0], self.0[1]]
+    }
+
     pub(super) fn snapshot(
         &self,
         fwsec_scratch: [u32; 2],
@@ -189,6 +193,63 @@ impl Cursors {
 struct Transport<'a, I> {
     saved: &'a Cursors,
     io: &'a mut I,
+}
+
+// Unlike the scheduling window, ACR can legitimately change WPR payloads.
+// Measure a fresh cycle after completion. Never borrow or touch VPR here.
+struct AcrWpr<'a, I> {
+    io: &'a mut I,
+    saved: Option<Cursor<16>>,
+}
+
+/// Keep _nv016745rm's indexed reads through the persistent probe. Max-Q
+/// advances the cursor on read, including the final restore check (SD-34).
+#[inline(never)]
+pub fn observe_acr_wpr(
+    probe: &mut gp10x_probe::Probe,
+    io: &mut impl Io,
+) -> Result<gp10x_probe::Gp104WprObservations, gp10x_probe::Error<i32>> {
+    probe.observe_gp104_wpr(super::ChipId::Gp104, &mut AcrWpr { io, saved: None })
+}
+
+impl<I: Io> gp10x_probe::Io for AcrWpr<'_, I> {
+    type Error = i32;
+
+    fn read_cursor(&mut self, offset: u32) -> Result<u32, i32> {
+        if offset != WPR_INDEX {
+            return Err(-22);
+        }
+        self.io.owned()?;
+        if let Some(saved) = &self.saved {
+            return saved.verify(self.io, offset);
+        }
+        let first = read(self.io, offset)?;
+        let saved = Cursor::<16>::capture(self.io, offset, first, 6, 0xb0)?;
+        if saved.period != saved.words.len() || first & Cursor::<16>::MASK > 5 {
+            return Err(-95);
+        }
+        self.saved = Some(saved);
+        Ok(first)
+    }
+
+    fn read32(&mut self, offset: u32) -> Result<u32, i32> {
+        match offset {
+            crate::mmu::gp10x_vram::LOCAL_MEMORY_RANGE => self.io.read32(offset),
+            WPR_INDEX => {
+                let saved = self.saved.as_ref().ok_or(-116)?;
+                let raw = read(self.io, offset)?;
+                saved.check_data(self.io, offset, raw)
+            }
+            _ => Err(-22),
+        }
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        if offset != WPR_INDEX || value > 5 || self.saved.is_none() {
+            return Err(-22);
+        }
+        self.io.write32(offset, value)
+    }
 }
 
 impl<I: Io> gp10x_probe::Io for Transport<'_, I> {

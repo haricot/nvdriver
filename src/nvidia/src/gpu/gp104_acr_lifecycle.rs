@@ -323,7 +323,7 @@ pub struct MaxqAcrReservation {
 
 impl MaxqAcrReservation {
     /// Original budget for the complete bounded GR and ACR trial.
-    pub(crate) const BOOT_BYTES: u64 = 8 << 20;
+    pub const BOOT_BYTES: u64 = 8 << 20;
 
     /// Place only the ACR tail inside the bounded boot interval. Neither
     /// the protected envelope nor the rest of VRAM is treated as free.
@@ -548,7 +548,7 @@ impl<I: AcrIo> pramin::Registers for PraminBus<'_, I> {
     }
 }
 
-struct ControlBus<'a, I> {
+pub(super) struct ControlBus<'a, I> {
     io: &'a mut I,
     deadline_ns: u64,
 }
@@ -816,6 +816,44 @@ pub(crate) fn prepare_acr_images(
     ))
 }
 
+// Keep reset and bind on the same deadline for the bounded path. A
+// compute Claim uses the same reset and validates the returned status
+// against the staged instance before the existing kernel bind.
+pub(super) fn publish_and_reset<'a, I: AcrIo>(
+    io: &'a mut I,
+    boot0: u32,
+    fields: &mut ResetFields,
+    instance: u64,
+) -> Result<
+    (
+        ControlBus<'a, I>,
+        super::gp10x_secure_transport::Sec2Preparation,
+    ),
+    AcrStageError,
+> {
+    let inputs = ResetInputs {
+        enable_mask: SEC2_RESET_BIT,
+        boot0,
+        interrupt_managed: false,
+    };
+    flush_fb_and_invalidate_tlb(io, instance)?;
+    let mut ctrl = ControlBus::new(io, SEC2_TIMEOUT_NS);
+    let reset_status = gp106_sec2_control::reset(&mut ctrl, fields, inputs, true)
+        .map_err(|_| AcrStageError::Sec2LoadReset)?;
+    if reset_status.interface_scrub != Some(NvStatus::OK)
+        || reset_status.engine_scrub != Some(NvStatus::OK)
+    {
+        return Err(AcrStageError::Sec2LoadReset);
+    }
+    Ok((
+        ctrl,
+        super::gp10x_secure_transport::Sec2Preparation {
+            published_instance: instance,
+            reset: reset_status,
+        },
+    ))
+}
+
 #[inline(never)]
 pub(crate) fn run_sec2_hs_once(
     io: &mut impl AcrIo,
@@ -827,21 +865,8 @@ pub(crate) fn run_sec2_hs_once(
     desc: &[u8; 0x4c],
     is_unload: bool,
 ) -> Result<(bool, u32, u32), AcrStageError> {
-    let inputs = ResetInputs {
-        enable_mask: SEC2_RESET_BIT,
-        boot0,
-        interrupt_managed: false,
-    };
-    flush_fb_and_invalidate_tlb(io, placement.instance)?;
     {
-        let mut ctrl = ControlBus::new(io, SEC2_TIMEOUT_NS);
-        let reset_status = gp106_sec2_control::reset(&mut ctrl, fields, inputs, true)
-            .map_err(|_| AcrStageError::Sec2LoadReset)?;
-        if reset_status.interface_scrub != Some(NvStatus::OK)
-            || reset_status.engine_scrub != Some(NvStatus::OK)
-        {
-            return Err(AcrStageError::Sec2LoadReset);
-        }
+        let (mut ctrl, _) = publish_and_reset(io, boot0, fields, placement.instance)?;
         let bind_status =
             gp106_sec2_control::bind_vid_instance(&mut ctrl, placement.instance, false)
                 .map_err(|_| AcrStageError::Sec2LoadBind)?;
@@ -1024,6 +1049,17 @@ fn pmu_bind_vid_instance(io: &mut impl AcrIo, instance_addr: u64) -> Result<(), 
     Ok(())
 }
 
+pub(super) fn production_mode(io: &mut impl AcrIo) -> Result<(), AcrStageError> {
+    // Reject debug-fused PMU because only production-signed linux-firmware images are allowed.
+    let debug_word = io
+        .read32(PMU_DEBUG_REG)
+        .map_err(|_| AcrStageError::PmuDebugOrPreflight)?;
+    if is_pri_error(debug_word) || (debug_word & (1 << 20)) != 0 {
+        return Err(AcrStageError::PmuDebugOrPreflight);
+    }
+    Ok(())
+}
+
 #[inline(never)]
 pub(crate) fn run_pmu_hs_unload_once(
     io: &mut impl AcrIo,
@@ -1034,13 +1070,7 @@ pub(crate) fn run_pmu_hs_unload_once(
     desc: &[u8; 0x4c],
     report: &mut AcrTrialReport,
 ) -> Result<(), AcrStageError> {
-    // Reject debug-fused PMU because only production-signed linux-firmware images are allowed.
-    let debug_word = io
-        .read32(PMU_DEBUG_REG)
-        .map_err(|_| AcrStageError::PmuDebugOrPreflight)?;
-    if is_pri_error(debug_word) || (debug_word & (1 << 20)) != 0 {
-        return Err(AcrStageError::PmuDebugOrPreflight);
-    }
+    production_mode(io)?;
     flush_fb_and_invalidate_tlb(io, placement.instance)?;
     // Reset & enable PMU per gp102_pmu_flcn (`gm200_flcn_reset`).
     let (dis_ok, _) = pmu_disable_and_verify(io);

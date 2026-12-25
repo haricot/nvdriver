@@ -17,6 +17,7 @@ use core::mem::MaybeUninit;
 
 #[path = "gp104_cursors.rs"]
 mod cursors;
+pub use cursors::observe_acr_wpr;
 use cursors::Cursors;
 #[path = "gp104_nvdec_binding.rs"]
 mod binding;
@@ -620,8 +621,11 @@ pub struct Storage {
 }
 
 fn read(io: &mut impl Io, offset: u32) -> Result<u32, i32> {
-    let v = io.read32(offset)?;
-    if v == u32::MAX || v >> 20 == 0xbad {
+    valid_word(io.read32(offset)?)
+}
+
+fn valid_word(v: u32) -> Result<u32, i32> {
+    if crate::gpu::bar0_poll::is_pri_fault_word(v) {
         return Err(-5);
     }
     Ok(v)
@@ -749,21 +753,67 @@ fn empty(io: &mut impl Io, mask: u32, code: u32) -> Result<(), i32> {
     Ok(())
 }
 
-#[inline(never)]
 fn empty_channels(io: &mut impl Io, mask: u32) -> Result<(), i32> {
-    expect(io, SCHEDULING_DISABLE, mask)?;
-    expect(io, PREEMPT, 0)?;
-    expect(io, 0x2008, 4096)?;
+    scan_empty_channels(mask, |reg, want| expect(io, reg, want))
+}
+
+fn empty_lists(check: &mut impl FnMut(u32, u32) -> Result<u32, i32>) -> Result<(), i32> {
     for list in 0..7 {
-        expect(io, 0x2284 + list * 8, 0)?;
+        check(0x2284 + list * 8, 0)?;
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn scan_empty_channels(
+    mask: u32,
+    mut check: impl FnMut(u32, u32) -> Result<u32, i32>,
+) -> Result<(), i32> {
+    check(SCHEDULING_DISABLE, mask)?;
+    check(PREEMPT, 0)?;
+    check(0x2008, 4096)?;
+    empty_lists(&mut check)?;
     for id in 0..4096 {
-        expect(io, 0x800000 + id * 8, 0)?;
-        expect(io, 0x800004 + id * 8, 0)?;
+        check(0x800000 + id * 8, 0)?;
+        check(0x800004 + id * 8, 0)?;
     }
-    expect(io, 0x2008, 4096)?;
-    expect(io, PREEMPT, 0)?;
-    expect(io, SCHEDULING_DISABLE, mask)?;
+    check(0x2008, 4096)?;
+    check(PREEMPT, 0)?;
+    check(SCHEDULING_DISABLE, mask)?;
+    Ok(())
+}
+
+/// Read-only veto for the initial Max-Q probe (stock divergence SD-34).
+/// Hold D0, exclusive BAR0 and PCI configuration across the scan, after
+/// draining PCI DMA. The caller must revalidate that same lease on return.
+/// A quiet scheduler grants no ownership of lists, channels or memory.
+#[inline(never)]
+pub fn inspect_initial(
+    scratch: &mut [TopologyScratch; 2],
+    mut read: impl FnMut(u32) -> Result<u32, i32>,
+) -> Result<(), i32> {
+    let [first, last] = scratch;
+    let mut sample = |reg| {
+        let word = valid_word(read(reg)?)?;
+        // Bound mask reads before the generic decoder uses the lane count.
+        if (reg == 0x2004 && word != 4) || (reg == 0x200 && word != PMC_OFF) {
+            return Err(-116);
+        }
+        Ok(word)
+    };
+    fifo::check_enabled(first, &mut sample)?;
+    let mut check = |reg, want| {
+        let word = sample(reg)?;
+        (word == want).then_some(word).ok_or(-116)
+    };
+    scan_empty_channels(0, &mut check)?;
+    empty_lists(&mut check)?;
+    fifo::check_enabled(last, &mut sample)?;
+    // Both samples already require the four exact PBDMA masks. Compare
+    // the entire PTOP too, including fields outside the routing checks.
+    if !matches(&first.words, &last.words) {
+        return Err(-116);
+    }
     Ok(())
 }
 
@@ -1180,6 +1230,44 @@ impl Storage {
     ) -> Result<ScrubTrialReport, i32> {
         self.run_scrub_trial_inner(io, scrubber_blob, false, None, None, None)
             .map(|(scrub, _, _)| scrub)
+    }
+
+    /// Only the first allocator may call this entry. The same PCI and PM
+    /// exclusions remain held when the seven lists are returned. The
+    /// diagnostic scrub entry never issues a control reservation.
+    #[inline(never)]
+    pub fn run_initial_scrub(
+        &mut self,
+        io: &mut impl ScrubIo,
+        blob: &[u8],
+    ) -> Result<ScrubTrialReport, i32> {
+        use crate::mmu::gp10x_reservations::maxq::TOP;
+        let boot = handoff::protection_cycle(io)?;
+        if !boot.firmware_boot(TOP) {
+            return Err(-16);
+        }
+        let report = self.run_scrub_trial(io, blob)?;
+        let surfaces = identity_with_pmc(io, PMC_OFF)?;
+        let cycle = handoff::protection_cycle(io)?;
+        if !self.provider_retained()
+            || !cycle.released_from(&boot, TOP)
+            || boot.snapshot.fwsec_scratch != Some(report.fwsec_before)
+            || cycle.snapshot.fwsec_scratch != Some(report.fwsec_after)
+        {
+            return Err(-116);
+        }
+        let owner = self.cache.owner();
+        self.inventory.observe_surfaces(surfaces)?;
+        self.inventory.reserve_acr(
+            owner,
+            read(io, 0x100ce0)?,
+            TOP,
+            report.fwsec_before,
+            &cycle.snapshot,
+        )?;
+        self.inventory.reserve_control(owner)?;
+        io.owned()?;
+        Ok(report)
     }
 
     /// Runs the bounded scrub trial and, only when VPR/WPR2 are released and

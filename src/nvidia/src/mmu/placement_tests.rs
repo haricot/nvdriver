@@ -213,6 +213,67 @@ fn region_row(region: &Region) -> [u64; 9] {
     ]
 }
 
+#[test]
+fn gp104_initial_region_precedes_carveouts() {
+    let region = Region {
+        limit: (8u64 << 30) - 1,
+        performance: 8,
+        compressed: true,
+        iso: true,
+        ..Region::default()
+    };
+    assert_eq!(gp104_initial_region(0x108, 0x208), Ok(region));
+    assert_eq!(
+        gp104_initial_region(8, 0x4000_0208),
+        Ok(Region {
+            limit: (8u64 << 30) * 15 / 16 - 1,
+            ..region
+        })
+    );
+}
+
+#[test]
+fn gp104_probes_reject_faults_before_truncation() {
+    for bad in [u32::MAX, 0xbad0_0208] {
+        assert_eq!(gp104_initial_region(bad, 0x208), Err(Error::Regions));
+        assert_eq!(gp104_initial_region(8, bad), Err(Error::Regions));
+    }
+    assert_eq!(gp104_initial_region(0x20, 0), Err(Error::Asserted(0x3f1)));
+    assert_eq!(gp104_initial_region(8, 0), Err(Error::Regions));
+    // GP104 admission must not change the GP106 or GV100 seed.
+    for raw in [0x204, 0x20b] {
+        assert!(initial_region(8, raw).is_ok());
+        assert_eq!(gp104_initial_region(8, raw), Err(Error::Regions));
+    }
+}
+
+#[test]
+#[ignore = "generate with tools/gp104/emulate_workspace.py --initial-regions"]
+fn compare_original_gp104_initial_region() {
+    let path = std::env::var_os("NV_RS_GP104_INITIAL_REGION_ORACLE")
+        .expect("generate the GP104 oracle first");
+    let mut seen = std::collections::BTreeSet::new();
+    let mut assertions = 0;
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        let fields = numbers(line);
+        let ltc = u32::try_from(fields[0]).unwrap();
+        let raw = u32::try_from(fields[1]).unwrap();
+        assert!(seen.insert((ltc, raw)), "{line}");
+        let result = gp104_initial_region(ltc, raw);
+        if fields.len() == 3 {
+            assert_eq!(fields[2], 0x3f1, "{line}");
+            assert_eq!(result, Err(Error::Asserted(0x3f1)), "{line}");
+            assertions += 1;
+        } else {
+            assert_eq!(fields.len(), 12, "{line}");
+            let region = result.unwrap();
+            assert_eq!(region_row(&region), fields[2..11], "{line}");
+            assert_eq!(u64::from(region.lost_on_suspend), fields[11], "{line}");
+        }
+    }
+    assert_eq!((seen.len(), assertions), (384, 12));
+}
+
 fn parse_rows(words: &[&str]) -> Vec<[u64; 9]> {
     words
         .iter()

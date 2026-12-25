@@ -27,7 +27,7 @@ ALLOC = struct.Struct("<IIIIQQIIII")
 CONTROL = struct.Struct("<IIIIQII")
 FREE = struct.Struct("<IIII")
 VERSION_REQ = struct.Struct("<II64s")
-OFF = """runtime_engines live_pci_irq enable_resizable_bar bringup_bar1
+OFF = """gp104_rm_initial gp104_rm_runtime runtime_engines live_pci_irq enable_resizable_bar bringup_bar1
 hardware_inventory pascal_cold_post_unverified compat_chardev_major
 gp104_display_handoff gp104_retained_console gp104_cold_topology
 gp104_protection_diagnostic gp104_pmu_observe gp104_dma_observe

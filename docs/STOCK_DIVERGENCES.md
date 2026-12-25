@@ -108,14 +108,47 @@ after a successful engine start. The log records the stop result because
 the last `fput` can occur after `close` returns. Loss of continuity
 prevents reuse.
 
-**Open.** This checkout has no physical issuer of
-`nv_rs_gp104_runtime_offer` and no qualified implementation of
-`FirmwareOwner` for the retained Max-Q load and unload. Expect
-`-EOPNOTSUPP` before display takeover on an ordinary boot. The shorter
-diagnostic loan and the already unloaded Golden Context cannot issue
-this grant. A successful control attachment under SD-32 has no bearing
-on this requirement. See `gp104_residency/runtime.rs`, `adapter_start.rs`,
-`rmapi_node.rs`, `pci_driver.c` and `pci_adapter.c`.
+**Open.** The transfer profile still requires an external allocator.
+Without an offer it returns `-EOPNOTSUPP` before display takeover.
+SD-34 handles a separate initial boot. The diagnostic loan and an
+already unloaded Golden Context cannot issue a transfer grant. See
+`gp104_residency/runtime.rs`, `adapter_start.rs`, `rmapi_node.rs`,
+`pci_driver.c` and `pci_adapter.c`.
+
+### SD-34 — GP104 initial control allocator on the GX501 firmware display
+
+Stock 580.178.04 builds a framebuffer descriptor from the LTC count
+and the posted memory range (`_nv044754rm`, `_nv043988rm`). VGA handling
+can move 128 KiB to the top of memory (`_nv044084rm`, `_nv060399rm`).
+The WPR permissions and bounds come from separate indexed fields
+(`_nv016745rm`). The stock mode-6 firmware protocol and the Linux
+firmware PMU unload protocol have different completion conventions.
+
+The initial path requires its own opt-in, the SD-33 target and display
+constraints, and explicit consent to the signed NVDEC scrub. It only
+accepts a firmware boot with matching locked VPR and WPR2, inactive
+WPR1, posted 8 GiB, and the original primary VESA surface. Transport
+faults and ambiguous endpoints prevent admission. Both VGA locations
+stay excluded. The powered first-open task must keep the PCI and power
+references, drain DMA, inspect 4096 channels and seven empty lists, and
+verify the scrub and both protection cycles. The boot inventory and the
+fresh region table must agree on the complete 8 MiB interval below
+staging. All other bytes stay excluded. This isolates control allocations
+while preserving the programmed scanout. The private allocator never
+imports an earlier owner's clients or accepts a warm takeover.
+
+Preallocated storage retains the reservation, firmware and SEC2 queues
+through FECS discovery and RM shutdown. The production Linux image pair
+requires the PMU unload reply `0x1d`, released WPR1 and verified retirement
+before returning the lists. The firmware branch uses full passive WPR
+cycles to preserve the advancing selector. An uncertain transfer retains
+the claim. There is no automatic switch between SD-33 and SD-34.
+
+**Open.** This is a restricted first-owner policy. The assumptions about
+firmware reservations, activation and teardown on the physical device
+still require a hardware run. No compute channel, CUDA submission or DMA
+coherence follows from control activation. See `gp104_residency/initial.rs`,
+`gp104_boot_inventory.rs` and `gp104_fecs_lifecycle/retained.rs`.
 
 ## Memory and BAR1
 

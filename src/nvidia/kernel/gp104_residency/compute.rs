@@ -7,6 +7,9 @@ use super::*;
 #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
 #[path = "cession.rs"]
 pub(crate) mod cession;
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[path = "firmware.rs"]
+pub(crate) mod firmware;
 #[path = "inventory.rs"]
 mod inventory;
 #[cfg(not(nv_rs_edu_guest))]

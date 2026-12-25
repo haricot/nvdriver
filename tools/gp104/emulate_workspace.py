@@ -1,6 +1,8 @@
 """GP104 VGA workspace relocation, 580.178.04. CPU only.
 The optional directory is one archived EVO run. No aperture or GPU access.
 Register backing, allocator, bytes and display size service are synthetic.
+With --initial-regions, also execute the original MemoryManager+120 with
+and without the VGA child. Write the first descriptors for the Rust oracle.
 """
 from pathlib import Path
 import argparse
@@ -30,11 +32,67 @@ def recorded(run):
     return pairs.pop()
 
 
-def replay(run):
+def reset_initial(ltc, raw, feature=1):
+    o.reset(dict(registers={0x12006c: ltc, 0x100ce0: raw},
+                 registry={}, sizes={}, console_feature=feature))
+    assert o.q(o.GPU+0x23c0) == 0  # No confidential-memory object.
+
+
+def initial_row():
+    """Fields consumed by placement, excluding C padding."""
+    row, = o.regions()
+    assert o.d(o.MEMMGR+0xad8) == 1 and o.d(o.MEMMGR+0xaf0) == 0
+    assert o.q(o.MEMSYS+0x4070) == 0 and o.cpu.mem_read(o.MEMSYS+0x4078, 1)[0] == 1
+    return (*row, o.cpu.mem_read(o.MEMMGR+0x858+0x24, 1)[0])
+
+
+def initial_sample(ltc, raw, feature):
+    reset_initial(ltc, raw, feature)
+    assert o.status(o.call(o.q(o.MEMMGR+0x120), o.GPU, o.MEMMGR)) == 0
+    # The assertion reporter returns in the fixture. The Rust placement
+    # convention is to stop a case at the first reported assertion.
+    error = [] if ltc & 31 else ["e:3f1", "A:3f1"]
+    expected = [f"r:12006c:{ltc:x}", *error, f"r:100ce0:{raw:x}", "q"]
+    if not feature:
+        expected.append("e:6e6")
+    events = o.state["events"]
+    assert events == expected
+    assertions = tuple(int(e[2:], 16) for e in events if e.startswith("A:"))
+    return assertions or initial_row()
+
+
+def initial_regions():
+    # GP104 HAL 0x1f selects the same initial physical region producer as
+    # GV100. Subsequent display work and heap selection are separate stages.
+    for obj, slot, name in [(o.MEMMGR, 0x120, "043995"), (o.MEMMGR, 0x340, "043988"),
+                            (o.MEMMGR, 0x330, "043812"), (o.MEMMGR, 0x128, "044084"),
+                            (o.MEMMGR, 0x1d0, "043993"), (o.MEMSYS, 0xb10, "044754"),
+                            (o.MEMSYS, 0xe90, "045875"), (o.KMEMSYS, 0x110, "041622"),
+                            (o.KMEMSYS, 0x108, "041679")]:
+        assert o.q(obj+slot) == o.by_name["_nv"+name+"rm"]
+    # Use the original OS console service (returns 0x56), never infer
+    # that the corresponding scanout memory is available.
+    for hook in o.INSTALLED.pop(o.by_name["_nv049691rm"]):
+        o.cpu.hook_del(hook)
+    o.cpu.ctl_flush_tb()
+    rows = {}
+    for count in range(32):
+        for high in (0, 0xffffe0):
+            ltc = high | count
+            for raw in (0x205, 0x68, 0x208, 0x20a, 0x40000208, 0x4000020a):
+                rows[ltc, raw] = initial_sample(ltc, raw, 1)
+                assert initial_sample(ltc, raw, 0) == rows[ltc, raw]
+    return rows
+
+
+def replay(run, output=None):
     assert __debug__
     screen, work = recorded(run)
     o.TEMPLATE = o.build_template(0x1f, 0x134000a1, 0x134a1000)
-    o.reset(dict(registers={}, registry={}, sizes={}))
+    rows = initial_regions() if output is not None else None
+    # Synthetic LTC count. The framebuffer range is that of the Max-Q.
+    ltc, raw = 8, 0x208
+    reset_initial(ltc, raw)
     disp, vga, rm = map(o.allocate, (0x60000, 0x400, 0x200))
     device, interface, methods = [o.allocate(0x100) for _ in range(3)]
     o.cpu.mem_write(rm, bytes(o.cpu.mem_read(o.RM, 0x12)))
@@ -49,7 +107,7 @@ def replay(run):
         assert o.q(obj+slot) == o.by_name["_nv"+name+"rm"]
     for field, value in [(o.GPU+0x1f70, disp), (disp+0x1a70, vga),
                          (disp+0x3d38, device), (device+0x50, interface),
-                         (interface, methods), (o.MEMMGR+0x830, TOP >> 20)]:
+                         (interface, methods)]:
         o.wq(field, value)
     o.wb(o.GPU+0x915, 1)
     o.wb(o.GPU+0x916, 0)
@@ -64,6 +122,8 @@ def replay(run):
     def bus(args, write):
         reg = args[3] & 0xffffffff
         assert args[0] == o.GPU + 0x4120
+        if not write and rows is not None and reg in o.state["case"]["registers"]:
+            return o.read_register(args)
         if reg == 0x1700:
             if write:
                 bank[reg] = args[4] & 0xffffffff
@@ -104,7 +164,16 @@ def replay(run):
         return size_obj
     o.install(o.by_name["_nv029329rm"], lookup, replace=True)
     o.cpu.ctl_flush_tb()
-    assert o.call("_nv044084rm", o.GPU, o.MEMMGR) & 0xffffffff == 0
+    if rows is None:
+        o.wq(o.MEMMGR+0x830, TOP >> 20)
+        assert o.call("_nv044084rm", o.GPU, o.MEMMGR) & 0xffffffff == 0
+    else:
+        # The producer supplies the size before relocating the workspace.
+        assert o.q(o.MEMMGR+0x830) == 0
+        sizes = []
+        o.stage_regions(sizes)
+        assert sizes == [TOP, TOP >> 20, ltc]
+        assert initial_row() == rows[ltc, raw]
     assert o.q(o.MEMSYS+0x1388) == SIZE
     assert moves == [(dst >> 8) | 9] and len(reads) == len(writes) == SIZE // 4
     for i, ((a, v), (b, w)) in enumerate(zip(reads, writes)):
@@ -119,6 +188,11 @@ def replay(run):
     o.wb(o.GPU+0x916, 1)
     assert not o.call("_nv060399rm", o.GPU, vga) & 0xffffffff
     assert len(moves) == 1 and len(reads) == len(writes) == SIZE // 4
+    if rows is not None:
+        output.write_text("".join(
+            " ".join(f"{word:x}" for word in (*key, *row)) + "\n"
+            for key, row in rows.items()))
+        print(f"INITIAL_REGIONS={len(rows)} CONSOLE_FEATURES=2 DISPLAY_MATCH=1")
     print("NO_COPY=4 OFFLINE=PASS")
 
 
@@ -127,4 +201,6 @@ if __name__ == "__main__":
         raise RuntimeError("Enable assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", nargs="?", type=Path)
-    replay(parser.parse_args().archive)
+    parser.add_argument("--initial-regions", type=Path)
+    args = parser.parse_args()
+    replay(args.archive, args.initial_regions)

@@ -2,7 +2,10 @@
 //! Max-Q control engine. One non-replayable transfer from the allocator to
 //! the registered PCI lease, then to that lease's powered RM worker.
 //! No rights come from module parameters, a boot trial or measured capacity.
+#[path = "initial.rs"]
+pub(super) mod initial;
 use super::{super::retained::status, cession::Loan, physical::Access, *};
+use crate::pci::gp104_window::nv_rs_pci_gp104_runtime_current;
 use crate::{gp10x_reservation_audit::ReservationAudit, rmapi_engine::LiveEngine};
 use core::{
     ffi::c_void,
@@ -18,7 +21,6 @@ use nv_rs_core::{
 unsafe extern "C" {
     fn nv_rs_pci_gp104_runtime_handoff(pci: *mut c_void) -> i32;
     fn nv_rs_pci_gp104_runtime_begin(pci: *mut c_void, screen: *mut scanout::LinuxScreen) -> i32;
-    fn nv_rs_pci_gp104_runtime_current(pci: *mut c_void) -> i32;
     fn nv_rs_pci_gp104_runtime_drain(pci: *mut c_void) -> i32;
     fn nv_rs_pci_gp104_runtime_end(pci: *mut c_void) -> i32;
     fn nv_rs_pci_gp104_compute_revoke(pci: *mut c_void);
@@ -62,9 +64,23 @@ pub(crate) unsafe trait FirmwareOwner {
     ) -> Result<(), i32>;
 }
 
+// A native first owner has no departing client or transferable grant.
+// Keep the two sources distinct through the last generation check.
+enum Origin<'a, 'b> {
+    Transfer(&'a cession::Departing<'a>, &'a regions::Source<'b>),
+    Initial(&'a initial::Survey),
+}
+
+struct Resources<'a, 'b> {
+    ledger: &'a mut probe::Ledger,
+    inventory: &'a mut Inventory<'b>,
+    scheduler: &'a mut fifo::Storage,
+    origin: Origin<'a, 'b>,
+}
+
 /// The issuer allocates this in pinned storage, never on a kernel stack.
 pub(crate) struct Runtime<'a, 'b> {
-    loan: Loan<'a, 'b>,
+    loan: Resources<'a, 'b>,
     firmware: &'a mut dyn FirmwareOwner,
     pci: *mut c_void,
     layout: Option<Layout>,
@@ -76,6 +92,18 @@ pub(crate) struct Runtime<'a, 'b> {
 
 impl<'a, 'b> Runtime<'a, 'b> {
     pub(crate) fn new(loan: Loan<'a, 'b>, firmware: &'a mut dyn FirmwareOwner) -> Self {
+        Self::from_resources(
+            Resources {
+                ledger: loan.ledger,
+                inventory: loan.inventory,
+                scheduler: loan.scheduler,
+                origin: Origin::Transfer(loan.sender, loan.records),
+            },
+            firmware,
+        )
+    }
+
+    fn from_resources(loan: Resources<'a, 'b>, firmware: &'a mut dyn FirmwareOwner) -> Self {
         Self {
             loan,
             firmware,
@@ -102,13 +130,28 @@ impl<'a, 'b> Runtime<'a, 'b> {
 
     #[inline(never)]
     fn preflight(&mut self, pdev: *mut c_void) -> Result<(), i32> {
-        if pdev.is_null() || self.loan.sender.pdev != pdev || !self.pci.is_null() {
+        let Origin::Transfer(sender, records) = self.loan.origin else {
+            return Err(-116);
+        };
+        if pdev.is_null() || sender.pdev != pdev || !self.pci.is_null() {
             return Err(-19);
         }
         if self.loan.scheduler.cache.state() != State::Empty {
             return Err(-16);
         }
-        self.loan.preflight()?;
+        Loan {
+            ledger: self.loan.ledger,
+            sender,
+            records,
+            inventory: self.loan.inventory,
+            scheduler: self.loan.scheduler,
+        }
+        .preflight()?;
+        self.stage()
+    }
+
+    #[inline(never)]
+    fn stage(&mut self) -> Result<(), i32> {
         let pending = self.loan.inventory.check_regions();
         let layout = pending.as_ref().map_err(|rc| *rc)?;
         self.loan.inventory.stage_span(layout.grant_range())?;
@@ -120,7 +163,11 @@ impl<'a, 'b> Runtime<'a, 'b> {
     fn generation(&self) -> Result<(), i32> {
         let layout = self.layout.as_ref().ok_or(-116)?;
         let id = self.loan.inventory.owner.id;
-        if id != layout.binding().id || self.loan.sender.check(id)? != layout.grant_range() {
+        let range = match self.loan.origin {
+            Origin::Transfer(sender, _) => sender.check(id)?,
+            Origin::Initial(survey) => survey.check(self.loan.inventory)?,
+        };
+        if id != layout.binding().id || range != layout.grant_range() {
             return Err(-116);
         }
         Ok(())
@@ -129,7 +176,9 @@ impl<'a, 'b> Runtime<'a, 'b> {
     #[inline(never)]
     fn recheck_offer(&self) -> Result<(), i32> {
         self.generation()?;
-        self.loan.records.verify(self.loan.inventory)?;
+        if let Origin::Transfer(_, records) = self.loan.origin {
+            records.verify(self.loan.inventory)?;
+        }
         if Some(self.loan.inventory.check_regions()?) != self.layout {
             return Err(-116);
         }
@@ -161,6 +210,9 @@ impl<'a, 'b> Runtime<'a, 'b> {
             ticket: None,
         };
         let cycle = handoff::protection_cycle(&mut access)?;
+        if let Origin::Initial(survey) = self.loan.origin {
+            survey.revalidate(access.io, cycle)?;
+        }
         input.verify_audit(&ReservationAudit::from_snapshot(capacity, cycle.snapshot))?;
         self.token = Some(token);
         self.parked = Some(handoff::Parked::transfer(
@@ -178,20 +230,26 @@ impl<'a, 'b> Runtime<'a, 'b> {
 
     #[inline(never)]
     fn begin(&mut self, lease: &GpuLease) -> Result<(), i32> {
-        if !lease.matches_pci(self.pci)
+        self.recheck_offer()?;
+        self.pin = Some(Self::begin_pci(lease, self.pci)?);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn begin_pci(lease: &GpuLease, pci: *mut c_void) -> Result<GpuLease, i32> {
+        if !lease.matches_pci(pci)
             || lease.pci_identity()?.gpu_id() != inventory::target_gpu()
             || lease.device()? != 0x1be0
             || lease.pci_identity()?.is_virtfn
         {
             return Err(-19);
         }
-        self.recheck_offer()?;
-        self.pin = Some(lease.try_clone()?);
+        let pin = lease.try_clone()?;
         let mut screen = scanout::LinuxScreen::default();
         // SAFETY: paired with end or revoke on this task, with continuous
         // power and an independently retained lease through quarantine.
-        status(unsafe { nv_rs_pci_gp104_runtime_begin(self.pci, &mut screen) })?;
-        Ok(())
+        status(unsafe { nv_rs_pci_gp104_runtime_begin(pci, &mut screen) })?;
+        Ok(pin)
     }
 
     #[cfg(test)]
@@ -253,6 +311,10 @@ impl<'a, 'b> Runtime<'a, 'b> {
         let mut guard = unsafe { lease.lock_register_io()? };
         self.generation()?;
         current(lease)?;
+        // CPU preparation released the operation guard. Require the exact
+        // parked channels, protection words and cursors again before the
+        // first PRAMIN store, even with a still valid PCI ticket.
+        self.verify_parked(lease, &mut guard)?;
         let binding = self.layout.as_ref().ok_or(-116)?.binding();
         let secure = self.secure.as_mut().ok_or(-116)?;
         let firmware = &mut *self.firmware;
@@ -336,13 +398,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
     }
 
     #[inline(never)]
-    fn retire(&mut self, lease: &GpuLease) -> Result<(), i32> {
-        // SAFETY: the engine and BAR1 have retired. No node lock held.
-        let mut guard = unsafe { lease.lock_register_io()? };
-        current(lease)?;
-        self.generation()?;
-        let secure = self.secure.as_mut().ok_or(-116)?;
-        self.firmware.unload(&mut guard, secure)?;
+    fn verify_parked(&self, lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         let token = self.token.ok_or(-116)?;
         let parked = self.parked.as_ref().ok_or(-116)?;
         parked.verify_quiescent(
@@ -352,7 +408,20 @@ impl<'a, 'b> Runtime<'a, 'b> {
                 ticket: None,
             },
             token,
-        )?;
+        )
+    }
+
+    #[inline(never)]
+    fn retire(&mut self, lease: &GpuLease) -> Result<(), i32> {
+        // SAFETY: the engine and BAR1 have retired. No node lock held.
+        let mut guard = unsafe { lease.lock_register_io()? };
+        current(lease)?;
+        self.generation()?;
+        let secure = self.secure.as_mut().ok_or(-116)?;
+        self.firmware.unload(&mut guard, secure)?;
+        self.verify_parked(lease, &mut guard)?;
+        let token = self.token.ok_or(-116)?;
+        let secure = self.secure.as_mut().ok_or(-116)?;
         // SAFETY: same task and PCI pin from begin, no consumer left.
         status(unsafe { nv_rs_pci_gp104_runtime_drain(self.pci) })?;
         // SAFETY: verified unload, idle engines, stopped lists, drained PCI.
@@ -440,12 +509,23 @@ pub(crate) fn first_open(lease: &GpuLease) -> Result<(), i32> {
     if !unsafe { nv_rs_is_runtime_kthread() } {
         return Err(-95);
     }
-    let owner = take(&ARMED)?;
+    let native = initial::take_pending();
+    let transfer = if native.is_none() {
+        Some(take(&ARMED)?)
+    } else {
+        None
+    };
     // SAFETY: one request on the retained first-open worker, outside
     // the register and PCI configuration locks.
     let mut pending = unsafe { gp10x_secure::first_open_inputs(lease) };
     let inputs = pending.as_mut().map_err(|rc| *rc)?;
-    owner.begin(lease)?;
+    let owner = if let Some(slot) = native {
+        slot.start(lease)?
+    } else {
+        let owner = transfer.ok_or(-95)?;
+        owner.begin(lease)?;
+        owner
+    };
     let result = owner.boot(lease, inputs).and_then(|_| {
         let active = crate::adapter_start::publish_gp104(lease, owner);
         if active == Err(-116) {

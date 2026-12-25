@@ -165,6 +165,20 @@ impl Projection {
     // array before code generation. An out-of-line return calls memcpy.
     #[inline(always)]
     pub fn preflight(self, main_context_word: u32) -> Result<InitialAllocations, Error> {
+        let mut slot = None;
+        self.preflight_into(main_context_word, |initial| slot.insert(initial))?;
+        slot.ok_or(Error::InvalidGp104Projection)
+    }
+
+    /// Build the paired runlist ranges directly in their final storage.
+    /// The caller must discard the entire result on failure. In particular,
+    /// no intermediate reservation authorizes hardware access.
+    #[inline(always)]
+    pub(crate) fn preflight_into<'a>(
+        self,
+        main_context_word: u32,
+        place: impl FnOnce(InitialAllocations) -> &'a mut InitialAllocations,
+    ) -> Result<(), Error> {
         if main_context_word < INTERNAL_GRANULE as u32
             || main_context_word == u32::MAX
             || main_context_word >> 20 == 0xbad
@@ -175,8 +189,15 @@ impl Projection {
         let heap = self.internal();
         let mut cursor = heap.end;
         let dummy = reserve(heap, &mut cursor, DUMMY_BYTES, Resource::Dummy)?;
-        let mut runlists = [[dummy; RUNLIST_BUFFERS]; RUNLIST_COUNT];
-        for (index, buffers) in runlists.iter_mut().enumerate() {
+        let allocations = place(InitialAllocations {
+            projection: self,
+            dummy,
+            runlists: [[dummy; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+            main_context: dummy,
+            main_context_word,
+            remaining: heap,
+        });
+        for (index, buffers) in allocations.runlists.iter_mut().enumerate() {
             for (buffer, range) in buffers.iter_mut().enumerate() {
                 *range = reserve(
                     heap,
@@ -189,23 +210,14 @@ impl Projection {
         // Round up the reservation, retaining the exact requested size for
         // subsequent validated context initialization. With a 4 KiB aligned
         // cursor this matches the old descending align-down placement.
-        let main_context = reserve(
+        allocations.main_context = reserve(
             heap,
             &mut cursor,
             u64::from(main_context_word),
             Resource::MainContext,
         )?;
-        Ok(InitialAllocations {
-            projection: self,
-            dummy,
-            runlists,
-            main_context,
-            main_context_word,
-            remaining: Range {
-                start: heap.start,
-                end: cursor,
-            },
-        })
+        allocations.remaining.end = cursor;
+        Ok(())
     }
 }
 

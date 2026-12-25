@@ -41,6 +41,10 @@ if [[ $mode == prepare ]]; then
             "${REA_PYTHON:-python3}" tools/check_gpu_acr_wpr_region_binary.py --chip-hal 0x1f
             NV_RS_ACR_WPR_REGION_ORACLE=target/gp104-memory/original-acr-wpr-region.txt \
                 cargo test -p nv-rs-core --lib gpu::acr_wpr_region:: -- --include-ignored
+            regions=target/gp104-memory/initial-regions.txt
+            "${REA_PYTHON:-python3}" -B tools/gp104/emulate_workspace.py --initial-regions "$regions"
+            NV_RS_GP104_INITIAL_REGION_ORACLE="$regions" \
+                cargo test -p nv-rs-core --lib compare_original_gp104_initial_region -- --ignored
             export NV_RS_GP104_CONSOLE_ORACLE="$PWD/target/gp104-memory/console.oracle"
             "${REA_PYTHON:-python3}" -B tools/gp104/emulate_console_services.py > "$NV_RS_GP104_CONSOLE_ORACLE"
             filter=()
@@ -52,6 +56,7 @@ if [[ $mode == prepare ]]; then
         modinfo -F parm "$ko" | grep '^gp104_display_handoff:'
         modinfo -F parm "$ko" | grep '^gp104_rm_attach_check:'
         modinfo -F parm "$ko" | grep '^gp104_rm_runtime:'
+        modinfo -F parm "$ko" | grep '^gp104_rm_initial:'
         modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
         modinfo -F parm "$ko" | grep '^gp104_dma_observe:'
         modinfo -F parm "$ko" | grep '^gp104_scan_observe:'

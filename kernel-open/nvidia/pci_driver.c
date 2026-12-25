@@ -26,6 +26,8 @@
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
 extern int nv_rs_gp104_fifo_observe(struct nv_rs_pci *lease, void *scratch);
+extern int nv_rs_gp104_initial_admit(struct pci_dev *pdev, struct nv_rs_pci *pci,
+                                     const u8 *ls_data, const u8 *scrubber_data);
 extern int nv_rs_gp104_runtime_admit(struct pci_dev *pdev, struct nv_rs_pci *pci);
 extern int nv_rs_gp104_scan_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
 extern int nv_rs_gp104_surface_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
@@ -72,6 +74,11 @@ static char *pci_target = "*";
 module_param(pci_target, charp, 0400);
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
 
+static bool gp104_rm_initial;
+module_param(gp104_rm_initial, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_initial,
+    "GP104 Max-Q firmware boot only, first RM owner requires gp104_rm_runtime and gp104_nvdec_scrub");
+
 static bool gp104_display_handoff;
 module_param(gp104_display_handoff, bool, 0400);
 MODULE_PARM_DESC(gp104_display_handoff,
@@ -106,7 +113,7 @@ MODULE_PARM_DESC(gp104_nvdec_qualify,
 static bool gp104_nvdec_scrub;
 module_param(gp104_nvdec_scrub, bool, 0400);
 MODULE_PARM_DESC(gp104_nvdec_scrub,
-    "Laboratory only: opt-in signed NVDEC scrubber trial with strict quarantine on unverified stop");
+    "Opt in to the signed GP104 NVDEC scrubber for the Laboratory or first RM owner");
 
 static bool gp104_vram_check;
 module_param(gp104_vram_check, bool, 0400);
@@ -821,6 +828,7 @@ static void nv_rs_gp104_release_private(void *lease)
 }
 
 static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw);
+static int gp104_probe_with_images(struct pci_dev *pdev);
 static struct pci_driver nv_rs_driver;
 
 #ifdef CONFIG_PCI_IOV
@@ -904,7 +912,8 @@ static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
 {
     return gp104_display_handoff != runtime || gp104_pmu_observe || gp104_retained_console ||
            gp104_schedule_window || gp104_nvdec_observe || gp104_nvdec_capacity ||
-           gp104_nvdec_qualify || gp104_nvdec_scrub || gp104_vram_check ||
+           gp104_nvdec_qualify || gp104_nvdec_scrub != (runtime && gp104_rm_initial) ||
+           gp104_vram_check ||
            gp104_acr_check || gp104_fecs_check || gp104_golden_check ||
            gp104_residency_check || gp104_dma_observe || gp104_scan_observe ||
            gp104_surface_observe || nv_rs_runtime_engines() != runtime || nv_rs_live_pci_irq() ||
@@ -933,13 +942,14 @@ static int gp104_attach_unbound(struct pci_dev *pdev)
 
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
-    struct gp104_images fw = {0};
     int error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     error = nv_rs_probe_admitted(pdev);
     if (error) return error;
 #ifndef NV_RS_PCI_TEST_EDU
+    if (gp104_rm_initial && (!nv_rs_gp104_rm_runtime() || !gp104_nvdec_scrub))
+        return -EINVAL;
     error = gp104_dispatch(pdev);
     if (error) return error;
     if (nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime()) {
@@ -949,10 +959,11 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
             gp104_other_paths(pdev, nv_rs_gp104_rm_runtime()) ||
             !nv_rs_pci_gp104_handoff_allowed(pdev))
             return -EINVAL;
-        return nv_rs_probe_selected(pdev, NULL);
+        return gp104_rm_initial ? gp104_probe_with_images(pdev) :
+                                  nv_rs_probe_selected(pdev, NULL);
     }
 #else
-    if (nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime())
+    if (gp104_rm_initial || nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime())
         return -EINVAL;
 #endif
     /* Never evict a console via wildcard binding, normal startup or a
@@ -996,8 +1007,17 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         return -EINVAL;
     if (!gp104_nvdec_qualify)
         return nv_rs_probe_selected(pdev, NULL);
-    /* No userspace fallback, no firmware I/O under a parked scheduler.
-     * Keep both files through recovery and transfer them only on success. */
+    return gp104_probe_with_images(pdev);
+}
+
+/* Load and check every required image before handing off the display.
+ * The initial owner copies the verified records and scrubber synchronously.
+ * Only the retained Laboratory provider can take the files and PM pin. */
+static int gp104_probe_with_images(struct pci_dev *pdev)
+{
+    struct gp104_images fw = {0};
+    int error;
+
     error = request_firmware_direct(&fw.hs, "nvidia-rs/580.178.04/gp104-nvdec-prod.bin",
                                     &pdev->dev);
     if (error)
@@ -1076,7 +1096,7 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
     struct nv_rs_probe_info info;
     int error;
 
-    if (gp104_nvdec_qualify != !!fw)
+    if ((gp104_nvdec_qualify || gp104_rm_initial) != !!fw)
         return -EINVAL;
 #ifndef NV_RS_PCI_TEST_EDU
     if (rm_runtime)
@@ -1183,11 +1203,17 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
     }
     if (rm_runtime) {
 #ifndef NV_RS_PCI_TEST_EDU
-        /* stock divergence SD-33. BAR0 is still private. The Rust owner
-         * preflights its complete grant before removing simpledrm. */
+        /* Stock divergences SD-33 and SD-34. The initial allocator checks
+         * the protected firmware boot. A transfer needs a pinned lender.
+         * Neither may fall back to the other after a failed admission. */
         error = nv_rs_pci_gp104_runtime_ready(lease);
-        if (!error)
-            error = nv_rs_gp104_runtime_admit(pdev, lease);
+        if (!error) {
+            if (gp104_rm_initial)
+                error = nv_rs_gp104_initial_admit(pdev, lease, fw->ls->data,
+                                                   fw->scrubber->data);
+            else
+                error = nv_rs_gp104_runtime_admit(pdev, lease);
+        }
         if (error) goto fail_lease;
 #else
         error = -EINVAL;

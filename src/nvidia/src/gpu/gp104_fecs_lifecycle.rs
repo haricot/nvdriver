@@ -49,6 +49,8 @@ use super::gp10x_vpr_scrub::{top_engine, ProtectionSnapshot};
 use super::gr_golden::{self, is_pri_error, GlobalCtxBuffers, GoldenRegions, PascalTopology};
 use super::registers::RegisterIo;
 
+pub mod retained;
+
 #[path = "gp104_golden_image.rs"]
 mod golden_image;
 pub use golden_image::{
@@ -1113,6 +1115,77 @@ fn fecs_load_and_verify_wpr1(
 }
 
 #[inline(never)]
+fn stop_graphics(
+    io: &mut impl AcrIo,
+    boot0: u32,
+    fields: &mut ResetFields,
+    queues: Option<&Queues>,
+    report: &mut FecsTrialReport,
+) -> (bool, bool, u32) {
+    let gr_disabled_ok = if (report.flags & FLAG_GR_ENABLED) != 0 {
+        disable_gr_and_verify(io, report)
+    } else {
+        true
+    };
+    if !gr_disabled_ok && report.fecs_err == FecsStageError::None {
+        report.fecs_err = FecsStageError::GrDisableUnverified;
+    }
+    if let Some(q) = queues {
+        unload_sec2_ls(io, q, report);
+    }
+    let (pre_unload_off, pre_unload_pmc) = sec2_disable_and_verify(io, boot0, fields);
+    (gr_disabled_ok, pre_unload_off, pre_unload_pmc)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn unload_staged(
+    io: &mut impl AcrIo,
+    boot0: u32,
+    capacity: crate::mmu::gp10x_vram::Gp10xCapacity,
+    placement: super::gp10x_secure_transport::Placement,
+    fields: &mut ResetFields,
+    bootloader: &[u8],
+    unload_entry_page: u32,
+    descriptor: &[u8; 0x4c],
+    report: &mut FecsTrialReport,
+) {
+    if let Err(e) = run_pmu_hs_unload_once(
+        io,
+        boot0,
+        placement,
+        bootloader,
+        unload_entry_page,
+        descriptor,
+        &mut report.acr,
+    ) {
+        if report.acr.stage_err == AcrStageError::None {
+            report.acr.stage_err = e;
+        }
+    }
+    let (pmu_ok, pmu_cpuctl) = pmu_disable_and_verify(io);
+    report.acr.pmu_teardown_ok = pmu_ok;
+    report.acr.pmu_cpuctl_after = pmu_cpuctl;
+    if !pmu_ok && report.acr.stage_err == AcrStageError::None {
+        report.acr.stage_err = AcrStageError::PmuTeardownUnverified;
+    }
+    if let Ok((obs_end, wpr1_bounds_end, raw_wpr1_end)) = read_wpr_observations(io, capacity) {
+        report.acr.wpr1_after_unload = raw_wpr1_end;
+        report.acr.wpr1_released_after_unload = wpr1_bounds_end.is_none()
+            && obs_end.regions[0].third == 0
+            && obs_end.regions[0].fourth == 0;
+        if !report.acr.wpr1_released_after_unload && report.acr.stage_err == AcrStageError::None {
+            report.acr.stage_err = AcrStageError::Wpr1StillActive;
+        }
+    } else if report.acr.stage_err == AcrStageError::None {
+        report.acr.stage_err = AcrStageError::RegisterFault;
+    }
+    let (pmc_ok, pmc_after) = sec2_disable_and_verify(io, boot0, fields);
+    report.acr.sec2_pmc_after = pmc_after;
+    report.acr.sec2_pmc_restored = pmc_ok;
+}
+
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn fecs_teardown_and_unload(
     io: &mut impl AcrIo,
@@ -1130,18 +1203,8 @@ fn fecs_teardown_and_unload(
     workspace: &mut AcrWorkspace,
     report: &mut FecsTrialReport,
 ) {
-    let gr_disabled_ok = if (report.flags & FLAG_GR_ENABLED) != 0 {
-        disable_gr_and_verify(io, report)
-    } else {
-        true
-    };
-    if !gr_disabled_ok && report.fecs_err == FecsStageError::None {
-        report.fecs_err = FecsStageError::GrDisableUnverified;
-    }
-    if let Some(q) = queues {
-        unload_sec2_ls(io, q, report);
-    }
-    let (pre_unload_off, pre_unload_pmc) = sec2_disable_and_verify(io, boot0, fields);
+    let (gr_disabled_ok, pre_unload_off, pre_unload_pmc) =
+        stop_graphics(io, boot0, fields, queues, report);
     if !pre_unload_off || !report.acr.load_halted {
         report.acr.sec2_pmc_after = pre_unload_pmc;
         report.acr.sec2_pmc_restored = pre_unload_off;
@@ -1185,39 +1248,17 @@ fn fecs_teardown_and_unload(
         }
         return;
     }
-    if let Err(e) = run_pmu_hs_unload_once(
+    unload_staged(
         io,
         boot0,
+        capacity,
         placement,
+        fields,
         acr_unload_fw.bootloader,
         unload_entry_page,
         &workspace.unload_desc,
-        &mut report.acr,
-    ) {
-        if report.acr.stage_err == AcrStageError::None {
-            report.acr.stage_err = e;
-        }
-    }
-    let (pmu_ok, pmu_cpuctl) = pmu_disable_and_verify(io);
-    report.acr.pmu_teardown_ok = pmu_ok;
-    report.acr.pmu_cpuctl_after = pmu_cpuctl;
-    if !pmu_ok && report.acr.stage_err == AcrStageError::None {
-        report.acr.stage_err = AcrStageError::PmuTeardownUnverified;
-    }
-    if let Ok((obs_end, wpr1_bounds_end, raw_wpr1_end)) = read_wpr_observations(io, capacity) {
-        report.acr.wpr1_after_unload = raw_wpr1_end;
-        report.acr.wpr1_released_after_unload = wpr1_bounds_end.is_none()
-            && obs_end.regions[0].third == 0
-            && obs_end.regions[0].fourth == 0;
-        if !report.acr.wpr1_released_after_unload && report.acr.stage_err == AcrStageError::None {
-            report.acr.stage_err = AcrStageError::Wpr1StillActive;
-        }
-    } else if report.acr.stage_err == AcrStageError::None {
-        report.acr.stage_err = AcrStageError::RegisterFault;
-    }
-    let (pmc_ok, pmc_after) = sec2_disable_and_verify(io, boot0, fields);
-    report.acr.sec2_pmc_after = pmc_after;
-    report.acr.sec2_pmc_restored = pmc_ok;
+        report,
+    );
     let win_ok = residency
         .retire_after_quiescence(claim, &mut PraminBus(io))
         .is_ok()
@@ -2269,6 +2310,8 @@ mod tests {
         sec2_dmactl: u32,
         sec2_bind_state: u32,
         sec2_runs: u32,
+        sec2_debug: u32,
+        pmu_debug: u32,
         sec2_emem: [u8; 256],
         sec2_emem_pos: usize,
         sec2_cmd_head: u32,
@@ -2342,6 +2385,8 @@ mod tests {
                 sec2_dmactl: 0,
                 sec2_bind_state: 0,
                 sec2_runs: 0,
+                sec2_debug: 0,
+                pmu_debug: 0,
                 sec2_emem: emem,
                 sec2_emem_pos: 0,
                 sec2_cmd_head: EMEM_BASE,
@@ -2405,7 +2450,7 @@ mod tests {
     impl RegisterIo for FecsSim {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             assert!(
-                sim_reg_allowed(offset, false),
+                sim_reg_allowed(offset, false) || offset == SEC2_BASE + 0x408,
                 "disallowed read at {offset:#x}"
             );
             Ok(match offset {
@@ -2522,7 +2567,8 @@ mod tests {
                     v
                 }
                 // PMU
-                o if o == PMU_BASE + 0xc08 => 0,
+                o if o == SEC2_BASE + 0x408 => self.sec2_debug,
+                o if o == PMU_BASE + 0xc08 => self.pmu_debug,
                 o if o == PMU_BASE + 0x108 => 0x400e_0100,
                 o if o == PMU_BASE + 0x10c => self.pmu_dmactl,
                 o if o == PMU_BASE + 0x100 => self.pmu_cpuctl,
@@ -2891,6 +2937,141 @@ mod tests {
         ] {
             assert!(!fecs_reg_allowed(reg, false), "read allowed {reg:#x}");
             assert!(!fecs_reg_allowed(reg, true), "write allowed {reg:#x}");
+        }
+    }
+
+    #[test]
+    fn retained_modes_refuse_debug_pri_fault_and_changed_mode_without_reset() {
+        for (sec2, pmu) in [(1 << 20, 0), (0, 1 << 20), (0xbad0_0000, 0), (0, u32::MAX)] {
+            let mut sim = FecsSim::new();
+            let mut owner = retained::Firmware::fresh();
+            sim.sec2_debug = sec2;
+            sim.pmu_debug = pmu;
+            assert!(owner.production_pair(&mut sim).is_err());
+            assert!(owner.discovery().is_err());
+            assert_eq!(sim.writes, 0);
+        }
+        let mut sim = FecsSim::new();
+        let mut owner = retained::Firmware::fresh();
+        owner.production_pair(&mut sim).unwrap();
+        sim.sec2_debug = 1 << 20;
+        assert!(owner.publish(&mut sim, 0).is_err());
+        assert_eq!(sim.writes, 0);
+    }
+
+    #[test]
+    fn retained_linux_firmware_keeps_live_queues_until_explicit_stop() {
+        use crate::{
+            gpu::{
+                gp104_vram_check::GP104_STAGE_BASE, gp10x_activation::Binding,
+                legacy_hal::chip::ChipId,
+            },
+            mmu::{
+                gp10x_geometry::{GeometryRequest, Gp10xGeometry, ReservationInventory},
+                gp10x_reservations::CaptureId,
+                gp10x_vram::Gp10xCapacity,
+                vram::Range,
+            },
+            rmapi::gp10x_layout::Projection,
+        };
+        let capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x208).unwrap();
+        let guards = [
+            Range {
+                start: 0,
+                end: GP104_STAGE_BASE - MaxqAcrReservation::BOOT_BYTES,
+            },
+            Range {
+                start: GP104_STAGE_BASE,
+                end: capacity.addressable_bytes(),
+            },
+        ];
+        let geometry = Gp10xGeometry::plan(
+            capacity,
+            ReservationInventory {
+                wpr: Some(&[]),
+                vpr: Some(&[]),
+                firmware: Some(&guards),
+                display: Some(&[]),
+                existing_allocations: Some(&[]),
+                other: Some(&[]),
+            },
+            GeometryRequest {
+                alignment: 0x1_0000,
+                internal_bytes: MaxqAcrReservation::BOOT_BYTES - 0x1_0000,
+                min_user_bytes: 0x1_0000,
+            },
+        )
+        .unwrap();
+        let heap = Projection::new(geometry).unwrap();
+        let mut slot = Residency::new();
+        let claim = slot.reserve(heap).unwrap();
+        let (projection, _, _) = claim.graphics().gp104_bar1().unwrap();
+        let binding = Binding {
+            id: CaptureId {
+                gpu_id: 0x100,
+                generation: NonZeroU64::new(1).unwrap(),
+            },
+            projection,
+        };
+        let placement = claim.placement();
+        assert_eq!(placement.shadow, 0x1_fee4_0000);
+
+        for case in 0..6 {
+            let mut sim = FecsSim::new();
+            sim.fecs_ctx_bytes = 0xeb100;
+            let mut owner = retained::Firmware::fresh();
+            owner.preflight(binding).unwrap();
+            owner.production_pair(&mut sim).unwrap();
+            let status = owner.publish(&mut sim, placement.instance).unwrap();
+            status.check(placement).unwrap();
+            // The kernel owns ACR load and verification. Model its completed
+            // SEC2 transaction and pass the simulated WPR readback through
+            // the actual verifier. No hardware authentication is inferred.
+            sim.write32(SEC2_BASE + 0x100, 2).unwrap();
+            let (obs, _, _) = read_wpr_observations(&mut sim, capacity).unwrap();
+            let verified = verify_wpr_readback(placement, capacity, obs).unwrap();
+            assert!(owner.discovery().is_err());
+            let mut input = binding;
+            match case {
+                1 => sim.fecs_ready_word = 2,
+                2 => sim.fecs_ctx_bytes = 0x18_0000,
+                3 => input.projection = claim.graphics(),
+                4 => sim.unload_mbox0 = 0,
+                5 => sim.keep_wpr1_after_unload = true,
+                _ => {}
+            }
+            let mut rows = [0; 8];
+            rows[..4].copy_from_slice(&GPC_MMU_CONTROL.to_le_bytes());
+            let result = owner.start(&mut sim, &claim, verified, input, &rows);
+            if (1..=3).contains(&case) {
+                assert!(result.is_err());
+                assert!(owner.discovery().is_err());
+                assert!(owner
+                    .start(&mut sim, &claim, verified, binding, &rows)
+                    .is_err());
+                if case == 3 {
+                    assert!(!sim.sec2_ls_started);
+                }
+                continue;
+            }
+            result.unwrap();
+            let d = owner.discovery().unwrap();
+            assert_eq!(d.id(), binding.id);
+            assert_eq!(d.allocations().projection(), projection);
+            assert_eq!(d.allocations().main_context_word(), 0xeb100);
+            let free = d.allocations().remaining();
+            assert_eq!(free.end - free.start, 0x3d000);
+            assert!(sim.sec2_ls_started && !sim.sec2_ls_unload_seen);
+            assert_eq!(sim.pmc, PMC_OFF | SEC2_RESET_BIT | GR_RESET_BIT);
+            assert_eq!(sim.pmu_runs, 0);
+            owner.stop(&mut sim).unwrap();
+            assert!(sim.sec2_ls_unload_seen && owner.discovery().is_err());
+            assert_eq!(sim.pmc, PMC_OFF);
+            let result = owner.unload(&mut sim, &claim, &[0; 512], 0xfd, &[0; 0x4c]);
+            assert_eq!(result.is_ok(), case == 0);
+            assert_eq!(sim.pmu_runs, 1);
+            assert!(owner.stop(&mut sim).is_err());
+            assert!(slot.occupied().is_some());
         }
     }
 

@@ -109,3 +109,84 @@ fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
         }
     });
 }
+
+#[test]
+fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
+    crate::rmapi_node::with_vacant_node_for_test(|| {
+        for case in 0..=20 {
+            let accepted = case == 20;
+            board_unlocked(if accepted { 14 } else { 0 }, |_, raw| {
+                // SAFETY: no physical PCI device and only this test has access.
+                let lease = unsafe { GpuLease::acquire_pinned(raw) }.unwrap();
+                let mut snap = snap_after_scrub();
+                snap.vpr_info |= 0x10;
+                snap.wpr2 = [0x001d_3004, 0x01ef_fe05];
+                set(0x10e5fc, 0x2060_01d3);
+                set(0x12006c, 4);
+                match case {
+                    0 => set(0x2240c, 0),
+                    1 => set(0x12006c, 0),
+                    2 => set(0x100ce0, 0x207),
+                    3 => set(0x619f04, 0x1fffe09),
+                    4 => snap.vpr_info &= !0x10,
+                    5 => snap.wpr1[0] = 2,
+                    6 => snap.wpr2[0] = 4,
+                    7 => set(0x10e5f4, 0x1e1c),
+                    8 => snap.vpr_end_word = 0x01fe_f001,
+                    _ => {}
+                }
+                configure(0, snap);
+                let result = runtime::initial::exercise_initial(
+                    &lease,
+                    &mut scheduler(),
+                    &mut NoLaunch(true),
+                    || match case {
+                        9 => set(0x12006c, 5),
+                        10 => set(0x10e5fc, 0x6860_01d3),
+                        // SAFETY: synthetic selector and task transitions.
+                        11 => unsafe { fixture_transfer_rotate(1, 0) },
+                        12 => unsafe { fixture_transfer_revoke() },
+                        _ => {}
+                    },
+                    || {
+                        assert!(case >= 13);
+                        let mut updated = snap_after_scrub();
+                        let mut result = nv_rs_core::fifo::load::gp104::window::ScrubTrialReport {
+                            halted_cleanly: true,
+                            mailbox0: 0,
+                            vpr_locked_after: false,
+                            wpr2_active_after: false,
+                            pmc_restored: true,
+                            quarantined: false,
+                            fwsec_before: [0x1e00, 0x2060_01d3],
+                            fwsec_after: [0x1e00, 0x6860_01d3],
+                        };
+                        match case {
+                            13 => result.pmc_restored = false,
+                            14 => result.quarantined = true,
+                            15 => result.fwsec_before[1] = 0x6860_01d3,
+                            16 => updated.vpr_info |= 0x10,
+                            17 => updated.wpr2 = snap.wpr2,
+                            18 => updated.wpr1[0] = 2,
+                            19 => result.mailbox0 = 1,
+                            _ => {}
+                        }
+                        configure(0, updated);
+                        set(0x10e5fc, result.fwsec_after[1]);
+                        Ok(result)
+                    },
+                );
+                assert_eq!(result.is_ok(), accepted, "case {case}: {result:?}");
+                // SAFETY: read the serial mock's handoff counter only.
+                assert_eq!(
+                    unsafe { fixture_probe_opened() },
+                    u32::from(case >= 9),
+                    "case {case}"
+                );
+                if accepted {
+                    outcome(1, 14);
+                }
+            });
+        }
+    });
+}

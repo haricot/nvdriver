@@ -1,5 +1,5 @@
-//! Offline GP10x FECS main-context discovery protocol.
-//! No native provider, firmware bootstrap, runtime call site or MMIO access.
+//! GP10x FECS main-context discovery. The stock Gate remains offline.
+//! The Max-Q linux-firmware path supplies its own measured response.
 //! The caller must own the GPU and serialize FECS throughout the transaction.
 use super::{
     fecs_mailbox::{self, Submission, SubmitIo},
@@ -79,6 +79,29 @@ pub struct Discovery {
     allocations: InitialAllocations,
 }
 impl Discovery {
+    // Internal only. Called immediately after the Max-Q Linux firmware
+    // transaction has checked ready, clear and the method 0x10 response.
+    // Keep the 16 paired runlist ranges in the pinned owner's storage.
+    #[inline(never)]
+    pub(super) fn record_maxq(
+        slot: &mut Option<Self>,
+        binding: super::gp10x_activation::Binding,
+        word: u32,
+    ) -> Result<(), gp10x_layout::Error> {
+        let result = binding.projection.preflight_into(word, |allocations| {
+            &mut slot
+                .insert(Self {
+                    id: binding.id,
+                    allocations,
+                })
+                .allocations
+        });
+        if result.is_err() {
+            *slot = None;
+        }
+        result
+    }
+
     pub const fn id(&self) -> CaptureId {
         self.id
     }

@@ -1,4 +1,5 @@
-//! Private probe only. No entry via ioctl or the RM first-open path.
+//! Private probe windows and the first owner's bounded NVDEC scrub.
+//! No direct ioctl entry point.
 use super::{c_void, nv_rs_pci_read32, nv_rs_pci_write32};
 use nv_rs_core::{
     fifo::load::{
@@ -10,11 +11,13 @@ use nv_rs_core::{
 };
 
 unsafe extern "C" {
-    fn nv_rs_os_busy_us(microseconds: u32);
+    pub(crate) fn nv_rs_os_busy_us(microseconds: u32);
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_os_sleep_us(microseconds: u32);
+    pub(crate) fn nv_rs_os_sleep_us(microseconds: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn nv_rs_pci_gp104_runtime_current(pci: *mut c_void) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
 }
 
@@ -339,6 +342,57 @@ impl nv_rs_core::fifo::load::gp104::window::ScrubIo for Window<'_> {
     }
 }
 
+// Both paths use the same write allowlist. Each selector, scheduler,
+// PMC and Falcon write goes through owned() immediately before BAR0.
+#[cfg(not(nv_rs_edu_guest))]
+fn scrub_window(
+    pci: *mut c_void,
+    console: *mut c_void,
+    check: Check,
+    records: &[u8],
+) -> Window<'_> {
+    Window {
+        records: Some(records),
+        pci,
+        console,
+        check,
+        nvdec_mode: 3,
+        vram_check: false,
+        acr_check: false,
+        fecs_check: false,
+        fifo: None,
+        lost: false,
+    }
+}
+
+/// # Safety
+/// The first RM owner holds the powered PCI runtime lease after DMA drain,
+/// the same task's configuration lock and the GPU operation mutex. Storage
+/// is private, initially zeroed and retained on uncertainty. The immutable
+/// slices were copied from the verified firmware before display handoff.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn initial_scrub(
+    pci: *mut c_void,
+    storage: &mut Storage,
+    records: &[u8; 960],
+    blob: &[u8; 3840],
+) -> Result<nv_rs_core::fifo::load::gp104::window::ScrubTrialReport, i32> {
+    unsafe extern "C" fn current(pci: *mut c_void, _: *mut c_void) -> i32 {
+        // SAFETY: this synchronous callback borrows the pinned runtime
+        // lease. The PCI adapter checks task, power, BARs and DMA state.
+        unsafe { nv_rs_pci_gp104_runtime_current(pci) }
+    }
+
+    if pci.is_null() {
+        return Err(-22);
+    }
+    let mut window = scrub_window(pci, core::ptr::null_mut(), current, records);
+    window.owned()?;
+    let report = storage.run_initial_scrub(&mut window, blob)?;
+    window.owned()?;
+    Ok(report)
+}
+
 /// Dedicated bounded signed NVDEC scrubber trial (`nvdec_mode == 4`).
 /// Keeps `nv_rs_gp104_window` ABI unchanged.
 ///
@@ -369,6 +423,7 @@ pub unsafe extern "C" fn nv_rs_gp104_scrub_window(
     {
         return -22;
     }
+    // SAFETY: the private probe supplies exclusive aligned storage.
     let slot = unsafe { &mut *memory.cast::<Allocation>() };
     if !slot.pci.is_null() {
         return -16;
@@ -376,18 +431,10 @@ pub unsafe extern "C" fn nv_rs_gp104_scrub_window(
     slot.pci = pci;
     slot.console = console;
     slot.records = records;
-    let mut window = Window {
-        records: Some(unsafe { core::slice::from_raw_parts(records, 5 * 192) }),
-        pci,
-        console,
-        check,
-        nvdec_mode: 3,
-        vram_check: false,
-        acr_check: false,
-        fecs_check: false,
-        fifo: None,
-        lost: false,
-    };
+    // SAFETY: C pins all five validated LS records through this call.
+    let ls = unsafe { core::slice::from_raw_parts(records, 5 * 192) };
+    let mut window = scrub_window(pci, console, check, ls);
+    // SAFETY: C pins the verified firmware for the entire trial.
     let blob = unsafe { core::slice::from_raw_parts(scrubber, scrubber_len) };
     slot.storage
         .run_scrub_trial(&mut window, blob)

@@ -1,4 +1,4 @@
-//! GV100 first-open memory placement, computed as the original computes it.
+//! GV100 first-open memory placement and the initial GP104 and GP106 region.
 //!
 //! Original producers, in first-open order (PF, no display engine):
 //!
@@ -23,10 +23,10 @@
 //!   [`fifo_init`] (runlist buffers) and [`HsLoad`] (HS image, Falcon
 //!   instance block, the five page levels of the Falcon address space).
 //!
-//! Every function here is compared with those instructions by
-//! `tools/check_gpu_memory_placement_binary.py`. Inputs the original takes
-//! from objects this crate does not construct are parameters; nothing is
-//! defaulted silently.
+//! The instruction oracles are `tools/check_gpu_memory_placement_binary.py`
+//! for GV100 and `tools/gp104/emulate_workspace.py --initial-regions` for
+//! the GP104 descriptor. Inputs from objects this crate does not construct
+//! are explicit parameters.
 use super::{bar2_setup, vram};
 use crate::gpu::gmmu_fault_buffer_size as fault_size;
 use nv_rs_abi::NvStatus;
@@ -246,6 +246,63 @@ pub struct Region {
     pub protected: bool,
     pub internal_heap: bool,
     pub lost_on_suspend: bool,
+}
+
+/// MemorySystem+b10 `_nv044754rm` reports the assertion before the
+/// framebuffer size is decoded. The placement oracles stop on assertions.
+fn ltc_performance(raw: u32) -> Result<u32, Error> {
+    let count = raw & 0x1f;
+    if count == 0 {
+        return Err(Error::Asserted(0x3f1));
+    }
+    Ok(count)
+}
+
+/// MemoryManager+340 `_nv043988rm` for a non-confidential physical GPU.
+/// The first record at +0x858 has an inclusive limit. Display, firmware,
+/// BAR and heap reservations are separate, later operations.
+fn initial_descriptor(performance: u32, usable: u64) -> Result<Region, Error> {
+    if usable == 0 {
+        return Err(Error::Regions);
+    }
+    Ok(Region {
+        limit: usable - 1,
+        performance,
+        compressed: true,
+        iso: true,
+        ..Region::default()
+    })
+}
+
+/// GV100 and GP106 also consume the byte and rounded MiB counts written
+/// by the same producer at +0x820 and +0x830.
+pub(super) fn initial_region(
+    ltc_count: u32,
+    framebuffer_range: u32,
+) -> Result<(Region, u64, u64), Error> {
+    let performance = ltc_performance(ltc_count)?;
+    let usable = vram::usable_bytes(framebuffer_range);
+    let region = initial_descriptor(performance, usable)?;
+    Ok((region, usable, usable.div_ceil(MEGABYTE)))
+}
+
+/// Decode the first GP104 descriptor from the same probe's [`LTC_COUNT`]
+/// and [`FRAMEBUFFER_RANGE`]. This is the input to reservation processing.
+/// In particular its zero reserved flag grants no access to the framebuffer.
+/// The caller must still exclude both VGA workspaces and the live scanout.
+pub fn gp104_initial_region(ltc_count: u32, framebuffer_range: u32) -> Result<Region, Error> {
+    use super::gp10x_vram::Gp10xCapacity;
+    use crate::gpu::{bar0_poll::is_pri_fault_word, legacy_hal::chip::ChipId};
+
+    // Stock divergence SD-34. Refuse transport faults before masking
+    // and keep the existing GP10x capacity qualification envelope.
+    if is_pri_fault_word(ltc_count) {
+        return Err(Error::Regions);
+    }
+    let performance = ltc_performance(ltc_count)?;
+    let capacity = Gp10xCapacity::from_register(ChipId::Gp104, framebuffer_range)
+        .map_err(|_| Error::Regions)?;
+    initial_descriptor(performance, capacity.addressable_bytes())
 }
 
 /// Entries of the original table.
@@ -532,10 +589,7 @@ pub(super) fn comptag_store_aligned(
     per_ltc_alignment: u64,
     minimum_alignment: u64,
 ) -> Result<Option<Store>, Error> {
-    let ltcs = ltc_count & 0x1f;
-    if ltcs == 0 {
-        return Err(Error::Asserted(0x3f1));
-    }
+    let ltcs = ltc_performance(ltc_count)?;
     if usable == 0 {
         return Err(Error::Asserted(0x191));
     }
@@ -1060,27 +1114,13 @@ pub fn first_open_with_display(
     display: Option<DisplayReservation>,
     vga_workspace: Option<u32>,
 ) -> Result<Placement, Error> {
-    // MemoryManager+340 _nv043988rm.
-    let ltc_count = inputs.ltc_count & 0x1f;
-    if ltc_count == 0 {
-        return Err(Error::Asserted(0x3f1));
-    }
-    let usable = vram::usable_bytes(inputs.framebuffer_range);
-    if usable == 0 {
-        return Err(Error::Regions);
-    }
-    let megabytes = (usable + (MEGABYTE - 1)) >> 20;
+    let (initial, usable, megabytes) = initial_region(inputs.ltc_count, inputs.framebuffer_range)?;
+    let ltc_count = initial.performance;
     // Three regions result: usable, internal heap, reserved. The table is
     // filled in place: moving it out of a result is a block copy, which the
     // kernel object cannot call.
     let mut table = RegionTable::<4>::new();
-    table.push(Region {
-        limit: usable - 1,
-        performance: ltc_count,
-        compressed: true,
-        iso: true,
-        ..Region::default()
-    })?;
+    table.push(initial)?;
     let geometry = comptag_geometry(inputs.ltc_geometry)?;
     // KernelBus PreInit and MemoryManager PreInit.
     let ranges = hidden_range(

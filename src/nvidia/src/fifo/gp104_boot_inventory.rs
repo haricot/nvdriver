@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Reservations of the first driver on the Max-Q Laboratory boot.
-//! The firmware console is live. Only the SEC2 tail and the contiguous
-//! Golden scratch span can be borrowed. Nothing outside those two ranges
-//! is allocatable here, including gaps between observed exclusions.
+//! Only the SEC2 tail and an adjacent contiguous span can be reserved.
+//! The private Golden trial and the initial RM use separate generations.
+//! Neither can inherit or reopen the other's reservations.
 
 use super::{Owner, ScrubIo};
 use crate::{
@@ -117,7 +117,28 @@ impl BootInventory {
         Ok(())
     }
 
+    // Stock divergence SD-34. The initial control allocator has no
+    // Golden image. Exclude its whole heap and secure tail, including
+    // padding, from the independently established boot floor to staging.
+    pub(super) fn reserve_control(&mut self, owner: Owner) -> Result<(), i32> {
+        if owner.cache_generation().ok_or(-116)?.get() != self.generation
+            || self.floor != GP104_STAGE_BASE - MaxqAcrReservation::BOOT_BYTES
+            || self.end != GP104_STAGE_BASE
+            || !self.reserve_contiguous(Range {
+                start: self.floor,
+                end: self.shadow,
+            })
+        {
+            return Err(-16);
+        }
+        Ok(())
+    }
+
     pub(super) fn reserve_gr(&mut self, span: Range) -> bool {
+        self.reserve_contiguous(span)
+    }
+
+    fn reserve_contiguous(&mut self, span: Range) -> bool {
         if self.main != 0
             || self.generation == 0
             || span.start < self.floor

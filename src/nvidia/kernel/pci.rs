@@ -3,7 +3,7 @@ use core::{ffi::c_void, ptr::NonNull};
 use nv_rs_abi::NvStatus;
 
 #[path = "gp104_window.rs"]
-mod gp104_window;
+pub(crate) mod gp104_window;
 
 /// # Safety
 /// Private PCI lease after a successful drain. The caller retains the same
@@ -852,6 +852,17 @@ impl LinuxPci {
             Err(-19)
         }
     }
+    /// # Safety
+    /// The private probe retains its live, unregistered BAR0 and PCI
+    /// reference for the entire callback. Never release its base reference.
+    pub(crate) unsafe fn with_probe_bar<T>(
+        pci: *mut c_void,
+        f: impl FnOnce(&mut Self) -> Result<T, i32>,
+    ) -> Result<T, i32> {
+        let raw = NonNull::new(pci).ok_or(-19)?;
+        f(&mut core::mem::ManuallyDrop::new(Self { raw }))
+    }
+
     pub fn read(&mut self, offset: u64) -> Result<u32, i32> {
         let mut value = 0;
         status(unsafe { nv_rs_pci_read32(self.raw.as_ptr(), offset, &mut value) })?;
