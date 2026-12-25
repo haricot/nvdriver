@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: MIT
+//! Private GP104 CE runlist in the same LiveEngine as the resident GR
+//! channel. No allocation from the user heap or from a diagnostic range.
+//! The control-only PCI ticket cannot supply an Exclusive channel.
+use super::{
+    legacy_fifo, mmu_v2_pascal as mmu, status, Aperture, ChipId, Engine, EngineArchMode,
+    LiveEngine, SCHED_DISABLE_REG,
+};
+use crate::gp104_residency::compute::{
+    coherence::{
+        ce_owner::{Route, Scheduled, ENTRIES, PUSH, RING},
+        Binding,
+    },
+    pascal_copy::Class,
+};
+use core::cell::RefCell;
+use nv_rs_core::{
+    fifo::{ccsr_binding, RunlistChannel},
+    gpu::gp10x_activation::Plan,
+    mmu::v2_map::{encode_v2_pte, PAGE_4K as PAGE},
+    rmapi::{channel::PageDir, channel_image::PdbWords},
+    uvm::interface_dispatch::UVM_HW_PDE0_WINDOW_BASE as VA,
+};
+
+// One private RAMIN page, PDE3/2/1, two pages for PDE0 and one
+// 4 KiB leaf table. Never share the GR root with this privileged channel.
+const BYTES: u64 = 7 * PAGE;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Port {
+    pub owner: Binding,
+    pub ce: u8,
+    pub runlist: u8,
+    pub pbdma: u8,
+    pub chid: u32,
+    pub tsg: u32,
+}
+
+/// # Safety
+/// Keep the PCI operation lock, power, bus master, module, GR, all FIFO
+/// lists and allocator excluded through retirement or quarantine. Admit
+/// only a fresh, reserved CHID/TSG on an empty, exclusive CE list. Check
+/// the actual class, route, fault state and all exclusions on each call.
+/// Require the privileged GP104 policy used by ramfc, including coherent
+/// physical USERD, no software timeslice manager and no outstanding disable.
+/// bound checks device admission after enable. No callback may alter
+/// mappings, submit work or write DMA. idle independently joins CE and PBDMA traffic
+/// and outstanding writes, even after an ambiguous error. No unbounded waits.
+/// After withdrawal, verify the channel is no longer reachable and that
+/// the exclusive reservation is still held. Never take the RM registry lock.
+pub(crate) unsafe trait Exclusive {
+    fn current(&mut self) -> Result<Port, i32>;
+    fn bound(&mut self, route: Route, userd: u64) -> Result<(), i32>;
+    fn idle(&mut self, route: Route, userd: u64) -> Result<(), i32>;
+    fn withdrawn(&mut self, route: Route) -> Result<(), i32>;
+}
+
+fn checked(st: super::NvStatus) -> Result<(), i32> {
+    match st {
+        status::OK => Ok(()),
+        status::TIMEOUT => Err(-110),
+        _ => Err(-5),
+    }
+}
+
+// Fixed placement inside the fresh descending allocation. Check the
+// *addresses* of all tables as well as both PTEs. A damaged parent cannot
+// direct a read or a write outside this reservation.
+#[derive(Clone, Copy)]
+struct Space(u64);
+impl Space {
+    fn root(self) -> u64 {
+        self.0 + PAGE
+    }
+
+    // _nv040762rm, _nv040768rm, _nv040766rm and _nv040781rm.
+    fn entries(self, base: u64) -> [(u64, u64); 7] {
+        let single = |page| {
+            mmu::encode_pde_single(mmu::PdeSingleParams {
+                aperture: mmu::Aperture::VideoMemory,
+                volatile: false,
+                addr: page,
+            })
+        };
+        let dual = mmu::encode_pde_multi(mmu::PdeMultiParams {
+            aperture_big: mmu::Aperture::Invalid,
+            vol_big: false,
+            addr_big: 0,
+            aperture_small: mmu::Aperture::VideoMemory,
+            vol_small: false,
+            addr_small: self.0 + 6 * PAGE,
+        });
+        let pte = |offset| encode_v2_pte(base + offset, 2, 0, false, true);
+        // VA is the aligned start of the UVM PDE0 window. Both entries
+        // live under one small-page PDE. USERD is never mapped here.
+        let top = self.root();
+        [
+            (top, single(top + PAGE)),
+            (top + PAGE, single(top + 2 * PAGE)),
+            (
+                top + 2 * PAGE + 8 * ((VA >> 29) & 511),
+                single(top + 3 * PAGE),
+            ),
+            (top + 3 * PAGE, dual[0]),
+            (top + 3 * PAGE + 8, dual[1]),
+            (top + 5 * PAGE, pte(RING)),
+            (top + 5 * PAGE + 8, pte(PUSH)),
+        ]
+    }
+
+    #[inline(never)]
+    fn check(self, e: &LiveEngine, base: u64) -> Result<(), i32> {
+        if e.vram_cursor != self.0 {
+            return Err(-116);
+        }
+        for (addr, expected) in self.entries(base) {
+            if e.pramin_read64_checked(addr) != Ok(expected) {
+                return Err(-116);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn map(self, e: &mut LiveEngine, base: u64) -> Result<(), i32> {
+        if e.alloc_vram(BYTES, PAGE) != Some(self.0) {
+            return Err(-28);
+        }
+        // An unpublished table must contain no stale aliases.
+        self.clear(e)?;
+        for (addr, word) in self.entries(base) {
+            e.pramin_write64_checked(addr, word).map_err(|_| -5)?;
+        }
+        self.flush(e)?;
+        self.check(e, base)
+    }
+
+    fn flush(self, e: &mut LiveEngine) -> Result<(), i32> {
+        e.flush_bus_checked().map_err(|_| -5)?;
+        e.flush_tlb_checked(self.root()).map_err(|_| -5)
+    }
+
+    #[inline(never)]
+    fn clear(self, e: &mut LiveEngine) -> Result<(), i32> {
+        if e.vram_cursor != self.0 {
+            return Err(-116);
+        }
+        e.pramin_zero_pascal_checked(self.0, BYTES)?;
+        self.flush(e)?;
+        for offset in (0..BYTES).step_by(8) {
+            if e.pramin_read64_checked(self.0 + offset) != Ok(0) {
+                return Err(-116);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ccsr(r: Route) -> u32 {
+    legacy_fifo::NV_PCCSR_CHANNEL_INST_BASE + r.chid * legacy_fifo::NV_PCCSR_CHANNEL_STRIDE
+}
+
+// _nv028300rm with the GP104 OBJFIFO dispatch, exclusively for this
+// channel policy. The 0x200-byte RAMFC was cleared with the allocation.
+// No timeout, one device (mask 1), runqueue 0, privileged +3f8, +3f9
+// clear. The GP104 +528 target _nv028021rm sets F8, +530 _nv028016rm
+// sets only FC bit 0. No Volta subcontext or method-buffer slots.
+fn ramfc(
+    r: Route,
+    base: u64,
+    mut word: impl FnMut(u64, u32) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let w = legacy_fifo::build_ramfc_init(r.ring_va, ENTRIES.trailing_zeros() as u8, base, 2);
+    word(0x48, w.gp_base_lo)?;
+    word(0x4c, w.gp_base_hi)?;
+    word(0x10, 0xface)?;
+    word(0x9c, 0x100)?;
+    word(0x84, 0x2040_0000)?;
+    word(0x94, 0x3000_0001)?;
+    word(0x30, 0x7fff_f902)?;
+    word(0xf8, 0x1000_3080)?;
+    word(0xe8, r.chid)?;
+    word(0xe4, w.hce_ctrl)?;
+    word(0xfc, 0)?;
+    word(0xf4, 0)
+}
+
+fn directory(r: Route) -> PdbWords {
+    PdbWords::new(
+        &PageDir {
+            address: Space(r.instance).root(),
+            entries: 0,
+            sysmem: false,
+        },
+        false,
+    )
+}
+
+const VA_LIMIT: u64 = (1 << 49) - 1;
+
+#[inline(never)]
+fn verify_image(e: &LiveEngine, r: Route, base: u64) -> Result<(), i32> {
+    Space(r.instance).check(e, base)?;
+    let dir = directory(r);
+    let read = |offset, expected| {
+        if e.pramin_read32_checked(r.instance + offset) == Some(expected) {
+            Ok(())
+        } else {
+            Err(-116)
+        }
+    };
+    ramfc(r, base, read)?;
+    let userd = nv_rs_core::fifo::userd_words(base, Aperture::SystemCoherent).map_err(|_| -22)?;
+    read(8, userd[0])?;
+    read(12, userd[1])?;
+    read(0x200, dir.lo)?;
+    read(0x204, dir.hi)?;
+    read(0x208, VA_LIMIT as u32)?;
+    read(0x20c, (VA_LIMIT >> 32) as u32)
+}
+
+#[inline(never)]
+fn prepare_image(e: &LiveEngine, r: Route, base: u64) -> Result<(), i32> {
+    let write = |offset, word| {
+        e.pramin_write32_checked(r.instance + offset, word)
+            .map_err(|_| -5)
+    };
+    // _nv040840rm and _nv040837rm. Private, non-replayable video root.
+    let dir = directory(r);
+    e.pramin_write64_checked(r.instance + 0x208, VA_LIMIT)
+        .map_err(|_| -5)?;
+    write(0x204, dir.hi)?;
+    write(0x200, dir.lo)?;
+    e.flush_bus_checked().map_err(|_| -5)?;
+    ramfc(r, base, write)?;
+    e.flush_bus_checked().map_err(|_| -5)?;
+    let [lo, hi] =
+        nv_rs_core::fifo::userd_words(base, Aperture::SystemCoherent).map_err(|_| -22)?;
+    write(8, lo)?;
+    write(12, hi)?;
+    e.flush_bus_checked().map_err(|_| -5)?;
+    verify_image(e, r, base)
+}
+
+#[inline(never)]
+fn bind(e: &LiveEngine, r: Route) -> Result<(), i32> {
+    // _nv027684rm, then _nv027689rm via KernelFifo+2d0. On GP104
+    // the table resolves to _nv040207rm (0x400).
+    let instance = ccsr_binding(r.instance, Aperture::Video).map_err(|_| -22)?;
+    e.set_legacy_ccsr_runlist_checked(r.chid, u32::from(r.runlist))
+        .map_err(|_| -5)?;
+    let reg = legacy_fifo::ccsr_status_reg(r.chid);
+    let status = || e.read_pri_register(reg).ok_or(-5);
+    if (status()? >> 16) & 15 != u32::from(r.runlist) || e.read_pri_register(ccsr(r)) != Some(0) {
+        return Err(-116);
+    }
+    e.write_pascal_register(u64::from(ccsr(r)), instance)?;
+    if e.read_pri_register(ccsr(r)) != Some(instance) {
+        return Err(-116);
+    }
+    e.write_pascal_register(
+        u64::from(reg),
+        nv_rs_core::fifo::ccsr_enable_command(status()?, true),
+    )?;
+    status().map(|_| ())
+}
+
+#[inline(never)]
+fn verify_arm(e: &LiveEngine, r: Route, base: u64) -> Result<(), i32> {
+    verify_image(e, r, base)?;
+    verify_ccsr(e, r)
+}
+
+fn verify_ccsr(e: &LiveEngine, r: Route) -> Result<(), i32> {
+    let instance = ccsr_binding(r.instance, Aperture::Video).map_err(|_| -22)?;
+    let status = e
+        .read_pri_register(legacy_fifo::ccsr_status_reg(r.chid))
+        .ok_or(-5)?;
+    if e.read_pri_register(ccsr(r)) != Some(instance) || (status >> 16) & 15 != u32::from(r.runlist)
+    {
+        return Err(-116);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn verify_port(e: &mut LiveEngine, r: Route) -> Result<(), i32> {
+    if e.arch_mode != EngineArchMode::Pascal(ChipId::Gp104)
+        || !e.active
+        || e.pci.is_null()
+        || e.pci != r.owner.pci
+        || e.gpu_id != r.owner.id.gpu_id
+        || r.owner.class != Class::PascalB
+        || r.chid >= e.num_channels
+        || r.tsg >= e.num_channels
+    {
+        return Err(-116);
+    }
+    let rl = usize::from(r.runlist);
+    if e.read_ptop_copy_runlists().ok_or(-5)?[usize::from(r.ce)] != Some(r.runlist)
+        || e.read_pri_register(0x2004).ok_or(-5)? & 0xff != 4
+    {
+        return Err(-116);
+    }
+    let mask = 1u32 << rl;
+    for i in 0..4 {
+        let routes = e.read_pri_register(0x2390 + 4 * i).ok_or(-5)?;
+        if (routes & mask != 0) != (i == u32::from(r.pbdma)) {
+            return Err(-116);
+        }
+    }
+    if e.read_pri_register(SCHED_DISABLE_REG as u32).ok_or(-5)? & mask != 0
+        || e.scrub_ce.active
+        || e.scrub_ce.pending_sched_restore_mask != 0
+        || !e.uvm_rl_entries[rl].is_empty()
+    {
+        return Err(-16);
+    }
+    Ok(())
+}
+
+// Reuse the checked Pascal 8-byte entry writer and _nv028203rm /
+// _nv028191rm submit path, including double-buffer ownership and wait.
+// A private list never inherits a prefix from UVM or a scrub channel.
+#[inline(never)]
+fn submit(e: &mut LiveEngine, r: Route, base: Option<u64>) -> Result<(), i32> {
+    let gpu = e.gpu_id;
+    let rl = u32::from(r.runlist);
+    checked(e.runlist_wait(gpu, rl))?;
+    checked(e.runlist_begin(gpu, rl))?;
+    if e.runlist_prefix_entries(gpu, rl) != 0 {
+        return Err(-16);
+    }
+    if let Some(userd) = base {
+        checked(e.append_single_runlist_channel(
+            gpu,
+            RunlistChannel {
+                tsg: r.tsg as u16,
+                channel: r.chid as u16,
+                runqueue: 0,
+                instance_address: r.instance,
+                instance_aperture: Aperture::Video,
+                userd_address: userd,
+                userd_aperture: Aperture::SystemCoherent,
+                timeslice_scale: 3,
+                timeslice_timeout: 0x80,
+            },
+        ))?;
+    }
+    checked(e.runlist_submit(gpu, rl))
+}
+
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Fresh,
+    Mapping,
+    Arming,
+    Bound,
+    Submitting,
+    Submitted,
+    Withdrawing,
+    Removed,
+}
+
+pub(crate) struct Scheduler<'a, 'e> {
+    engine: &'a RefCell<&'e mut LiveEngine>,
+    authority: &'a mut dyn Exclusive,
+    port: Port,
+    route: Route,
+    phase: Phase,
+    base: Option<u64>,
+}
+
+impl<'a, 'e> Scheduler<'a, 'e> {
+    #[inline(never)]
+    pub(crate) fn with_private(
+        engine: &'a RefCell<&'e mut LiveEngine>,
+        plan: &Plan,
+        gr_instance: u64,
+        port: Port,
+        authority: &'a mut dyn Exclusive,
+        run: impl FnOnce(&mut Self) -> Result<(), i32>,
+    ) -> Result<(), i32> {
+        let mut e = engine.try_borrow_mut().map_err(|_| -16)?;
+        let grant = plan.binding().projection.internal();
+        let start = e.vram_cursor.checked_sub(BYTES).ok_or(-28)?;
+        // The freshly promoted GR instance is the last allocation of
+        // this profile. A stale cursor within the grant could still erase GR.
+        if port.owner.id != plan.binding().id || e.vram_cursor != gr_instance {
+            return Err(-116);
+        }
+        if e.vram_floor != grant.start || e.vram_cursor > grant.end || start < grant.start {
+            return Err(-28);
+        }
+        let route = Route {
+            owner: port.owner,
+            ce: port.ce,
+            runlist: port.runlist,
+            pbdma: port.pbdma,
+            chid: port.chid,
+            tsg: port.tsg,
+            instance: start,
+            ring_va: VA,
+            push_va: VA + PAGE,
+        };
+        route.validate()?;
+        verify_port(&mut e, route)?;
+        if e.tracked_channels.as_slice().contains(&port.chid)
+            || e.tracked_tsgs
+                .iter()
+                .any(|t| t.tsg_id == port.tsg || t.runlist == port.runlist)
+            || e.runlist_pending[usize::from(port.runlist)] != [false; 2]
+            || e.read_pri_register(0x2284 + 8 * u32::from(port.runlist))
+                .ok_or(-5)?
+                & (1 << 20)
+                != 0
+            || e.read_pri_register(ccsr(route)) != Some(0)
+        {
+            return Err(-16);
+        }
+        e.runlist_buffer(u32::from(route.runlist))
+            .map_err(|_| -16)?;
+        if !e.tracked_tsgs.reserve_one() || !e.tracked_channels.reserve_one() {
+            return Err(-12);
+        }
+        drop(e);
+        run(&mut Self {
+            engine,
+            authority,
+            port,
+            route,
+            phase: Phase::Fresh,
+            base: None,
+        })
+    }
+
+    fn same(&mut self, route: Route) -> Result<(), i32> {
+        if self.route != route || self.authority.current()? != self.port {
+            return Err(-116);
+        }
+        Ok(())
+    }
+}
+
+// SAFETY: Exclusive holds the hardware and joins outstanding DMA. All
+// channel state changes and GR samples share the same operation guard.
+// A partial arm or withdrawal cannot be retried or returned to the allocator.
+unsafe impl Scheduled for Scheduler<'_, '_> {
+    fn observe(&mut self, base: Option<u64>) -> Result<Route, i32> {
+        let r = self.route;
+        self.same(r)?;
+        let mut e = self.engine.try_borrow_mut().map_err(|_| -16)?;
+        verify_port(&mut e, r)?;
+        if base != self.base {
+            return Err(-116);
+        }
+        match (&self.phase, base) {
+            (Phase::Fresh | Phase::Removed, None)
+                if e.vram_cursor == r.instance + BYTES
+                    && e.read_pri_register(ccsr(r)) == Some(0) => {}
+            (Phase::Submitted, Some(addr)) => verify_arm(&e, r, addr)?,
+            _ => return Err(-16),
+        }
+        Ok(r)
+    }
+
+    #[inline(never)]
+    fn install(&mut self, r: Route, base: u64) -> Result<(), i32> {
+        self.same(r)?;
+        if self.phase != Phase::Fresh
+            || base == 0
+            || !base.is_multiple_of(PAGE)
+            || base > (1u64 << 32) - 3 * PAGE
+        {
+            return Err(-22);
+        }
+        let mut e = self.engine.try_borrow_mut().map_err(|_| -16)?;
+        verify_port(&mut e, r)?;
+        if e.vram_cursor != r.instance + BYTES || e.read_pri_register(ccsr(r)) != Some(0) {
+            return Err(-116);
+        }
+        self.base = Some(base);
+        self.phase = Phase::Mapping;
+        let space = Space(r.instance);
+        space.map(&mut e, base)?;
+        prepare_image(&e, r, base)?;
+        if self.authority.current()? != self.port {
+            return Err(-116);
+        }
+        verify_port(&mut e, r)?;
+        self.phase = Phase::Arming;
+        e.tracked_channels.push(r.chid).ok_or(-12)?;
+        bind(&e, r)?;
+        self.phase = Phase::Bound;
+        self.authority.bound(r, base)?;
+        verify_arm(&e, r, base)?;
+        if self.authority.current()? != self.port {
+            return Err(-116);
+        }
+        verify_port(&mut e, r)?;
+        self.phase = Phase::Submitting;
+        submit(&mut e, r, Some(base))?;
+        self.phase = Phase::Submitted;
+        Ok(())
+    }
+
+    fn retire(&mut self, r: Route, base: u64) -> Result<(), i32> {
+        self.same(r)?;
+        if self.phase == Phase::Fresh {
+            return Ok(());
+        }
+        if self.base != Some(base)
+            || self.phase == Phase::Arming
+            || self.phase == Phase::Withdrawing
+        {
+            return Err(-16);
+        }
+        if self.phase != Phase::Mapping {
+            self.authority.idle(r, base)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn stop(&mut self, r: Route, base: u64) -> Result<(), i32> {
+        self.same(r)?;
+        if self.phase == Phase::Fresh {
+            return Ok(());
+        }
+        if self.base != Some(base)
+            || !matches!(
+                self.phase,
+                Phase::Mapping | Phase::Bound | Phase::Submitting | Phase::Submitted
+            )
+        {
+            return Err(-16);
+        }
+        let mut e = self.engine.try_borrow_mut().map_err(|_| -16)?;
+        let prior = core::mem::replace(&mut self.phase, Phase::Withdrawing);
+        if prior != Phase::Mapping {
+            // _nv028267rm: stop admission and preempt before withdrawing
+            // the list. A failed submit can still have reached PFIFO.
+            verify_port(&mut e, r)?;
+            verify_ccsr(&e, r)?;
+            if e.tracked_channels.as_slice().last() != Some(&r.chid) {
+                return Err(-116);
+            }
+            checked(e.uvm_disable_preempt_ce_channel(r.tsg, r.chid))?;
+            if matches!(prior, Phase::Submitting | Phase::Submitted) {
+                submit(&mut e, r, None)?;
+            }
+            self.authority.idle(r, base)?;
+            // _nv027719rm. Never clear another channel's interrupts.
+            if e.read_pri_register(0x2100) != Some(0) {
+                return Err(-5);
+            }
+            e.exec_legacy_mmio_checked(legacy_fifo::ccsr_unbind_mmio(r.chid))
+                .map_err(|_| -5)?;
+            e.flush_bus_checked().map_err(|_| -5)?;
+            if e.read_pri_register(ccsr(r)) != Some(0) {
+                return Err(-116);
+            }
+            self.authority.withdrawn(r)?;
+        }
+        if self.authority.current()? != self.port {
+            return Err(-116);
+        }
+        Space(r.instance).clear(&mut e)?;
+        if prior != Phase::Mapping {
+            if let Some(rl) = e.tsg_runlist_of(r.tsg) {
+                if rl != r.runlist
+                    || e.tracked_tsgs.as_slice().last().map(|t| t.tsg_id) != Some(r.tsg)
+                {
+                    return Err(-116);
+                }
+                e.tracked_tsgs.pop();
+            }
+            e.tracked_channels.pop();
+        }
+        e.vram_cursor = r.instance + BYTES;
+        self.base = None;
+        self.phase = Phase::Removed;
+        Ok(())
+    }
+}

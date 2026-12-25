@@ -30,6 +30,7 @@ use nv_rs_core::{
     },
     rmapi::{
         channel,
+        gp10x_layout::USER_GRANULE,
         memory::NoOs,
         providers::class_db::{records_for_arch, Stage},
         vaspace::VaSpace,
@@ -149,39 +150,44 @@ fn compute_plan(layout: Layout, size: u32) -> Plan {
     Plan::new(binding, discovery, evidence).unwrap()
 }
 
+// Keep SD-34's upper limit and one frame below the descending heap. Only
+// the simulator can use that frame for the channel's nine packet pages.
+// Enlarging this fixture grants no VRAM to the driver.
+fn maxq_arena(bytes: u64) -> Layout {
+    let start = GP104_STAGE_BASE - bytes;
+    let layout = compute_layout_with_exclusions(
+        maxq_id(1),
+        snap_after_scrub(),
+        GeometryRequest {
+            alignment: USER_GRANULE,
+            internal_bytes: bytes - USER_GRANULE,
+            min_user_bytes: USER_GRANULE,
+        },
+        &[Range {
+            start: 0,
+            end: start,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        layout.grant_range(),
+        Range {
+            start,
+            end: GP104_STAGE_BASE
+        }
+    );
+    layout
+}
+
 #[test]
 fn gp104_maxq_resident_gr_requires_more_than_the_control_arena() {
     use nv_rs_core::{
         gpu::gp104_acr_lifecycle::MaxqAcrReservation,
-        rmapi::gp10x_layout::{Error::InsufficientSpace, Resource, USER_GRANULE},
+        rmapi::gp10x_layout::{Error::InsufficientSpace, Resource},
     };
 
-    // Mirror SD-34 with one withheld user frame below the descending heap.
-    // Larger intervals are simulated only. They authorize no physical claim
-    // and account for neither a CE channel nor its DMA buffers.
     let preflight = |arena_bytes| {
-        let start = GP104_STAGE_BASE - arena_bytes;
-        let layout = compute_layout_with_exclusions(
-            maxq_id(1),
-            snap_after_scrub(),
-            GeometryRequest {
-                alignment: USER_GRANULE,
-                internal_bytes: arena_bytes - USER_GRANULE,
-                min_user_bytes: USER_GRANULE,
-            },
-            &[Range {
-                start: 0,
-                end: start,
-            }],
-        )
-        .unwrap();
-        assert_eq!(
-            layout.grant_range(),
-            Range {
-                start,
-                end: GP104_STAGE_BASE
-            }
-        );
+        let layout = maxq_arena(arena_bytes);
         layout.resident_buffers(&compute_plan(layout, MAIN), ATTRIB)
     };
 
@@ -210,6 +216,21 @@ fn gp104_maxq_resident_gr_requires_more_than_the_control_arena() {
             remaining_bytes: 0xe8000,
         }))
     );
+
+    // At the buffer-only minimum there are twelve pages left. The live
+    // engine simulation must reject the channel and unwind before Publish.
+    let mut tx = Model::isolated(maxq_arena(minimum)).transaction();
+    assert_eq!(
+        tx.activate(),
+        Err(activation::ActivationError::Failed {
+            step: Step::StageConsumers,
+            cause: activation::Cause::Provider(status::NO_MEMORY),
+            cleanup: None,
+        })
+    );
+    assert_eq!(tx.phase(), activation::Phase::Retired);
+    let m = tx.backend();
+    assert!(m.quiesced && !m.published && !m.claim.occupied());
 }
 
 // BAR1 and PRAMIN must see the same data. The existing engine separately
@@ -381,9 +402,10 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
     }
 
     fn maxq_with_internal(bytes: u64) -> Self {
-        let id = maxq_id(1);
-        let snap = snap_after_scrub();
-        let layout = compute_layout(id, snap, bytes).unwrap();
+        Self::isolated(compute_layout(maxq_id(1), snap_after_scrub(), bytes).unwrap())
+    }
+
+    fn isolated(layout: Layout) -> Self {
         let mut cache = EngineCache::<10>::new(GpuId(GPU)).unwrap();
         cache
             .construct_gp104(cache.owner(), &gp104_fifo_topology())
@@ -391,7 +413,7 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
         let claim = ClaimSource::Isolated(Box::new(Isolated {
             owner: Owner::new(GPU),
             cache,
-            grants: Cell::new(modeled_grants(id)),
+            grants: Cell::new(modeled_grants(layout.binding().id)),
         }));
         Self::for_claim(claim, layout, MockPraminGuard::install())
     }
@@ -827,7 +849,8 @@ impl activation::Backend for Model<'_, '_, '_> {
 
 #[test]
 fn gp104_resident_sm61_channel() {
-    let mut tx = Model::maxq().transaction();
+    let minimum = 13 << 20;
+    let mut tx = Model::isolated(maxq_arena(minimum)).transaction();
     tx.activate().unwrap();
     let m = tx.backend();
     assert!(tx.is_active() && m.published && m.claim.occupied());
@@ -835,6 +858,20 @@ fn gp104_resident_sm61_channel() {
     assert_eq!(m.engine.used_runlists, 1);
     assert_eq!(m.engine.runlist_entries, 2);
     assert!(m.fifo_matches());
+    // Measure after promotion and scheduling, before any CE allocation.
+    // One PDB, PDE2, PDE1, two double-page PDE0s, six leaf tables and
+    // one instance follow the TSG copy in the fresh descending heap.
+    let view = Model::gr_view(&m.engine, &m.channels);
+    let link = gp104_compute::GrReadback::gr_link(&view).unwrap();
+    assert_eq!(link.root + Bar1::PAGE, link.copy);
+    assert_eq!(link.instance, m.engine.vram_cursor);
+    assert_eq!(link.copy - m.engine.vram_cursor, 14 * Bar1::PAGE);
+    let occupied = GP104_STAGE_BASE - m.engine.vram_cursor + USER_GRANULE;
+    assert_eq!(occupied, 0xcf2000);
+    assert_eq!(occupied.next_multiple_of(USER_GRANULE), minimum);
+    for va in (FIFO_VA..=PAGES.push).step_by(Bar1::PAGE as usize) {
+        mapped_page(&tx, va).unwrap();
+    }
     // _nv040400rm requests two 64 KiB GR buffers and twelve 32 KiB
     // buffers. GP104 _nv043691rm places each on a distinct 64 KiB page.
     let mut ceiling = m.engine.dummy_page & !0xffff;
@@ -1389,8 +1426,8 @@ fn gp104_resident_cession_keeps_gr_bound_through_dma_probe() {
         let m = tx.backend();
         active_gr_tests::bind(m);
         use transfer::coherence::{
-            with_device,
             tests::{simulated, Fault},
+            with_device,
         };
         let ClaimSource::Registered { held, .. } = &m.claim else {
             panic!()

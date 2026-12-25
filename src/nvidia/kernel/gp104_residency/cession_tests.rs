@@ -35,12 +35,73 @@ fn departing<'a>(
     }
 }
 
+use nv_rs_core::{
+    gpu::{gp104_acr_lifecycle::MaxqAcrReservation, gp104_vram_check::GP104_STAGE_BASE},
+    rmapi::gp10x_layout::USER_GRANULE,
+};
+
+// Same bounds as the simulated resident channel. This fixture owns
+// the whole interval, including the extra frames below the boot arena.
+const RESIDENT: Range = Range {
+    start: 0x1_fe20_0000,
+    end: GP104_STAGE_BASE,
+};
+const OUTSIDE: [Range; 2] = [
+    Range {
+        start: 0,
+        end: RESIDENT.start,
+    },
+    Range {
+        start: RESIDENT.end,
+        end: maxq::TOP,
+    },
+];
+
+fn resident_table() -> RegionTable {
+    let mut whole = RegionTable::from_regions(&[Region {
+        limit: maxq::TOP - 1,
+        ..Region::default()
+    }])
+    .unwrap();
+    for r in OUTSIDE {
+        whole
+            .insert(Region {
+                base: r.start,
+                limit: r.end - 1,
+                reserved: true,
+                ..Region::default()
+            })
+            .unwrap();
+    }
+    whole
+}
+
+fn resident_inventory<'a>(
+    allocator: &'a mut RegionTable,
+    scratch: &'a mut RegionTable,
+) -> Inventory<'a> {
+    let mut input = inventory(allocator, scratch);
+    input.snapshot.inventory.firmware = Some(&OUTSIDE);
+    input.request = GeometryRequest {
+        alignment: USER_GRANULE,
+        internal_bytes: RESIDENT.end - RESIDENT.start - USER_GRANULE,
+        min_user_bytes: USER_GRANULE,
+    };
+    input
+}
+
 pub(crate) fn with_test_cession(
     operation: impl FnOnce(&mut probe::RetainedGpu<'_, '_>, Layout, *mut c_void) -> Result<(), i32>,
 ) -> Result<(), i32> {
     let mut result = Err(-19);
     crate::rmapi_node::with_vacant_node_for_test(|| {
-        with_board(14, 0, |pci, scheduler, input, layout| {
+        with_board(14, 0, |pci, scheduler, _, _| {
+            let mut allocator = resident_table();
+            let original = allocator;
+            let mut scratch = RegionTable::new();
+            let input = &mut resident_inventory(&mut allocator, &mut scratch);
+            let layout = input.stage_regions().unwrap();
+            assert_eq!(layout.grant_range(), RESIDENT);
             let mut ledger = Ledger::new();
             let rights = grants();
             let generation = AtomicU64::new(1);
@@ -66,7 +127,7 @@ pub(crate) fn with_test_cession(
             }
             assert!(operation.is_none());
             assert!(!ledger.quarantined());
-            assert_eq!(input.regions.regions(), table().regions());
+            assert_eq!(input.regions.regions(), original.regions());
             assert_eq!(input.owner.inventory_complete, Confirmed);
             records.verify(input).unwrap();
             outcome(1, 14);
@@ -84,6 +145,71 @@ fn sender_error_survives_verified_restitution() {
         }),
         Err(-61)
     );
+}
+
+#[test]
+fn cession_requires_one_descriptor_for_the_full_resident_grant_before_pci() {
+    let span = RESIDENT;
+    let boot = span.end - MaxqAcrReservation::BOOT_BYTES;
+    let whole = resident_table();
+
+    crate::rmapi_node::with_vacant_node_for_test(|| {
+        with_board(0, 0, |pci, scheduler, _, _| {
+            // SAFETY: this test owns the isolated PCI fixture.
+            let before = unsafe { fixture_register_accesses() };
+            for block in [
+                None,
+                Some(span.start),
+                Some(boot - USER_GRANULE),
+                Some(span.end - USER_GRANULE),
+            ] {
+                let mut allocator = whole;
+                if let Some(base) = block {
+                    // Carve out one *free* frame. Aggregate inventory and
+                    // the plan are unchanged, but no single row contains it.
+                    allocator
+                        .insert(Region {
+                            base,
+                            limit: base + USER_GRANULE - 1,
+                            ..Region::default()
+                        })
+                        .unwrap();
+                }
+                let original = allocator;
+                let mut scratch = table();
+                let mut input = resident_inventory(&mut allocator, &mut scratch);
+                let layout = input.check_regions().unwrap();
+                assert_eq!(layout.grant_range(), span);
+                let rights = grants();
+                let generation = AtomicU64::new(1);
+                let sender = departing(pci, &rights, layout, &generation);
+                let records = Source::for_test(&input);
+                let mut ledger = Ledger::new();
+                let mut loan = Loan {
+                    ledger: &mut ledger,
+                    sender: &sender,
+                    records: &records,
+                    inventory: &mut input,
+                    scheduler,
+                };
+                let result = loan.preflight();
+                if block.is_some() {
+                    assert_eq!(result, Err(-16));
+                    assert_eq!(input.owner.inventory_complete, Evidence::Unknown);
+                } else {
+                    result.unwrap();
+                    records.verify(&input).unwrap();
+                }
+                assert_eq!(*input.regions, original);
+                assert_eq!(*input.scratch, table());
+            }
+            // SAFETY: only the serial fixture's counters are read.
+            unsafe {
+                assert_eq!(fixture_register_accesses(), before);
+                assert_eq!(fixture_probe_opened(), 0);
+            }
+        });
+    });
 }
 
 #[test]

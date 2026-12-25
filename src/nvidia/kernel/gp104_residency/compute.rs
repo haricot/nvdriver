@@ -109,18 +109,24 @@ impl Inventory<'_> {
         Ok(layout)
     }
 
-    // Require one containing free region. Convert the whole half-open
-    // grant to _nv044000rm inclusive bounds exactly once.
-    #[inline(never)]
-    fn stage_span(&mut self, span: nv_rs_core::mmu::vram::Range) -> Result<(), i32> {
-        let old = self
-            .regions
+    // _nv044000rm needs a single containing descriptor. Adjacent free
+    // regions cannot be combined, even when the exclusion lists are clear.
+    fn free_region(&self, span: nv_rs_core::mmu::vram::Range) -> Result<&Region, i32> {
+        if span.start >= span.end {
+            return Err(-22);
+        }
+        self.regions
             .regions()
             .iter()
             .find(|r| {
                 !r.reserved && !r.protected && r.base <= span.start && r.limit >= span.end - 1
             })
-            .ok_or(-16)?;
+            .ok_or(-16)
+    }
+
+    #[inline(never)]
+    fn stage_span(&mut self, span: nv_rs_core::mmu::vram::Range) -> Result<(), i32> {
+        let old = *self.free_region(span)?;
         self.scratch.copy_regions_from(self.regions);
         self.scratch
             .insert(Region {
@@ -128,7 +134,7 @@ impl Inventory<'_> {
                 limit: span.end - 1,
                 reserved: true,
                 reserved_bytes: span.end - span.start,
-                ..*old
+                ..old
             })
             .map_err(|_| -28)?;
         Ok(())

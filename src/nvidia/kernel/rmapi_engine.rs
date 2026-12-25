@@ -14159,6 +14159,10 @@ fn default_space_sysmem_pte(phys: u64, read_only: bool, volatile: bool) -> u64 {
     nv_rs_core::mmu::v2_map::encode_v2_pte(phys, 2, 0, read_only, volatile)
 }
 
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[path = "gp104_residency/ce_scheduler.rs"]
+pub(crate) mod gp104_ce;
+
 /// Borrow the same locked engine and channel table across promotion,
 /// publication and completion. No cached RAMIN or caller-supplied PTEs.
 pub(crate) struct Gp104GrView<'a, A: nv_rs_core::rmapi::slab::RmAlloc> {
@@ -14755,6 +14759,10 @@ mod tests {
             }
             if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset) {
                 self.ccsr_writes.push((offset, val));
+                // Only model slots explicitly installed by a fixture.
+                if let Some(word) = self.plain_regs.get_mut(&offset) {
+                    *word = if offset % 8 == 0 { val } else { val & !0xc00 };
+                }
             }
             if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset) && offset % 8 == 0 && val == 0 {
                 self.ccsr_unbinds.push(offset);

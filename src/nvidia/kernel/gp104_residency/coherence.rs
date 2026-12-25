@@ -223,21 +223,78 @@ impl<'a, 'g, D: Device + ?Sized> Gate<'a, 'g, D> {
     }
 }
 
-/// Keep the same promoted GR channel and PCI guard through queue stop and
-/// the synchronous continuation. The echo queue is private to this test.
+pub(crate) struct Target<'a> {
+    pub engine: &'a mut crate::rmapi_engine::LiveEngine,
+    pub table: &'a nv_rs_core::rmapi::channel::Table<crate::rmapi_node::kernel_alloc::KernelAlloc>,
+    pub client: u32,
+    pub channel: u32,
+}
+
+/// Keep GR pinned while the scheduler mutates only its private CE state.
+/// A GR sample and a list submission must never alias the mutable engine.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub(crate) fn nv_rs_gp104_before_copy(
     held: &mut super::probe::RetainedGpu<'_, '_>,
     plan: &nv_rs_core::gpu::gp10x_activation::Plan,
-    view: &crate::rmapi_engine::Gp104GrView<'_, crate::rmapi_node::kernel_alloc::KernelAlloc>,
-    scheduler: &mut dyn ce_owner::Scheduled,
+    target: Target<'_>,
+    authority: &mut dyn crate::rmapi_engine::gp104_ce::Exclusive,
     copy: &mut dyn FnMut() -> Result<(), i32>,
 ) -> Result<(), i32> {
-    let mut device = ce_owner::PascalCe::reserve(scheduler)?;
-    with_device(held, plan, view, &mut device, &mut |_| copy())
+    use super::active_gr;
+    use crate::rmapi_engine::{gp104_ce::Scheduler, Gp104GrView};
+    let engine = core::cell::RefCell::new(target.engine);
+    let mut outstanding = false;
+    let result = active_gr::with_sampler(
+        held,
+        plan,
+        |held| {
+            let read = engine.try_borrow().map_err(|_| -16)?;
+            active_gr::sample(
+                held,
+                plan,
+                &Gp104GrView {
+                    engine: &read,
+                    table: target.table,
+                    client: target.client,
+                    channel: target.channel,
+                },
+            )
+        },
+        |active| {
+            let instance = target
+                .table
+                .channel(target.client, target.channel)
+                .ok_or(-116)?
+                .instance
+                .address;
+            let port = authority.current()?;
+            port.owner.verify_gr(active)?;
+            Scheduler::with_private(&engine, plan, instance, port, authority, |scheduler| {
+                ce_owner::PascalCe::with_queue(scheduler, |device| {
+                    scoped(active, device, &mut outstanding, |gate| {
+                        gate.with_verified(|_| copy())
+                    })
+                })
+            })
+        },
+    );
+    finish(held, outstanding, result)
 }
 
+fn finish(
+    held: &mut super::probe::RetainedGpu<'_, '_>,
+    outstanding: bool,
+    result: Result<(), i32>,
+) -> Result<(), i32> {
+    if outstanding {
+        held.quarantine_dma();
+        return Err(result.err().unwrap_or(-16));
+    }
+    result
+}
+
+#[cfg(test)]
 #[inline(never)]
 pub(crate) fn with_device(
     held: &mut super::probe::RetainedGpu<'_, '_>,
@@ -252,11 +309,7 @@ pub(crate) fn with_device(
             gate.with_verified(|d| copy(d))
         })
     });
-    if outstanding {
-        held.quarantine_dma();
-        return Err(result.err().unwrap_or(-16));
-    }
-    result
+    finish(held, outstanding, result)
 }
 
 #[cfg(test)]

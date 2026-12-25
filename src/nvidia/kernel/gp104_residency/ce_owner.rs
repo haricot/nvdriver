@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Single producer for one dedicated, privileged Pascal CE channel.
 //! Keep USERD, the GP ring and the push in separate coherent pages. Their
-//! arrangement is private to this owner. Only the push address is a GPU VA.
+//! arrangement is private to this owner. RAMFC and GP entries address
+//! distinct GPU virtual pages. USERD uses a coherent DMA address.
 use super::{errno, prepare, Active, Binding, Device, Echo, Pool, PAGE_4K};
 use nv_rs_core::{
     dma::{Handle, Pin, PinKind},
@@ -28,21 +29,30 @@ pub(crate) struct Route {
     pub chid: u32,
     pub tsg: u32,
     pub instance: u64,
+    pub ring_va: u64,
     pub push_va: u64,
 }
 
 impl Route {
-    fn validate(self) -> Result<(), i32> {
+    pub(crate) fn validate(self) -> Result<(), i32> {
         // Restrict selection to the two non-GR routes in the Max-Q capture.
         // The observed topology alone cannot authorize either channel.
         if !matches!((self.ce, self.runlist, self.pbdma), (2, 5, 2) | (3, 6, 3)) {
             return Err(-95);
         }
-        if self.instance == 0
+        use nv_rs_core::uvm::interface_dispatch::{
+            UVM_HW_PDE0_WINDOW_BASE as LO, UVM_HW_PDE0_WINDOW_END as HI,
+        };
+        if self.chid >= 4096
+            || self.tsg >= 4096
+            || self.instance == 0
+            || self.instance >= 1 << 40
             || !self.instance.is_multiple_of(PAGE_4K)
-            || self.push_va == 0
-            || !self.push_va.is_multiple_of(PAGE_4K)
-            || self.push_va > (1 << 40) - PAGE_4K
+            || !(LO..HI).contains(&self.ring_va)
+            || !self.ring_va.is_multiple_of(PAGE_4K)
+            || self.push_va != self.ring_va + PAGE_4K
+            || self.push_va >= HI
+            || self.push_va >> 21 != self.ring_va >> 21
         {
             return Err(-22);
         }
@@ -59,8 +69,8 @@ impl Route {
 /// None requires an exclusive reservation with no mapped queue.
 ///
 /// install binds a fresh zero-index queue at the supplied coherent DMA
-/// address. USERD starts at zero, the ENTRIES GP ring at RING, and only
-/// the page at PUSH maps to push_va. Reject aliases. Never write the
+/// address. USERD starts at zero. Map RING and PUSH to consecutive GPU
+/// pages in one 4 KiB leaf table. Reject aliases. Never write the
 /// reply, completion, PUT, ring or push from the adapter. An error may
 /// leave a partially installed channel. All waits must be bounded.
 ///
@@ -159,10 +169,14 @@ pub(super) struct PascalCe<'a> {
 }
 
 impl<'a> PascalCe<'a> {
-    pub(super) fn reserve(scheduler: &'a mut dyn Scheduled) -> Result<Self, i32> {
+    #[inline(never)]
+    pub(super) fn with_queue<T>(
+        scheduler: &'a mut dyn Scheduled,
+        run: impl FnOnce(&mut Self) -> Result<T, i32>,
+    ) -> Result<T, i32> {
         let route = scheduler.observe(None)?;
         route.validate()?;
-        Ok(Self {
+        run(&mut Self {
             scheduler,
             route,
             queue: None,

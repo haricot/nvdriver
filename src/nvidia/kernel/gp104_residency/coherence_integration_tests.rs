@@ -36,32 +36,294 @@ fn gp104_resident_dma_requires_live_gr_independent_echo_and_retirement() {
 
 #[test]
 fn gp104_resident_ce_joins_queue_before_returning_prepared_dma() {
-    use transfer::coherence::{
-        nv_rs_gp104_before_copy,
-        tests::producer::{exercise_queue, Break, Peer},
-    };
     active_gr_tests::registered(|m, _| {
-        let ClaimSource::Registered { held, .. } = &m.claim else {
-            panic!()
-        };
-        let mut peer = active_gr_tests::with_active(m, |active| {
-            exercise_queue(active, m.mock.pci());
-            Ok(Peer::new(active, m.mock.pci(), Break::None))
+        active_gr_tests::with_active(m, |active| {
+            transfer::coherence::tests::producer::exercise_queue(active, m.mock.pci());
+            Ok(())
         })
         .unwrap();
-        let mut copies = 0;
-        nv_rs_gp104_before_copy(
-            &mut held.borrow_mut(),
-            &compute_plan(m.layout, MAIN),
-            &Model::gr_view(&m.engine, &m.channels),
-            &mut peer,
-            &mut || {
-                copies += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(copies, 1);
-        peer.completed();
     });
+}
+
+// The provider models only the exclusive PCI/CCSR admission and independent
+// CE execution/idle observations. The driver owns the page tables, runlist
+// buffers, submissions, preemption, unbind and retirement.
+mod scheduled {
+    use super::*;
+    use crate::rmapi_engine::gp104_ce::{Exclusive, Port};
+    use activation::Backend;
+    use transfer::coherence::{
+        ce_owner::{Route, Scheduled},
+        nv_rs_gp104_before_copy,
+        tests::producer::{Break, Peer},
+        Target,
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Fault {
+        None,
+        Ring,
+        Push,
+        Root,
+        Userd,
+        Volta,
+        Ccsr,
+        Redirect,
+        Cursor,
+        Pending,
+        Busy,
+        Submit,
+    }
+
+    struct Board<'a> {
+        mock: &'a MockPraminGuard,
+        peer: Peer,
+        base: Option<u64>,
+        fault: Fault,
+    }
+
+    // SAFETY: all addresses belong to the isolated PCI/DMA fixture.
+    unsafe impl Exclusive for Board<'_> {
+        fn current(&mut self) -> Result<Port, i32> {
+            self.peer.poll()?;
+            Ok(self.peer.port())
+        }
+        fn bound(&mut self, r: Route, userd: u64) -> Result<(), i32> {
+            let instance = r.instance;
+            assert_eq!(r.ring_va, 0x1_0000_0000);
+            assert_eq!(r.push_va, 0x1_0000_1000);
+            let root = instance + 4096;
+            self.mock.with(|m| {
+                let pt = root + 0x5000;
+                for (offset, addr) in [(0, userd + 4096), (8, userd + 8192)] {
+                    assert_eq!(m.read64(pt + offset), (addr >> 4) | 0xd);
+                }
+                // Independent parent indices for the 4 GiB window.
+                for (offset, child) in [
+                    (0, 0x1000),
+                    (0x1000, 0x2000),
+                    (0x2040, 0x3000),
+                    (0x3008, 0x5000),
+                ] {
+                    assert_eq!(m.read64(root + offset), ((root + child) >> 4) | 2);
+                }
+                assert_eq!(m.read64(root + 0x3000), 0);
+                assert_eq!(m.read64(instance + 8), userd | 2);
+                assert_eq!(m.read64(instance + 0x200), root | 0xc00);
+                assert_eq!(m.read64(instance + 0x208), 0x1_ffff_ffff_ffff);
+                // Entire _nv028300rm image from the GP104 instruction
+                // oracle, with the subsequent USERD store checked above.
+                for offset in (0..0x200).step_by(4) {
+                    let expected = match offset {
+                        8 => userd as u32 | 2,
+                        0x10 => 0xface,
+                        0x30 => 0x7fff_f902,
+                        0x4c => 0x90001,
+                        0x84 => 0x2040_0000,
+                        0x94 => 0x3000_0001,
+                        0x9c => 0x100,
+                        0xe4 => 0x20,
+                        0xe8 => 3,
+                        0xf8 => 0x1000_3080,
+                        _ => 0,
+                    };
+                    assert_eq!(
+                        m.vram.get(&(instance + offset)).copied().unwrap_or(0),
+                        expected,
+                        "{offset:#x}"
+                    );
+                }
+                let reg = 0x800000 + 8 * u64::from(r.chid);
+                assert_eq!(m.plain_regs[&reg], 0x8000_0000 | (instance >> 12) as u32);
+                assert!(m.ccsr_writes.ends_with(&[
+                    (reg + 4, 0x50000),
+                    (reg, m.plain_regs[&reg]),
+                    (reg + 4, 0x50400)
+                ]));
+                match self.fault {
+                    Fault::Submit => m.fail_runlist_write = Some(0x2274),
+                    Fault::Ring => m.write64(pt, m.read64(pt + 8)),
+                    Fault::Push => m.write64(pt + 8, m.read64(pt)),
+                    Fault::Root => m.write64(root, 0xffff_ffff_ffff_ffff),
+                    Fault::Userd => m.write64(instance + 8, userd),
+                    Fault::Volta => {
+                        m.vram.insert(instance + 0xf4, 0x1120);
+                    }
+                    Fault::Ccsr => {
+                        m.read_seq.entry(reg + 4).or_default().push_back(6 << 16);
+                    }
+                    _ => {}
+                }
+            });
+            self.base = Some(userd);
+            self.peer.arm(r, userd)
+        }
+        fn idle(&mut self, r: Route, base: u64) -> Result<(), i32> {
+            if self.fault == Fault::Submit {
+                self.mock.with(|m| m.fail_runlist_write = None);
+            }
+            self.peer.retire(r, base)
+        }
+        fn withdrawn(&mut self, r: Route) -> Result<(), i32> {
+            let base = self.base.take().unwrap();
+            self.mock.with(|m| {
+                let reg = 0x800000 + 8 * u64::from(r.chid);
+                assert_eq!(m.plain_regs[&reg], 0);
+                assert_eq!(m.ccsr_unbinds.last(), Some(&reg));
+                assert_eq!(m.ccsr_disables.last(), Some(&(reg + 4)));
+                if self.fault == Fault::None {
+                    assert_eq!(m.runlist_writes.last(), Some(&(0x2274, 5 << 20)));
+                }
+            });
+            self.peer.stop(r, base)
+        }
+    }
+
+    fn run(m: &mut Model<'_, '_, '_>, plan: &Plan, fault: Fault) {
+        let peer = active_gr_tests::with_active(m, |a| Ok(Peer::new(a, m.mock.pci(), Break::None)))
+            .unwrap();
+        let ClaimSource::Registered { held, .. } = &mut m.claim else {
+            panic!()
+        };
+        let top = gp104_fifo_topology();
+        let mark = m.engine.vram_cursor;
+        let start = mark - 7 * 4096;
+        assert_eq!(GP104_STAGE_BASE - start + USER_GRANULE, 0xcf9000);
+        assert_eq!(start - m.engine.vram_floor, 0x7000);
+        let before = m.mock.with(|io| {
+            for (i, &word) in top.device_words[..64].iter().enumerate() {
+                io.plain_regs.insert(0x22700 + 4 * i as u64, word);
+            }
+            io.plain_regs.insert(0x2004, 4);
+            for (i, &word) in top.runlist_masks[..4].iter().enumerate() {
+                io.plain_regs.insert(0x2390 + 4 * i as u64, word);
+            }
+            if fault == Fault::Redirect {
+                io.plain_regs.insert(0x2398, 6);
+            }
+            io.plain_regs
+                .insert(0x800018, u32::from(fault == Fault::Busy));
+            io.plain_regs.insert(0x80001c, 0);
+            io.plain_regs
+                .insert(0x22ac, u32::from(fault == Fault::Pending) << 20);
+            io.runlist_writes.len()
+        });
+        let mut board = Board {
+            mock: &m.mock,
+            peer,
+            base: None,
+            fault,
+        };
+        let mut copies = 0;
+        if fault == Fault::Cursor {
+            m.engine.vram_cursor += 4096
+        }
+        let target = Target {
+            engine: &mut m.engine,
+            table: &m.channels,
+            client: CLIENT,
+            channel: CHANNEL,
+        };
+        let result = nv_rs_gp104_before_copy(held.get_mut(), plan, target, &mut board, &mut || {
+            copies += 1;
+            m.mock.with(|io| {
+                assert!((start..mark)
+                    .step_by(4)
+                    .all(|a| io.vram.get(&a).copied().unwrap_or(0) == 0));
+            });
+            Ok(())
+        });
+        let expected = match fault {
+            Fault::None => Ok(()),
+            Fault::Busy | Fault::Pending => Err(-16),
+            Fault::Submit => Err(-5),
+            _ => Err(-116),
+        };
+        assert_eq!(result, expected, "{fault:?}");
+        assert_eq!(copies, u32::from(fault == Fault::None));
+        if fault == Fault::Cursor {
+            assert_eq!(m.engine.vram_cursor, mark + 4096);
+            m.engine.vram_cursor = mark;
+        }
+        assert_eq!(m.engine.vram_cursor, mark);
+        assert!(m.engine.tsg_runlist_of(4).is_none());
+        assert!(!m.engine.tracked_channels.as_slice().contains(&3));
+        if !matches!(
+            fault,
+            Fault::Cursor | Fault::Redirect | Fault::Busy | Fault::Pending
+        ) {
+            board.peer.completed(copies * 2);
+        }
+        m.mock.with(|io| {
+            let writes = &io.runlist_writes[before..];
+            if fault == Fault::Submit {
+                assert_eq!(writes.len(), 4);
+                assert_eq!(writes[1], (0x2274, 0x0050_0002));
+                assert_eq!(writes[3], (0x2274, 0x0050_0000));
+            } else if fault == Fault::None {
+                let idx = usize::from(m.engine.runlist_flip[5]);
+                let a = m.engine.runlist_bufs[5][idx];
+                let b = m.engine.runlist_bufs[5][1 - idx];
+                assert_eq!(
+                    writes,
+                    &[
+                        (0x2270, (a >> 12) as u32),
+                        (0x2274, 0x0050_0002),
+                        (0x2270, (b >> 12) as u32),
+                        (0x2274, 0x0050_0000)
+                    ]
+                );
+                assert_eq!(io.read64(a), 0x0600_e004);
+                assert_eq!(io.read64(a + 8), ((start >> 12) << 32) | 3);
+            } else {
+                assert!(writes.is_empty());
+            }
+        });
+    }
+
+    struct During<'a, 'b, 'c>(Model<'a, 'b, 'c>);
+    impl Backend for During<'_, '_, '_> {
+        fn binding(&self) -> Option<Binding> {
+            self.0.binding()
+        }
+        fn prepare(&mut self, step: Step, plan: &Plan) -> Result<(), NvStatus> {
+            self.0.prepare(step, plan)?;
+            if step == Step::Publish {
+                active_gr_tests::bind(&self.0);
+                for fault in [
+                    Fault::Cursor,
+                    Fault::Pending,
+                    Fault::Redirect,
+                    Fault::Busy,
+                    Fault::Ring,
+                    Fault::Push,
+                    Fault::Root,
+                    Fault::Userd,
+                    Fault::Volta,
+                    Fault::Ccsr,
+                    Fault::Submit,
+                    Fault::None,
+                ] {
+                    run(&mut self.0, plan, fault);
+                }
+                active_gr_tests::unload(&self.0);
+            }
+            Ok(())
+        }
+        fn undo(&mut self, step: Undo, plan: &Plan) -> Result<(), NvStatus> {
+            self.0.undo(step, plan)
+        }
+    }
+
+    #[test]
+    fn gp104_resident_ce_uses_private_tables_and_submits_then_withdraws_pascal_list() {
+        transfer::with_test_cession(|held, layout, pci| {
+            let m = Model::registered(held, layout, pci);
+            let mut tx = Transaction::new(compute_plan(layout, MAIN), During(m));
+            tx.activate().unwrap();
+            tx.retire().unwrap();
+            Ok(())
+        })
+        .unwrap();
+    }
 }

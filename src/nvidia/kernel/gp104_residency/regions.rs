@@ -133,8 +133,8 @@ impl<'a> Source<'a> {
     // The PCI probe still reads and verifies the actual display selectors,
     // capacity, indexed protections and FwSec words under the device lock.
     #[inline(never)]
-    fn check_coverage(input: &Inventory<'_>) -> Result<(), i32> {
-        input.check_regions()?;
+    fn check_coverage(input: &Inventory<'_>) -> Result<Range, i32> {
+        let span = input.check_regions()?.grant_range();
         let snapshot = &input.snapshot;
         scanout::check_surface_inventory(snapshot)?;
         let range = input
@@ -142,24 +142,26 @@ impl<'a> Source<'a> {
             .protection_envelope(snapshot.capacity.addressable_bytes())
             .ca8
             .ok_or(-16)?;
-        fifo::check_fwsec_range(snapshot, range.start, range.end)
+        fifo::check_fwsec_range(snapshot, range.start, range.end)?;
+        // The serialized descriptors have already been reconciled. Check
+        // the whole grant before PCI dispatch, without staging a reservation.
+        input.free_region(span)?;
+        Ok(span)
     }
 
     /// Keep a failed collection inadmissible even if the input asserted
     /// completeness. Neither the authoritative table nor its scratch changes.
     #[inline(never)]
-    pub(crate) fn collect(&self, input: &mut Inventory<'a>) -> Result<(), i32> {
+    pub(crate) fn collect(&self, input: &mut Inventory<'a>) -> Result<Range, i32> {
         if input.owner.inventory_complete == Evidence::Refused {
             return Err(-16);
         }
         input.owner.inventory_complete = Evidence::Unknown;
         input.snapshot.inventory = self.reconcile(input)?;
         input.owner.inventory_complete = Evidence::Confirmed;
-        if let Err(rc) = Self::check_coverage(input) {
+        Self::check_coverage(input).inspect_err(|_| {
             input.owner.inventory_complete = Evidence::Unknown;
-            return Err(rc);
-        }
-        Ok(())
+        })
     }
 
     /// After explicit retirement, require the original table and all lists
@@ -167,7 +169,7 @@ impl<'a> Source<'a> {
     #[inline(never)]
     pub(crate) fn verify(&self, input: &Inventory<'_>) -> Result<(), i32> {
         self.reconcile(input)?;
-        Self::check_coverage(input)
+        Self::check_coverage(input).map(|_| ())
     }
 }
 

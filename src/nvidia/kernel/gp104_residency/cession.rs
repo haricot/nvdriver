@@ -77,8 +77,7 @@ impl Loan<'_, '_> {
         let id = self.inventory.owner.id;
         self.ledger.consume(id.generation.get())?;
         let range = self.sender.check(id)?;
-        self.records.collect(self.inventory)?;
-        if self.inventory.check_regions()?.grant_range() != range {
+        if self.records.collect(self.inventory)? != range {
             return Err(-116);
         }
         inventory::check_local_vacancy()

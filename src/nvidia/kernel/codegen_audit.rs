@@ -717,8 +717,8 @@ mod gp104_transfer {
     pub static NV_RS_AUDIT_GP104_COHERENCE: fn(
         &mut probe::RetainedGpu<'_, '_>,
         &nv_rs_core::gpu::gp10x_activation::Plan,
-        &View<'_>,
-        &mut dyn coherence::ce_owner::Scheduled,
+        coherence::Target<'_>,
+        &mut dyn crate::rmapi_engine::gp104_ce::Exclusive,
         &mut dyn FnMut() -> Result<(), i32>,
     ) -> Result<(), i32> = coherence::nv_rs_gp104_before_copy;
     #[unsafe(no_mangle)]

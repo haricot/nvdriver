@@ -138,6 +138,33 @@ pub(crate) fn with_active<A: RmAlloc, T>(
     view: &Gp104GrView<'_, A>,
     operation: impl FnOnce(&mut Active<'_>) -> Result<T, i32>,
 ) -> Result<T, i32> {
+    with_sampler(held, plan, |held| sample(held, plan, view), operation)
+}
+
+pub(crate) fn sample<A: RmAlloc>(
+    held: &mut RetainedGpu<'_, '_>,
+    plan: &Plan,
+    view: &Gp104GrView<'_, A>,
+) -> Result<Owner, i32> {
+    sample_instance(held, plan, view)?;
+    let idle = held
+        .with_launch_queue(&view.engine.runlist_bufs, view, |queue| queue.packet_idle())
+        .ok_or(-116)?;
+    if !idle {
+        return Err(-16);
+    }
+    sample_instance(held, plan, view)
+}
+
+/// Take a fresh shared engine borrow for each observation. Release it
+/// before the CE scheduler takes its exclusive borrow under the same lock.
+#[inline(never)]
+pub(super) fn with_sampler<T>(
+    held: &mut RetainedGpu<'_, '_>,
+    plan: &Plan,
+    mut observe: impl FnMut(&mut RetainedGpu<'_, '_>) -> Result<Owner, i32>,
+    operation: impl FnOnce(&mut Active<'_>) -> Result<T, i32>,
+) -> Result<T, i32> {
     // Keep a pin on this exact PCI registration independently of the
     // mutable readback closure. The retained operation guard spans both.
     let mut pin = Err(-19);
@@ -147,16 +174,7 @@ pub(crate) fn with_active<A: RmAlloc, T>(
     })
     .map_err(|_| pin.as_ref().err().copied().unwrap_or(-116))?;
     let lease = pin?;
-    let mut sample = || {
-        sample_instance(held, plan, view)?;
-        let idle = held
-            .with_launch_queue(&view.engine.runlist_bufs, view, |queue| queue.packet_idle())
-            .ok_or(-116)?;
-        if !idle {
-            return Err(-16);
-        }
-        sample_instance(held, plan, view)
-    };
+    let mut sample = || observe(held);
     let mut active = Active {
         cache: sample()?,
         id: plan.binding().id,

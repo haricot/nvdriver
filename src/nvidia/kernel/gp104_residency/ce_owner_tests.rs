@@ -40,6 +40,10 @@ pub(crate) enum Break {
     Unaligned,
     Truncated,
     SharedRunlist,
+    AliasedRing,
+    SplitLeaf,
+    BadChannel,
+    BadGroup,
 }
 
 pub(crate) struct Peer {
@@ -61,13 +65,19 @@ impl Peer {
             ce: 2,
             runlist: if fault == Break::SharedRunlist { 0 } else { 5 },
             pbdma: 2,
-            chid: 3,
-            tsg: 4,
+            chid: if fault == Break::BadChannel { 4096 } else { 3 },
+            tsg: if fault == Break::BadGroup { 4096 } else { 4 },
             instance: 0x210000,
+            ring_va: match fault {
+                Break::AliasedRing => 0x1_1234_5000,
+                Break::SplitLeaf => 0x1_123f_f000,
+                _ => 0x1_1234_4000,
+            },
             push_va: match fault {
+                Break::SplitLeaf => 0x1_1240_0000,
                 Break::Unaligned => 0x1234,
                 Break::Truncated => 1 << 40,
-                _ => 0xab_1234_5000,
+                _ => 0x1_1234_5000,
             },
         };
         Self {
@@ -90,8 +100,8 @@ impl Peer {
         assert!(counters().0 >= self.fence + 2);
         self.fence = counters().0;
         let slot = RING + 8 * u64::from(self.submissions);
-        assert_eq!(read(base, slot), 0x1234_5000);
-        assert_eq!(read(base, slot + 4), 0x0000_a1ab);
+        assert_eq!(read(base, slot), self.route.push_va as u32);
+        assert_eq!(read(base, slot + 4), 0x0000_a101);
         let source = read(base, PUSH + 7 * 4);
         let scratch = u64::from(source) - SOURCE;
         let packet = Echo::new(self.route.owner.class, scratch).unwrap();
@@ -114,8 +124,32 @@ impl Peer {
         }
     }
 
-    pub(crate) fn completed(&self) {
-        assert_eq!((self.submissions, self.drains, self.stops), (2, 2, 1));
+    pub(crate) fn port(&self) -> crate::rmapi_engine::gp104_ce::Port {
+        let r = self.route;
+        crate::rmapi_engine::gp104_ce::Port {
+            owner: r.owner,
+            ce: r.ce,
+            runlist: r.runlist,
+            pbdma: r.pbdma,
+            chid: r.chid,
+            tsg: r.tsg,
+        }
+    }
+
+    pub(crate) fn arm(&mut self, r: Route, base: u64) -> Result<(), i32> {
+        self.route = r;
+        self.install(r, base)
+    }
+
+    pub(crate) fn poll(&mut self) -> Result<(), i32> {
+        self.observe(self.base).map(|_| ())
+    }
+
+    pub(crate) fn completed(&self, count: u32) {
+        assert_eq!(
+            (self.submissions, self.drains, self.stops),
+            (count, count.max(1) + 1, 1)
+        );
         assert_eq!(self.base, None);
         assert_eq!(allocations(), self.initial);
     }
@@ -203,6 +237,10 @@ pub(crate) fn exercise_queue(active: &mut Active<'_>, pci: *mut c_void) {
         (Unaligned, -22),
         (Truncated, -22),
         (SharedRunlist, -95),
+        (AliasedRing, -22),
+        (SplitLeaf, -22),
+        (BadChannel, -22),
+        (BadGroup, -22),
     ] {
         let mut peer = Peer::new(active, pci, fault);
         let initial = allocations();
@@ -211,9 +249,8 @@ pub(crate) fn exercise_queue(active: &mut Active<'_>, pci: *mut c_void) {
             unsafe { fixture_fail_nth_dma(2) };
         }
         let mut loan = false;
-        let result = (|| {
-            let mut ce = PascalCe::reserve(&mut peer)?;
-            scoped(active, &mut ce, &mut loan, |gate| {
+        let result = PascalCe::with_queue(&mut peer, |ce| {
+            scoped(active, ce, &mut loan, |gate| {
                 let result = gate.with_verified::<()>(|_| panic!("copy after {fault:?}"));
                 if matches!(fault, Retire | Stop | StopReadback) {
                     assert!(!gate.closed);
@@ -229,7 +266,7 @@ pub(crate) fn exercise_queue(active: &mut Active<'_>, pci: *mut c_void) {
                 gate.close().unwrap();
                 result
             })
-        })();
+        });
         assert_eq!(result, Err(error), "{fault:?}");
         assert_eq!(allocations(), initial);
         assert_eq!(peer.base, Option::None);
