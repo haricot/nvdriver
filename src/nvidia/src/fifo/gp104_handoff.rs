@@ -56,22 +56,47 @@ impl ProtectionCycle {
             && self.snapshot.wpr2_bounds().is_none()
             && ((a | b) >> 4) & 0xff == 0
     }
+
+    /// SD-34 only, while all lists are still parked. The signed NVDEC
+    /// transaction may have advanced the WPR cursor. No other observer
+    /// can use a rotated cycle as evidence of a clean return.
+    #[inline(never)]
+    pub(super) fn after_scrub(
+        &self,
+        io: &mut impl Io,
+        phase: u32,
+    ) -> Result<ProtectionSnapshot, i32> {
+        let observed = sample_protection(io, |io| Cursors::after_scrub(io, self.positions, phase))?;
+        if !observed.released_from(self, crate::mmu::gp10x_reservations::maxq::TOP) {
+            return Err(-116);
+        }
+        Ok(observed.snapshot)
+    }
 }
 
 /// Complete passive cycles preserve both cursor positions. A single
 /// readable selector or a successful write is insufficient on this board.
 pub fn protection_cycle(io: &mut impl Io) -> Result<ProtectionCycle, i32> {
+    sample_protection(io, |io| {
+        let saved = Cursors::capture(io)?;
+        Ok((saved.readback(io, None)?, saved.positions()))
+    })
+}
+
+fn sample_protection<I: Io>(
+    io: &mut I,
+    sample: impl FnOnce(&mut I) -> Result<(cursors::Readback, [u8; 2]), i32>,
+) -> Result<ProtectionCycle, i32> {
     let before = RangeRegisters::read(|reg| read(io, reg))?;
     let (size, base) = before.raw();
-    let saved = Cursors::capture(io)?;
-    let data = saved.readback(io, None)?;
+    let (data, positions) = sample(io)?;
     if RangeRegisters::read(|reg| read(io, reg))? != before {
         return Err(-116);
     }
     io.owned()?;
     Ok(ProtectionCycle {
         snapshot: data.snapshot([size, base.ok_or(-116)?]),
-        positions: saved.positions(),
+        positions,
         permissions: data.wpr_permissions(),
     })
 }

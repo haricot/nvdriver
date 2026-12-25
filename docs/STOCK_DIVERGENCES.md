@@ -152,8 +152,17 @@ with the same live ticket and no suspend revocation. A failed echo or a
 refused readiness callback prevents a successful open. The 4c52 notes
 distinguish firmware, engine publication and verified retirement. They
 are specific to this control path and are not CUDA completion signals.
-The firmware branch uses full passive WPR
-cycles to preserve the advancing selector. An uncertain transfer retains
+
+The firmware branch samples WPR after NVDEC HALT and again after PMC
+restoration while all seven lists remain parked. At these two points
+the first passive echo can lie outside the six fields selected by
+`_nv016745rm`. Two identical 16-word cycles must agree. Reads then
+consume the verified prefix up to the saved boot position and verify
+one full turn from that position. No selector is written and only
+indices 0 through 5 supply WPR data. VPR must keep its boot position.
+Both samples must confirm release, including both permission masks.
+An uncertain sample prevents list resumption. After the lists return,
+the ordinary entry checks apply again. An uncertain transfer retains
 the claim. There is no automatic switch between SD-33 and SD-34.
 
 **Open.** This is a restricted first-owner policy. The assumptions about

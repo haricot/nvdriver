@@ -1537,6 +1537,27 @@ enum ImageFault {
     Restore,
 }
 
+// run-7XKAK3cz only brackets the cursor change between the pre-scrub
+// qualification and the first passive cycle after retirement.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WprRotation {
+    Halt,
+    Retire,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PostScrubFault {
+    VprDrift,
+    WprFixed,
+    WprSkip,
+    WprRepeat,
+    WprPrefix,
+    VprRepeat,
+    Pri(u32),
+    Permission(usize, u32),
+    AfterRestore,
+}
+
 #[derive(Default)]
 struct ScrubSim {
     inner: Model,
@@ -1544,6 +1565,13 @@ struct ScrubSim {
     scrub_notes: Vec<(u32, u32)>,
     scrub_pmc: u32,
     initial: bool,
+    rotation: Option<WprRotation>,
+    fault: Option<PostScrubFault>,
+    starts: usize,
+    halted: bool,
+    retired_at: Option<usize>,
+    post_halt_reads: Vec<(u32, u32)>,
+    post_halt_writes: Vec<(u32, u32)>,
     vpr_info: u32,
     wpr2: [u32; 2],
     cpuctl: u32,
@@ -1603,6 +1631,62 @@ struct ScrubSim {
 }
 
 impl ScrubSim {
+    fn initial_boot(rotation: Option<WprRotation>) -> Self {
+        Self {
+            initial: true,
+            rotation,
+            vpr_info: 0x3a,
+            ..Self::new()
+        }
+    }
+
+    fn begin_phase(&mut self, phase: WprRotation) {
+        match phase {
+            WprRotation::Halt => self.halted = true,
+            WprRotation::Retire => self.retired_at = Some(self.post_halt_reads.len()),
+        }
+        if self.rotation == Some(phase) {
+            self.inner.wpr = 15;
+            match self.fault {
+                Some(PostScrubFault::VprDrift) => self.inner.vpr = 0,
+                Some(PostScrubFault::Permission(i, mask)) => self.acr_wpr_attr[i] |= mask,
+                _ => {}
+            }
+        }
+    }
+
+    fn sample(&mut self, reg: u32, mut word: u32) -> u32 {
+        if !self.halted {
+            return word;
+        }
+        let phase = if self.retired_at.is_some() {
+            WprRotation::Retire
+        } else {
+            WprRotation::Halt
+        };
+        if self.rotation == Some(phase) && self.fault.is_some() {
+            // Count earlier visits to this selector in the same phase.
+            // Corrupt payloads without disturbing their selector echoes.
+            let visits = self.post_halt_reads[self.retired_at.unwrap_or(0)..]
+                .iter()
+                .filter(|&&sample| sample == (reg, word))
+                .count();
+            match (self.fault, reg, word, visits) {
+                (Some(PostScrubFault::WprFixed), WPR_INDEX, 0x6f, _) => self.inner.wpr = 15,
+                (Some(PostScrubFault::WprSkip), WPR_INDEX, 7, _) => self.inner.wpr = 9,
+                (Some(PostScrubFault::WprRepeat), WPR_INDEX, 7, 1)
+                | (Some(PostScrubFault::WprPrefix), WPR_INDEX, 0x6f, 2)
+                | (Some(PostScrubFault::VprRepeat), VPR_INDEX, 3, 1) => word ^= 0x10,
+                (Some(PostScrubFault::Pri(raw)), WPR_INDEX, _, _) if word & 15 == raw & 15 => {
+                    word = raw;
+                }
+                _ => {}
+            }
+        }
+        self.post_halt_reads.push((reg, word));
+        word
+    }
+
     fn new() -> Self {
         let mut fecs_emem = std::vec![0u8; 256];
         let init = &mut fecs_emem[0x80..0xa0];
@@ -1723,21 +1807,30 @@ impl gp10x_probe::Io for ScrubSim {
         if self.initial {
             match reg {
                 0x10e5f4 => return Ok(0x1e00),
-                0x10e5fc => return Ok(0x2060_01d3),
+                0x10e5fc => {
+                    return Ok(if self.halted {
+                        0x6860_01d3
+                    } else {
+                        0x2060_01d3
+                    })
+                }
                 WPR_INDEX => {
                     let i = self.inner.wpr;
                     self.inner.wpr = (i + 1) % 16;
-                    return Ok(match i {
+                    let word = match i {
                         0 | 1 => self.acr_wpr_attr[i as usize],
                         2 => 0x1fff_fe02,
                         4 | 5 => self.wpr2[i as usize - 4],
+                        15 => 0x6f,
                         _ => i,
-                    });
+                    };
+                    return Ok(self.sample(reg, word));
                 }
                 VPR_INDEX => {
                     let i = self.inner.vpr;
                     self.inner.vpr = (i + 1) % 4;
-                    return Ok([0x001d_3000, 0x01ef_f001, self.vpr_info, 3][i as usize]);
+                    let word = [0x001d_3000, 0x01ef_f001, self.vpr_info, 3][i as usize];
+                    return Ok(self.sample(reg, word));
                 }
                 _ => {}
             }
@@ -1756,6 +1849,16 @@ impl gp10x_probe::Io for ScrubSim {
         })
     }
     fn write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
+        if self.halted && matches!(reg, WPR_INDEX | VPR_INDEX) {
+            self.post_halt_writes.push((reg, value));
+        }
+        if self.halted
+            && reg == SCHEDULING_DISABLE
+            && value == 0
+            && self.fault == Some(PostScrubFault::AfterRestore)
+        {
+            self.inner.wpr = 15;
+        }
         self.inner.write32(reg, value)
     }
 }
@@ -1771,6 +1874,9 @@ impl ScrubIo for ScrubSim {
         self.now_ns
     }
     fn scrub_read32(&mut self, reg: u32) -> Result<u32, i32> {
+        if self.initial && matches!(reg, WPR_INDEX | VPR_INDEX | 0x10e5f4 | 0x10e5fc) {
+            return gp10x_probe::Io::read32(self, reg);
+        }
         if self.fecs_mode
             && ((0x8_7000..=0x8_7fff).contains(&reg)
                 || (0x10_a000..=0x10_afff).contains(&reg)
@@ -1815,8 +1921,11 @@ impl ScrubIo for ScrubSim {
                     if let Some(target) = self.halt_after_polls {
                         if self.polls >= target {
                             self.cpuctl = 0x10;
+                            if self.initial {
+                                self.begin_phase(WprRotation::Halt);
+                            }
                             if self.release_vpr {
-                                self.vpr_info = 0x0000_0022; // bit 4 cleared
+                                self.vpr_info &= !0x10;
                             }
                             if self.release_wpr2 {
                                 self.wpr2 = [0x1fff_fe04, 0x0000_0005]; // inverted/inactive
@@ -1829,8 +1938,10 @@ impl ScrubIo for ScrubSim {
             0x8_410c => 0,
             0x8_4040 => self.mbox0,
             0x8_4044 => self.mbox1,
+            0x8_4008 if self.halted => 0x10,
             0x8_4008 => 0,
             0x8_4048 => 0,
+            0x8_4240 if self.halted => 0x3002,
             0x8_4240 => 0x3000,
             0x8_4d00 => 0, // production signature
             0x8_4624 => 0x110,
@@ -1933,6 +2044,19 @@ impl ScrubIo for ScrubSim {
         })
     }
     fn scrub_write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
+        if self.initial && matches!(reg, WPR_INDEX | VPR_INDEX) {
+            if self.halted {
+                self.post_halt_writes.push((reg, value));
+            } else {
+                assert!(value <= if reg == WPR_INDEX { 5 } else { 3 });
+            }
+            if reg == WPR_INDEX {
+                self.inner.wpr = value & 15;
+            } else {
+                self.inner.vpr = value & 3;
+            }
+            return Ok(());
+        }
         if self.fecs_mode
             && ((0x8_7000..=0x8_7fff).contains(&reg)
                 || (0x10_a000..=0x10_afff).contains(&reg)
@@ -1955,6 +2079,9 @@ impl ScrubIo for ScrubSim {
         }
         match reg {
             0x200 => {
+                if self.halted && value == PMC_OFF && self.retired_at.is_none() {
+                    self.begin_phase(WprRotation::Retire);
+                }
                 if self.stick_pmc_on_disable && value & (1 << 15) == 0 {
                     // Simulate stuck NVDEC PMC bit on disable -> must trigger quarantine.
                     self.scrub_pmc = PMC_ON;
@@ -1970,6 +2097,7 @@ impl ScrubIo for ScrubSim {
             0x10_0cd0 => self.vpr_sel = value & 3,
             0x10_0cd4 => self.wpr_sel = value & 0xf,
             0x8_4100 if value == 2 => {
+                self.starts += 1;
                 self.cpuctl = 0;
                 self.polls = 0;
             }
@@ -2888,11 +3016,173 @@ fn golden_check_trial_success_sparse_and_quarantine() {
 }
 
 #[test]
+fn initial_scrub_preserves_boot_positions_after_wpr_rotation() {
+    let blob = ScrubSim::synthetic_scrubber();
+    for rotation in [WprRotation::Halt, WprRotation::Retire] {
+        let mut io = ScrubSim::initial_boot(Some(rotation));
+        let mut slot = Model::storage();
+        assert_eq!((io.inner.wpr, io.inner.vpr), (0, 3));
+        let result = slot.run_initial_scrub(&mut io, &blob);
+        assert!(result.is_ok(), "{rotation:?}: {result:?}");
+        let report = result.unwrap();
+        assert_eq!(report.fwsec_before, [0x1e00, 0x2060_01d3]);
+        assert_eq!(report.fwsec_after, [0x1e00, 0x6860_01d3]);
+        assert!(report.halted_cleanly && report.pmc_restored && !report.quarantined);
+        assert!(!report.vpr_locked_after && !report.wpr2_active_after);
+        assert_eq!(io.starts, 1);
+        let expected = [
+            1,
+            0,
+            0,
+            0,
+            0,
+            0x10,
+            0x10,
+            0x3002,
+            0x2a,
+            0x1fff_fe04,
+            5,
+            0x4000_2121,
+            0,
+            0x1e00,
+            0x2060_01d3,
+            0x1e00,
+            0x6860_01d3,
+        ];
+        for (index, word) in expected.into_iter().enumerate() {
+            assert!(io.scrub_notes.contains(&(index as u32, word)), "{index:x}");
+        }
+        let (halt, retire) = match rotation {
+            WprRotation::Halt => (0x6f, 0x0800_0000),
+            WprRotation::Retire => (0x0800_0000, 0x6f),
+        };
+        let phases: Vec<_> = io
+            .scrub_notes
+            .iter()
+            .copied()
+            .filter(|(index, _)| (0xb0..=0xb4).contains(index))
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                (0xb0, halt),
+                (0xb2, 0),
+                (0xb1, retire),
+                (0xb3, 0),
+                (0xb4, 1)
+            ]
+        );
+        let (a, b) = io.post_halt_reads.split_at(io.retired_at.unwrap());
+        for (reads, first) in [(a, halt), (b, retire)] {
+            for (reg, period, head) in [(WPR_INDEX, 16, first), (VPR_INDEX, 4, 3)] {
+                let words: Vec<_> = reads
+                    .iter()
+                    .filter_map(|&(r, word)| (r == reg).then_some(word))
+                    .collect();
+                assert_eq!(words[0], head);
+                assert_eq!(words[..period], words[period..2 * period]);
+                for (i, &word) in words[..period].iter().enumerate() {
+                    assert_eq!(word as usize % period, (head as usize + i) % period);
+                }
+            }
+        }
+        assert_eq!((io.inner.wpr, io.inner.vpr), (0, 3));
+        assert!(io.post_halt_writes.is_empty());
+        assert!(slot.provider_retained());
+        assert_eq!(io.inner.scheduler, 0);
+    }
+}
+
+#[test]
+fn initial_scrub_rotates_only_the_read_order_for_every_saved_head() {
+    for saved in 0..6u8 {
+        for start in 0..16u32 {
+            for vpr in 0..4u8 {
+                let mut io = ScrubSim::initial_boot(None);
+                io.halted = true;
+                io.inner.wpr = start;
+                io.inner.vpr = u32::from(vpr);
+                let positions = [saved, vpr];
+                let (data, returned) = Cursors::after_scrub(&mut io, positions, 0).unwrap();
+                assert_eq!(returned, positions);
+                assert_eq!(io.inner.wpr, u32::from(saved));
+                assert_eq!(io.inner.vpr, u32::from(vpr));
+                let skip = (16 + u32::from(saved) - start) % 16;
+                assert_eq!(io.post_halt_reads.len(), 48 + skip as usize + 12);
+                assert!(io.inner.writes.is_empty() && io.post_halt_writes.is_empty());
+                assert_eq!(data.wpr_permissions(), io.acr_wpr_attr);
+                let snapshot = data.snapshot([0, 0]);
+                assert_eq!(snapshot.wpr1, io.acr_wpr1);
+                assert_eq!(snapshot.wpr2, io.wpr2);
+                assert_eq!(snapshot.vpr_start_word, 0x001d_3000);
+                assert_eq!(snapshot.vpr_end_word, 0x01ef_f001);
+                assert_eq!(snapshot.vpr_info, io.vpr_info);
+            }
+        }
+    }
+}
+
+#[test]
+fn initial_scrub_rejects_unverified_cycles_without_retry() {
+    use PostScrubFault::*;
+    let blob = ScrubSim::synthetic_scrubber();
+    for rotation in [WprRotation::Halt, WprRotation::Retire] {
+        for fault in [
+            VprDrift,
+            WprFixed,
+            WprSkip,
+            WprRepeat,
+            WprPrefix,
+            VprRepeat,
+            Pri(0xbad0_0007),
+            Pri(u32::MAX),
+            Permission(0, 0x10),
+            Permission(1, 0x20),
+            Permission(0, 0x100),
+            Permission(1, 0x200),
+            AfterRestore,
+        ] {
+            let mut io = ScrubSim::initial_boot(Some(rotation));
+            io.fault = Some(fault);
+            let mut slot = Model::storage();
+            let result = slot.run_initial_scrub(&mut io, &blob);
+            assert!(result.is_err(), "{rotation:?} {fault:?}: {result:?}");
+            assert!(io.halted);
+            assert_eq!(io.scrub_pmc, PMC_OFF);
+            assert!(
+                !io.scrub_notes.contains(&(0xb4, 1)),
+                "{rotation:?} {fault:?}"
+            );
+            if fault == AfterRestore {
+                assert_eq!(result, Err(-95));
+                assert_eq!(io.inner.scheduler, 0);
+                assert!(io.scrub_notes.contains(&(0xb3, 0)));
+            } else {
+                assert_eq!(result, Err(-116));
+                assert_eq!(io.inner.scheduler, 127);
+                assert!(!slot.provider_retained());
+                assert!(io.scrub_notes.contains(&(0x0c, 1)));
+                if rotation == WprRotation::Halt {
+                    assert!(!io.scrub_notes.iter().any(|&(n, _)| n == 0xb1));
+                    assert_eq!(io.retired_at, Some(io.post_halt_reads.len()));
+                }
+            }
+            let writes = io.inner.writes.len();
+            let reads = io.post_halt_reads.len();
+            assert_eq!(slot.run_initial_scrub(&mut io, &blob), Err(-16));
+            assert_eq!(io.post_halt_reads.len(), reads);
+            assert_eq!(io.inner.writes.len(), writes);
+            assert_eq!(io.starts, 1);
+            assert!(io.post_halt_writes.is_empty());
+        }
+    }
+}
+
+#[test]
 fn initial_scrub_requires_cold_protection_and_both_release_masks() {
     let blob = ScrubSim::synthetic_scrubber();
     for case in 0..=7 {
-        let mut io = ScrubSim::new();
-        io.initial = true;
+        let mut io = ScrubSim::initial_boot(None);
         let mut slot = Model::storage();
         match case {
             0 => io.vpr_info &= !16,

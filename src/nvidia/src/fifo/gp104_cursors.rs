@@ -64,8 +64,19 @@ impl<const N: usize> Cursor<N> {
     }
 
     fn verify_into(&self, io: &mut impl Io, reg: u32, samples: &mut [u32]) -> Result<u32, i32> {
+        self.verify_from(io, reg, samples, 0)
+    }
+
+    fn verify_from(
+        &self,
+        io: &mut impl Io,
+        reg: u32,
+        samples: &mut [u32],
+        start: usize,
+    ) -> Result<u32, i32> {
+        let (prefix, rest) = self.words[..self.period].split_at(start);
         let mut first = None;
-        for &word in &self.words[..self.period] {
+        for &word in rest.iter().chain(prefix) {
             let actual = expect(io, reg, word)?;
             first.get_or_insert(actual);
             if let Some(slot) = samples.get_mut((actual & Self::MASK) as usize) {
@@ -122,6 +133,51 @@ impl Readback {
 }
 
 impl Cursors {
+    // Stock divergence SD-34. Only after an admitted cold boot and under
+    // the same parked FIFO owner. NVDEC can leave WPR_INFO at a passive
+    // echo outside _nv016745rm's six selectors. Never select that echo.
+    // Measure two complete, identical passes from the new head. Consume
+    // the checked prefix up to the saved head and verify another full turn
+    // from there. Only indices 0..5 can supply WPR data. VPR must not move.
+    #[inline(never)]
+    pub(super) fn after_scrub(
+        io: &mut impl Io,
+        positions: [u8; 2],
+        phase: u32,
+    ) -> Result<(Readback, [u8; 2]), i32> {
+        io.owned()?;
+        let first = read(io, WPR_INDEX)?;
+        io.scrub_note(0xb0 + phase, first);
+        let wpr = Cursor::<16>::capture(io, WPR_INDEX, first, 16, 0xb0)?;
+        if wpr.period != 16 || positions[0] > 5 {
+            return Err(-116);
+        }
+        let head = u32::from(positions[0]);
+        let skip = wpr.words.iter().position(|v| v & 15 == head).ok_or(-116)?;
+        io.owned()?;
+        for &word in &wpr.words[..skip] {
+            expect(io, WPR_INDEX, word)?;
+        }
+        let mut data = Readback([0; 10]);
+        let restored = wpr.verify_from(io, WPR_INDEX, &mut data.0[..6], skip)? & 15;
+        if restored != head {
+            return Err(-116);
+        }
+        let first = read(io, VPR_INDEX)?;
+        if first & INDEXED_VPR_SELECTOR_MASK != u32::from(positions[1]) {
+            return Err(-116);
+        }
+        let vpr = Cursor::<4>::capture(io, VPR_INDEX, first, 4, 0xc0)?;
+        if vpr.period != 4 {
+            return Err(-116);
+        }
+        let vpr_head =
+            vpr.verify_into(io, VPR_INDEX, &mut data.0[6..])? & INDEXED_VPR_SELECTOR_MASK;
+        io.owned()?;
+        io.scrub_note(0xb2 + phase, restored);
+        Ok((data, [restored as u8, vpr_head as u8]))
+    }
+
     pub(super) fn positions(&self) -> [u8; 2] {
         [
             (self.wpr.words[0] & Cursor::<16>::MASK) as u8,

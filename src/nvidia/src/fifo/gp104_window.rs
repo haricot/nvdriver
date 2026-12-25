@@ -560,6 +560,28 @@ struct ScrubAdapter<'a, I> {
     io: &'a mut I,
 }
 
+#[derive(Clone, Copy)]
+enum ScrubMode<'a> {
+    Diagnostic,
+    Vram,
+    Initial(&'a handoff::ProtectionCycle),
+}
+
+impl ScrubMode<'_> {
+    fn snapshot(
+        self,
+        adapter: &mut ScrubAdapter<'_, impl ScrubIo>,
+        phase: u32,
+    ) -> Result<crate::gpu::gp10x_vpr_scrub::ProtectionSnapshot, nv_rs_abi::NvStatus> {
+        match self {
+            Self::Initial(boot) => boot
+                .after_scrub(adapter.io, phase)
+                .map_err(|_| crate::rmapi::status::INVALID_STATE),
+            _ => crate::gpu::gp10x_vpr_scrub::ProtectionSnapshot::read_with_fwsec(adapter, true),
+        }
+    }
+}
+
 impl<I: ScrubIo> crate::gpu::registers::RegisterIo for ScrubAdapter<'_, I> {
     fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
         self.io
@@ -1010,6 +1032,13 @@ fn park_lists(
 }
 
 impl Storage {
+    fn require_unused(&self) -> Result<(), i32> {
+        if self.used != 0 {
+            return Err(-16);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn prepare(&mut self, io: &mut impl Io) -> Result<([u32; 7], u32), i32> {
         identity(io)?;
@@ -1071,9 +1100,7 @@ impl Storage {
     /// No path through this method can publish an allocation or start RM.
     #[inline(never)]
     pub fn run(&mut self, io: &mut impl Io) -> Result<(), i32> {
-        if self.used != 0 {
-            return Err(-16);
-        }
+        self.require_unused()?;
         self.used = 1;
         let qualify = io.nvdec_qualify();
         if qualify && (!io.nvdec_capacity() || !io.nvdec_observe()) {
@@ -1228,7 +1255,7 @@ impl Storage {
         io: &mut impl ScrubIo,
         scrubber_blob: &[u8],
     ) -> Result<ScrubTrialReport, i32> {
-        self.run_scrub_trial_inner(io, scrubber_blob, false, None, None, None)
+        self.run_scrub_trial_inner(io, scrubber_blob, ScrubMode::Diagnostic, None, None, None)
             .map(|(scrub, _, _)| scrub)
     }
 
@@ -1242,11 +1269,13 @@ impl Storage {
         blob: &[u8],
     ) -> Result<ScrubTrialReport, i32> {
         use crate::mmu::gp10x_reservations::maxq::TOP;
+        self.require_unused()?;
         let boot = handoff::protection_cycle(io)?;
         if !boot.firmware_boot(TOP) {
             return Err(-16);
         }
-        let report = self.run_scrub_trial(io, blob)?;
+        let (report, _, _) =
+            self.run_scrub_trial_inner(io, blob, ScrubMode::Initial(&boot), None, None, None)?;
         let surfaces = identity_with_pmc(io, PMC_OFF)?;
         let cycle = handoff::protection_cycle(io)?;
         if !self.provider_retained()
@@ -1256,6 +1285,7 @@ impl Storage {
         {
             return Err(-116);
         }
+        io.scrub_note(0xb4, 1);
         let owner = self.cache.owner();
         self.inventory.observe_surfaces(surfaces)?;
         self.inventory.reserve_acr(
@@ -1280,7 +1310,7 @@ impl Storage {
         scrubber_blob: &[u8],
     ) -> Result<VramCheckTrialReport, i32> {
         let (scrub, vram, _) =
-            self.run_scrub_trial_inner(io, scrubber_blob, true, None, None, None)?;
+            self.run_scrub_trial_inner(io, scrubber_blob, ScrubMode::Vram, None, None, None)?;
         let vram = vram.ok_or(-116)?;
         Ok(VramCheckTrialReport {
             scrub,
@@ -1307,7 +1337,7 @@ impl Storage {
         let (scrub, _, acr) = self.run_scrub_trial_inner(
             io,
             scrubber_blob,
-            false,
+            ScrubMode::Diagnostic,
             Some((acr_fw, workspace)),
             None,
             None,
@@ -1355,7 +1385,7 @@ impl Storage {
         let (scrub, _, _) = self.run_scrub_trial_inner(
             io,
             scrubber_blob,
-            false,
+            ScrubMode::Diagnostic,
             None,
             Some((acr_fw, gr_nonctx, workspace, out)),
             None,
@@ -1413,7 +1443,7 @@ impl Storage {
         let result = self.run_scrub_trial_inner(
             io,
             scrubber_blob,
-            false,
+            ScrubMode::Diagnostic,
             None,
             None,
             Some((
@@ -1448,7 +1478,7 @@ impl Storage {
         &mut self,
         io: &mut impl ScrubIo,
         scrubber_blob: &[u8],
-        with_vram_check: bool,
+        mode: ScrubMode<'_>,
         acr_ctx: Option<(
             &crate::gpu::gp104_acr_lifecycle::AcrFirmwareSet<'_>,
             &mut crate::gpu::gp104_acr_lifecycle::AcrWorkspace,
@@ -1479,9 +1509,7 @@ impl Storage {
         use crate::gpu::nvdec_hs_run::{CPUCTL, PMC_ENABLE};
         const NVDEC_BASE: u32 = 0x8_4000;
 
-        if self.used != 0 {
-            return Err(-16);
-        }
+        self.require_unused()?;
         if !io.nvdec_qualify() || !io.nvdec_capacity() || !io.nvdec_observe() {
             return Err(-22);
         }
@@ -1564,7 +1592,9 @@ impl Storage {
             io.scrub_note(0x00, 1);
             let mut adapter = ScrubAdapter { io };
             let scrub_res =
-                gp10x_vpr_scrub::scrub_with_protection_check(&mut adapter, scrubber_blob, true);
+                gp10x_vpr_scrub::scrub_with_snapshot(&mut adapter, scrubber_blob, |a| {
+                    mode.snapshot(a, 0)
+                });
             let (err_kind, err_rc, halted_cleanly, mailbox0, vpr_locked_after, wpr2_active_after) =
                 match scrub_res {
                     Ok(outcome) => (
@@ -1606,11 +1636,18 @@ impl Storage {
                 self.power.lost = true;
             }
 
-            let snap_after = gp10x_vpr_scrub::ProtectionSnapshot::read_with_fwsec(
-                &mut ScrubAdapter { io },
-                true,
-            )
-            .ok();
+            // SD-34 cannot resume the seven lists if either protected
+            // readback is uncertain. Never retry a failed cursor capture.
+            let initial = matches!(mode, ScrubMode::Initial(_));
+            let snap_after = if initial && (err_rc != 0 || !pmc_restored) {
+                None
+            } else {
+                mode.snapshot(&mut ScrubAdapter { io }, 1).ok()
+            };
+            if initial && snap_after.is_none() {
+                quarantine = true;
+                self.power.lost = true;
+            }
             let vpr_info_after = snap_after.map_or(u32::MAX, |s| s.vpr_info);
             let wpr2_lo_after = snap_after.map_or(u32::MAX, |s| s.wpr2[0]);
             let wpr2_hi_after = snap_after.map_or(u32::MAX, |s| s.wpr2[1]);
@@ -1754,7 +1791,7 @@ impl Storage {
                 }
                 return Ok((scrub_report, None, Some(acr_report)));
             }
-            if !with_vram_check {
+            if !matches!(mode, ScrubMode::Vram) {
                 return Ok((scrub_report, None, None));
             }
             let total_vram_bytes = crate::mmu::gp10x_vram::Gp10xCapacity::from_register(

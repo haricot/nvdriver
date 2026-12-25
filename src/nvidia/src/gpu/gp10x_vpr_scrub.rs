@@ -663,11 +663,23 @@ pub fn scrub_with_protection_check<I: Io>(
     blob: &[u8],
     include_fwsec: bool,
 ) -> Result<ScrubOutcome, Error> {
+    scrub_with_snapshot(io, blob, |io| {
+        ProtectionSnapshot::read_with_fwsec(io, include_fwsec)
+    })
+}
+
+/// SD-34 uses the cold owner's passive cursor transport. Keep the same
+/// signed image, boot, protection checks and retirement on either path.
+pub(crate) fn scrub_with_snapshot<I: Io>(
+    io: &mut I,
+    blob: &[u8],
+    snapshot: impl FnOnce(&mut I) -> Result<ProtectionSnapshot, NvStatus>,
+) -> Result<ScrubOutcome, Error> {
     let scrubber = Scrubber::parse(blob).ok_or(Error::Image)?;
     let engine = top_engine(io, TOP_NVDEC)?.ok_or(Error::NoEngine)?;
     let result = (|| -> Result<ScrubOutcome, Error> {
         let mailbox0 = boot(io, &scrubber, engine)?;
-        let snapshot_after = ProtectionSnapshot::read_with_fwsec(io, include_fwsec)?;
+        let snapshot_after = snapshot(io)?;
         let vpr_locked_after = snapshot_after.vpr_locked();
         let wpr2_active_after = snapshot_after.wpr2_active();
         if vpr_locked_after || wpr2_active_after {
