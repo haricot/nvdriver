@@ -572,11 +572,13 @@ impl ScrubMode<'_> {
         self,
         adapter: &mut ScrubAdapter<'_, impl ScrubIo>,
         phase: u32,
+        check: &mut handoff::ScrubCheck,
     ) -> Result<crate::gpu::gp10x_vpr_scrub::ProtectionSnapshot, nv_rs_abi::NvStatus> {
         match self {
-            Self::Initial(boot) => boot
-                .after_scrub(adapter.io, phase)
-                .map_err(|_| crate::rmapi::status::INVALID_STATE),
+            Self::Initial(boot) => boot.after_scrub(adapter.io, phase, check).map_err(|rc| {
+                check.error = Some(rc);
+                crate::rmapi::status::INVALID_STATE
+            }),
             _ => crate::gpu::gp10x_vpr_scrub::ProtectionSnapshot::read_with_fwsec(adapter, true),
         }
     }
@@ -1590,10 +1592,12 @@ impl Storage {
                     .unwrap_or(u32::MAX),
             ];
             io.scrub_note(0x00, 1);
+            let initial = matches!(mode, ScrubMode::Initial(_));
+            let mut check = handoff::ScrubCheck::default();
             let mut adapter = ScrubAdapter { io };
             let scrub_res =
                 gp10x_vpr_scrub::scrub_with_snapshot(&mut adapter, scrubber_blob, |a| {
-                    mode.snapshot(a, 0)
+                    mode.snapshot(a, 0, &mut check)
                 });
             let (err_kind, err_rc, halted_cleanly, mailbox0, vpr_locked_after, wpr2_active_after) =
                 match scrub_res {
@@ -1617,11 +1621,19 @@ impl Storage {
                     Err(ScrubError::Register(_)) => (7, -5, false, 0, true, true),
                 };
 
-            // Read post-scrub diagnostics while checking engine stop & PMC return.
-            let cpuctl = io.scrub_read32(NVDEC_BASE + CPUCTL).unwrap_or(u32::MAX);
-            let mbox1 = io.scrub_read32(NVDEC_BASE + 0x044).unwrap_or(u32::MAX);
-            let irqstat = io.scrub_read32(NVDEC_BASE + 0x008).unwrap_or(u32::MAX);
-            let sctl = io.scrub_read32(NVDEC_BASE + 0x240).unwrap_or(u32::MAX);
+            // On error scrub_with_snapshot may already have disabled NVDEC.
+            // SD-34 must not read the retired Falcon for diagnostics.
+            let mut diagnostic = |offset| {
+                if initial && err_rc != 0 {
+                    u32::MAX
+                } else {
+                    io.scrub_read32(NVDEC_BASE + offset).unwrap_or(u32::MAX)
+                }
+            };
+            let cpuctl = diagnostic(CPUCTL);
+            let mbox1 = diagnostic(0x044);
+            let irqstat = diagnostic(0x008);
+            let sctl = diagnostic(0x240);
 
             // Always ensure NVDEC is retired and PMC_ENABLE == PMC_OFF.
             let mut adapter = ScrubAdapter { io };
@@ -1638,11 +1650,10 @@ impl Storage {
 
             // SD-34 cannot resume the seven lists if either protected
             // readback is uncertain. Never retry a failed cursor capture.
-            let initial = matches!(mode, ScrubMode::Initial(_));
             let snap_after = if initial && (err_rc != 0 || !pmc_restored) {
                 None
             } else {
-                mode.snapshot(&mut ScrubAdapter { io }, 1).ok()
+                mode.snapshot(&mut ScrubAdapter { io }, 1, &mut check).ok()
             };
             if initial && snap_after.is_none() {
                 quarantine = true;
@@ -1655,6 +1666,7 @@ impl Storage {
                 .and_then(|s| s.fwsec_scratch)
                 .unwrap_or([u32::MAX, u32::MAX]);
 
+            check.report(io);
             io.scrub_note(0x01, err_rc as u32);
             io.scrub_note(0x02, err_kind);
             io.scrub_note(0x03, mailbox0);

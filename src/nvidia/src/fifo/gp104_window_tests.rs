@@ -1555,6 +1555,17 @@ enum PostScrubFault {
     VprRepeat,
     Pri(u32),
     Permission(usize, u32),
+    Ca8BadBefore,
+    Ca8BadAfter,
+    Ca8Drift,
+    Ca8NoBase,
+    Ca8Moved,
+    OwnerLost,
+    VprLocked,
+    VprMoved(u32),
+    Wpr1Active,
+    Wpr1Moved,
+    Wpr2Active,
     AfterRestore,
 }
 
@@ -1570,6 +1581,7 @@ struct ScrubSim {
     starts: usize,
     halted: bool,
     retired_at: Option<usize>,
+    retired_falcon_reads: usize,
     post_halt_reads: Vec<(u32, u32)>,
     post_halt_writes: Vec<(u32, u32)>,
     vpr_info: u32,
@@ -1650,6 +1662,8 @@ impl ScrubSim {
             match self.fault {
                 Some(PostScrubFault::VprDrift) => self.inner.vpr = 0,
                 Some(PostScrubFault::Permission(i, mask)) => self.acr_wpr_attr[i] |= mask,
+                Some(PostScrubFault::Wpr1Active) => self.acr_wpr1[0] = 2,
+                Some(PostScrubFault::Wpr1Moved) => self.acr_wpr1[0] = 0x00ff_fe02,
                 _ => {}
             }
         }
@@ -1672,6 +1686,16 @@ impl ScrubSim {
                 .filter(|&&sample| sample == (reg, word))
                 .count();
             match (self.fault, reg, word, visits) {
+                (Some(PostScrubFault::Ca8BadBefore), 0x10e5f4, _, 0) => word = 0xbadf_1201,
+                (Some(PostScrubFault::Ca8BadAfter), 0x10e5fc, _, 1) => word = u32::MAX,
+                (Some(PostScrubFault::Ca8NoBase), 0x10e5f4, _, _) => word = 0,
+                (Some(PostScrubFault::Ca8Drift), 0x10e5fc, _, 1) => word ^= 0x4000_0000,
+                (Some(PostScrubFault::Ca8Moved), 0x10e5fc, _, _) => word ^= 1,
+                (Some(PostScrubFault::VprLocked), VPR_INDEX, 0x2a, _) => word |= 0x10,
+                (Some(PostScrubFault::VprMoved(i)), VPR_INDEX, _, _) if word & 3 == i => {
+                    word ^= 0x10
+                }
+                (Some(PostScrubFault::Wpr2Active), WPR_INDEX, 0x1fff_fe04, _) => word = 4,
                 (Some(PostScrubFault::WprFixed), WPR_INDEX, 0x6f, _) => self.inner.wpr = 15,
                 (Some(PostScrubFault::WprSkip), WPR_INDEX, 7, _) => self.inner.wpr = 9,
                 (Some(PostScrubFault::WprRepeat), WPR_INDEX, 7, 1)
@@ -1795,6 +1819,9 @@ impl Io for ScrubSim {
         if index == 0x72 && self.image_fault == Some(ImageFault::Restore) {
             self.inner.loss = self.inner.calls + 1;
         }
+        if index == 0xb3 && self.fault == Some(PostScrubFault::OwnerLost) {
+            self.inner.loss = self.inner.calls + 1;
+        }
         self.scrub_notes.push((index, value));
     }
 }
@@ -1806,20 +1833,21 @@ impl gp10x_probe::Io for ScrubSim {
         // register contents during the initial control transaction.
         if self.initial {
             match reg {
-                0x10e5f4 => return Ok(0x1e00),
+                0x10e5f4 => return Ok(self.sample(reg, 0x1e00)),
                 0x10e5fc => {
-                    return Ok(if self.halted {
+                    let base = if self.halted {
                         0x6860_01d3
                     } else {
                         0x2060_01d3
-                    })
+                    };
+                    return Ok(self.sample(reg, base));
                 }
                 WPR_INDEX => {
                     let i = self.inner.wpr;
                     self.inner.wpr = (i + 1) % 16;
                     let word = match i {
                         0 | 1 => self.acr_wpr_attr[i as usize],
-                        2 => 0x1fff_fe02,
+                        2 | 3 => self.acr_wpr1[i as usize - 2],
                         4 | 5 => self.wpr2[i as usize - 4],
                         15 => 0x6f,
                         _ => i,
@@ -1874,6 +1902,15 @@ impl ScrubIo for ScrubSim {
         self.now_ns
     }
     fn scrub_read32(&mut self, reg: u32) -> Result<u32, i32> {
+        // run-FFhOOfDh returned PRI fault words on these diagnostic reads
+        // after the error path had already retired NVDEC.
+        if self.initial
+            && self.retired_at.is_some()
+            && matches!(reg, 0x8_4100 | 0x8_4044 | 0x8_4008 | 0x8_4240)
+        {
+            self.retired_falcon_reads += 1;
+            return Ok(0xbadf_1201);
+        }
         if self.initial && matches!(reg, WPR_INDEX | VPR_INDEX | 0x10e5f4 | 0x10e5fc) {
             return gp10x_probe::Io::read32(self, reg);
         }
@@ -3088,6 +3125,11 @@ fn initial_scrub_preserves_boot_positions_after_wpr_rotation() {
         }
         assert_eq!((io.inner.wpr, io.inner.vpr), (0, 3));
         assert!(io.post_halt_writes.is_empty());
+        assert_eq!(io.retired_falcon_reads, 0);
+        assert!(!io
+            .scrub_notes
+            .iter()
+            .any(|&(n, _)| (0xc0..=0xd0).contains(&n)));
         assert!(slot.provider_retained());
         assert_eq!(io.inner.scheduler, 0);
     }
@@ -3122,6 +3164,80 @@ fn initial_scrub_rotates_only_the_read_order_for_every_saved_head() {
     }
 }
 
+fn check_scrub_refusal(io: &ScrubSim, rotation: WprRotation, fault: PostScrubFault) {
+    use PostScrubFault::*;
+    let phase = u32::from(rotation == WprRotation::Retire);
+    let (reason, mask) = match fault {
+        Ca8BadBefore => (1, 0),
+        Ca8BadAfter => (3, 0),
+        Ca8Drift => (4, 0),
+        OwnerLost => (5, 0),
+        Ca8NoBase => (6, 0),
+        VprLocked => (7, 1 << 1),
+        Wpr1Active => (7, (1 << 2) | (1 << 6)),
+        Wpr2Active => (7, 1 << 3),
+        Permission(..) => (7, 1 << 4),
+        Wpr1Moved => (7, 1 << 6),
+        VprMoved(i) => (7, 1 << (7 + i)),
+        Ca8Moved => (7, 1 << 9),
+        _ => (2, 0),
+    };
+    let rc = match fault {
+        Ca8BadBefore | Ca8BadAfter | Pri(_) => -5i32,
+        _ => -116,
+    };
+    let mut expected = std::vec![(0xc0, phase), (0xc1, reason), (0xc2, rc as u32)];
+    let (size, base) = match fault {
+        Ca8NoBase => (0, u32::MAX),
+        Ca8Moved => (0x1e00, 0x6860_01d2),
+        _ => (0x1e00, 0x6860_01d3),
+    };
+    if reason >= 2 {
+        expected.extend([(0xc3, size), (0xc4, base)]);
+    }
+    if reason >= 4 {
+        let last = if fault == Ca8Drift { 0x2860_01d3 } else { base };
+        expected.extend([(0xc5, size), (0xc6, last)]);
+    }
+    if reason >= 3 {
+        let mut words = [
+            io.acr_wpr_attr[0],
+            io.acr_wpr_attr[1],
+            io.acr_wpr1[0],
+            3,
+            0x1fff_fe04,
+            5,
+            0x001d_3000,
+            0x01ef_f001,
+            0x2a,
+        ];
+        match fault {
+            Wpr2Active => words[4] = 4,
+            VprMoved(i) => words[6 + i as usize] ^= 0x10,
+            VprLocked => words[8] = 0x3a,
+            _ => {}
+        }
+        expected.extend((0xc7..).zip(words));
+    }
+    if mask != 0 {
+        expected.push((0xd0, mask));
+    }
+    let notes = &io.scrub_notes;
+    let observed: Vec<_> = notes
+        .iter()
+        .copied()
+        .filter(|(n, _)| (0xc0..=0xd0).contains(n))
+        .collect();
+    assert_eq!(observed, expected, "{rotation:?} {fault:?}");
+    assert_eq!(notes.contains(&(0xb2 + phase, 0)), reason >= 3);
+    if phase == 0 {
+        assert!(notes.contains(&(1, (-5i32) as u32)) && notes.contains(&(2, 7)));
+        assert!((4..=7).all(|n| notes.contains(&(n, u32::MAX))));
+    } else {
+        assert!(notes.contains(&(1, 0)) && notes.contains(&(2, 0)));
+    }
+}
+
 #[test]
 fn initial_scrub_rejects_unverified_cycles_without_retry() {
     use PostScrubFault::*;
@@ -3140,8 +3256,22 @@ fn initial_scrub_rejects_unverified_cycles_without_retry() {
             Permission(1, 0x20),
             Permission(0, 0x100),
             Permission(1, 0x200),
+            Ca8BadBefore,
+            Ca8BadAfter,
+            Ca8Drift,
+            Ca8NoBase,
+            Ca8Moved,
+            VprLocked,
+            VprMoved(0),
+            VprMoved(1),
+            Wpr1Active,
+            Wpr1Moved,
+            Wpr2Active,
             AfterRestore,
-        ] {
+        ]
+        .into_iter()
+        .chain((rotation == WprRotation::Retire).then_some(OwnerLost))
+        {
             let mut io = ScrubSim::initial_boot(Some(rotation));
             io.fault = Some(fault);
             let mut slot = Model::storage();
@@ -3149,6 +3279,7 @@ fn initial_scrub_rejects_unverified_cycles_without_retry() {
             assert!(result.is_err(), "{rotation:?} {fault:?}: {result:?}");
             assert!(io.halted);
             assert_eq!(io.scrub_pmc, PMC_OFF);
+            assert_eq!(io.retired_falcon_reads, 0, "{rotation:?} {fault:?}");
             assert!(
                 !io.scrub_notes.contains(&(0xb4, 1)),
                 "{rotation:?} {fault:?}"
@@ -3157,11 +3288,16 @@ fn initial_scrub_rejects_unverified_cycles_without_retry() {
                 assert_eq!(result, Err(-95));
                 assert_eq!(io.inner.scheduler, 0);
                 assert!(io.scrub_notes.contains(&(0xb3, 0)));
+                assert!(!io
+                    .scrub_notes
+                    .iter()
+                    .any(|&(n, _)| (0xc0..=0xd0).contains(&n)));
             } else {
                 assert_eq!(result, Err(-116));
                 assert_eq!(io.inner.scheduler, 127);
                 assert!(!slot.provider_retained());
                 assert!(io.scrub_notes.contains(&(0x0c, 1)));
+                check_scrub_refusal(&io, rotation, fault);
                 if rotation == WprRotation::Halt {
                     assert!(!io.scrub_notes.iter().any(|&(n, _)| n == 0xb1));
                     assert_eq!(io.retired_at, Some(io.post_halt_reads.len()));

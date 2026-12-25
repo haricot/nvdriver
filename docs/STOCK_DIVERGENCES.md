@@ -165,6 +165,17 @@ An uncertain sample prevents list resumption. After the lists return,
 the ordinary entry checks apply again. An uncertain transfer retains
 the claim. There is no automatic switch between SD-33 and SD-34.
 
+On a rejected sample the diagnostic record preserves the first failing
+check and its original error through NVDEC retirement. The final
+quarantine status can hide several distinct failures. Notes
+`4c470ec0` through `4c470ec2` identify the phase, check and error.
+The following notes contain only completed reads of the two FwSec
+range pairs and indexed WPR and VPR data. A release mismatch also
+records the failed predicates in `4c470ed0`. These notes reuse the
+sample and require no extra register accesses. On the initial path,
+an unsuccessful scrub skips Falcon diagnostics after possible retirement.
+All-ones placeholders for skipped fields convey no hardware state.
+
 **Open.** This is a restricted first-owner policy. The assumptions about
 firmware reservations, activation and teardown on the physical device
 still require a hardware run. No compute channel, CUDA submission or DMA

@@ -427,9 +427,10 @@ fn maxq_exclusivity_display_and_contract_guards_intact() {
 
 #[test]
 fn run_wkp1el3k_released_vpr_wpr2_and_envelope_regression() {
-    // Real post-scrub silicon measurements from ASUS GX501VIK run-wkP1EL3K:
-    // VPR_INFO=0x2a (bit 4 cleared), WPR2=[0x1fff_fe04, 0x0000_0005] (inverted),
-    // WPR1=[0x1fff_fe02, 0x0000_0003] (inverted), PMC=0x4000_2121.
+    // ASUS GX501VIK run-wkP1EL3K recorded VPR_INFO=0x2a, inverted
+    // WPR2=[0x1fff_fe04, 5] and PMC=0x4000_2121 after scrub.
+    // WPR1 and the VPR endpoints come from the earlier capture.
+    // Keeping them unchanged here is a property of the fixture.
     let mut mock = MaxQScrubMock::from_kbktiptz();
     mock.vpr_info = 0x0000_002a;
     mock.wpr2 = [0x1fff_fe04, 0x0000_0005];

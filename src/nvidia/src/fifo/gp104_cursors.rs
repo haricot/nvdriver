@@ -130,6 +130,13 @@ impl Readback {
             io.note(base + i as u32, raw);
         }
     }
+
+    // Only the six WPR and three VPR fields consumed by ProtectionCycle.
+    pub(super) fn report_protection(&self, io: &mut impl Io) {
+        for (i, &raw) in self.0[..9].iter().enumerate() {
+            io.scrub_note(0xc7 + i as u32, raw);
+        }
+    }
 }
 
 impl Cursors {
