@@ -38,10 +38,11 @@ def sample(n, value):
     return PREFIX + f"bringup note 4c47{n:04x} {value:08x}"
 
 
-def scrub_window(*, witnesses):
-    def block(base, *words):
-        return [sample(base + i, value) for i, value in enumerate(words)]
+def block(base, *words):
+    return [sample(base + i, value) for i, value in enumerate(words)]
 
+
+def scrub_window(*, witnesses):
     capture = [*block(0xd18, 0x08000000, 3), *block(0xdb0, *range(1, 16), 0),
                *block(0xdc0, 0, 1, 2, 3)]
     return [
@@ -59,6 +60,31 @@ def scrub_window(*, witnesses):
         *block(0xd18, 0x50 if witnesses else 0x6f, 3),
         *([sample(0xeb4, 1)] if witnesses else []),
     ]
+
+
+def quarantine(phase=0, reason=None):
+    window = scrub_window(witnesses=True)
+    count = 2 * phase + {1: 0, 2: 1}.get(reason, 2)
+    prefix = window[:window.index(sample(0xeb0, 0x6f)) + count]
+    detail = []
+    if reason:
+        detail = block(0xec0, phase, reason, 0xfffffffb if reason in (1, 3) else 0xffffff8c)
+        ca8 = (0, 0xffffffff) if reason == 6 else (0x1e00, 0x686001d3)
+        if reason >= 2:
+            detail += block(0xec3, *ca8)
+        if reason >= 4:
+            detail += block(0xec5, *((0x1e00, 0x206001d3) if reason == 4 else ca8))
+        if reason >= 3:
+            detail += block(0xec7, 0x08000100, 0x08000001, 0x1ffffe02, 3,
+                            0x1ffffe04, 5, 0x1d3000, 0x1eff001, 0x2a)
+        if reason == 7:
+            detail += [sample(0xed0, 0x10)]
+    missing = 0xffffffff
+    falcon = (0, 0x10, 0x10, 0x3002) if phase else (missing if reason else 0xbadf1201,) * 4
+    return [*transcript()[:7], *prefix, *detail,
+            *block(0xe01, 0 if phase else 0xfffffffb, 0 if phase else 7, 0, *falcon,
+                   missing, missing, missing, 0x40002121, 1, 0x1e00, 0x206001d3, missing, missing),
+            sample(0xd76, 2), *block(0xd58, 0xffffff8c, 7, 0), PREFIX + "gp104 rm first open rc=-116"]
 
 
 class RuntimeReport(unittest.TestCase):
@@ -150,6 +176,59 @@ class RuntimeReport(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(result["RM_WPR_REVALIDATION"], "CONFIRMEE")
         self.assertEqual(result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
+
+    def test_quarantine_preserves_the_failed_check_without_guessing_a_field(self):
+        lines = quarantine()
+        result, ok = self.verdict(lines, live=True)
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_REFUS"], "CONTROLE_PROTECTIONS_APRES_HALT")
+        self.assertEqual(result["RM_SCRUB_QUARANTAINE"], "OUI")
+        self.assertEqual(result["RM_SCRUB_LISTES_RESTITUEES"], "0/7")
+        self.assertEqual(result["RM_SCRUB_PMC_LU"], "40002121")
+        self.assertEqual((result["RM_SCRUB_RC"], result["RM_KERNEL_RC"]), (-5, "-116"))
+        for key in ("RM_PROTECTION_MOTIF", "RM_SCRUB_PMC_RETOUR", "RM_WPR_RELEVE", "LISTES_RESTITUEES"):
+            self.assertNotIn(key, result)
+        for i in [*range(len(lines) - 21, len(lines)), lines.index(sample(0xd17, 127))]:
+            for block_rows in ([], [lines[i], lines[i]], [sample(0xd50, 0), lines[i]]):
+                verdict, ok = self.verdict(lines[:i] + block_rows + lines[i + 1:])
+                self.assertFalse(ok)
+                self.assertNotIn("RM_SCRUB_LISTES_RESTITUEES", verdict)
+        for key, value in ((0xe01, 0xfffffffb), (0xe02, 7), (0xeb2, 0)):
+            altered = lines.copy()
+            altered[lines.index(sample(key, value))] = sample(key, value ^ 1)
+            self.assertNotIn("RM_REFUS", self.verdict(altered)[0])
+
+    def test_sample_failures_keep_the_first_error_and_raw_fields(self):
+        for phase in (0, 1):
+            for reason in range(1, 8):
+                lines = quarantine(phase, reason)
+                result, ok = self.verdict(lines, live=True)
+                self.assertFalse(ok)
+                self.assertEqual(result["RM_REFUS"], "CONTROLE_PROTECTIONS_APRES_" + ("PMC" if phase else "HALT"))
+                self.assertEqual(result["RM_PROTECTION_RC"], -5 if reason in (1, 3) else -116)
+                self.assertEqual("RM_WPR_RELEVE" in result, reason >= 3)
+                self.assertEqual("RM_CA8_APRES" in result, reason >= 4)
+                if reason == 6:
+                    self.assertEqual(result["RM_CA8_AVANT"], "00000000 BASE_NON_LUE")
+                if reason == 7:
+                    self.assertEqual(result["RM_LIBERATION_REFUS"], "PERMISSIONS_ACTIVES")
+                    self.assertEqual(result["RM_VPR_RELEVE"], "001d3000 01eff001 0000002a")
+        lines = quarantine(1, 7)
+        for i, line in enumerate(lines):
+            if "4c470ec" in line or "4c470ed0" in line:
+                for replacement in ([], [line, line], [line + "1"]):
+                    self.assertNotIn("RM_PROTECTION_MOTIF", self.verdict(lines[:i] + replacement + lines[i + 1:])[0])
+                for window in ([], scrub_window(witnesses=True)):
+                    success = transcript()[:7] + window
+                    self.assertFalse(self.verdict(success + [line] + transcript()[7:])[1])
+                    self.assertFalse(self.verdict(success + transcript()[7:] + [line])[1])
+        for key, bad in ((0xec0, 0), (0xec2, 0), (0xec5, 0x1e01), (0xec7, 0xbad00000),
+                         (0xecc, 4), (0xecf, 0x29), (0xed0, 0), (0xed0, 0x400), (0xed0, 2)):
+            changed = [sample(key, bad) if f"4c47{key:04x}" in s else s for s in lines]
+            self.assertNotIn("RM_PROTECTION_MOTIF", self.verdict(changed)[0])
+        lines[lines.index(sample(0xecf, 0x2a))] = sample(0xecf, 0x3a)
+        lines[lines.index(sample(0xed0, 0x10))] = sample(0xed0, 0x12)
+        self.assertEqual(self.verdict(lines)[0]["RM_LIBERATION_REFUS"], "VPR_VERROUILLEE,PERMISSIONS_ACTIVES")
 
     def test_activation_and_join_require_all_observations(self):
         lines = transcript()

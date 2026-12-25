@@ -1928,6 +1928,7 @@ RM_STEPS = ("OUVERTURE", "DRAIN_PCI", "INVENTAIRE", "RESERVATION", "FECS",
             "ACTIVATION", "DESACTIVATION", "RESTITUTION")
 RM_STOP = "nvidia_rs: gp104 rm runtime stop generation=0 rc=0"
 RM_ARMED = "Rust PCI/DMA preparation complete; runtime engines armed for first open"
+RM_HOLD = [1, 0x21, 0x23, 0x2b, 0x2f, 0x3f, 0x7f]
 
 
 def rm_scrub_refusal(notes, result):
@@ -1939,9 +1940,8 @@ def rm_scrub_refusal(notes, result):
     # Keep repeated keys in order. A third d18/d19 alone cannot prove this path.
     capture = [(0xd18, 0x08000000), (0xd19, 3),
                *block(0xdb0, [*range(1, 16), 0]), *block(0xdc0, range(4))]
-    masks = [1, 0x21, 0x23, 0x2b, 0x2f, 0x3f, 0x7f]
     before = [
-        *capture, *capture, *block(0xd10, masks), (0xd17, 127), (0xd1a, 4096),
+        *capture, *capture, *block(0xd10, RM_HOLD), (0xd17, 127), (0xd1a, 4096),
         (0xdf0, 1), (0xd4d, 4096), (0xd4c, 127),
         (0xd65, 0x40002121), (0xd6c, 0x40002121), (0xd6d, 0x40002121),
         (0xd6e, 0), (0xd6f, 0), (0xd7c, 0x40002121),
@@ -1956,7 +1956,7 @@ def rm_scrub_refusal(notes, result):
     tail = [
         *block(0xe00, [1, 0, 0, 0, 0, 0x10, 0x10, 0x3002, 0x2a, 0x1ffffe04, 5,
                        0x40002121, 0, 0x1e00, 0x206001d3, 0x1e00, 0x686001d3]),
-        *block(0xd50, [*masks[-2::-1], 0, 0, 0, 0, 0]), (0xdf1, 0x35), (0xd5b, 1),
+        *block(0xd50, [*RM_HOLD[-2::-1], 0, 0, 0, 0, 0]), (0xdf1, 0x35), (0xd5b, 1),
         (0xd18, echo), (0xd19, 3),
     ]
     keys = {k for k, _ in before + tail} | {0xd64, 0xd70, 0xd76}
@@ -1968,11 +1968,105 @@ def rm_scrub_refusal(notes, result):
                   RM_SCRUB_LISTES_RESTITUEES="7/7")
 
 
-def rm_scrub_wpr(notes, result):
+def rm_scrub_quarantine(notes, result, position):
+    """Keep the original sample error separate from the final quarantine status."""
+    hold = [*enumerate(RM_HOLD, 0xd10), (0xd17, 127), (0xd1a, 4096),
+            (0xd4d, 4096), (0xd4c, 127), (0xe00, 1)]
+    stopped = [(0xd76, 2), (0xd58, 0xffffff8c), (0xd59, 7), (0xd5a, 0)]
+    # A reverse-mask write, an extra report or a later window close contradicts this path.
+    keys = {k for k, _ in hold} | {0xd76, 0xdf1}
+    rows = [(k, v) for k, v in notes if k in keys or 0xd50 <= k <= 0xd5b or k >= 0xe00]
+    if (rows[:len(hold)] != hold or notes[-4:] != stopped
+            or [k for k, _ in rows[-20:-4]] != list(range(0xe01, 0xe11))):
+        return
+    data = rows[len(hold):-20]
+    w = dict(rows)
+    if (len(w) != len(rows) or any(k < 0xe00 for k, _ in data) or w[0xe0c] != 1
+            or any(w[k] != 0xffffffff for k in (0xe08, 0xe09, 0xe0a, 0xe0f, 0xe10))):
+        return
+    pmc = w[0xe0b]
+    result.update(RM_SCRUB_QUARANTAINE="OUI", RM_SCRUB_LISTES_RESTITUEES="0/7",
+                  RM_SCRUB_PMC_LU="INDISPONIBLE" if _pri_bad(pmc) else f"{pmc:08x}",
+                  RM_SCRUB_RC=_signed_i32(w[0xe01]),
+                  RM_SCRUB_ERR_KIND=w[0xe02])
+    # At HALT the callback failed before the register diagnostics. Older modules
+    # read a retired Falcon here. Neither PRI faults nor absent words identify why.
+    phase = {(-5, 7): 0, (0, 0): 1}.get((result["RM_SCRUB_RC"], w[0xe02]))
+    if phase is None or w[0xe03] or (phase and pmc != 0x40002121):
+        return
+    echoes = [0xeb0, 0xeb2, 0xeb1, 0xeb3]
+    reason = w.get(0xec1)
+    names = (None, "LECTURE_CA8_AVANT", "CURSEURS", "LECTURE_CA8_APRES", "CA8_INSTABLE",
+             "PROPRIETE", "BASE_CA8_ABSENTE", "LIBERATION")
+    if reason is None:
+        # A legacy, complete HALT walk locates the failed check only as a group.
+        if (phase == 0 and [k for k, _ in data] == echoes[:2] and w[0xeb2] == position
+                and not _pri_bad(w[0xeb0])):
+            result["RM_REFUS"] = "CONTROLE_PROTECTIONS_APRES_HALT"
+        return
+    rc = _signed_i32(w.get(0xec2, 0))
+    if (not 0 < reason < len(names) or w.get(0xec0) != phase or rc >= 0
+            or reason in (4, 6, 7) and rc != -116):
+        return
+    # The first range read precedes the walk. A cursor failure can occur
+    # before its initial echo, or after it but before the full turn completes.
+    count = 2 * phase
+    if reason == 2:
+        count += int(0xeb0 + phase in w)
+    elif reason > 2:
+        count += 2
+    order = [*echoes[:count], 0xec0, 0xec1, 0xec2]
+    if reason >= 2:
+        order += [0xec3, 0xec4]
+    if reason >= 4:
+        order += [0xec5, 0xec6]
+    if reason >= 3:
+        order += range(0xec7, 0xed0)
+    if reason == 7:
+        order.append(0xed0)
+    if ([k for k, _ in data] != order or any(_pri_bad(w[k]) for k in echoes[:count:2])
+            or any(w[k] != position for k in echoes[1:count:2])):
+        return
+    detail = {}
+    for key, name in ((0xec3, "AVANT"), (0xec5, "APRES")):
+        if key in w:
+            size, base = w[key], w[key + 1]
+            absent = size & 0xffff == 0
+            if _pri_bad(size) or (base != 0xffffffff if absent else _pri_bad(base)):
+                return
+            detail["RM_CA8_" + name] = f"{size:08x} " + ("BASE_NON_LUE" if absent else f"{base:08x}")
+    if reason >= 4:
+        changed = (w[0xec3], w[0xec4]) != (w[0xec5], w[0xec6])
+        if (reason == 4) != changed or (reason >= 6 and (reason == 6) != (w[0xec3] & 0xffff == 0)):
+            return
+    if reason >= 3:
+        for start, n, mask, name in ((0xec7, 6, 15, "WPR"), (0xecd, 3, 3, "VPR")):
+            raw = [w[start + i] for i in range(n)]
+            if any(_pri_bad(v) or v & mask != i for i, v in enumerate(raw)):
+                return
+            detail[f"RM_{name}_RELEVE"] = " ".join(f"{v:08x}" for v in raw)
+    if reason == 7:
+        flags = ("POSITIONS", "VPR_VERROUILLEE", "WPR1_ACTIVE", "WPR2_ACTIVE", "PERMISSIONS_ACTIVES",
+                 "DEMARRAGE_INVALIDE", "WPR1_MODIFIEE", "DEBUT_VPR_MODIFIE", "FIN_VPR_MODIFIEE",
+                 "PLAGE_CA8_MODIFIEE")
+        mask = w[0xed0]
+        # Only the active fields can be recomputed from this sample alone.
+        active = (w[0xecf] & 0x10, w[0xec9] >> 4 <= w[0xeca] >> 4, w[0xecb] >> 4 <= w[0xecc] >> 4,
+                  (w[0xec7] | w[0xec8]) & 0xff0)
+        if (not 0 < mask < 1 << len(flags)
+                or any(bool(mask & (1 << bit)) != bool(value) for bit, value in enumerate(active, 1))):
+            return
+        detail["RM_LIBERATION_MASQUE"] = f"{mask:08x}"
+        detail["RM_LIBERATION_REFUS"] = ",".join(s for i, s in enumerate(flags) if mask & (1 << i))
+    result.update(RM_REFUS="CONTROLE_PROTECTIONS_APRES_" + ("PMC" if phase else "HALT"),
+                  RM_PROTECTION_MOTIF=names[reason], RM_PROTECTION_RC=rc, **detail)
+
+
+def rm_scrub_wpr(notes, result, *, quarantine=False):
     """Validate the new echo witnesses against the initial and subsequent captures."""
     order = [0xd18, 0xd19, 0xd18, 0xd19, 0xe00, 0xeb0, 0xeb2, 0xeb1, 0xeb3,
              *range(0xe01, 0xe11), 0xd5b, 0xd18, 0xd19, 0xeb4]
-    selected = [(k, v) for k, v in notes if k in order or k == 0xd76 or 0xeb0 <= k <= 0xebf]
+    selected = [(k, v) for k, v in notes if k in order or k == 0xd76 or 0xeb0 <= k <= 0xed0]
     result["RM_WPR_REVALIDATION"] = "NON_CONFIRMEE"
     keys = [k for k, _ in selected]
     if keys[:5] != order[:5]:
@@ -1982,6 +2076,8 @@ def rm_scrub_wpr(notes, result):
     if (position > 5 or any(map(_pri_bad, values[:2])) or values[:2] != values[2:4]
             or values[4] != 1):
         return False
+    if quarantine:
+        rm_scrub_quarantine(notes, result, position)
     # A failed walk can still emit the scrub error report and quarantine
     # notes. Keep the valid prefix without inferring the missing readbacks.
     for i, name in ((5, "HALT"), (7, "APRES_PMC")):
@@ -2051,7 +2147,8 @@ def rm_runtime_verdict(read, lines, *, live=False):
         elif msg.startswith(("bringup note 4c47007", "bringup note 4c47031", "bringup note 4c47032")):
             sequence.append(msg)
         elif msg.startswith(("bringup note 4c470d", "bringup note 4c470e")):
-            if msg.startswith("bringup note 4c470eb"):
+            if msg.startswith(("bringup note 4c470eb", "bringup note 4c470ec",
+                               "bringup note 4c470ed0", "bringup note 4c470d76")):
                 has_wpr = True
                 if sequence != start:
                     bad_window = True
@@ -2065,7 +2162,8 @@ def rm_runtime_verdict(read, lines, *, live=False):
         rm_scrub_refusal(window, result)
     # Archived runs predate the two post-scrub observations. A fresh
     # activation must always supply both, even if all five notes are lost.
-    if (live or has_wpr) and (bad_window or not rm_scrub_wpr(window, result)):
+    refusal = sequence == [*start, "gp104 rm first open rc=-116"]
+    if (live or has_wpr) and (bad_window or not rm_scrub_wpr(window, result, quarantine=refusal)):
         return result, False
     if context is None or not valid_fecs_size(context):
         return result, False
