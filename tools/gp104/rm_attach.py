@@ -1,8 +1,10 @@
-"""One Linux RM client on the GP104 Laboratory profile. No engine or memory ioctls.
+"""One Linux RM client on a GP104 Laboratory profile. No engine or memory ioctls.
 
 The x86-64 envelopes are those of tools/check_rmapi_binary.py (580.178.04).
 The attached device and IN_USE lifetime are checked against the replacement's
-GpuTable and Node. They do not establish adapter initialization or CUDA.
+GpuTable and Node. In the runtime trial only, first open also waits for
+the parked control worker. The caller must separately check its kernel
+stop message because close(2) cannot report the result of the final fput.
 """
 import contextlib
 import ctypes
@@ -39,6 +41,10 @@ PARAMETERS = dict.fromkeys(OFF, "N")
 PARAMETERS.update(gp104_rm_attach_check="Y", pci_target=BDF, bringup="0",
                   driver_version=VERSION, strict_version_check="Y", gsp_abi="580",
                   NVreg_DeviceFileMode=str(0o600), enable_pcie_relaxed_ordering="0")
+RUNTIME_PARAMETERS = dict(PARAMETERS, gp104_rm_attach_check="N", gp104_rm_runtime="Y",
+                          gp104_rm_initial="Y", runtime_engines="Y",
+                          gp104_display_handoff="Y", gp104_nvdec_scrub="Y")
+PF_KTHREAD = 0x00200000  # include/linux/sched.h
 
 
 def require(ok, label):
@@ -58,7 +64,7 @@ def valid_client(handle):
     return type(handle) is int and handle >> 20 == 0xc1d and handle != 0xc1d0f000
 
 
-def profile():
+def profile(runtime=False):
     """Check cached PCI identity, apertures and active Laboratory configuration."""
     require(os.geteuid() == 0 and not int(Path("/proc/sys/kernel/tainted").read_text()) & 128,
             "root and healthy kernel required")
@@ -68,7 +74,8 @@ def profile():
     require("systemd.unit=multi-user.target" in args, "Laboratory only")
     for m in ("nvidia", "nvidia_drm", "nvidia_uvm", "nvidia_modeset", "nvidia_peermem", "nouveau"):
         require(m in excluded and not (MODULE.parent / m).exists(), m)
-    for name, value in PARAMETERS.items():
+    parameters = RUNTIME_PARAMETERS if runtime else PARAMETERS
+    for name, value in parameters.items():
         require((MODULE / "parameters" / name).read_text().strip() == value, name)
     require((PCI / "driver").resolve(strict=True) == Path("/sys/bus/pci/drivers/nvidia_rs")
             and (PCI / "driver/module").resolve(strict=True) == MODULE
@@ -76,11 +83,19 @@ def profile():
     identity = [int((PCI / key).read_text(), 16) for key in
                 ("vendor", "device", "subsystem_vendor", "subsystem_device")]
     require(identity == [0x10de, 0x1be0, 0x1043, 0x1bf0], "PCI identity")
-    fb = Path("/sys/class/graphics/fb0")
-    framebuffer = (fb / "device").resolve(strict=True)
-    require((fb / "name").read_text().strip() == "simpledrmdrmfb"
-            and framebuffer.parent == PCI.resolve(strict=True)
-            and framebuffer.name.startswith("simple-framebuffer."), "simpledrm")
+    graphics = Path("/sys/class/graphics")
+    if runtime:
+        # A successful initial admission already removed the platform child.
+        # Enumerate both parents so a failed sysfs read cannot count as absence.
+        require(not any(p.name.startswith("simple-framebuffer.") for p in PCI.iterdir())
+                and not any(p.name.startswith("fb") and p.name[2:].isdigit()
+                            for p in graphics.iterdir()), "display handoff")
+    else:
+        fb = graphics / "fb0"
+        framebuffer = (fb / "device").resolve(strict=True)
+        require((fb / "name").read_text().strip() == "simpledrmdrmfb"
+                and framebuffer.parent == PCI.resolve(strict=True)
+                and framebuffer.name.startswith("simple-framebuffer."), "simpledrm")
     resources = (PCI / "resource").read_text().splitlines()
     bar0 = int(resources[0].split()[0], 16)
     require(valid_bar0(bar0), "BAR0 location")
@@ -91,6 +106,45 @@ def profile():
                 and flags & 0x1f00 == 0x200 and not flags & 0x20000000,
                 f"BAR{i}")
     return int((PCI / "irq").read_text()), int((PCI / "revision").read_text(), 16), bar0
+
+
+def runtime_workers(proc=Path("/proc")):
+    """Read kernel worker identities without opening another RM descriptor."""
+    found = []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            row = (entry / "stat").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # unrelated short-lived task
+        # comm may itself contain spaces, ')' or non-UTF8 bytes. The fields
+        # following its last ')' begin with state, field 3 of proc_pid_stat.
+        pid, left, rest = row.partition(b" (")
+        name, right, tail = rest.rpartition(b") ")
+        fields = tail.split()
+        require(left and right and pid == entry.name.encode() and len(fields) >= 20,
+                "process identity")
+        require(fields[0] != b"D" or (b"nvidia" not in name and b"nv_open_q" not in name),
+                "blocked driver task")
+        if name.startswith(b"nvidia_rs_rt"):
+            found.append(dict(name=name.decode("ascii"), pid=int(pid), flags=int(fields[6]),
+                              start_ticks=int(fields[19])))
+    return found
+
+
+def worker_identity(sample, active):
+    require(type(sample) is list and len(sample) == int(active), "runtime worker count")
+    if not active:
+        return None
+    worker = sample[0]
+    require(type(worker) is dict and worker.keys() == {"name", "pid", "start_ticks", "flags"}
+            and worker["name"] == "nvidia_rs_rt0", "runtime worker slot")
+    for field in ("pid", "start_ticks", "flags"):
+        require(type(worker[field]) is int and worker[field] > 0, "runtime worker " + field)
+    require(worker["pid"] < 1 << 31 and worker["start_ticks"] < 1 << 64, "runtime worker identity")
+    require(worker["flags"] < 1 << 32 and worker["flags"] & PF_KTHREAD, "kernel thread")
+    return worker["pid"], worker["start_ticks"]
 
 
 @contextlib.contextmanager
@@ -185,10 +239,40 @@ def validate(data):
         require(json.dumps(data[key]) == json.dumps(value), key)
 
 
-def measure():
-    initial = profile()
+def validate_runtime(data):
+    """Validate the client's worker observations and all original control replies."""
+    require(type(data) is dict and type(data.get("schema")) is int and data["schema"] == 2
+            and data.get("profile") == "gp104-rm-runtime", "runtime profile")
+    record = data.copy()
+    samples = record.pop("workers", None)
+    require(type(samples) is list and len(samples) == 4, "runtime worker samples")
+    worker_identity(samples[0], False)
+    require(worker_identity(samples[1], True) == worker_identity(samples[2], True),
+            "runtime worker changed")
+    worker_identity(samples[3], False)
+    del record["profile"]
+    record["schema"] = 1
+    validate(record)
+
+
+def measure(runtime=False):
+    def stage(label):
+        if runtime:
+            print(f"GP104_RM_STAGE={label}", file=sys.stderr, flush=True)
+
+    def sample(active):
+        workers = runtime_workers()
+        identity = worker_identity(workers, active)
+        data["workers"].append(workers)
+        return identity
+
+    stage("profile")
+    initial = profile(runtime)
     irq, revision, bar0 = initial
     require(0 <= irq <= 0xffff and 0 <= revision < 255, "PCI metadata")
+    if runtime:
+        worker_identity(runtime_workers(), False)
+    stage("control-open")
     with node(CTL) as fd:
         version = ioctl(fd, 0xd2, VERSION_REQ.pack(0, 0, VERSION.encode()))
         require(version == VERSION_REQ.pack(0, 1, VERSION.encode()), "version reply")
@@ -219,10 +303,18 @@ def measure():
 
         probed()
         attached(0)
-        require(profile() == initial, "changed before attach")
+        require(profile(runtime) == initial, "changed before attach")
+        if runtime:
+            data.update(schema=2, profile="gp104-rm-runtime", workers=[])
+            sample(False)
+        stage("gpu-open")
         # No retry or additional ioctl on any failure. Last close retires the
         # corresponding objects even if an explicit RM_FREE could not complete.
         with node(GPU):
+            if runtime:
+                stage("worker-check")
+                worker = sample(True)
+            stage("client")
             attached(1)
             before = info(0)
             params = struct.pack("<IIIIIIQQQII", before[2], client, 0, 0, 0, 0, 0, 0, 0, 2, 0)
@@ -239,17 +331,27 @@ def measure():
             data["freed"].append(free(fd, client, device, sub))
             data["freed"].append(free(fd, client, client, device))
             info(0)
+            if runtime:
+                require(sample(True) == worker, "runtime worker changed")
+            stage("gpu-close")
+        if runtime:
+            stage("worker-stop-check")
+            sample(False)
         attached(0)
         probed()
         data["freed"].append(free(fd, client, 0, client))
-    require(profile() == initial, "changed after detach")
-    validate(data)
+    require(profile(runtime) == initial, "changed after detach")
+    if runtime:
+        validate_runtime(data)
+    else:
+        validate(data)
+    stage("complete")
     return data
 
 
 if __name__ == "__main__":
     try:
-        require(len(sys.argv) == 1, "unexpected arguments")
-        print(json.dumps(measure(), sort_keys=True))
+        require(sys.argv[1:] in ([], ["--runtime"]), "unexpected arguments")
+        print(json.dumps(measure(runtime=len(sys.argv) == 2), sort_keys=True))
     except (OSError, ValueError, IndexError, struct.error) as error:
         sys.exit(str(error))

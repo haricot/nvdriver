@@ -46,9 +46,9 @@ class RmAttach(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             resources.check(self.out, phase, rm_attach=True)
 
-    def cli(self, phase, *args):
+    def cli(self, phase, *args, profile="--rm-attach"):
         return subprocess.run(
-            [sys.executable, "-IB", resources.__file__, self.out, phase, "--rm-attach", *args],
+            [sys.executable, "-IB", resources.__file__, self.out, phase, profile, *args],
             capture_output=True, text=True)
 
     def test_cli_keeps_display_and_emits_only_rm_verdict(self):
@@ -129,3 +129,50 @@ class RmAttach(unittest.TestCase):
             resources.check(self.out, "after", retained=True, qualify=True)
         self.assertEqual((self.out / "claims").read_text(), "0 1 3")
         self.assertFalse(self.marker.exists())
+
+    def test_runtime_requires_bootfb_then_three_complete_claims_without_console(self):
+        def verify(phase, *args):
+            return self.cli(phase, *args, profile="--rm-runtime")
+
+        before = verify("before")
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertTrue((self.out / "fb.aperture").is_file())
+        self.assertFalse(self.marker.exists())
+        self.assertNotEqual(verify("after").returncode, 0)  # attach still owns simpledrm
+        self.assertNotEqual(verify("after", "--rm-attach").returncode, 0)
+        owned = (self.tree + "    b0000000-bfffffff : nvidia_rs_gp104_fb\n"
+                 "    c0000000-c1ffffff : nvidia_rs_gp104_fb\n" + self.bar0 + self.claim)
+        (self.out / "after.iomem").write_text(owned)
+        (self.out / "after.fb").write_text("")
+        (self.out / "after.platform").write_text("")
+        after = verify("after")
+        self.assertEqual(after.returncode, 0, after.stderr)
+        self.assertEqual(self.marker.read_text(), "runtime")
+        self.assertEqual((self.out / "claims").read_text(), "0 1 3")
+        self.assertEqual((self.out / "detached").read_text(), resources.BDF)
+        self.assertFalse((self.out / "console").exists())
+        self.assertNotEqual(self.cli("after").returncode, 0)
+        for field, variants in {
+            "before.iomem": [self.before.replace(self.boot, ""), self.after],
+            "before.resource": [self.bars.replace("dbffffff", "db7fffff")],
+            "after.resource": [self.bars.replace("0x40200", "0x200")],
+            "after.iomem": [owned + self.claim, owned + self.boot,
+                            owned.replace(self.claim, ""), owned.replace("gp104_nvdec", "gp104_fb"),
+                            owned.replace("bfffffff : nvidia", "bffffff0 : nvidia"),
+                            owned.replace("c1ffffff : nvidia", "c1fffff0 : nvidia"),
+                            owned + "b0000000-b000ffff : competitor\n", owned + "invalid\n"],
+            "after.fb": [self.fb, self.fb.replace("simpledrmdrmfb", "nvrs-gp104")],
+            "after.platform": [self.platform],
+            "fb.aperture": ["bad"],
+        }.items():
+            path = self.out / field
+            previous = path.read_text()
+            for value in variants:
+                with self.subTest(field=field, value=value), contextlib.redirect_stdout(io.StringIO()):
+                    resources.check(self.out, "after", rm_runtime=True)
+                    path.write_text(value)
+                    with self.assertRaises(ValueError):
+                        resources.check(self.out, "after", rm_runtime=True)
+                    for marker in ("claims", "detached", "rm-apertures"):
+                        self.assertFalse((self.out / marker).exists())
+                    path.write_text(previous)

@@ -1476,6 +1476,16 @@ def golden_check_findings(notes, result, read):
 BOOT_INVENTORY = range(0xe90, 0xea0)
 
 
+def acr_placement(end):
+    region = 0x40000
+    shadow = (end - (2 * region + 0x10000 + 0x6000)) & -region
+    return shadow, shadow + region, shadow + 2 * region
+
+
+def valid_fecs_size(size):
+    return 0x1000 <= size <= 0x200000 and size % 256 == 0
+
+
 def _boot_inventory(w, layout_pages):
     """Cross-check a single parked window. No inference about unobserved VRAM."""
     generation = w[0xe91] | w[0xe92] << 32
@@ -1510,10 +1520,7 @@ def _boot_inventory(w, layout_pages):
     # instance. Placement uses 64-bit addresses. Only the two WPR1
     # readback notes truncate the start and inclusive end to 32 bits.
     acr_end = w[0xe9e] << 12
-    region = 0x40000
-    shadow = (acr_end - (2 * region + 0x10000 + 0x6000)) & -region
-    protected = shadow + region
-    code = protected + region
+    shadow, protected, code = acr_placement(acr_end)
     if (acr_end != 0x1fef00000 or main < acr_end - (8 << 20)
             or shadow != (w[0xe31] | w[0xe32] << 32)
             or protected != (w[0xe33] | w[0xe34] << 32)
@@ -1575,7 +1582,7 @@ def residency_check_findings(notes, result, read):
             or keys[-len(tail):] != tail):
         return False
     size, attrib = w[0xe58], w[0xe68]
-    if not (0x1000 <= size <= 0x200000 and size % 256 == 0
+    if not (valid_fecs_size(size)
             and 0 < attrib <= 0x800000 and attrib % 128 == 0):
         return False
     # GoldenScratchLayout places MAIN, bundle, page pool, attributes,
@@ -1882,6 +1889,16 @@ def window_findings(notes, result, read, *, nvdec=False, capacity=False, qualify
     return True
 
 
+def rm_client():
+    # -I excludes the source directory. Use the validator shipped with this decoder.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import rm_attach
+        return rm_attach
+    finally:
+        sys.path.pop(0)
+
+
 def rm_verdict(read, messages, events):
     """Require one BAR0-backed GPU open and a completed user client cycle."""
     result = dict(RM_PCI_ATTACH="FAIL", RM_RUNTIME_ACTIVATION="NON_ATTEINT",
@@ -1896,20 +1913,104 @@ def rm_verdict(read, messages, events):
             or any(m.startswith("bringup note ") for m in messages)
             or any(read(name) for name in ("detached", "claims", "console", "lsfm"))):
         return result, False
-    # -I excludes the source directory. Use the validator shipped with this decoder.
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    try:
-        import rm_attach
-    finally:
-        sys.path.pop(0)
     try:
         data = json.loads(read("rm-attach.json"))
-        rm_attach.validate(data)
+        rm_client().validate(data)
     except ValueError:
         return result, False
     result.update(RM_PCI_ATTACH="PASS", RM_GPU_ID=f"0x{data['gpu_id']:08x}",
                   RM_CLIENT_IN_USE="0 1 0", RM_CLIENT_CLOSE="PASS",
                   RM_RUNTIME_ENGINES="DESACTIVES", CONSOLE_FB="simpledrmdrmfb")
+    return result, True
+
+
+RM_STEPS = ("OUVERTURE", "DRAIN_PCI", "INVENTAIRE", "RESERVATION", "FECS",
+            "ACTIVATION", "DESACTIVATION", "RESTITUTION")
+RM_STOP = "nvidia_rs: gp104 rm runtime stop generation=0 rc=0"
+RM_ARMED = "Rust PCI/DMA preparation complete; runtime engines armed for first open"
+
+
+def rm_runtime_verdict(read, lines):
+    """Cross-check the pinned module's messages, worker and completed client.
+
+    Only the new 4c52 steps belong to the initial RM path. The earlier
+    4c47 notes independently witness the actual WPR and USERD readbacks.
+    The stop message is from the misc node after join, without a PCI prefix.
+    The fresh minor's slot generation starts at zero.
+    """
+    result = dict(RM_RUNTIME_ACTIVATION="NON_DEMONTREE", RM_ETAPE="SONDE",
+                  RM_CLIENT_CLOSE="NON_CONFIRME", RUNLIST_OWNERSHIP="NON_ETABLIE",
+                  VRAM_OWNERSHIP="NON_ETABLIE", COHERENCE_CUDA="NON_MESUREE")
+    sequence = []
+    context = None
+    for line in lines:
+        if "gp104 rm runtime stop" in line:
+            sequence.append(line)
+            continue
+        if "runtime worker teardown failed" in line or "runtime stop timed out" in line:
+            sequence.append("error")
+        if not (match := PREFIX.search(line)):
+            continue
+        msg = match[1]
+        if msg.startswith(("gp104 ", "Rust PCI/DMA preparation complete")):
+            sequence.append(msg)
+            if refusal := re.fullmatch(r"gp104 rm (?:initial admission|first open) rc=(-[1-9][0-9]*)", msg):
+                result["RM_KERNEL_RC"] = refusal[1]
+        elif msg.startswith("bringup note 4c52"):
+            sequence.append(msg)
+            stage = re.fullmatch("bringup note 4c52000([0-7]) ([0-9a-f]{8})", msg)
+            if stage:
+                index = int(stage[1])
+                result["RM_ETAPE"] = RM_STEPS[index]
+                if index == 4:
+                    context = int(stage[2], 16)
+        elif msg.startswith(("bringup note 4c47007", "bringup note 4c47031", "bringup note 4c47032")):
+            sequence.append(msg)
+
+    if context is None or not valid_fecs_size(context):
+        return result, False
+
+    def step(n, value=0):
+        return f"bringup note 4c52{n:04x} {value:08x}"
+
+    def sample(n, value):
+        return f"bringup note 4c47{n:04x} {value:08x}"
+
+    def addresses(n, *bounds):
+        return [sample(n + i, value) for i, value in enumerate(
+            word for address in bounds for word in (address & 0xffffffff, address >> 32))]
+
+    # The boot allocator ends at the GP104 staging area. Compare both
+    # halves of the signed loader's inclusive readback to the reservation.
+    end = 0x1fef00000
+    shadow, protected, code = acr_placement(end)
+    expected = [
+        *PROBE, "gp104 rm initial admission rc=0", RM_ARMED,
+        step(0), step(1), step(2),
+        *addresses(0x320, shadow, end, protected, code), step(3),
+        sample(0x328, 0), sample(0x310, 0), *addresses(0x312, protected, code - 1),
+        step(4, context), sample(0x7a, 1), sample(0x7b, 0),
+        sample(0x72, 0x73c10001), sample(0x72, 0x73c10002),
+        sample(0x73, 0x8c3efffe), sample(0x73, 0x8c3efffd), sample(0x75, 0x10000200),
+        step(5), step(6), step(7), RM_STOP,
+    ]
+    markers = {"identity": "verified", "rm-closed": "verified", "rm-apertures": "runtime",
+               "claims": "0 1 3", "detached": BDF, "fb.aperture": f"3 {0xc1000000} {0xc17e8fff}"}
+    if (sequence != expected or any(read(key) != val for key, val in markers.items())
+            or any(read(name) for name in ("lsfm", "console", "rm-attach.json"))):
+        return result, False
+    try:
+        data = json.loads(read("rm-runtime.json"))
+        rm_client().validate_runtime(data)
+    except ValueError:
+        return result, False
+    result.update(RM_RUNTIME_ACTIVATION="PASS", RM_GPU_ID=f"0x{data['gpu_id']:08x}",
+                  RM_WORKER_PID=data["workers"][1][0]["pid"], RM_CLIENT_IN_USE="0 1 0",
+                  RM_CLIENT_CLOSE="PASS", RM_RUNTIME_STOP="PASS", DISPLAY_HANDOFF="PASS",
+                  HOST_APERTURES="PASS", PCI_DMA_DRAIN="PASS", ACR_SEC2_BOOT="PASS",
+                  ACR_WPR_READBACK="PASS", FECS_READY="PASS", FECS_CONTEXT_BYTES=f"{context:#x}",
+                  BAR1_USERD="PASS", VRAM_OWNERSHIP="CONTROLE_PUIS_LIBEREE",
+                  RUNLIST_OWNERSHIP="CONTROLE_PUIS_RESTITUEE", LISTES_RESTITUEES="7/7")
     return result, True
 
 
@@ -1919,7 +2020,10 @@ def verdict(directory, mode, *, live=False):
         return path.read_text(errors="replace").strip() if path.is_file() else ""
 
     result = dict.fromkeys(FIELDS, "NON_ATTEINT")
-    messages = [m[1] for line in read("kernel.log").splitlines() if (m := PREFIX.search(line))]
+    lines = read("kernel.log").splitlines()
+    if mode == "gp104-rm-runtime":
+        return rm_runtime_verdict(read, lines)
+    messages = [m[1] for line in lines if (m := PREFIX.search(line))]
     events = [m for m in messages if m.startswith(("gp104 ", "bringup note 4c47"))]
     if mode == "gp104-rm-attach":
         return rm_verdict(read, messages, events)

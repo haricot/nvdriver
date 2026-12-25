@@ -95,12 +95,12 @@ PY
 fi
 source tools/gp104/session.sh
 case "$mode" in
-    check|status|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach)
+    check|status|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach|gp104-rm-runtime)
         (( EUID != 0 )) || fail "Start from an unprivileged session"
         start_user
         exit 0 ;;
     control|worker) (( EUID == 0 )) || fail "Internal mode" ;;
-    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach|status|decode" ;;
+    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach|gp104-rm-runtime|status|decode" ;;
 esac
 phase=$mode
 mode=${2:-}
@@ -124,11 +124,15 @@ uid=$6 gid=$7
 local_signal=false
 case $mode in
     local) local_signal=true; mode=handoff ;;
-    pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) local_signal=true ;;
     handoff|inventory) ;;
-    *) fail "Unsupported probe mode" ;;
+    *) uses_keyboard_signal || fail "Unsupported probe mode"
+       local_signal=true ;;
 esac
 verified_live || fail "Missing isolated control"
+if [[ $mode == gp104-rm-runtime ]]; then
+    [[ -f $dir/rm-runtime.confirmed && $(<"$dir/rm-runtime.confirmed") == "$run $head $digest" ]] ||
+        fail "Confirmation locale RM absente ou périmée"
+fi
 out=$(mktemp -d "$dir/handoff-XXXXXX")
 echo "REPORT=$out"
 exec > "$out/session.log" 2>&1
@@ -165,7 +169,7 @@ finish() {
     {
         echo "REPORT=$out"
         echo "LIVE=PASS VALIDATION=${lab_validation_total:-36}/${lab_validation_total:-36}"
-        if [[ $mode == gp104-rm-attach ]]; then
+        if [[ $mode == @(gp104-rm-attach|gp104-rm-runtime) ]]; then
             echo "RM_BUILD=$head"
             echo "RM_MODULE_SHA256=$digest"
             echo "RM_KERNEL=$release"
@@ -185,7 +189,7 @@ finish() {
         mv "$out/summary.tmp" "$out/summary" && sync -f "$out" || exit 1
     publish_result || exit 1
     if "$local_signal" && "$attempted"; then
-        if [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) ]]; then
+        if [[ $mode != handoff && $mode != pmu-observe ]]; then
             # The first publication must survive a power loss during the
             # signal. The second reports LED readback, never visibility.
             fin=NON_CONFIRMEE
@@ -214,15 +218,13 @@ read -r vermagic _ <<< "$(modinfo -F vermagic "$ko")"
 modinfo -F parm "$ko" | grep '^gp104_display_handoff:'
 probe_args=()
 runtime=1
+protection=
 handoff=1
 resource_mode=$mode
-if [[ $mode == gp104-rm-attach ]]; then
+if [[ $mode == @(gp104-rm-attach|gp104-rm-runtime) ]]; then
     modinfo -F parm "$ko" | grep '^gp104_rm_attach_check:'
-    runtime=0
-    handoff=0
-    resource_mode=--rm-attach
-    probe_args=(gp104_rm_attach_check=1 hardware_inventory=0 driver_version=580.178.04
-                strict_version_check=1 gsp_abi=580 compat_chardev_major=0 NVreg_DeviceFileMode=0600)
+    rm_probe_arguments
+    if [[ $mode == gp104-rm-runtime ]]; then verify_rm_inputs "$ko"; fi
 elif [[ $mode == pmu-observe ]]; then
     modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
     probe_args=(gp104_pmu_observe=1)
@@ -337,7 +339,7 @@ if [[ $mode == gp104-acr-check ]]; then limit=85s; fi
 if [[ $mode == gp104-fecs-check ]]; then limit=100s; fi
 if [[ $mode == @(gp104-golden-check|gp104-residency-check) ]]; then limit=120s; fi
 timeout -k 2s "$limit" insmod "$ko" pci_target="$bdf" bringup=0 runtime_engines="$runtime" \
-    gp104_protection_diagnostic="$runtime" gp104_display_handoff="$handoff" gp104_cold_topology=0 \
+    gp104_protection_diagnostic="${protection:-$runtime}" gp104_display_handoff="$handoff" gp104_cold_topology=0 \
     enable_resizable_bar=0 live_pci_irq=0 "${probe_args[@]}" || fail "insmod failed or timed out"
 health
 phase=after
@@ -348,20 +350,35 @@ resources_rc=0
 python3 -IB tools/gp104/resources.py "$out" after "$resource_mode" || resources_rc=$?
 cmp "$out/build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id
 verify_module_parameters /sys/module/nvidia_rs/parameters "$mode"
-if [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach) ]]; then
+if uses_keyboard_signal && [[ $mode != pmu-observe ]]; then
     [[ ! -e /dev/nvidia-rs-$bdf ]] || fail "Unexpected GPU node"
 fi
 echo verified > "$out/identity"
 (( resources_rc == 0 )) || fail "BAR resource check failed"
 [[ $(realpath -e "$pci/driver") == /sys/bus/pci/drivers/nvidia_rs ]] || fail "Probe failed"
-if [[ $mode == gp104-rm-attach ]]; then
+if [[ $mode == @(gp104-rm-attach|gp104-rm-runtime) ]]; then
     phase=rm
+    echo "BEFORE_RM_OPEN=$mode"
+    if [[ $mode == gp104-rm-runtime ]]; then
+        # Preserve evidence at the handoff boundary. The last close
+        # replaces the after.* snapshots below, even on a failed recheck.
+        mkdir "$out/pre-open"
+        cp "$out"/after.{iomem,resource,fb,platform,driver} "$out/pre-open/"
+        echo "RM_RUNTIME_ACTIVATION=EN_ATTENTE REPORT=$out" > "$out/summary"
+        publish_result
+    fi
+    sync -f "$out"
     health
-    timeout -k 2s 15s python3 -IB tools/gp104/rm_attach.py > "$out/rm-attach.json" ||
+    timeout -k 2s "$rm_limit" python3 -IB tools/gp104/rm_attach.py "${rm_options[@]}" > "$out/${mode#gp104-}.json" ||
         fail "Ouverture RM refusée ou interrompue. Ne pas relancer."
     health
     snapshot after
     python3 -IB tools/gp104/resources.py "$out" after "$resource_mode"
+    if [[ $mode == gp104-rm-runtime ]]; then
+        [[ $(realpath -e "$pci/driver") == /sys/bus/pci/drivers/nvidia_rs ]] || fail "PCI driver changed"
+        cmp "$out/build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id
+        verify_module_parameters /sys/module/nvidia_rs/parameters "$mode"
+    fi
     echo verified > "$out/rm-closed"
     phase=after
     exit 0
