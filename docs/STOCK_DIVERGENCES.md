@@ -349,3 +349,33 @@ coherence follows from control activation. See `gp104_residency/initial.rs`,
   needs DSC is rejected and the caps line says `live`, the DSC or FEC read may have failed.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_gsp`).
 - **Status:** open.
+
+## Pre-GSP system memory
+
+### SD-70 — L2 eviction at release and before an external UVM mapping
+
+- **Stock** [D] 580.178.04 uses a common timeout in `_nv041575rm` for the two L2 operations after the
+  system barrier. `_memdescFreeInternal` releases ordinary cached system pages even on failure.
+  `_nv046777rm` checks `_nv041642rm` before installing cached external system PTEs.
+- **nvdriver** Each of the three registers gets up to 10,000 reads. The first failure is retained.
+  An explicit pre-GSP eviction fails without its active engine. An external map aborts before installing
+  PTEs. The ordinary RM destructor still releases its pages. This rule does not retire in-flight DMA pins.
+- **Why** This reuses the bounded bus poll while requiring a register lease for every access.
+- **Stock's likely reason** A time limit is independent of poll rate.
+- **Suspect it when** `sysmem: GPU L2 eviction failed` or `l2-evict` appears in the logs.
+- **Code** `rmapi_engine.rs` (`uflush_checked_pci`, `evict_sysmem_from_l2`), `memory.rs` (`release`),
+  `rmapi_node.rs`, `uvm_node.rs`.
+- **Status** Open.
+
+### SD-247 — Scope of FB_FLUSH_GPU_CACHE
+
+- **Stock** [D] `_nv057649rm` dispatches to `_nv041590rm` with operation flags at byte 4016.
+  It distinguishes whole-cache and addressed operations and can issue a separate FB flush.
+- **nvdriver** Maxwell, Pascal and Volta use the full system-memory sequence of SD-70 for a system
+  writeback, invalidation or FB flush. This includes addressed requests. Video and peer operations alone
+  retain the previous empty response. A success for either one cannot establish VRAM visibility.
+- **Why** Only the system-memory sequence is qualified here.
+- **Stock's likely reason** Targeted operations can avoid unrelated traffic.
+- **Suspect it when** frequent flushes take longer or peer data is stale.
+- **Code** `ctrl_ext7.rs` (`flush_gpu_cache_evicts_sysmem`) and `gpu.rs` (`CMD_SUBDEV_130E`).
+- **Status** Open.

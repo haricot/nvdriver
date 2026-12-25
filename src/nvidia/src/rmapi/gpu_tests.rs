@@ -15317,6 +15317,10 @@ mod pr10_tests {
     enum DmaCleanupEvent {
         Unmap(u32, u64, u64, u64, u64),
         Free(OsToken),
+        Flush(u32),
+        Unlock(OsToken),
+        /// `Engine::evict_sysmem_from_l2`: the hardware eviction on a pre-GSP GPU.
+        Evict(u32),
     }
 
     type DmaCleanupLog = std::rc::Rc<std::cell::RefCell<Vec<DmaCleanupEvent>>>;
@@ -15403,7 +15407,11 @@ mod pr10_tests {
         ) -> Result<OsToken, nv_rs_abi::NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
-        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn unlock_user_pages(&mut self, lock: OsToken, _: u64, _: bool) {
+            if let Some(log) = &self.dma_cleanup_log {
+                log.borrow_mut().push(DmaCleanupEvent::Unlock(lock));
+            }
+        }
         fn lookup_user_io(&mut self, _: u64, _: u64) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
@@ -15420,7 +15428,11 @@ mod pr10_tests {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> nv_rs_abi::NvStatus {
             status::OK
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, gpu: u32) {
+            if let Some(log) = &self.dma_cleanup_log {
+                log.borrow_mut().push(DmaCleanupEvent::Flush(gpu));
+            }
+        }
         fn map_video(
             &mut self,
             _: u32,
@@ -15522,6 +15534,12 @@ mod pr10_tests {
     impl Engine for TestEngine {
         fn present(&self, _: u32) -> bool {
             self.space_active
+        }
+        fn evict_sysmem_from_l2(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            if let Some(log) = &self.dma_cleanup_log {
+                log.borrow_mut().push(DmaCleanupEvent::Evict(gpu));
+            }
+            Ok(())
         }
         fn kernel_ids(&mut self, _: u32) -> KernelIds {
             KernelIds {
@@ -15824,6 +15842,10 @@ mod pr10_tests {
             self.unmaps.push((gpu, 0, va, size));
             self.unmap_sparse_log
                 .push((gpu, 0, va, size, restore_sparse));
+            if let Some(log) = &self.dma_cleanup_log {
+                log.borrow_mut()
+                    .push(DmaCleanupEvent::Unmap(gpu, 0, 0, va, size));
+            }
             status::OK
         }
         fn defers_dma_map_commit(&self, _: u32) -> bool {
@@ -21667,6 +21689,167 @@ mod pr10_tests {
         }
     }
 
+    /// Releasing system memory through `NV_ESC_RM_FREE` (and a UVM pin): the GPU mapping goes
+    /// first, then the L2 evict of GPU-cacheable memory, then the pages. Uncached memory has no
+    /// evict.
+    #[test]
+    fn release_of_gpu_cacheable_sysmem_unmaps_evicts_then_releases_the_pages() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1089u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(90, false, 1);
+        let log = DmaCleanupLog::default();
+        let mut os = TestOs {
+            dma_cleanup_log: Some(log.clone()),
+            ..TestOs::default()
+        };
+        let mut eng = TestEngine::active();
+        eng.dma_cleanup_log = Some(log.clone());
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f3, 0x70, &mut dyn_p),
+            0
+        );
+
+        let map = |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, handle: u32| {
+            let mut map_top = [0u8; 0x40];
+            map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+            map_top[8..12].copy_from_slice(&0x70f3u32.to_le_bytes());
+            map_top[12..16].copy_from_slice(&handle.to_le_bytes());
+            map_top[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+            assert_eq!(
+                run_escape(node, os, eng, who, 0x57, &mut map_top, &mut []),
+                0
+            );
+        };
+        let free = |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, handle: u32| {
+            log.borrow_mut().clear();
+            let mut top = [0u8; 16];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&dev.to_le_bytes());
+            top[8..12].copy_from_slice(&handle.to_le_bytes());
+            assert_eq!(
+                run_escape(node, os, eng, who, escape::RM_FREE, &mut top, &mut []),
+                0
+            );
+        };
+        // The events of a free, with the mapping's address left out.
+        let events = || {
+            log.borrow()
+                .iter()
+                .map(|event| match event {
+                    DmaCleanupEvent::Unmap(..) => "unmap",
+                    DmaCleanupEvent::Flush(gpu) => {
+                        assert_eq!(*gpu, gpu_id);
+                        "flush"
+                    }
+                    DmaCleanupEvent::Evict(gpu) => {
+                        assert_eq!(*gpu, gpu_id);
+                        "evict"
+                    }
+                    DmaCleanupEvent::Free(_) => "free",
+                    DmaCleanupEvent::Unlock(_) => "unlock",
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // `NV01_MEMORY_SYSTEM`, attr2 GPU_CACHEABLE YES (4) and NO (8).
+        for (handle, attr2, want) in [
+            (0x3e70u32, 4u32, &["unmap", "evict", "flush", "free"][..]),
+            (0x3e71, 8, &["unmap", "free"]),
+        ] {
+            let mut sp = [0u8; memory::PARAMS];
+            sp[0..4].copy_from_slice(&1u32.to_le_bytes());
+            // attr: location PCI, non-contiguous.
+            sp[24..28].copy_from_slice(&((1u32 << 25) | (1 << 27)).to_le_bytes());
+            sp[28..32].copy_from_slice(&attr2.to_le_bytes());
+            sp[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+            let class = memory::CLASS_SYSTEM;
+            assert_eq!(
+                alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, handle, class, &mut sp),
+                0
+            );
+            map(&mut node, &mut os, &mut eng, handle);
+            free(&mut node, &mut os, &mut eng, handle);
+            assert_eq!(events(), want, "attr2={attr2}");
+        }
+
+        // A UVM external mapping holds a pin: freeing the user handle releases nothing, the
+        // unpin after the mapping is gone evicts and frees.
+        let mut sp = [0u8; memory::PARAMS];
+        sp[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sp[24..28].copy_from_slice(&((1u32 << 25) | (1 << 27)).to_le_bytes());
+        sp[28..32].copy_from_slice(&4u32.to_le_bytes());
+        sp[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        let class = memory::CLASS_SYSTEM;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x3e72, class, &mut sp),
+            0
+        );
+        let pin = node.classes.memory.pin_object(cl, 0x3e72).unwrap();
+        free(&mut node, &mut os, &mut eng, 0x3e72);
+        assert_eq!(events(), [""; 0]);
+        node.classes.memory.unpin_object(pin, &mut os, &mut eng);
+        assert_eq!(events(), ["evict", "flush", "free"]);
+
+        // User pages (OS descriptor), NVOS02 GPU_CACHEABLE YES and NO: no evict, as in stock
+        // (`memdescFree` returns early for memory that `memdescAlloc` did not allocate).
+        for (idx, (handle, flags)) in [(0x5c00_0074u32, 0x4004_1010u32), (0x5c00_0075, 0x4000_1010)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut top = [0u8; 0x38];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&dev.to_le_bytes());
+            top[8..12].copy_from_slice(&handle.to_le_bytes());
+            top[12..16].copy_from_slice(&memory::CLASS_OS_DESCRIPTOR.to_le_bytes());
+            top[16..20].copy_from_slice(&flags.to_le_bytes());
+            top[0x18..0x20].copy_from_slice(&0x7f00_0000u64.to_le_bytes());
+            top[0x20..0x28].copy_from_slice(&0x1fffu64.to_le_bytes());
+            let mut pin = memory::OsDescPin {
+                address: 0x7f00_0000,
+                pages: 2,
+                token: 0x2000_0101 + idx as u64,
+                status: 0,
+                writable: true,
+                taken: false,
+            };
+            let call = Call {
+                caller: who,
+                escape: escape::RM_ALLOC_MEMORY,
+                control_node: false,
+            };
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute_full_with_file_owner(
+                    &mut os,
+                    &mut eng,
+                    &call,
+                    who.owner,
+                    &mut top,
+                    &mut [],
+                    &mut [],
+                    &mut writes,
+                    Some(&mut pin),
+                ),
+                0
+            );
+            assert_eq!(word(&top, 40), 0);
+            map(&mut node, &mut os, &mut eng, handle);
+            free(&mut node, &mut os, &mut eng, handle);
+            assert_eq!(events(), ["unmap", "unlock"], "flags={flags:#x}");
+        }
+    }
+
     /// Stock 580/620 `osCreateMemFromOsDescriptor` (`osmemdesc.c:234-250`) +
     /// `osdescmemConstruct_IMPL` (`os_desc_mem.c:94` -> `rmapi_deprecated_utils.c:269-281`) +
     /// `memdescGetVolatility` (`mem_desc.c:3627`): `NVOS02_FLAGS_GPU_CACHEABLE_YES`
@@ -27275,4 +27458,66 @@ fn fb_info_v2_gsp_gpu_without_topology_does_not_guess_gv100_hbm2() {
         u32::from_le_bytes(legacy[8..12].try_into().unwrap()),
         0x1000
     );
+}
+
+/// Flags and layout: `NV2080_CTRL_FB_FLUSH_GPU_CACHE_PARAMS` of `ctrl2080fb.h`. `0x1d` is the request for which stock
+/// evicts on GM107 and GV100 (#2454): system memory, write back, invalidate, the full cache.
+#[test]
+fn flush_gpu_cache_evicts_system_memory_before_it_answers() {
+    use super::channel_tests::RecordingEngine;
+
+    const CMD: u32 = 0x2080_130e;
+    let ask_with = |chip: (u32, u32), engine: &mut RecordingEngine, flags: u32, addresses: u32| {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(chip.0, chip.1);
+        let mut params = std::vec![0u8; 4024];
+        params[4000..4004].copy_from_slice(&addresses.to_le_bytes());
+        params[4016..4020].copy_from_slice(&flags.to_le_bytes());
+        let sent = params.clone();
+        let at = [owner, subdevice];
+        let rc = capability_control(&mut node, engine, &call, at, CMD, &mut params, &mut []);
+        assert_eq!(params, sent, "the control writes nothing back");
+        (rc, engine.take())
+    };
+    let evicted = || (0, std::vec![String::from("evict-sysmem-l2 0xb300")]);
+    let nothing = |rc| (rc, std::vec![]);
+    for chip in [
+        (0x1170_00a2, 0x1391_10de),
+        (0x1300_00a1, 0x15f8_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1340_00a1, 0x1be0_10de), // GP104 Max-Q
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut engine = RecordingEngine::default();
+        let mut ask = |flags, addresses| ask_with(chip, &mut engine, flags, addresses);
+        // write back and invalidate, each alone, the FB flush alone, and a list of addresses
+        for (flags, addresses) in [
+            (0x1d, 0),
+            (0x15, 0),
+            (0x19, 0),
+            (0x30, 0),
+            (0x0d, 1),
+            (0x0d, 500),
+        ] {
+            assert_eq!(ask(flags, addresses), evicted(), "{chip:x?} {flags:#x}");
+        }
+        // the full cache has no list, so the length is not looked at
+        assert_eq!(ask(0x1d, 501), evicted());
+        // no operation, and those on video and peer memory
+        for flags in [0, 0x11, 0x1c, 0x1e] {
+            assert_eq!(ask(flags, 0), nothing(0), "{chip:x?} {flags:#x}");
+        }
+        // an aperture that does not exist, and a list longer than its room
+        assert_eq!(ask(0x1f, 0), nothing(0x1f));
+        assert_eq!(ask(0x0d, 501), nothing(0x1f));
+        // a flush that did not complete is not reported as done
+        let mut stuck = RecordingEngine::default();
+        stuck.fail = Some(("evict", status::TIMEOUT));
+        let answer = ask_with(chip, &mut stuck, 0x1d, 0);
+        assert_eq!(answer, (status::TIMEOUT.0, evicted().1));
+    }
+    // Kepler and a GPU with GSP-RM keep the reply they had
+    for chip in [(0x0e40_00a2, 0x1180_10de), (0x1720_00a1, 0x2204_10de)] {
+        let mut engine = RecordingEngine::default();
+        assert_eq!(ask_with(chip, &mut engine, 0x1d, 0), nothing(0));
+    }
 }

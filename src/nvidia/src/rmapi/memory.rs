@@ -29,6 +29,7 @@
 //! or depth attributes.
 use super::mem_mapper::ObjectIdentities;
 use crate::gpu::gv100_ce_scrub::scrub_seq_reached;
+use crate::rmapi::channel::Engine;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -3570,14 +3571,14 @@ impl<A: RmAlloc> Table<A> {
 
     /// nvidia_rs: drops a pin [`Table::pin_object`] gave and releases the memory when no
     /// object or pin holds it any more (as the free of its last handle would have).
-    pub fn unpin_object(&mut self, pin: u32, os: &mut dyn OsMemory) {
+    pub fn unpin_object(&mut self, pin: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if pin & 0xf000_0000 != PIN_HANDLES {
             return;
         }
         if let Some(object) = self.remove(0, pin) {
             if !self.has_backing_ref(object.gpu, object.backing) {
                 self.release_video_scatter(object.backing);
-                release(&object, os);
+                release(&object, os, engine);
             }
         }
     }
@@ -7326,7 +7327,9 @@ impl<A: RmAlloc> Table<A> {
 }
 
 /// Releases what an object holds, in the order the original calls the operating system.
-pub fn release(object: &Object, os: &mut dyn OsMemory) {
+/// `engine` is the caller's engine for the object's GPU: the L2 eviction of GPU-cacheable
+/// system memory runs through it, never through a second borrow of the live-engine pool.
+pub fn release(object: &Object, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
     match object.backing {
         Backing::Video { .. }
         | Backing::Virtual { .. }
@@ -7345,6 +7348,9 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
                 os.kernel_unmap(object.gpu, pages);
             }
             if gpu_cacheable {
+                // The hardware side evicts the GPU's L2 lines; a provider reports its own
+                // failure, and the pages are freed anyway (stock `memdescFree`).
+                let _ = engine.evict_sysmem_from_l2(object.gpu);
                 os.flush_gpu_cache(object.gpu);
             }
             if shared {
@@ -7702,6 +7708,7 @@ pub fn mem_mapper_owner_may_take(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rmapi::channel::NoEngine;
     extern crate std;
 
     #[test]
@@ -9925,17 +9932,17 @@ mod tests {
         // The user frees its handle: the pins keep the pages.
         let freed = table.remove(1, 2).unwrap();
         assert!(table.has_backing_ref(freed.gpu, freed.backing));
-        table.unpin_object(first, &mut os);
+        table.unpin_object(first, &mut os, &mut NoEngine);
         assert!(table.has_backing_ref(freed.gpu, freed.backing));
         assert_eq!(os.0, 0);
-        table.unpin_object(second, &mut os);
+        table.unpin_object(second, &mut os, &mut NoEngine);
         assert!(!table.has_backing_ref(freed.gpu, freed.backing));
         assert_eq!(os.0, 1);
         // A pin is dropped once; a handle outside the pin range is not a pin.
-        table.unpin_object(second, &mut os);
+        table.unpin_object(second, &mut os, &mut NoEngine);
         assert_eq!(os.0, 1);
         table.insert(system).unwrap();
-        table.unpin_object(2, &mut os);
+        table.unpin_object(2, &mut os, &mut NoEngine);
         assert!(table.find(1, 2).is_some());
         // A missing object or a kind that holds no pages gives no pin.
         assert_eq!(table.pin_object(1, 9), Err(status::OBJECT_NOT_FOUND));
@@ -9986,7 +9993,7 @@ mod tests {
         let object = user_pages_object(0, 2);
         table.insert(object).unwrap();
         let mut os = CountFree(0);
-        table.unpin_object(object.handle, &mut os);
+        table.unpin_object(object.handle, &mut os, &mut NoEngine);
         assert_eq!(table.find(0, object.handle), Some(object));
         assert_eq!(os.0, 0);
     }
@@ -10060,7 +10067,7 @@ mod tests {
         let pin = table.pin_object(1, 2).unwrap();
         let _ = table.remove(1, 2).unwrap();
         assert_eq!(table.video_allocated_bytes(5), Ok(granted.size));
-        table.unpin_object(pin, &mut NoOs);
+        table.unpin_object(pin, &mut NoOs, &mut NoEngine);
         assert_eq!(table.video_allocated_bytes(5), Ok(0));
     }
 
