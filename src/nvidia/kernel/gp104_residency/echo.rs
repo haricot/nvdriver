@@ -156,14 +156,6 @@ impl<const N: usize> Scratch<'_, N> {
         self.flight.is_some()
     }
 
-    #[cfg(nv_rs_edu_guest)]
-    pub(super) fn close(&mut self) -> Result<(), i32> {
-        if self.in_flight() {
-            return Err(-16);
-        }
-        cleanup(self.memory)
-    }
-
     pub(super) fn retire_echo(
         &mut self,
         drain: impl FnOnce() -> Result<(), i32>,
@@ -207,6 +199,17 @@ impl<const N: usize> Scratch<'_, N> {
             .sync_for_cpu(self.handle, 0, PAGE_4K)
             .map_err(errno)?;
         self.page(pattern, true)
+    }
+}
+
+// Only EDU owns a standalone context. GP104 must return the probe loan.
+#[cfg(nv_rs_edu_guest)]
+impl Scratch<'_, 1> {
+    pub(super) fn close(&mut self) -> Result<(), i32> {
+        if self.in_flight() {
+            return Err(-16);
+        }
+        cleanup(self.memory)
     }
 }
 
