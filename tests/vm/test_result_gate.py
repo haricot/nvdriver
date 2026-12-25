@@ -29,7 +29,8 @@ class ResultGate(unittest.TestCase):
 
         for field, value in (
             ("irq_mode", 2.0),
-            ("checks", 321.0),
+            ("checks", 409.0),
+            ("edu_echo_bytes", 48.0),
             ("thread_state_checks", 12.0),
             ("rom_fw_removed", True),
             ("rom_fw_uc_pages", 133.0),
@@ -56,7 +57,7 @@ class ResultGate(unittest.TestCase):
                                  ("gpu_cleanup_retries", 0), ("gpu_cleanup_retries", None),
                                  ("gpu_register_checks", 0), ("gpu_register_checks", None),
                                  ("gpu_operation_checks", 0), ("gpu_operation_checks", None),
-                                 ("dma_poll_reads", 0), ("dma_poll_reads", 17), ("dma_poll_reads", None),
+                                 ("dma_poll_reads", 0), ("dma_poll_reads", 25), ("dma_poll_reads", None),
                                  ("device_software_checks", 0), ("device_software_checks", None), ("device_software_checks", 15), ("device_software_checks", 17), ("device_software_checks", 16.0),
                                  ("host_os_checks", 0), ("host_os_checks", None), ("host_os_checks", 8),
                                  ("fault_word_checks", 0), ("fault_word_checks", None), ("fault_word_checks", 44), ("fault_word_checks", 46), ("fault_word_checks", 45.0), ("fault_word_checks", True), ("fault_word_checks", "45"),
@@ -70,7 +71,7 @@ class ResultGate(unittest.TestCase):
                                  ("rom_fw_removed", 0), ("rom_fw_removed", None), ("rom_fw_cached_pages", 0), ("rom_fw_wb_pages", 0),
                                  ("rom_fw_wb_retries", 0), ("rom_fw_dma_bytes", 0),
                                  ("iommu_dma_domain", not iommu), ("gpu_parity", True),
-                                 ("dma_roundtrip_bytes", 0), ("irq_mode", 99)):
+                                 ("edu_echo_bytes", 24), ("edu_echo_bytes", None), ("dma_roundtrip_bytes", 0), ("irq_mode", 99)):
                 modified = copy.deepcopy(results)
                 modified[0][field] = value
                 with self.subTest(iommu=iommu, mutation=(field, value)):

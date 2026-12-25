@@ -147,7 +147,7 @@ def run_guest(R, O, options, build_busy=False):
         "timeout": timeout,
         "guest_results": results,
         "command": args,
-        "scope": "Linux PCI/MMIO, coherent DMA and IRQ adapters in QEMU EDU. Includes GP104 instance DMA loopback and unpublished GV100-format page tables. NVIDIA hardware and CUDA remain untested.",
+        "scope": "Linux PCI/MMIO, coherent DMA and IRQ adapters in QEMU EDU. Includes GP104 instance DMA loopback, two ordered 24-byte EDU echoes and unpublished GV100-format page tables. EDU uses the packet addresses and lengths. NVIDIA CE execution and CUDA remain untested.",
         "inputs": input_hashes,
         "specification": "https://www.qemu.org/docs/master/specs/edu.html",
     }

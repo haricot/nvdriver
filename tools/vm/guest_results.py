@@ -25,14 +25,16 @@ def validate_guest_results(results, serial, iommu):
     for index, result in enumerate(results):
         # Fixed probe, transfer, cold-policy and GPU/event lifetime assertions.
         # GP104 adds two placements x four copies x two transfers x 11
-        # assertions and one Rust result. 144 + 176 + 1 = 321.
+        # assertions and one Rust result. Two more rounds each use two
+        # copies (payload and release), each with two DMA legs.
+        # 144 + 176 + 1 + 2 * 2 * 2 * 11 = 409.
         # Variable DMA polling reads are counted separately.
-        if not _exact_int(result, "checks", 321):
-            errors.append(f"result {index}: expected 321 distinct assertions")
+        if not _exact_int(result, "checks", 409):
+            errors.append(f"result {index}: expected 409 distinct assertions")
         for field, minimum in (("rust_backing_checks", 35),
                                ("gpu_cleanup_retries", 1), ("gpu_register_checks", 11),
                                ("gpu_operation_checks", 22),
-                               ("dma_poll_reads", 18)):
+                               ("dma_poll_reads", 26)):
             value = result.get(field)
             if type(value) is not int or value < minimum:
                 errors.append(f"result {index}: missing/incomplete {field}")
@@ -69,6 +71,8 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"result {index}: unexpected DMA domain")
         if result.get("gpu_parity") is not False:
             errors.append(f"result {index}: invalid GPU parity claim")
+        if not _exact_int(result, "edu_echo_bytes", 48):
+            errors.append(f"result {index}: missing two EDU DMA payloads")
         if not _exact_int(result, "dma_roundtrip_bytes", 64):
             errors.append(f"result {index}: missing DMA round trip")
     capabilities = re.findall(r"NV_RS_VM_PAGE_BATCH_CAPABILITY ([01])(?:\s|$)", serial)

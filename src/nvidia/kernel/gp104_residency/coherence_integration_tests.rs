@@ -11,6 +11,7 @@ fn gp104_resident_dma_requires_live_gr_independent_echo_and_retirement() {
                 (ForeignPci, -116),
                 (ForeignCache, -116),
                 (ForeignGeneration, -116),
+                (ChangedClass, -116),
                 (LostGrant, -116),
                 (NoProducer, -5),
                 (ReleaseOnly, -5),

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Host-only producer. The C DMA fixture looks up the actual coherent
 //! mapping. No memory or release value is returned to the gate by the mock.
+use super::super::echo::{COMPLETION, REPLY, SOURCE, WORDS};
 use super::*;
+use nv_rs_core::mmu::v2_map::PAGE_4K;
 use nv_rs_core::{gpu::timeout::GpuId, mmu::engine_cache::EngineCache};
 
 unsafe extern "C" {
@@ -22,6 +24,7 @@ pub(crate) enum Fault {
     ForeignPci,
     ForeignCache,
     ForeignGeneration,
+    ChangedClass,
     LostGrant,
     NoProducer,
     ReleaseOnly,
@@ -85,6 +88,7 @@ unsafe impl Device for Model {
                 b.cache = EngineCache::<1>::new(GpuId(b.id.gpu_id)).unwrap().owner()
             }
             Fault::ForeignGeneration => b.id.generation = b.id.generation.checked_add(1).unwrap(),
+            Fault::ChangedClass if self.drains == 1 => b.class = Class::PascalA,
             Fault::LostGrant if self.drains == 2 => return Err(-116),
             Fault::ChangedAfterCopy if self.copied => return Err(-116),
             _ => {}
@@ -92,7 +96,7 @@ unsafe impl Device for Model {
         Ok(b)
     }
 
-    fn submit_echo(&mut self, owner: Binding, echo: Echo) -> Result<(), i32> {
+    fn submit_echo(&mut self, owner: Binding, echo: &Echo) -> Result<(), i32> {
         assert!(owner == self.owner);
         let now = counters();
         assert_eq!(now.0, self.barriers.0 + 1);
@@ -101,10 +105,10 @@ unsafe impl Device for Model {
             assert!(now.2 > self.barriers.2);
         }
         self.rounds += 1;
-        let base = echo.source - SOURCE;
-        assert_eq!(echo.reply, base + REPLY);
-        assert_eq!(echo.completion, base + COMPLETION);
-        assert_eq!(echo.bytes as usize, 4 * WORDS);
+        assert_eq!(echo.words()[1], owner.class as u32);
+        let source = (u64::from(echo.words()[6]) << 32) | u64::from(echo.words()[7]);
+        let base = source - SOURCE;
+        echo.transfers(base).unwrap();
         let put = |offset, word| {
             // SAFETY: the C fixture checks both the DMA mapping and offset.
             let rc = unsafe { fixture_small_vm_produce(base, (offset / 4) as u32, word) };
@@ -113,7 +117,11 @@ unsafe impl Device for Model {
         let request: [u32; WORDS] = core::array::from_fn(|i| sample(SOURCE + 4 * i as u64));
         assert_eq!(sample(COMPLETION), 0);
         if self.rounds == 2 {
-            assert_eq!(request, self.observed.map(|word| !word));
+            assert!(request
+                .iter()
+                .zip(self.observed)
+                .all(|(&new, old)| new != old));
+            assert_ne!(request, self.observed.map(|word| !word));
         }
         if self.fault == Fault::NoProducer {
             return Ok(());
@@ -176,6 +184,7 @@ fn controller(active: &Active<'_>, pci: *mut c_void, fault: Fault) -> Model {
         owner: Binding {
             id: active.id(),
             cache: active.cache(),
+            class: Class::PascalB,
             pci,
         },
         fault,

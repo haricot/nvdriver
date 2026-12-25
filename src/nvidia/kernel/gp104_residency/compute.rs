@@ -10,6 +10,10 @@ pub(crate) mod cession;
 #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
 #[path = "firmware.rs"]
 pub(crate) mod firmware;
+#[path = "echo.rs"]
+pub(crate) mod echo;
+#[path = "pascal_copy.rs"]
+pub(crate) mod pascal_copy;
 #[path = "inventory.rs"]
 mod inventory;
 #[cfg(not(nv_rs_edu_guest))]
