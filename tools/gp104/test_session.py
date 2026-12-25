@@ -40,6 +40,23 @@ class Session(unittest.TestCase):
         with self.assertRaises(ValueError):
             gates.offline(self.root, self.sha)
 
+    def test_prepare_target_is_offline_only_and_never_licenses_a_live_boot(self):
+        lab = self.root / "tools/gp104/laboratory.sh"
+        lab.parent.mkdir(parents=True)
+        lab.write_bytes(Path(__file__).with_name("laboratory.sh").read_bytes())
+        for release, flags, text in [
+                ("other-release", [], "requires prepare --offline"),
+                ("../other", ["--offline"], "requires prepare --offline"),
+                ("gp104-nonexistent-kernel", ["--offline"], "Missing target kernel image")]:
+            run = subprocess.run(["bash", lab, "prepare", *flags], cwd=self.root, text=True,
+                                 env=dict(os.environ, KERNEL_UNAME=release), capture_output=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(text, run.stderr)
+        (self.root / "receipt").write_text(f"{'a' * 40} other-release {self.sha}\n")
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.shell("state=.; KERNEL_UNAME=other-release; fail() { echo \"$*\" >&2; exit 1; }; read_receipt")
+        self.assertIn("Stale receipt", error.exception.stderr)
+
     def test_incomplete_or_inconsistent_validation(self):
         for changed in [self.lines[1:], self.lines + ["FAIL fmt"], self.lines[:-1],
                         self.lines[:-2] + ["PASS live", self.lines[-1]],

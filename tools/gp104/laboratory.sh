@@ -17,6 +17,21 @@ if [[ $mode == decode ]]; then
 fi
 if [[ $mode == prepare ]]; then
     (( EUID != 0 )) || fail "Run prepare unprivileged"
+    # A package update can remove the running kernel's headers before
+    # the next boot. Select one installed target for both Kbuild and EDU.
+    # The live path still compares the receipt with the running kernel.
+    target_release=$(uname -r)
+    if [[ -n ${KERNEL_UNAME:-} && $KERNEL_UNAME != "$target_release" ]]; then
+        [[ ${2:-} == --offline && $KERNEL_UNAME =~ ^[[:alnum:]][[:alnum:]_.+-]*$ ]] ||
+            fail "A different installed kernel requires prepare --offline and a release name"
+        target_release=$KERNEL_UNAME
+        export NV_RS_VMLINUZ="/usr/lib/modules/$target_release/vmlinuz"
+        [[ -s $NV_RS_VMLINUZ && -r $NV_RS_VMLINUZ ]] || fail "Missing target kernel image"
+    fi
+    target_build="/usr/lib/modules/$target_release/build"
+    [[ -r $target_build/include/config/kernel.release &&
+       $(<"$target_build/include/config/kernel.release") == "$target_release" ]] ||
+        fail "Missing or mismatched kernel headers for $target_release"
     head=$(git rev-parse --verify HEAD)
     git diff --quiet HEAD -- tools/gp104 || fail "Commit Laboratory tools before preparing"
     mkdir -p "$state"
@@ -30,8 +45,7 @@ if [[ $mode == prepare ]]; then
     (
         cd "$build"
         git checkout --quiet --detach "$head"
-        export KERNEL_OUTPUT
-        KERNEL_OUTPUT="/usr/lib/modules/$(uname -r)/build"
+        export KERNEL_UNAME="$target_release" KERNEL_OUTPUT="$target_build"
         python3 -B -m unittest discover -s tools/gp104
         # Firmware-only hosts do not need a private 580 object. Never use a
         # stale oracle from the caller or skip a failed reference generation.
@@ -72,7 +86,7 @@ if [[ $mode == prepare ]]; then
         modinfo -F parm "$ko" | grep '^gp104_golden_check:'
         modinfo -F parm "$ko" | grep '^gp104_retained_console:'
         read -r release _ <<< "$(modinfo -F vermagic "$ko")"
-        [[ $release == "$(uname -r)" ]]
+        [[ $release == "$target_release" ]]
         python3 - "$ko" <<'PY'
 import hashlib, json, pathlib, sys
 gate = json.loads(pathlib.Path("reports/kernel-module-codegen-validation.json").read_text())
@@ -89,7 +103,7 @@ PY
     )
     read -r digest _ < <(sha256sum "$state/nvidia_rs.ko")
     python3 -IB tools/gp104/gates.py offline "$state" "$digest"
-    printf '%s %s %s\n' "$head" "$(uname -r)" "$digest" > "$state/receipt"
+    printf '%s %s %s\n' "$head" "$target_release" "$digest" > "$state/receipt"
     cat "$state/receipt"
     exit 0
 fi
