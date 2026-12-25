@@ -1930,7 +1930,83 @@ RM_STOP = "nvidia_rs: gp104 rm runtime stop generation=0 rc=0"
 RM_ARMED = "Rust PCI/DMA preparation complete; runtime engines armed for first open"
 
 
-def rm_runtime_verdict(read, lines):
+def rm_scrub_refusal(notes, result):
+    """Recognize the SD-34 refusal at the next Cursors::capture, before its first walk."""
+    def block(base, values):
+        return [(base + i, value) for i, value in enumerate(values)]
+
+    # Two complete passive walks precede the temporary seven-list hold.
+    # Keep repeated keys in order. A third d18/d19 alone cannot prove this path.
+    capture = [(0xd18, 0x08000000), (0xd19, 3),
+               *block(0xdb0, [*range(1, 16), 0]), *block(0xdc0, range(4))]
+    masks = [1, 0x21, 0x23, 0x2b, 0x2f, 0x3f, 0x7f]
+    before = [
+        *capture, *capture, *block(0xd10, masks), (0xd17, 127), (0xd1a, 4096),
+        (0xdf0, 1), (0xd4d, 4096), (0xd4c, 127),
+        (0xd65, 0x40002121), (0xd6c, 0x40002121), (0xd6d, 0x40002121),
+        (0xd6e, 0), (0xd6f, 0), (0xd7c, 0x40002121),
+    ]
+    # Scrub report, reverse mask readbacks, no pending restoration and
+    # successful window close. No cursor walk follows the rejected echo.
+    if len(notes) < 2:
+        return
+    echo = notes[-2][1]
+    if _pri_bad(echo) or echo & 15 <= 5:
+        return
+    tail = [
+        *block(0xe00, [1, 0, 0, 0, 0, 0x10, 0x10, 0x3002, 0x2a, 0x1ffffe04, 5,
+                       0x40002121, 0, 0x1e00, 0x206001d3, 0x1e00, 0x686001d3]),
+        *block(0xd50, [*masks[-2::-1], 0, 0, 0, 0, 0]), (0xdf1, 0x35), (0xd5b, 1),
+        (0xd18, echo), (0xd19, 3),
+    ]
+    keys = {k for k, _ in before + tail} | {0xd64, 0xd70, 0xd76}
+    if (notes[-len(tail):] != tail or
+            [(k, v) for k, v in notes[:-len(tail)] if k in keys or k >= 0xe00] != before):
+        return
+    result.update(RM_REFUS="CAPTURE_WPR_APRES_SCRUB", RM_WPR_ECHO_APRES_SCRUB=f"{echo:08x}",
+                  RM_WPR_SELECTEUR_APRES_SCRUB=echo & 15, RM_SCRUB_PMC_RETOUR="CONFIRME",
+                  RM_SCRUB_LISTES_RESTITUEES="7/7")
+
+
+def rm_scrub_wpr(notes, result):
+    """Validate the new echo witnesses against the initial and subsequent captures."""
+    order = [0xd18, 0xd19, 0xd18, 0xd19, 0xe00, 0xeb0, 0xeb2, 0xeb1, 0xeb3,
+             *range(0xe01, 0xe11), 0xd5b, 0xd18, 0xd19, 0xeb4]
+    selected = [(k, v) for k, v in notes if k in order or k == 0xd76 or 0xeb0 <= k <= 0xebf]
+    result["RM_WPR_REVALIDATION"] = "NON_CONFIRMEE"
+    keys = [k for k, _ in selected]
+    if keys[:5] != order[:5]:
+        return False
+    values = [v for _, v in selected]
+    position = values[0] & 15
+    if (position > 5 or any(map(_pri_bad, values[:2])) or values[:2] != values[2:4]
+            or values[4] != 1):
+        return False
+    # A failed walk can still emit the scrub error report and quarantine
+    # notes. Keep the valid prefix without inferring the missing readbacks.
+    for i, name in ((5, "HALT"), (7, "APRES_PMC")):
+        if len(keys) <= i or keys[i] != order[i] or _pri_bad(values[i]):
+            return False
+        result[f"RM_WPR_ECHO_{name}"] = f"{values[i]:08x}"
+        if len(keys) <= i + 1 or selected[i + 1] != (order[i + 1], position):
+            return False
+        result[f"RM_WPR_POSITION_RESTITUEE_{name}"] = position
+    if keys != order:
+        return False
+    status = dict(selected)
+    if (status[0xd5b] != 1 or status[0xeb4] != 1 or status[0xd18] & 15 != position
+            or status[0xd19] & 3 != values[1] & 3 or status[0xe08] & 3 != 2
+            or status[0xe09] & 15 != 4 or status[0xe0a] & 15 != 5
+            or any(_pri_bad(status[k]) for k in (0xd18, 0xd19, 0xe05, 0xe08, 0xe09, 0xe0a))
+            or any(status[k] for k in (0xe01, 0xe02, 0xe03, 0xe0c))
+            or not status[0xe05] & 0x10 or status[0xe08] & 0x10
+            or status[0xe0a] >> 4 >= status[0xe09] >> 4 or status[0xe0b] != 0x40002121):
+        return False
+    result["RM_WPR_REVALIDATION"] = "CONFIRMEE"
+    return True
+
+
+def rm_runtime_verdict(read, lines, *, live=False):
     """Cross-check the pinned module's messages, worker and completed client.
 
     Only the new 4c52 steps belong to the initial RM path. The earlier
@@ -1941,7 +2017,15 @@ def rm_runtime_verdict(read, lines):
     result = dict(RM_RUNTIME_ACTIVATION="NON_DEMONTREE", RM_ETAPE="SONDE",
                   RM_CLIENT_CLOSE="NON_CONFIRME", RUNLIST_OWNERSHIP="NON_ETABLIE",
                   VRAM_OWNERSHIP="NON_ETABLIE", COHERENCE_CUDA="NON_MESUREE")
+
+    def step(n, value=0):
+        return f"bringup note 4c52{n:04x} {value:08x}"
+
+    start = [*PROBE, "gp104 rm initial admission rc=0", RM_ARMED, step(0), step(1)]
     sequence = []
+    window = []
+    has_wpr = False
+    bad_window = False
     context = None
     for line in lines:
         if "gp104 rm runtime stop" in line:
@@ -1966,12 +2050,25 @@ def rm_runtime_verdict(read, lines):
                     context = int(stage[2], 16)
         elif msg.startswith(("bringup note 4c47007", "bringup note 4c47031", "bringup note 4c47032")):
             sequence.append(msg)
+        elif msg.startswith(("bringup note 4c470d", "bringup note 4c470e")):
+            if msg.startswith("bringup note 4c470eb"):
+                has_wpr = True
+                if sequence != start:
+                    bad_window = True
+            if sequence == start:
+                if note := NOTE.fullmatch(msg):
+                    window.append((int(note[1], 16), int(note[2], 16)))
+                else:
+                    bad_window = True
 
+    if not (has_wpr or bad_window) and sequence == [*start, "gp104 rm first open rc=-95"]:
+        rm_scrub_refusal(window, result)
+    # Archived runs predate the two post-scrub observations. A fresh
+    # activation must always supply both, even if all five notes are lost.
+    if (live or has_wpr) and (bad_window or not rm_scrub_wpr(window, result)):
+        return result, False
     if context is None or not valid_fecs_size(context):
         return result, False
-
-    def step(n, value=0):
-        return f"bringup note 4c52{n:04x} {value:08x}"
 
     def sample(n, value):
         return f"bringup note 4c47{n:04x} {value:08x}"
@@ -1985,8 +2082,7 @@ def rm_runtime_verdict(read, lines):
     end = 0x1fef00000
     shadow, protected, code = acr_placement(end)
     expected = [
-        *PROBE, "gp104 rm initial admission rc=0", RM_ARMED,
-        step(0), step(1), step(2),
+        *start, step(2),
         *addresses(0x320, shadow, end, protected, code), step(3),
         sample(0x328, 0), sample(0x310, 0), *addresses(0x312, protected, code - 1),
         step(4, context), sample(0x7a, 1), sample(0x7b, 0),
@@ -2022,7 +2118,7 @@ def verdict(directory, mode, *, live=False):
     result = dict.fromkeys(FIELDS, "NON_ATTEINT")
     lines = read("kernel.log").splitlines()
     if mode == "gp104-rm-runtime":
-        return rm_runtime_verdict(read, lines)
+        return rm_runtime_verdict(read, lines, live=live)
     messages = [m[1] for line in lines if (m := PREFIX.search(line))]
     events = [m for m in messages if m.startswith(("gp104 ", "bringup note 4c47"))]
     if mode == "gp104-rm-attach":
