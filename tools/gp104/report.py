@@ -2186,14 +2186,22 @@ def rm_return_changes(words, rc, *, protection_only=False):
     return detail
 
 
-def rm_quarantined_stop(tail, context, result, *, wpr_return, extension_passed=None):
-    """Preserve verified kernel milestones even when the last close fails."""
-    if len(tail) < 2 or ((wpr_return or extension_passed is not None) and len(tail) == 2):
-        return
+def rm_teardown_errno(rows):
+    """Match the PCI worker's failure to the final join of this generation."""
+    if len(rows) != 2:
+        return None
     failed = re.fullmatch(re.escape(f"nvidia_rs {BDF}: nvidia_rs: ") +
                           r"runtime worker teardown failed \((-[1-9][0-9]{0,3})\); GPU session quarantined",
-                          tail[-2])
-    if not failed or int(failed[1]) < -4095 or tail[-1] != RM_STOP_PREFIX + failed[1]:
+                          rows[0])
+    if not failed or int(failed[1]) < -4095 or rows[1] != RM_STOP_PREFIX + failed[1]:
+        return None
+    return failed[1]
+
+
+def rm_quarantined_stop(tail, context, result, *, wpr_return, extension_passed=None):
+    """Preserve verified kernel milestones even when the last close fails."""
+    rc = rm_teardown_errno(tail[-2:])
+    if rc is None or ((wpr_return or extension_passed is not None) and len(tail) == 2):
         return
 
     # run-gOstfP1b predates the stage and difference notes. Once any
@@ -2201,7 +2209,7 @@ def rm_quarantined_stop(tail, context, result, *, wpr_return, extension_passed=N
     detail = dict(wpr_return)
     if len(tail) > 2:
         stage = re.fullmatch(r"bringup note 4c5201([0-9a-f]{2}) ([0-9a-f]{8})", tail[-3])
-        if not stage or _signed_i32(int(stage[2], 16)) != int(failed[1]):
+        if not stage or _signed_i32(int(stage[2], 16)) != int(rc):
             return
         step = int(stage[1], 16)
         if not 0 < step < len(RM_RESTORE_STEPS):
@@ -2212,7 +2220,7 @@ def rm_quarantined_stop(tail, context, result, *, wpr_return, extension_passed=N
         if extension_passed is not None and extension_passed != (step > 7):
             return
         if "RM_EXTENSION_RC" in result:
-            if step != 7 or words or int(failed[1]) != result["RM_EXTENSION_RC"]:
+            if step != 7 or words or int(rc) != result["RM_EXTENSION_RC"]:
                 return
         elif wpr_return and step <= 7:
             return
@@ -2220,7 +2228,7 @@ def rm_quarantined_stop(tail, context, result, *, wpr_return, extension_passed=N
         # A refused PMU receipt can carry the two final reset observations.
         # They precede the parked-list comparison and have no baseline here.
         if step == 6 and words:
-            if len(words) != 2 or failed[1] != "-116":
+            if len(words) != 2 or rc != "-116":
                 return
             cpu = re.fullmatch(r"bringup note 4c520403 ([0-9a-f]{8})", words[0])
             dma = re.fullmatch(r"bringup note 4c520404 ([0-9a-f]{8})", words[1])
@@ -2233,7 +2241,7 @@ def rm_quarantined_stop(tail, context, result, *, wpr_return, extension_passed=N
             words = []
         # A disagreement at the start of the passive check rules out
         # realignment. These two words follow any protection differences.
-        if step == 7 and len(words) >= 2 and failed[1] == "-116":
+        if step == 7 and len(words) >= 2 and rc == "-116":
             unload = re.fullmatch(r"bringup note 4c520502 ([0-9a-f]{8})", words[-2])
             parked = re.fullmatch(r"bringup note 4c520503 ([0-9a-f]{8})", words[-1])
             if unload and parked:
@@ -2244,13 +2252,13 @@ def rm_quarantined_stop(tail, context, result, *, wpr_return, extension_passed=N
                 words = words[:-2]
         if words and step not in (7, 10):
             return
-        changes = rm_return_changes(words, int(failed[1]), protection_only="RM_WPR_ECHO_SUSPENSION" in detail)
+        changes = rm_return_changes(words, int(rc), protection_only="RM_WPR_ECHO_SUSPENSION" in detail)
         if changes is None:
             return
         detail.update(changes)
 
     result.update(RM_PUBLICATION="CONFIRMEE", RM_DESACTIVATION="CONFIRMEE", RM_RUNTIME_STOP="ECHEC",
-                  RM_RESTITUTION="NON_CONFIRMEE", RM_QUARANTAINE="OUI", RM_KERNEL_RC=failed[1],
+                  RM_RESTITUTION="NON_CONFIRMEE", RM_QUARANTAINE="OUI", RM_KERNEL_RC=rc,
                   FECS_CONTEXT_BYTES=f"{context:#x}", BAR1_USERD="PASS", **detail)
 
 
@@ -2305,35 +2313,90 @@ RM_PFIFO_WORDS = (
     0, 0, 0x7f, 0,                           # vacant CCSR, all lists suspended, PCI drain
 )
 
+# 0x643 records the first failed operation. Only GR_APRES follows the
+# channel observations. Older modules emit just 0x63f or 0x640..642, 0x63f.
+RM_PFIFO_STEPS = (
+    None, "GR_AVANT", "PROPRIETAIRE", "SAUVEGARDE_GR", "TAMPONS", "ALLOCATEUR", "CONTROLE_ENTREE",
+    "REPOS_INITIAL", "ROUTES_CE", "GROUPE_MAIN", "ANNEAU", "MAPPAGES", "CANAL", "PROMOTION",
+    "CONTROLE_PREPARE", "IMAGE_AVANT", "LISTE_INITIALE", "VACANCE_AVANT", "LIAISON_CCSR", "CCSR_LIE",
+    "PREPARATION_CHARGEMENT", "SOUMISSION_CHARGEMENT", "EVENEMENT_CHARGEMENT", "VERIFICATION_CHARGEMENT",
+    "PREEMPTION", "CCSR_APRES_PREEMPTION", "PREPARATION_RETRAIT", "SOUMISSION_RETRAIT", "EVENEMENT_RETRAIT",
+    "VERIFICATION_RETRAIT", "REPOS_PBDMA", "DELIAISON_CCSR", "VACANCE_APRES", "ROUTES_APRES",
+    "CONTROLE_ET_DRAINAGE", "IMAGE_APRES", "CONTROLE_RETRAIT", "EFFACEMENT_LISTE", "EFFACEMENT_TABLES",
+    "CONTROLE_FINAL", "ALLOCATEUR_FINAL", "GENERATION", "EFFACEMENT_GR", "GR_APRES",
+)
 
-def rm_pfifo_error(rows, result):
+
+def rm_pfifo_sample(stage, reg, value, rc):
+    """Only decode an actual PRI observation from this failing operation."""
+    if _pri_bad(value):
+        return False
+    # unbind_slot returns EIO for an interrupt pending before unbind.
+    if stage == 31 and reg == 0x2100:
+        return rc == -5 and value != 0
+    if rc != -116:
+        return False
+    if reg in (0x800000, 0x800004):
+        return stage in (18, 19, 23, 25, 30, 31, 36)
+    return (stage in (7, 16, 19, 20, 22, 25, 26, 28, 30, 32, 36, 39)
+            and reg in (0x200, 0x2100, 0x2630, 0x2a00, 0x400700, 0x40060c, 0x409b00))
+
+
+def rm_pfifo_error(rows, result, *, late, before, pmc, context):
     """Report only a single contiguous refusal on the private channel path."""
     notes = [row for row in rows if row.startswith(("bringup note 4c52063", "bringup note 4c52064"))]
-    if len(notes) not in (1, 4) or notes != rows[:len(notes)]:
+    if not notes or notes != rows[:len(notes)]:
         return
-    codes = (0x63f,) if len(notes) == 1 else (0x640, 0x641, 0x642, 0x63f)
     values = {}
-    for key, row in zip(codes, notes):
-        match = re.fullmatch(rf"bringup note 4c52{key:04x} ([0-9a-f]{{8}})", row)
-        if not match:
+    for row in notes:
+        match = re.fullmatch(r"bringup note 4c52([0-9a-f]{4}) ([0-9a-f]{8})", row)
+        if not match or (key := int(match[1], 16)) in values:
             return
-        values[key] = int(match[1], 16)
-    rc = _signed_i32(values[0x63f])
-    if not -4095 <= rc < 0:
+        values[key] = int(match[2], 16)
+    codes = tuple(values)
+    if codes[-1] != 0x63f or not -4095 <= (rc := _signed_i32(values[0x63f])) < 0:
         return
-    if 0x640 in values:
+    detail = {}
+    extra = codes[:-1]
+    stage = values.get(0x643)
+    if extra[:3] == (0x640, 0x641, 0x642):
         stages = {1: "AVANT_PUBLICATION", 2: "LISTE_CHARGEE", 3: "LISTE_VIDE", 4: "APRES_DRAINAGE"}
         phase = values[0x640]
         observed = values[0x641], values[0x642]
         # List::mismatch reports ESTALE after two successful PRI reads.
         # The old empty buffer at phase 1 has no fixed base.
         expected = {2: RM_PFIFO_LOADED, 3: RM_PFIFO_EMPTY, 4: RM_PFIFO_EMPTY}
-        if (rc != -116 or phase not in stages or any(_pri_bad(v) for v in observed)
-                or observed == expected.get(phase)):
+        checks = {1: (16, 20), 2: (21, 23, 26), 3: (27, 29, 32), 4: (36, 39)}
+        if (late or rc != -116 or phase not in stages or any(_pri_bad(v) for v in observed)
+                or observed == expected.get(phase) or extra[3:] not in ((), (0x643,))
+                or (stage is not None and stage not in checks[phase])):
             return
-        result.update(RM_PFIFO_ETAPE=stages[phase], RM_PFIFO_BASE_LUE=f"{values[0x641]:08x}",
-                      RM_PFIFO_ETAT_LU=f"{values[0x642]:08x}")
-    result["RM_PFIFO_RC"] = rc
+        detail["RM_PFIFO_ETAPE" if stage is None else "RM_PFIFO_PHASE_LISTE"] = stages[phase]
+        detail.update(RM_PFIFO_BASE_LUE=f"{values[0x641]:08x}", RM_PFIFO_ETAT_LU=f"{values[0x642]:08x}")
+    elif extra not in ((), (0x643,), (0x643, 0x644, 0x645), (0x643, 0x646)):
+        return
+    if stage is not None:
+        if not 0 < stage < len(RM_PFIFO_STEPS) or late != (stage == 43):
+            return
+        detail["RM_PFIFO_ETAPE"] = RM_PFIFO_STEPS[stage]
+    if 0x644 in values:
+        reg, value = values[0x644], values[0x645]
+        if not rm_pfifo_sample(stage, reg, value, rc):
+            return
+        detail.update(RM_PFIFO_REGISTRE=f"{reg:08x}", RM_PFIFO_VALEUR=f"{value:08x}")
+    if 0x646 in values:
+        if not values[0x646] or stage not in (9, 11, 12, 13, 16, 20, 21, 24, 26, 27, 37):
+            return
+        detail["RM_PFIFO_STATUT_RM"] = f"{values[0x646]:08x}"
+    result.update(RM_PFIFO_RC=rc, **detail)
+    # gr_boundary records the original errno before forcing -ESTALE to
+    # retain ownership. The worker and join must both report that refusal.
+    # This happens before step 6, so there is no deactivation witness.
+    if rm_teardown_errno(rows[len(notes):]) == "-116":
+        result.update(RM_ETAPE="FERMETURE_PFIFO", RM_PUBLICATION="CONFIRMEE",
+                      RM_GR_CUR_CTX_AVANT=f"{before:08x}", RM_GR_PMC_AVANT=f"{pmc:08x}",
+                      FECS_CONTEXT_BYTES=f"{context:#x}", RM_QUARANTAINE="OUI", RM_KERNEL_RC="-116",
+                      RM_RUNTIME_STOP="ECHEC", RM_RESTITUTION="NON_CONFIRMEE")
 
 
 def rm_gr_cycle(rows, context, result, *, pfifo=False):
@@ -2351,29 +2414,32 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False):
         if code != key:
             # A failed bind or retirement grants no part of the success verdict.
             # A final GR check can still fail after the PFIFO witnesses.
-            if pfifo and (key == 0x630 or (key == 0x624 and code == 0x63f)):
-                rm_pfifo_error(rows[len(words):], result)
+            if pfifo and key in (0x630, 0x624):
+                rm_pfifo_error(rows[len(words):], result, late=key == 0x624,
+                               before=words[0x623], pmc=words[0x629], context=context)
             if code == (0x62f if 5 in words else 0x62e) and -4095 <= (rc := _signed_i32(raw)) < 0:
                 result.update(RM_GR_ETAPE="RETRAIT" if 5 in words else "LIAISON", RM_GR_RC=rc)
             return None
         words[key] = raw
+        # The refusal path can report publication only after the same
+        # binding and PMC checks as the full success path.
+        if key == 5:
+            main, attrib, instance, before, pmc_before, published = (words[k] for k in before_save)
+            if ((main, attrib, instance) != (0x1fe74d, 0x1fe31a, 0x1fe221)
+                    or published or pmc_before != 0x40007121
+                    or _pri_bad(before) or (before & 0xbfffffff) != (0x80000000 | instance)):
+                return None
+        # Either list event can be missed. Require both current buffer
+        # pairs also for a refusal during the final GR check.
+        if key == 0x63e and (tuple(words[k] for k in channel[:-1]) != RM_PFIFO_WORDS or raw > 3):
+            return None
     if len(words) != len(keys):
         return None
-    # The last word records acknowledged list events. Either interrupt
-    # can be missed, but both current buffer/length pairs are mandatory.
-    if pfifo and (tuple(words[k] for k in channel[:-1]) != RM_PFIFO_WORDS or words[0x63e] > 3):
-        return None
-    main, attrib, instance, before, pmc_before, published = (words[k] for k in before_save)
     after, count, checksum, retired, removed, pmc_after = (words[k] for k in after_save)
-    # Each PMC note follows the driver's empty-list, topology and channel checks.
-    # Require the entire active GR/SEC2 value at both boundaries. CE stays disabled.
-    if pmc_before != 0x40007121 or pmc_after != 0x40007121:
-        return None
     # Match gr_golden::bound_video_instance and context_retired. Bit 30
     # is independent of the target/page. A retired context may lose its page.
-    if ((main, attrib, instance) != (0x1fe74d, 0x1fe31a, 0x1fe221)
-            or published or removed
-            or any(_pri_bad(v) or (v & 0xbfffffff) != (0x80000000 | instance) for v in (before, after))
+    if (pmc_after != 0x40007121 or removed
+            or _pri_bad(after) or (after & 0xbfffffff) != (0x80000000 | instance)
             or not 64 <= count <= context // 4
             or _pri_bad(retired) or retired & 0x80000000):
         return None

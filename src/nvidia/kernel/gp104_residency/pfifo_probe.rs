@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT
+//! Diagnostic for one terminal private channel operation. The caller
+//! emits the failing step only on error, before the original 0x63f note.
+//! No logging, retries or second MMIO reads on the transition path.
+use super::{slot, LiveEngine, NvStatus};
+
+// Stable 0x643 payloads decoded by tools/gp104/report.py.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum Step {
+    GrBefore = 1,
+    Owner = 2,
+    SaveGr = 3,
+    Buffers = 4,
+    Allocator = 5,
+    CheckEntry = 6,
+    Parked = 7,
+    Routes = 8,
+    Group = 9,
+    Ring = 10,
+    Mapping = 11,
+    Channel = 12,
+    Promotion = 13,
+    CheckPrepared = 14,
+    ImageBefore = 15,
+    InitialList = 16,
+    VacantBefore = 17,
+    BindCcsr = 18,
+    BoundCcsr = 19,
+    LoadPrepare = 20,
+    LoadSubmit = 21,
+    LoadEvent = 22,
+    LoadVerify = 23,
+    Preempt = 24,
+    AfterPreempt = 25,
+    UnloadPrepare = 26,
+    UnloadSubmit = 27,
+    UnloadEvent = 28,
+    UnloadVerify = 29,
+    IdlePbdma = 30,
+    UnbindCcsr = 31,
+    VacantAfter = 32,
+    RoutesAfter = 33,
+    CheckAndDrain = 34,
+    ImageAfter = 35,
+    CheckWithdrawal = 36,
+    EraseList = 37,
+    EraseTables = 38,
+    CheckFinal = 39,
+    AllocatorFinal = 40,
+    Generation = 41,
+    EraseGr = 42,
+    GrAfter = 43,
+}
+
+pub(crate) struct Probe {
+    pub step: Step,
+    pub sample: Option<(u32, u32)>,
+    pub rm: Option<u32>,
+}
+
+impl Probe {
+    pub(crate) fn new() -> Self {
+        Self {
+            step: Step::GrBefore,
+            sample: None,
+            rm: None,
+        }
+    }
+
+    // Only the terminal error path records a sample. A missing read must
+    // never turn into a synthetic zero or a value from a previous check.
+    pub(super) fn matches(
+        &mut self,
+        e: &LiveEngine,
+        reg: u32,
+        accept: impl FnOnce(u32) -> bool,
+    ) -> bool {
+        let Some(value) = e.read_pri_register(reg) else {
+            return false;
+        };
+        if accept(value) {
+            return true;
+        }
+        self.sample = Some((reg, value));
+        false
+    }
+
+    pub(super) fn stale(&mut self, status: NvStatus) -> i32 {
+        self.rm = Some(status.0);
+        -116
+    }
+
+    pub(super) fn checked(&mut self, status: NvStatus) -> Result<(), i32> {
+        slot::checked(status).inspect_err(|_| self.rm = Some(status.0))
+    }
+
+    pub(crate) fn report(&self, mut note: impl FnMut(u16, u32)) {
+        note(0x643, self.step as u32);
+        if let Some((reg, value)) = self.sample {
+            note(0x644, reg);
+            note(0x645, value);
+        } else if let Some(status) = self.rm {
+            note(0x646, status);
+        }
+    }
+}

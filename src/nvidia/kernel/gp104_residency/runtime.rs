@@ -17,6 +17,7 @@ enum GrBoundary {
 mod posted;
 use super::{super::retained::status, cession::Loan, physical::Access, *};
 use crate::pci::gp104_window::nv_rs_pci_gp104_runtime_current;
+use crate::rmapi_engine::gp104_private::{Probe, Step};
 use crate::{gp10x_reservation_audit::ReservationAudit, rmapi_engine::LiveEngine};
 use core::{
     ffi::c_void,
@@ -588,12 +589,18 @@ impl<'a, 'b> Runtime<'a, 'b> {
         engine: &mut LiveEngine,
         point: GrBoundary,
     ) -> Result<(), i32> {
-        let result = self.gr_operation(guard, engine, point);
+        let mut probe = Probe::new();
+        let result = self.gr_operation(guard, engine, point, &mut probe);
         if let Err(rc) = result {
             if let Some(lease) = self.pin.as_ref() {
                 let code = match point {
                     GrBoundary::Bind => 0x62e,
-                    GrBoundary::Channel => 0x63f,
+                    GrBoundary::Channel => {
+                        probe.report(|code, value| {
+                            crate::adapter_start::gp104_rm_note(lease, code, value)
+                        });
+                        0x63f
+                    }
                     GrBoundary::Retire => 0x62f,
                 };
                 crate::adapter_start::gp104_rm_note(lease, code, rc as u32);
@@ -610,6 +617,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
         guard: &mut LockedGpuRegisters,
         engine: &mut LiveEngine,
         point: GrBoundary,
+        probe: &mut Probe,
     ) -> Result<(), i32> {
         use crate::adapter_start::gp104_rm_note;
         if !matches!(self.loan.origin, Origin::Initial(s) if s.arena == initial::InitialArena::ReserveCompute)
@@ -653,7 +661,8 @@ impl<'a, 'b> Runtime<'a, 'b> {
                 (0x620, 4)
             }
             GrBoundary::Channel => {
-                words = self.private_channel(guard, engine)?;
+                words = self.private_channel(guard, engine, probe)?;
+                probe.step = Step::GrAfter;
                 (0x624, 5)
             }
             GrBoundary::Retire => {
@@ -682,7 +691,9 @@ impl<'a, 'b> Runtime<'a, 'b> {
         &mut self,
         guard: &mut LockedGpuRegisters,
         engine: &mut LiveEngine,
+        probe: &mut Probe,
     ) -> Result<[u32; 5], i32> {
+        probe.step = Step::Owner;
         let lease = self.pin.as_ref().ok_or(-116)?;
         self.check_stop(lease)?;
         let token = self.bound_control.take().ok_or(-116)?;
@@ -699,10 +710,12 @@ impl<'a, 'b> Runtime<'a, 'b> {
         // This runtime holds the only mutable scheduler loan throughout.
         let state = unsafe { s.compute.assume_init_ref() };
         let attrib = self.firmware.live_attrib_bytes().ok_or(-116)?;
+        probe.step = Step::SaveGr;
         let saved = self
             .firmware
             .gr_firmware()
             .prepare_gr_channel(guard, held, claim)?;
+        probe.step = Step::Buffers;
         let buffers = state
             .private_buffers(held, claim, &saved, self.firmware.discovery()?, attrib)
             .map_err(|_| -116)?;
@@ -713,6 +726,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             &buffers,
             held.binding().projection.internal().start,
             (words[1], words[2]),
+            probe,
             |e, point| {
                 current(lease)?;
                 if !lease.matches_pci(e.pci)
@@ -740,7 +754,9 @@ impl<'a, 'b> Runtime<'a, 'b> {
                 current(lease)
             },
         )?;
+        probe.step = Step::Generation;
         self.generation()?;
+        probe.step = Step::EraseGr;
         self.firmware
             .gr_firmware()
             .finish_gr_channel(guard, held, claim, saved)?;

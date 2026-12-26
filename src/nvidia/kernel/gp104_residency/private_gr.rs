@@ -25,6 +25,10 @@ use nv_rs_core::{
     },
 };
 
+#[path = "pfifo_probe.rs"]
+mod pfifo_probe;
+pub(crate) use pfifo_probe::{Probe, Step};
+
 pub(super) const CLIENT: u32 = 1;
 pub(super) const TSG: u32 = 2;
 pub(super) const CHANNEL: u32 = 3;
@@ -204,6 +208,7 @@ pub(super) fn map_channel(
     fifo: u64,
     bytes: u64,
     handles: &Handles,
+    probe: &mut Probe,
 ) -> Result<(), NvStatus> {
     for &(va, span) in buffers
         .globals
@@ -213,7 +218,9 @@ pub(super) fn map_channel(
         rm_ok(e.map_rm_default_vram(va, span.start, span.end - span.start, 0))?;
     }
     rm_ok(e.map_rm_default_vram(FIFO_VA, fifo, bytes, 0))?;
+    probe.step = Step::Channel;
     alloc_channel(e, table, &|a, b| handles.alloc(a, b))?;
+    probe.step = Step::Promotion;
     promote(e, table, buffers)
 }
 
@@ -236,18 +243,16 @@ const LIST: u8 = 0;
 
 /// No scheduling grant. Under this contract the entire FIFO stays parked.
 /// Each BAR0 transaction is also checked by the current PCI task owner.
-fn parked(e: &LiveEngine) -> Result<(), i32> {
-    if e.read_pri_register(SCHED_DISABLE_REG as u32) != Some(0x7f)
-        || e.read_pri_register(gr::PMC_ENABLE) != Some(PMC_OFF | SEC2_RESET_BIT | GR_RESET_BIT)
-        || e.read_pri_register(gr::GR_STATUS) != Some(0)
-        || !e
-            .read_pri_register(gr::GR_ACTIVITY_PENDING)
-            .is_some_and(|v| v & 1 == 0)
-        || !e
-            .read_pri_register(gr::GR_CUR_CTX)
-            .is_some_and(gr::context_retired)
-        || e.read_pri_register(0x2100) != Some(0)
-        || e.read_pri_register(EVENTS) != Some(0)
+fn parked(e: &LiveEngine, probe: &mut Probe) -> Result<(), i32> {
+    if !probe.matches(e, SCHED_DISABLE_REG as u32, |v| v == 0x7f)
+        || !probe.matches(e, gr::PMC_ENABLE, |v| {
+            v == (PMC_OFF | SEC2_RESET_BIT | GR_RESET_BIT)
+        })
+        || !probe.matches(e, gr::GR_STATUS, |v| v == 0)
+        || !probe.matches(e, gr::GR_ACTIVITY_PENDING, |v| v & 1 == 0)
+        || !probe.matches(e, gr::GR_CUR_CTX, gr::context_retired)
+        || !probe.matches(e, 0x2100, |v| v == 0)
+        || !probe.matches(e, EVENTS, |v| v == 0)
         || !e.gp104_tsg_idle()
         || e.scrub_ce.active
         || e.scrub_ce.retire_pending
@@ -414,18 +419,24 @@ impl List {
 // register or change interrupt enables. Acknowledge only our own new
 // bit after verifying the switch. No event is required on a masked IRQ.
 #[inline(never)]
-fn collect_event(e: &LiveEngine) -> Result<u32, i32> {
+fn collect_event(e: &LiveEngine, probe: &mut Probe) -> Result<u32, i32> {
     let summary = e.read_pri_register(0x2100).ok_or(-5)?;
     let event = e.read_pri_register(EVENTS).ok_or(-5)?;
-    if summary & !super::PFIFO_INTR_0_RUNLIST_EVENT != 0 || event > 1 {
+    if summary & !super::PFIFO_INTR_0_RUNLIST_EVENT != 0 {
+        probe.sample = Some((0x2100, summary));
+        return Err(-116);
+    }
+    if event > 1 {
+        probe.sample = Some((EVENTS, event));
         return Err(-116);
     }
     if event == 1 {
         e.write_pascal_register(u64::from(EVENTS), event)?;
     } else if summary != 0 {
+        probe.sample = Some((0x2100, summary));
         return Err(-116);
     }
-    parked(e)?;
+    parked(e, probe)?;
     Ok(event)
 }
 
@@ -454,36 +465,58 @@ fn switch(
     e: &mut LiveEngine,
     before: List,
     member: Option<RunlistChannel>,
+    probe: &mut Probe,
 ) -> Result<(List, u32), i32> {
+    let load = member.is_some();
+    probe.step = if load {
+        Step::LoadPrepare
+    } else {
+        Step::UnloadPrepare
+    };
     let gpu = e.gpu_id;
-    let (idx, base, _) = e.runlist_buffer(0).map_err(|_| -116)?;
+    let (idx, base, _) = e.runlist_buffer(0).map_err(|st| probe.stale(st))?;
     let page = (base >> 12) as u32;
     let (count, phase) = if member.is_some() { (2, 2) } else { (0, 3) };
     if idx != usize::from(member.is_none()) || before.page == page || before.entries == count {
         return Err(-116);
     }
-    slot::checked(e.runlist_wait(gpu, 0))?;
-    slot::checked(e.runlist_begin(gpu, 0))?;
+    probe.checked(e.runlist_wait(gpu, 0))?;
+    probe.checked(e.runlist_begin(gpu, 0))?;
     if e.runlist_prefix_entries(gpu, 0) != 0 {
         return Err(-16);
     }
     if let Some(m) = member {
-        slot::checked(e.append_single_runlist_channel(gpu, m))?;
+        probe.checked(e.append_single_runlist_channel(gpu, m))?;
         e.flush_bus_checked().map_err(|_| -5)?;
         verify_entries(e, m, base)?;
     }
-    if e.runlist_entries != count || e.staged_runlist(0).map_err(|_| -116)?.1 != base {
+    if e.runlist_entries != count || e.staged_runlist(0).map_err(|st| probe.stale(st))?.1 != base {
         return Err(-116);
     }
-    parked(e)?;
+    parked(e, probe)?;
     before.confirm(e, phase - 1)?;
-    slot::checked(e.runlist_submit(gpu, 0))?;
+    probe.step = if load {
+        Step::LoadSubmit
+    } else {
+        Step::UnloadSubmit
+    };
+    probe.checked(e.runlist_submit(gpu, 0))?;
     let actual = List {
         page,
         entries: count,
     }
     .confirm(e, phase)?;
-    let event = collect_event(e)?;
+    probe.step = if load {
+        Step::LoadEvent
+    } else {
+        Step::UnloadEvent
+    };
+    let event = collect_event(e, probe)?;
+    probe.step = if load {
+        Step::LoadVerify
+    } else {
+        Step::UnloadVerify
+    };
     if e.used_runlists != 1 || usize::from(e.runlist_flip[0]) != 1 - idx {
         return Err(-116);
     }
@@ -495,7 +528,13 @@ fn switch(
         {
             return Err(-116);
         }
-        slot::verify_slot(e, u32::from(m.channel), LIST, m.instance_address)?;
+        slot::verify_slot(
+            e,
+            u32::from(m.channel),
+            LIST,
+            m.instance_address,
+            &mut probe.sample,
+        )?;
     }
     actual.confirm(e, phase)?;
     Ok((actual, event))
@@ -512,43 +551,56 @@ struct Switched {
 /// enter shared GR recovery after a timeout, forbidden under this owner.
 /// No public RM table, user mappings, runnable group or kick is involved.
 #[inline(never)]
-fn publish_parked(e: &mut LiveEngine, m: RunlistChannel) -> Result<Switched, i32> {
+fn publish_parked(
+    e: &mut LiveEngine,
+    m: RunlistChannel,
+    probe: &mut Probe,
+) -> Result<Switched, i32> {
+    probe.step = Step::InitialList;
     let chid = u32::from(m.channel);
     let tsg = u32::from(m.tsg);
-    let (idx, base, _) = e.runlist_buffer(0).map_err(|_| -116)?;
+    let (idx, base, _) = e.runlist_buffer(0).map_err(|st| probe.stale(st))?;
     if idx != 0 || !e.tracked_tsgs.reserve_one() {
         return Err(-116);
     }
-    parked(e)?;
+    parked(e, probe)?;
     let initial = List::read(e)?;
     if initial.entries != 0 || initial.page == (base >> 12) as u32 {
         return Err(initial.mismatch(e, 1));
     }
+    probe.step = Step::VacantBefore;
     // GR uses list/tag 0 and PBDMA 0 and 1 on this validated PTOP.
     for lane in [0, 1] {
         slot::verify_vacant_slot(e, chid, LIST, lane)?;
     }
     e.tracked_channels.push(chid).ok_or(-12)?;
-    slot::bind_slot(e, chid, LIST, m.instance_address)?;
-    slot::verify_slot(e, chid, LIST, m.instance_address)?;
-    parked(e)?;
-    let (loaded, first) = switch(e, initial, Some(m))?;
-    slot::checked(e.uvm_disable_preempt_ce_channel(tsg, chid))?;
-    parked(e)?;
-    slot::verify_slot(e, chid, LIST, m.instance_address)?;
-    let (empty, second) = switch(e, loaded, None)?;
-    parked(e)?;
+    probe.step = Step::BindCcsr;
+    slot::bind_slot(e, chid, LIST, m.instance_address, &mut probe.sample)?;
+    probe.step = Step::BoundCcsr;
+    slot::verify_slot(e, chid, LIST, m.instance_address, &mut probe.sample)?;
+    parked(e, probe)?;
+    let (loaded, first) = switch(e, initial, Some(m), probe)?;
+    probe.step = Step::Preempt;
+    probe.checked(e.uvm_disable_preempt_ce_channel(tsg, chid))?;
+    probe.step = Step::AfterPreempt;
+    parked(e, probe)?;
+    slot::verify_slot(e, chid, LIST, m.instance_address, &mut probe.sample)?;
+    let (empty, second) = switch(e, loaded, None, probe)?;
+    probe.step = Step::IdlePbdma;
+    parked(e, probe)?;
     // Check both lanes before removing INST, while the instance and
     // both tables are still pinned. Repeat after unbinding below.
     for lane in [0, 1] {
         slot::check_idle_samples(e, LIST, lane)?;
     }
-    slot::verify_slot(e, chid, LIST, m.instance_address)?;
-    slot::unbind_slot(e, chid)?;
+    slot::verify_slot(e, chid, LIST, m.instance_address, &mut probe.sample)?;
+    probe.step = Step::UnbindCcsr;
+    slot::unbind_slot(e, chid, &mut probe.sample)?;
+    probe.step = Step::VacantAfter;
     for lane in [0, 1] {
         slot::verify_vacant_slot(e, chid, LIST, lane)?;
     }
-    parked(e)?;
+    parked(e, probe)?;
     empty.confirm(e, 3)?;
     Ok(Switched {
         loaded,
@@ -610,12 +662,13 @@ pub(crate) fn cycle(
     b: &Buffers,
     floor: u64,
     saved: (u32, u32),
+    probe: &mut Probe,
     mut verify: impl FnMut(&LiveEngine, Boundary) -> Result<(), i32>,
 ) -> Result<Observation, i32> {
     // Keep ownership and drop of the complete RM table in their own
     // stack frame. Only this call can borrow it and no handle escapes.
     let mut table = Channels::new_in();
-    with_table(e, &mut table, b, floor, saved, &mut verify)
+    with_table(e, &mut table, b, floor, saved, probe, &mut verify)
 }
 
 #[inline(never)]
@@ -625,8 +678,10 @@ fn with_table(
     b: &Buffers,
     floor: u64,
     saved: (u32, u32),
+    probe: &mut Probe,
     verify: &mut impl FnMut(&LiveEngine, Boundary) -> Result<(), i32>,
 ) -> Result<Observation, i32> {
+    probe.step = Step::Allocator;
     let control_floor = e.vram_floor;
     let start = b.globals[2].1.start;
     if e.gr_ctx_vram != b.globals[0].1.end
@@ -649,27 +704,39 @@ fn with_table(
     {
         return Err(-116);
     }
+    probe.step = Step::CheckEntry;
     e.check_gp104_control(e.pci)?;
     verify(e, Boundary::Entry)?;
-    parked(e)?;
+    probe.step = Step::Parked;
+    parked(e, probe)?;
+    probe.step = Step::Routes;
     slot::check_parked_routes(e)?;
     // No writes below the internal floor. MAIN and globals are already
     // occupied by the saved FECS image and will be erased by its owner.
     e.vram_floor = floor;
     e.vram_cursor = start;
     let handles = Handles::new();
-    create_group(e, t, b, &handles).map_err(|_| -116)?;
+    probe.step = Step::Group;
+    create_group(e, t, b, &handles).map_err(|st| probe.stale(st))?;
+    probe.step = Step::Ring;
     let ring = e.alloc_vram(RING_BYTES, PAGE).ok_or(-28)?;
     clear(e, ring, b.group.1.start, None)?;
-    map_channel(e, t, b, ring, RING_BYTES, &handles).map_err(|_| -116)?;
+    probe.step = Step::Mapping;
+    map_channel(e, t, b, ring, RING_BYTES, &handles, probe).map_err(|st| probe.stale(st))?;
+    probe.step = Step::CheckPrepared;
     verify(e, Boundary::Prepared)?;
+    probe.step = Step::ImageBefore;
     let member = verify_image(e, t, b, ring, saved)?;
     let root = e.rm_default_pdb;
-    let lists = publish_parked(e, member)?;
+    let lists = publish_parked(e, member, probe)?;
+    probe.step = Step::RoutesAfter;
     slot::check_parked_routes(e)?;
+    probe.step = Step::CheckAndDrain;
     verify(e, Boundary::Withdrawn)?;
+    probe.step = Step::ImageAfter;
     verify_image(e, t, b, ring, saved)?;
-    parked(e)?;
+    probe.step = Step::CheckWithdrawal;
+    parked(e, probe)?;
     lists.empty.confirm(e, 4)?;
     let chid = u32::from(member.channel);
     let status = legacy_fifo::ccsr_status_reg(chid);
@@ -679,6 +746,13 @@ fn with_table(
     ];
     let mask = e.read_pri_register(SCHED_DISABLE_REG as u32).ok_or(-5)?;
     if ccsr != [0; 2] || mask != 0x7f {
+        probe.sample = Some(if ccsr[0] != 0 {
+            (status - 4, ccsr[0])
+        } else if ccsr[1] != 0 {
+            (status, ccsr[1])
+        } else {
+            (SCHED_DISABLE_REG as u32, mask)
+        });
         return Err(-116);
     }
     let obs = Observation {
@@ -698,7 +772,8 @@ fn with_table(
     // After the empty flip, the owner has checked both PBDMAs, the
     // detached slot, PCI drain and all seven lists. Erase the two old
     // entries before reclaiming the instance they used to point at.
-    let (_, base, _) = e.runlist_buffer(0).map_err(|_| -116)?;
+    probe.step = Step::EraseList;
+    let (_, base, _) = e.runlist_buffer(0).map_err(|st| probe.stale(st))?;
     e.pramin_zero_pascal_checked(base, 16)?;
     e.flush_bus_checked().map_err(|_| -5)?;
     for off in [0, 4, 8, 12] {
@@ -706,12 +781,15 @@ fn with_table(
             return Err(-116);
         }
     }
+    probe.step = Step::EraseTables;
     clear(e, obs.instance, start, Some(root))?;
-    parked(e)?;
+    probe.step = Step::CheckFinal;
+    parked(e, probe)?;
     verify(e, Boundary::Cleared)?;
     obs.lists.empty.confirm(e, 4)?;
     // Both flips have completed, the private slot is vacant and every
     // TSG and translation belongs to this single never-exported table.
+    probe.step = Step::AllocatorFinal;
     e.tracked_channels.pop();
     e.tracked_tsgs.pop();
     e.used_runlists &= !1;

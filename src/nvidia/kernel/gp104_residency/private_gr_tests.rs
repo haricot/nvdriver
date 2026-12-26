@@ -1,5 +1,33 @@
 // SPDX-License-Identifier: MIT
 
+use gp104_private::{cycle as private_cycle, Probe as PrivateProbe};
+
+// Check the values consumed by the report decoder, including the absence
+// of register data when a read failed or only an RM status was returned.
+fn assert_private_report(
+    probe: &PrivateProbe,
+    step: u32,
+    sample: Option<(u32, u32)>,
+    rm: Option<u32>,
+) {
+    assert_eq!(probe.step as u32, step, "{:?}", probe.step);
+    assert_eq!((probe.sample, probe.rm), (sample, rm));
+    let mut notes = [(0, 0); 3];
+    let mut count = 0;
+    probe.report(|code, value| {
+        notes[count] = (code, value);
+        count += 1;
+    });
+    let header = (0x643, step);
+    let actual = &notes[..count];
+    match (sample, rm) {
+        (Some((reg, value)), None) => assert_eq!(actual, [header, (0x644, reg), (0x645, value)]),
+        (None, Some(status)) => assert_eq!(actual, [header, (0x646, status)]),
+        (None, None) => assert_eq!(actual, [header]),
+        _ => panic!("a single failure cannot have both diagnostics"),
+    }
+}
+
 // Simulated PFIFO reads the submitted VRAM descriptor. It never uses the
 // engine's software flip or entry count to populate the current list.
 fn consume_list(io: &mut MockPramin, reg: u64, value: u32) {
@@ -93,7 +121,8 @@ fn gp104_resident_private_cycle() {
     let old = m.engine.vram_cursor;
     let mut calls = 0;
     let mock = &m.mock;
-    let obs = gp104_private::cycle(&mut m.engine, &b, floor, saved, |e, point| {
+    let mut probe = PrivateProbe::new();
+    let obs = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |e, point| {
         calls += 1;
         if calls == 2 {
             mock.with(|io| {
@@ -156,6 +185,7 @@ fn gp104_resident_private_cycle() {
         m.mock.with(|io| io.runlist_writes.clone())
     );
     let obs = obs.unwrap();
+    assert_eq!((probe.sample, probe.rm), (None, None));
     assert_eq!(calls, 4);
     assert_eq!(
         obs.words(0),
@@ -193,7 +223,8 @@ fn gp104_resident_private_lost_lease_never_rewinds() {
         let (mut m, b, floor, saved) = private_fixture();
         let old = m.engine.vram_cursor;
         let mut calls = 0;
-        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| {
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| {
             calls += 1;
             if calls == fail_at {
                 Err(-116)
@@ -203,6 +234,8 @@ fn gp104_resident_private_lost_lease_never_rewinds() {
         });
         assert_eq!(result.unwrap_err(), -116);
         assert_eq!(calls, fail_at);
+        // Wire step IDs for Entry, Prepared, Withdrawn and Cleared.
+        assert_private_report(&probe, [6, 14, 34, 39][fail_at - 1], None, None);
         if fail_at == 1 {
             assert_eq!(m.engine.vram_cursor, old);
         } else {
@@ -235,7 +268,7 @@ fn gp104_resident_private_lost_lease_never_rewinds() {
 
 #[test]
 fn gp104_resident_private_refuses_unsafe_scheduler() {
-    for fault in 0..=15 {
+    for fault in 0..=16 {
         let (mut m, b, floor, saved) = private_fixture();
         let old = m.engine.vram_cursor;
         m.mock.with(|io| match fault {
@@ -254,15 +287,37 @@ fn gp104_resident_private_refuses_unsafe_scheduler() {
             12 => *io.plain_regs.get_mut(&0x2004).unwrap() = 3,
             13 => io.tsg_preempt_read = Ok(1 << 20),
             14 => io.tsg_preempt_read = Ok(0xbad0_0001),
-            _ => io.tsg_preempt_read = Err(status::INVALID_STATE),
+            15 => io.tsg_preempt_read = Err(status::INVALID_STATE),
+            _ => {
+                io.read_seq.insert(0x40060c, [u32::MAX, 0].into());
+            }
         });
-        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(()));
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| Ok(()));
         assert!(result.is_err(), "fault {fault}");
+        let sample = match fault {
+            0 => Some((0x2630, 0x7e)),
+            1 => Some((0x409b00, 0x801fe221)),
+            2 => Some((0x200, 0x40007123)),
+            11 => Some((0x40060c, 1)),
+            _ => None,
+        };
+        let step = match fault {
+            3..=5 => 17,      // occupied channel or active engine
+            6 => 16,          // initial list not empty
+            7..=10 | 12 => 8, // dedicated CE routes
+            _ => 7,           // initial parked check
+        };
+        assert_private_report(&probe, step, sample, None);
         if fault < 3 || fault >= 7 {
             assert_eq!(m.engine.vram_cursor, old);
         }
-        m.mock
-            .with(|io| assert!(io.ccsr_writes.is_empty() && io.runlist_writes.is_empty()));
+        m.mock.with(|io| {
+            if fault == 16 {
+                assert_eq!(io.read_seq[&0x40060c].len(), 1);
+            }
+            assert!(io.ccsr_writes.is_empty() && io.runlist_writes.is_empty());
+        });
     }
 }
 
@@ -279,19 +334,28 @@ fn gp104_resident_private_failed_bind_publish_or_preempt_pins_image() {
             // _nv027717rm decodes a recovery state on the first read.
             4 => {
                 io.read_seq
-                    .insert(0x800004, [0, 0, 0, 0, 0, 1 << 24].into());
+                    .insert(0x800004, [0, 0, 0, 0, 0, 1 << 24, 0].into());
             }
             // The same recovery flag can first appear after SUBMIT.
             _ => {
                 io.read_seq
-                    .insert(0x800004, [0, 0, 0, 0, 0, 0, 0, 1 << 24].into());
+                    .insert(0x800004, [0, 0, 0, 0, 0, 0, 0, 1 << 24, 0].into());
             }
         });
-        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(()));
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| Ok(()));
         assert!(result.is_err(), "fault {fault}");
+        let step = [18, 21, 21, 24, 18, 23][fault];
+        let rm = matches!(fault, 1..=3).then_some(status::INVALID_STATE.0);
+        let sample = (fault >= 4).then_some((0x800004, 1 << 24));
+        assert_private_report(&probe, step, sample, rm);
         assert!(m.engine.check_gp104_control(m.engine.pci).is_err());
         assert_ne!(m.engine.rm_default_pdb, 0);
         m.mock.with(|io| {
+            if fault >= 4 {
+                // A diagnostic re-read would consume this healthy sample.
+                assert_eq!(io.read_seq[&0x800004].len(), 1);
+            }
             assert_eq!(io.sched_disabled, 0x7f);
             assert_eq!(io.runlist_writes.len(), [0, 1, 2, 2, 0, 2][fault]);
             assert!(io.ccsr_unbinds.is_empty());
@@ -305,7 +369,8 @@ fn gp104_resident_private_late_change_prevents_reuse() {
     for fault in 0..4 {
         let (mut m, b, floor, saved) = private_fixture();
         let mock = &m.mock;
-        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |e, point| {
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |e, point| {
             if point == gp104_private::Boundary::Withdrawn {
                 mock.with(|io| {
                     let addr = match fault {
@@ -320,6 +385,7 @@ fn gp104_resident_private_late_change_prevents_reuse() {
             Ok(())
         });
         assert!(result.is_err(), "fault {fault}");
+        assert_private_report(&probe, 35, None, None);
         assert!(m.engine.check_gp104_control(m.engine.pci).is_err());
         assert_ne!(m.engine.rm_default_pdb, 0);
         mock.with(|io| {
@@ -347,8 +413,16 @@ fn gp104_resident_private_main_copy_rejects_stale_or_failed_words() {
             }
             _ => io.fail_write_phys = Some(dst + 0x1000),
         });
-        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(()));
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| Ok(()));
         assert!(result.is_err(), "fault {fault}");
+        // A stale saved signature reaches image validation. Transport
+        // errors stop earlier, while copying MAIN to the new group.
+        if fault == 0 {
+            assert_private_report(&probe, 15, None, None);
+        } else {
+            assert_private_report(&probe, 9, None, Some(status::INVALID_STATE.0));
+        }
         assert_eq!(m.engine.vram_floor, floor);
         m.mock.with(|io| {
             assert_eq!(io.sched_disabled, 0x7f);
@@ -419,7 +493,7 @@ fn gp104_resident_private_requires_live_pfifo_transitions() {
             5 => {
                 io.pfifo_effect = Some(|io, r, v| {
                     consume_list(io, r, v);
-                    io.plain_regs.insert(0x2a00, 3);
+                    io.read_seq.insert(0x2a00, [3, 0].into());
                 })
             }
             6 => {
@@ -432,7 +506,7 @@ fn gp104_resident_private_requires_live_pfifo_transitions() {
             7 => {
                 io.pfifo_effect = Some(|io, r, v| {
                     consume_list(io, r, v);
-                    io.plain_regs.insert(0x2100, 0x40000001);
+                    io.read_seq.insert(0x2100, [0x40000001, 0].into());
                 })
             }
             8 => {
@@ -468,14 +542,32 @@ fn gp104_resident_private_requires_live_pfifo_transitions() {
                 })
             }
         });
-        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(()));
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| Ok(()));
         assert!(result.is_err(), "fault {fault}");
+        let sample = match fault {
+            5 => Some((0x2a00, 3)),
+            6 => Some((0x2100, 1 << 30)),
+            7 => Some((0x2100, 0x40000001)),
+            _ => None,
+        };
+        let step = match fault {
+            0..=2 | 9 => 21, // load submission
+            5..=7 => 22,     // load event
+            8 => 23,         // post-event list check
+            10 => 30,        // post-withdrawal PBDMA
+            _ => 27,         // empty submission
+        };
+        let rm = (fault == 9).then_some(status::INVALID_STATE.0);
+        assert_private_report(&probe, step, sample, rm);
         assert_ne!(m.engine.rm_default_pdb, 0);
         m.mock.with(|io| {
             assert!(io.ccsr_unbinds.is_empty());
             assert_eq!(io.sched_disabled, 0x7f);
             assert_eq!(io.vram[&(m.engine.vram_cursor + 0x210)], 4);
             if matches!(fault, 5 | 7) {
+                let reg = if fault == 5 { 0x2a00 } else { 0x2100 };
+                assert_eq!(io.read_seq[&reg].len(), 1);
                 assert!(!io.reg_writes.iter().any(|&(r, _)| r == 0x2a00));
             }
         });
@@ -489,7 +581,14 @@ fn gp104_resident_private_stale_event_or_base_prevents_submission() {
         m.mock.with(|io| {
             io.plain_regs.insert(reg, value);
         });
-        assert!(gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(())).is_err());
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| Ok(()));
+        assert!(result.is_err());
+        if reg == 0x2a00 {
+            assert_private_report(&probe, 7, Some((0x2a00, 1)), None);
+        } else {
+            assert_private_report(&probe, 16, None, None);
+        }
         m.mock.with(|io| {
             assert!(io.ccsr_writes.is_empty() && io.runlist_writes.is_empty());
             assert!(!io.reg_writes.iter().any(|&(r, _)| r == 0x2a00));
@@ -519,8 +618,14 @@ fn gp104_resident_private_pending_tsg_blocks_preempt_and_detach() {
                 })
             };
         });
-        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(()));
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| Ok(()));
         assert!(result.is_err());
+        if late {
+            assert_private_report(&probe, 28, None, None);
+        } else {
+            assert_private_report(&probe, 24, None, Some(status::INVALID_STATE.0));
+        }
         assert_ne!(m.engine.rm_default_pdb, 0);
         m.mock.with(|io| {
             assert_eq!(io.reg_writes.iter().any(|&(r, _)| r == 0x2634), late);
@@ -543,7 +648,9 @@ fn gp104_resident_private_masked_irq_still_requires_both_list_readbacks() {
             io.plain_regs.insert(0x2100, 0);
         })
     });
-    let obs = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(())).unwrap();
+    let mut probe = PrivateProbe::new();
+    let obs = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| Ok(())).unwrap();
+    assert_eq!((probe.sample, probe.rm), (None, None));
     assert_eq!(
         &obs.words(0)[6..],
         &[0x1fec20, 2, 0x1fec10, 0, 0, 0, 0x7f, 0, 0]
@@ -552,19 +659,40 @@ fn gp104_resident_private_masked_irq_still_requires_both_list_readbacks() {
 
 #[test]
 fn gp104_resident_private_drain_cannot_hide_a_late_list_change() {
-    let (mut m, b, floor, saved) = private_fixture();
-    let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, point| {
-        if point == gp104_private::Boundary::Withdrawn {
-            m.mock.with(|io| {
-                io.plain_regs.insert(0x2280, 0x1fec20);
-            });
-        }
-        Ok(())
-    });
-    assert_eq!(result.unwrap_err(), -116);
-    assert_ne!(m.engine.rm_default_pdb, 0);
-    m.mock.with(|io| {
-        assert_eq!(io.vram[&(m.engine.vram_cursor + 0x210)], 4);
-        assert_eq!(io.read64(m.engine.runlist_bufs[0][0]), 0x0600e000);
-    });
+    for sample in [
+        None,
+        Some((0x800000, 0x801fe21c)),
+        Some((0x800004, 1 << 24)),
+        Some((0x2630, 0x7e)),
+    ] {
+        let (mut m, b, floor, saved) = private_fixture();
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, point| {
+            if point == gp104_private::Boundary::Withdrawn {
+                m.mock.with(|io| {
+                    if let Some((reg, word)) = sample {
+                        // Pass the parked check. A simultaneous mask change
+                        // must not replace the first failing CCSR word.
+                        io.read_seq.insert(0x2630, [0x7f, 0x7e, 0x7f].into());
+                        if reg != 0x2630 {
+                            io.read_seq.insert(u64::from(reg), [word, 0].into());
+                        }
+                    } else {
+                        io.plain_regs.insert(0x2280, 0x1fec20);
+                    }
+                });
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), -116);
+        assert_private_report(&probe, 36, sample, None);
+        assert_ne!(m.engine.rm_default_pdb, 0);
+        m.mock.with(|io| {
+            if let Some((reg, _)) = sample {
+                assert_eq!(io.read_seq[&u64::from(reg)].len(), 1);
+            }
+            assert_eq!(io.vram[&(m.engine.vram_cursor + 0x210)], 4);
+            assert_eq!(io.read64(m.engine.runlist_bufs[0][0]), 0x0600e000);
+        });
+    }
 }

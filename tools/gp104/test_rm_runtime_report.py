@@ -280,6 +280,115 @@ class RuntimeReport(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(result["RM_PFIFO_RC"], -116)
 
+    def test_historical_7gHGCfN4_failed_at_close_before_deactivation(self):
+        lines = self.gr_log()
+        prefix = lines[:lines.index(restore_note(5, 0)) + 1]
+        tail = teardown_failure()[-2:]
+        failed = restore_note(0x63f, -116)
+        result, ok = self.pfifo_verdict([*prefix, failed, *tail], **{"rm-pfifo.json": ""})
+        self.assertFalse(ok)
+        for key, value in {
+            "RM_ETAPE": "FERMETURE_PFIFO", "RM_PUBLICATION": "CONFIRMEE", "RM_GR_CUR_CTX_AVANT": "801fe221",
+            "RM_GR_PMC_AVANT": "40007121", "RM_PFIFO_RC": -116, "RM_KERNEL_RC": "-116",
+            "RM_RUNTIME_STOP": "ECHEC", "RM_QUARANTAINE": "OUI", "RM_RESTITUTION": "NON_CONFIRMEE",
+            "RM_CLIENT_CLOSE": "NON_CONFIRME", "RUNLIST_OWNERSHIP": "NON_ETABLIE",
+            "VRAM_OWNERSHIP": "NON_ETABLIE", "RM_SCRUB_LISTES_RESTITUEES": "7/7",
+        }.items():
+            self.assertEqual(result[key], value)
+        self.assertNotIn("PASS", result.values())
+        for field in ("RM_PFIFO_ETAPE", "RM_DESACTIVATION", "RM_GR_CUR_CTX_APRES", "RM_CE"):
+            self.assertNotIn(field, result)
+        for i in range(len(prefix) - 6, len(prefix)):
+            bad = prefix.copy()
+            bad[i] = bad[i][:-8] + "00000001"
+            result, ok = self.pfifo_verdict([*bad, failed, *tail])
+            self.assertFalse(ok)
+            self.assertNotIn("RM_PUBLICATION", result)
+            self.assertNotIn("RM_QUARANTAINE", result)
+
+    def test_pfifo_needs_a_matching_worker_and_join_to_report_quarantine(self):
+        lines = self.gr_log()
+        prefix = lines[:lines.index(restore_note(5, 0)) + 1]
+        worker, stop = teardown_failure()[-2:]
+        # gr_boundary forces ESTALE at teardown even for a different internal errno.
+        failed = restore_note(0x63f, -5)
+        result, ok = self.pfifo_verdict([*prefix, failed, worker, stop])
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_PFIFO_RC"], -5)
+        self.assertEqual(result["RM_KERNEL_RC"], "-116")
+        self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+        for tail in ([], [worker], [stop], [stop, worker], [worker, stop, stop], [worker, worker, stop],
+                     [worker, stop.replace("=0", "=1")], [worker.replace("01:00", "02:00"), stop],
+                     [worker, stop.replace("-116", "-5")], teardown_failure(-5)[-2:],
+                     [restore_note(6, 0), worker, stop], [worker, restore_note(7, 0), stop]):
+            result, ok = self.pfifo_verdict([*prefix, failed, *tail])
+            self.assertFalse(ok)
+            self.assertEqual(result["RM_PFIFO_RC"], -5)
+            self.assertNotEqual(result.get("RM_ETAPE"), "FERMETURE_PFIFO")
+            for key in ("RM_PUBLICATION", "RM_KERNEL_RC", "RM_QUARANTAINE", "RM_RUNTIME_STOP"):
+                self.assertNotIn(key, result)
+
+    def test_pfifo_distinguishes_stage_sample_status_and_late_error(self):
+        lines = self.pfifo_log()
+        early = lines[:lines.index(restore_note(5, 0)) + 1]
+        late = lines[:lines.index(restore_note(0x624, 0x801fe221))]
+        tail = [restore_note(0x63f, -116), *teardown_failure()[-2:]]
+        for stage, name, extra, detail in (
+                (3, "SAUVEGARDE_GR", [], {}),
+                (7, "REPOS_INITIAL", [restore_note(0x644, 0x2630), restore_note(0x645, 0x7e)],
+                 {"RM_PFIFO_REGISTRE": "00002630", "RM_PFIFO_VALEUR": "0000007e"}),
+                (12, "CANAL", [restore_note(0x646, 0x40)], {"RM_PFIFO_STATUT_RM": "00000040"}),
+                (18, "LIAISON_CCSR", [restore_note(0x644, 0x800004), restore_note(0x645, 1 << 24)],
+                 {"RM_PFIFO_REGISTRE": "00800004", "RM_PFIFO_VALEUR": "01000000"}),
+                (22, "EVENEMENT_CHARGEMENT", [restore_note(0x644, 0x2100), restore_note(0x645, 4)],
+                 {"RM_PFIFO_REGISTRE": "00002100", "RM_PFIFO_VALEUR": "00000004"}),
+                (43, "GR_APRES", [], {})):
+            prefix = late if stage == 43 else early
+            result, ok = self.pfifo_verdict([*prefix, restore_note(0x643, stage), *extra, *tail])
+            self.assertFalse(ok)
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            self.assertEqual(result["RM_PFIFO_ETAPE"], name)
+            for key, value in detail.items():
+                self.assertEqual(result[key], value)
+        unbind = [restore_note(0x643, 31), restore_note(0x644, 0x2100), restore_note(0x645, 2)]
+        result, ok = self.pfifo_verdict([*early, *unbind, restore_note(0x63f, -5), *tail[1:]])
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_PFIFO_ETAPE"], "DELIAISON_CCSR")
+        self.assertEqual(result["RM_PFIFO_RC"], -5)
+        self.assertEqual(result["RM_KERNEL_RC"], "-116")
+        mismatch = [restore_note(0x640, 2), restore_note(0x641, 0x1fec10), restore_note(0x642, 0)]
+        result, ok = self.pfifo_verdict([*early, *mismatch, restore_note(0x643, 21), *tail])
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_PFIFO_PHASE_LISTE"], "LISTE_CHARGEE")
+        self.assertEqual(result["RM_PFIFO_ETAPE"], "SOUMISSION_CHARGEMENT")
+        self.assertEqual(result["RM_PFIFO_BASE_LUE"], "001fec10")
+        self.assertEqual(result["RM_PFIFO_ETAT_LU"], "00000000")
+
+    def test_pfifo_rejects_mixed_incomplete_or_displaced_failure_notes(self):
+        lines = self.pfifo_log()
+        early = lines[:lines.index(restore_note(5, 0)) + 1]
+        late = lines[:lines.index(restore_note(0x624, 0x801fe221))]
+        tail = [restore_note(0x63f, -116), *teardown_failure()[-2:]]
+        stage, reg, raw, status = (restore_note(0x643 + i, value) for i, value in enumerate((22, 0x2100, 4, 0x40)))
+        final = restore_note(0x643, 43)
+        bad = late.copy()
+        bad[-1] = restore_note(0x63e, 4)
+        for prefix in ([*late, stage], [*bad, final], [*early, final]):
+            result, ok = self.pfifo_verdict([*prefix, *tail])
+            self.assertFalse(ok)
+            self.assertNotIn("RM_QUARANTAINE", result)
+        for extra in ([stage, stage], [restore_note(0x643, 0)], [restore_note(0x643, 44)], [stage + "x"],
+                      [status], [reg, raw], [stage, reg], [stage, raw], [stage, raw, reg], [stage, reg, raw, status],
+                      [stage, status], [restore_note(0x643, 12), restore_note(0x646, 0)],
+                      [stage, reg, restore_note(0x645, 0xffffffff)], [stage, restore_note(0x644, 0x800004), raw],
+                      [stage, restore_note(0x644, 0x2101), raw], [stage, reg, sample(0x123, 0), raw],
+                      [restore_note(0x640, 2), restore_note(0x641, 0x1fec10), restore_note(0x642, 0), stage]):
+            result, ok = self.pfifo_verdict([*early, *extra, *tail])
+            self.assertFalse(ok)
+            for key in ("RM_QUARANTAINE", "RM_PFIFO_RC", "RM_PFIFO_ETAPE", "RM_PFIFO_STATUT_RM",
+                        "RM_PFIFO_REGISTRE", "RM_PFIFO_VALEUR", "RM_PFIFO_PHASE_LISTE"):
+                self.assertNotIn(key, result)
+
     def test_gr_requires_its_own_client_and_both_fifo_returns(self):
         lines = self.gr_log()
         mode = "gp104-rm-gr"

@@ -659,6 +659,7 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
             .map_err(|_| status::NO_MEMORY)?;
         let e = &mut self.engine;
         let table = &mut self.channels;
+        let mut probe = gp104_private::Probe::new();
         let handles = gp104_private::Handles::new();
         let (phys, size) = gp104_private::create_group(e, table, &buffers, &handles)?;
         let group = table.group(CLIENT, TSG).unwrap();
@@ -683,14 +684,16 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
             let bytes = 2 * Bar1::PAGE;
             let ring = e.alloc_vram(bytes, Bar1::PAGE).ok_or(status::NO_MEMORY)?;
             let saved = saved_main_signature(&self.mock, e.gr_ctx_vram);
-            gp104_private::map_channel(e, table, &buffers, ring, bytes, &handles)?;
+            gp104_private::map_channel(e, table, &buffers, ring, bytes, &handles, &mut probe)?;
             assert!(buffers.verify_private(&Self::gr_view(e, table), ring, saved));
         } else {
             // Two GPFIFO pages, input/output and the five Pascal packet pages.
             let user = plan.binding().projection.user_region();
             let size_bytes = PAGES.push + Bar1::PAGE - FIFO_VA;
             assert!(user.last >= user.base + size_bytes - 1);
-            gp104_private::map_channel(e, table, &buffers, user.base, size_bytes, &handles)?;
+            gp104_private::map_channel(
+                e, table, &buffers, user.base, size_bytes, &handles, &mut probe,
+            )?;
         }
         let obj = table.object(CLIENT, COMPUTE).unwrap();
         assert_eq!((obj.class, obj.engine), (0xc1c0, 1));

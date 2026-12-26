@@ -167,15 +167,29 @@ impl Space {
     }
 }
 
-pub(super) fn unbind_slot(e: &LiveEngine, chid: u32) -> Result<(), i32> {
+// Record the value that failed the comparison, never a later readback.
+fn slot_matches(e: &LiveEngine, reg: u32, expected: u32, sample: &mut Option<(u32, u32)>) -> bool {
+    let value = e.read_pri_register(reg);
+    if value == Some(expected) {
+        return true;
+    }
+    *sample = value.map(|v| (reg, v));
+    false
+}
+
+pub(super) fn unbind_slot(
+    e: &LiveEngine,
+    chid: u32,
+    sample: &mut Option<(u32, u32)>,
+) -> Result<(), i32> {
     // _nv027719rm. Never clear another channel's interrupts.
-    if e.read_pri_register(0x2100) != Some(0) {
+    if !slot_matches(e, 0x2100, 0, sample) {
         return Err(-5);
     }
     e.exec_legacy_mmio_checked(legacy_fifo::ccsr_unbind_mmio(chid))
         .map_err(|_| -5)?;
     e.flush_bus_checked().map_err(|_| -5)?;
-    if e.read_pri_register(ccsr(chid)) != Some(0) {
+    if !slot_matches(e, ccsr(chid), 0, sample) {
         return Err(-116);
     }
     Ok(())
@@ -262,7 +276,13 @@ fn prepare_image(e: &LiveEngine, r: Route, base: u64) -> Result<(), i32> {
 }
 
 #[inline(never)]
-pub(super) fn bind_slot(e: &LiveEngine, chid: u32, runlist: u8, instance: u64) -> Result<(), i32> {
+pub(super) fn bind_slot(
+    e: &LiveEngine,
+    chid: u32,
+    runlist: u8,
+    instance: u64,
+    sample: &mut Option<(u32, u32)>,
+) -> Result<(), i32> {
     // _nv027684rm, then _nv027689rm via KernelFifo+2d0. On GP104
     // the table resolves to _nv040207rm (0x400).
     let instance = ccsr_binding(instance, Aperture::Video).map_err(|_| -22)?;
@@ -270,11 +290,16 @@ pub(super) fn bind_slot(e: &LiveEngine, chid: u32, runlist: u8, instance: u64) -
         .map_err(|_| -5)?;
     let reg = legacy_fifo::ccsr_status_reg(chid);
     let status = || e.read_pri_register(reg).ok_or(-5);
-    if (status()? >> 16) & 15 != u32::from(runlist) || e.read_pri_register(ccsr(chid)) != Some(0) {
+    let selected = status()?;
+    if (selected >> 16) & 15 != u32::from(runlist) {
+        *sample = Some((reg, selected));
+        return Err(-116);
+    }
+    if !slot_matches(e, ccsr(chid), 0, sample) {
         return Err(-116);
     }
     e.write_pascal_register(u64::from(ccsr(chid)), instance)?;
-    if e.read_pri_register(ccsr(chid)) != Some(instance) {
+    if !slot_matches(e, ccsr(chid), instance, sample) {
         return Err(-116);
     }
     e.write_pascal_register(
@@ -287,6 +312,7 @@ pub(super) fn bind_slot(e: &LiveEngine, chid: u32, runlist: u8, instance: u64) -
     if (raw >> 16) & 15 != u32::from(runlist)
         || nv_rs_core::mmu::gv100_channel::channel_status_flags(raw) & 0x1c != 0
     {
+        *sample = Some((reg, raw));
         return Err(-116);
     }
     Ok(())
@@ -295,7 +321,7 @@ pub(super) fn bind_slot(e: &LiveEngine, chid: u32, runlist: u8, instance: u64) -
 #[inline(never)]
 fn verify_arm(e: &LiveEngine, r: Route, base: u64) -> Result<(), i32> {
     verify_image(e, r, base)?;
-    verify_slot(e, r.chid, r.runlist, r.instance)
+    verify_slot(e, r.chid, r.runlist, r.instance, &mut None)
 }
 
 pub(super) fn verify_slot(
@@ -303,17 +329,21 @@ pub(super) fn verify_slot(
     chid: u32,
     runlist: u8,
     instance: u64,
+    sample: &mut Option<(u32, u32)>,
 ) -> Result<(), i32> {
     let instance = ccsr_binding(instance, Aperture::Video).map_err(|_| -22)?;
     let status = e
         .read_pri_register(legacy_fifo::ccsr_status_reg(chid))
         .ok_or(-5)?;
-    if e.read_pri_register(ccsr(chid)) != Some(instance)
-        || (status >> 16) & 15 != u32::from(runlist)
+    if !slot_matches(e, ccsr(chid), instance, sample) {
+        return Err(-116);
+    }
+    if (status >> 16) & 15 != u32::from(runlist)
         // List 0 stays suspended throughout the private GR cycle. On
         // dedicated CE lists 3 and 8 may be normal scheduled states.
         || (runlist == 0 && nv_rs_core::mmu::gv100_channel::channel_status_flags(status) & 0x1c != 0)
     {
+        *sample = Some((legacy_fifo::ccsr_status_reg(chid), status));
         return Err(-116);
     }
     Ok(())
@@ -608,7 +638,7 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
         verify_port(&mut e, r)?;
         self.phase = Phase::Arming;
         e.tracked_channels.push(r.chid).ok_or(-12)?;
-        bind_slot(&e, r.chid, r.runlist, r.instance)?;
+        bind_slot(&e, r.chid, r.runlist, r.instance, &mut None)?;
         self.phase = Phase::Bound;
         self.authority.bound(r, base)?;
         verify_arm(&e, r, base)?;
@@ -659,7 +689,7 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
             // _nv028267rm: stop admission and preempt before withdrawing
             // the list. A failed submit can still have reached PFIFO.
             verify_port(&mut e, r)?;
-            verify_slot(&e, r.chid, r.runlist, r.instance)?;
+            verify_slot(&e, r.chid, r.runlist, r.instance, &mut None)?;
             if e.tracked_channels.as_slice().last() != Some(&r.chid) {
                 return Err(-116);
             }
@@ -672,8 +702,8 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
             // both PFIFO samples while CCSR still points at this instance.
             // verify_vacant_slot repeats the veto after withdrawal.
             check_idle_samples(&e, r.runlist, r.pbdma)?;
-            verify_slot(&e, r.chid, r.runlist, r.instance)?;
-            unbind_slot(&e, r.chid)?;
+            verify_slot(&e, r.chid, r.runlist, r.instance, &mut None)?;
+            unbind_slot(&e, r.chid, &mut None)?;
             self.authority.withdrawn(r)?;
         }
         if self.authority.current()? != self.port {
