@@ -2275,17 +2275,21 @@ impl Table<DefaultAlloc> {
 
 impl<A: RmAlloc> Table<A> {
     pub const fn new_in() -> Self {
+        // Preserve separate small initializations when this table is
+        // built on the kernel stack. Coalescing adjacent empty slabs
+        // can otherwise produce a forbidden call to memset.
+        use core::hint::black_box;
         Self {
-            groups: Slab::new(),
-            shares: Slab::new(),
-            channels: Slab::new(),
-            objects: Slab::new(),
+            groups: black_box(Slab::new()),
+            shares: black_box(Slab::new()),
+            channels: black_box(Slab::new()),
+            objects: black_box(Slab::new()),
             unique: 0,
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
-            retired_userds: DynVec::new(),
-            roots: Slab::new(),
-            uvm_pins: Slab::new(),
-            deferred_instances: Slab::new(),
+            retired_userds: black_box(DynVec::new()),
+            roots: black_box(Slab::new()),
+            uvm_pins: black_box(Slab::new()),
+            deferred_instances: black_box(Slab::new()),
         }
     }
 

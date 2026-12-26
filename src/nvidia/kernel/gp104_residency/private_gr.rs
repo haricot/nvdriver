@@ -122,9 +122,12 @@ fn alloc_channel(
     internal: &dyn Fn(u32, u32) -> Option<u32>,
 ) -> Result<(), NvStatus> {
     let gpu = e.gpu_id;
-    let mut params = [core::hint::black_box(0u8); channel::CHANNEL_PARAMS];
-    le::idx::put_u64(&mut params, 8, FIFO_VA);
-    le::idx::put_u32(&mut params, 0x10, pascal::ENTRIES);
+    // A runtime word fill avoids a kernel memset relocation for these
+    // fixed ABI buffers. Flattening borrows the same storage.
+    let mut words = [core::hint::black_box(0u64).to_le_bytes(); channel::CHANNEL_PARAMS / 8];
+    let params = words.as_flattened_mut();
+    le::idx::put_u64(params, 8, FIFO_VA);
+    le::idx::put_u32(params, 0x10, pascal::ENTRIES);
     rm_ok(table.channel_alloc(
         e,
         &mut NoOs,
@@ -142,7 +145,7 @@ fn alloc_channel(
             allow_sysmem_userd: false,
             owner: channel::IsolationId(1),
             userd_owner: channel::UserdFileOwner(1),
-            params: &mut params,
+            params,
             internal,
         },
     ))?;
@@ -181,13 +184,14 @@ fn alloc_channel(
 fn promote(e: &mut LiveEngine, table: &mut Channels, buffers: &Buffers) -> Result<(), NvStatus> {
     let phys = buffers.group.1.start;
     let size = e.gr_ctx_sizes[0].size;
-    let mut promote = [core::hint::black_box(0u8); 560];
-    le::idx::put_u32(&mut promote, 16, CHANNEL);
-    le::idx::put_u32(&mut promote, 40, 1);
-    le::idx::put_u64(&mut promote, 48, phys);
-    le::idx::put_u64(&mut promote, 56, buffers.group.0);
-    le::idx::put_u64(&mut promote, 64, size);
-    rm_ok(table.promote_ctx(e, CLIENT, &promote))?;
+    let mut words = [core::hint::black_box(0u64).to_le_bytes(); 560 / 8];
+    let promote = words.as_flattened_mut();
+    le::idx::put_u32(promote, 16, CHANNEL);
+    le::idx::put_u32(promote, 40, 1);
+    le::idx::put_u64(promote, 48, phys);
+    le::idx::put_u64(promote, 56, buffers.group.0);
+    le::idx::put_u64(promote, 64, size);
+    rm_ok(table.promote_ctx(e, CLIENT, promote))?;
 
     Ok(())
 }
@@ -458,7 +462,21 @@ pub(crate) fn cycle(
     saved: (u32, u32),
     mut verify: impl FnMut(&LiveEngine, Boundary) -> Result<(), i32>,
 ) -> Result<Observation, i32> {
-    let mut t = Channels::new_in();
+    // Keep ownership and drop of the complete RM table in their own
+    // stack frame. Only this call can borrow it and no handle escapes.
+    let mut table = Channels::new_in();
+    with_table(e, &mut table, b, floor, saved, &mut verify)
+}
+
+#[inline(never)]
+fn with_table(
+    e: &mut LiveEngine,
+    t: &mut Channels,
+    b: &Buffers,
+    floor: u64,
+    saved: (u32, u32),
+    verify: &mut impl FnMut(&LiveEngine, Boundary) -> Result<(), i32>,
+) -> Result<Observation, i32> {
     let control_floor = e.vram_floor;
     let start = b.globals[2].1.start;
     if e.gr_ctx_vram != b.globals[0].1.end
@@ -490,12 +508,12 @@ pub(crate) fn cycle(
     e.vram_floor = floor;
     e.vram_cursor = start;
     let handles = Handles::new();
-    create_group(e, &mut t, b, &handles).map_err(|_| -116)?;
+    create_group(e, t, b, &handles).map_err(|_| -116)?;
     let ring = e.alloc_vram(RING_BYTES, PAGE).ok_or(-28)?;
     clear(e, ring, b.group.1.start, None)?;
-    map_channel(e, &mut t, b, ring, RING_BYTES, &handles).map_err(|_| -116)?;
+    map_channel(e, t, b, ring, RING_BYTES, &handles).map_err(|_| -116)?;
     verify(e, Boundary::Prepared)?;
-    let member = verify_image(e, &t, b, ring, saved)?;
+    let member = verify_image(e, t, b, ring, saved)?;
     let root = e.rm_default_pdb;
     let obs = Observation {
         instance: member.instance_address,
@@ -508,7 +526,7 @@ pub(crate) fn cycle(
     publish_parked(e, member)?;
     slot::check_parked_routes(e)?;
     verify(e, Boundary::Withdrawn)?;
-    verify_image(e, &t, b, ring, saved)?;
+    verify_image(e, t, b, ring, saved)?;
     if e.rm_default_pdb != root || e.vram_cursor != obs.instance || e.vram_floor != floor {
         return Err(-116);
     }
