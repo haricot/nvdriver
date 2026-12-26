@@ -72,6 +72,12 @@ mod scheduled {
         Cursor,
         Pending,
         Busy,
+        Selector,
+        Lane,
+        Engine,
+        Transition,
+        Preempt,
+        Unreadable,
         Submit,
     }
 
@@ -171,7 +177,17 @@ mod scheduled {
                 assert_eq!(m.plain_regs[&reg], 0);
                 assert_eq!(m.ccsr_unbinds.last(), Some(&reg));
                 assert_eq!(m.ccsr_disables.last(), Some(&(reg + 4)));
+                // INST unbind leaves the selector in the mock. Explicit
+                // zero samples are needed before clearing tables, after
+                // removal, and on both sides of a successful continuation.
+                // Never clear the backing word to simulate a driver write.
+                assert_eq!(m.plain_regs[&(reg + 4)], 5 << 16);
+                assert_eq!(m.ccsr_writes.last(), Some(&(reg, 0)));
+                let samples = m.read_seq.entry(reg + 4).or_default();
+                assert!(samples.is_empty());
+                samples.extend([0; 2]);
                 if self.fault == Fault::None {
+                    samples.extend([0; 2]);
                     assert_eq!(m.runlist_writes.last(), Some(&(0x2274, 5 << 20)));
                 }
             });
@@ -203,7 +219,23 @@ mod scheduled {
             }
             io.plain_regs
                 .insert(0x800018, u32::from(fault == Fault::Busy));
-            io.plain_regs.insert(0x80001c, 0);
+            io.plain_regs.insert(
+                0x80001c,
+                match fault {
+                    Fault::Selector => 5 << 16,
+                    Fault::Unreadable => 0xbad0_0001,
+                    _ => 0,
+                },
+            );
+            io.plain_regs
+                .insert(0x2638, u32::from(fault == Fault::Preempt) << 5);
+            io.plain_regs
+                .insert(0x3088, u32::from(fault == Fault::Lane) << 15);
+            io.plain_regs
+                .insert(0x2668, u32::from(fault == Fault::Engine) << 31);
+            if fault == Fault::Transition {
+                io.read_seq.entry(0x2668).or_default().extend([0, 1 << 13]);
+            }
             io.plain_regs
                 .insert(0x22ac, u32::from(fault == Fault::Pending) << 20);
             io.runlist_writes.len()
@@ -235,8 +267,14 @@ mod scheduled {
         });
         let expected = match fault {
             Fault::None => Ok(()),
-            Fault::Busy | Fault::Pending => Err(-16),
-            Fault::Submit => Err(-5),
+            Fault::Busy
+            | Fault::Pending
+            | Fault::Selector
+            | Fault::Lane
+            | Fault::Engine
+            | Fault::Transition
+            | Fault::Preempt => Err(-16),
+            Fault::Submit | Fault::Unreadable => Err(-5),
             _ => Err(-116),
         };
         assert_eq!(result, expected, "{fault:?}");
@@ -250,11 +288,21 @@ mod scheduled {
         assert!(!m.engine.tracked_channels.as_slice().contains(&3));
         if !matches!(
             fault,
-            Fault::Cursor | Fault::Redirect | Fault::Busy | Fault::Pending
+            Fault::Cursor
+                | Fault::Redirect
+                | Fault::Busy
+                | Fault::Pending
+                | Fault::Selector
+                | Fault::Lane
+                | Fault::Engine
+                | Fault::Transition
+                | Fault::Preempt
+                | Fault::Unreadable
         ) {
             board.peer.completed(copies * 2);
         }
         m.mock.with(|io| {
+            assert!(io.read_seq.values().all(|q| q.is_empty()));
             let writes = &io.runlist_writes[before..];
             if fault == Fault::Submit {
                 assert_eq!(writes.len(), 4);
@@ -295,6 +343,12 @@ mod scheduled {
                     Fault::Pending,
                     Fault::Redirect,
                     Fault::Busy,
+                    Fault::Selector,
+                    Fault::Lane,
+                    Fault::Engine,
+                    Fault::Transition,
+                    Fault::Preempt,
+                    Fault::Unreadable,
                     Fault::Ring,
                     Fault::Push,
                     Fault::Root,

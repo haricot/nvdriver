@@ -15,7 +15,7 @@ use crate::gp104_residency::compute::{
 };
 use core::cell::RefCell;
 use nv_rs_core::{
-    fifo::{ccsr_binding, RunlistChannel},
+    fifo::{ccsr_binding, load, preempt, RunlistChannel},
     gpu::gp10x_activation::Plan,
     mmu::v2_map::{encode_v2_pte, PAGE_4K as PAGE},
     rmapi::{channel::PageDir, channel_image::PdbWords},
@@ -289,6 +289,38 @@ fn verify_ccsr(e: &LiveEngine, r: Route) -> Result<(), i32> {
     Ok(())
 }
 
+// Additional Max-Q veto at both ends of a private reservation. Match
+// gp104_window::scan_empty_channels for the borrowed slot and list.
+// _nv027719rm clears INST only. Never infer the _nv028206rm status
+// word from that write or try to clear a lingering selector here.
+#[inline(never)]
+fn verify_vacant(e: &LiveEngine, r: Route) -> Result<(), i32> {
+    let read = |reg| e.read_pri_register(reg).ok_or(-5);
+    let list = u32::from(r.runlist);
+    if read(preempt::PREEMPT)? != 0
+        || read(legacy_fifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE + 8 * list)? != 0
+        || read(ccsr(r))? != 0
+        || read(legacy_fifo::ccsr_status_reg(r.chid))? != 0
+        || read(preempt::PREEMPT)? != 0
+    {
+        return Err(-16);
+    }
+    // The pinned Max-Q publication (load_gp104::validate_records) has
+    // FIFO tag == list for the two private routes. Repeat the passive
+    // _nv027923rm / _nv027859rm samples as in gp104_fifo_observe.
+    // These can veto retirement, never replace Exclusive::idle.
+    for _ in 0..2 {
+        if read(preempt::PREEMPT)? != 0
+            || read(load::PBDMA_STATUS + 4 * u32::from(r.pbdma))? & (1 << 15) != 0
+            || read(load::ENGINE_STATUS + 8 * list)? & 0x8000_e000 != 0
+            || read(preempt::PREEMPT)? != 0
+        {
+            return Err(-16);
+        }
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn verify_port(e: &mut LiveEngine, r: Route) -> Result<(), i32> {
     if e.arch_mode != EngineArchMode::Pascal(ChipId::Gp104)
@@ -416,14 +448,10 @@ impl<'a, 'e> Scheduler<'a, 'e> {
                 .iter()
                 .any(|t| t.tsg_id == port.tsg || t.runlist == port.runlist)
             || e.runlist_pending[usize::from(port.runlist)] != [false; 2]
-            || e.read_pri_register(0x2284 + 8 * u32::from(port.runlist))
-                .ok_or(-5)?
-                & (1 << 20)
-                != 0
-            || e.read_pri_register(ccsr(route)) != Some(0)
         {
             return Err(-16);
         }
+        verify_vacant(&e, route)?;
         e.runlist_buffer(u32::from(route.runlist))
             .map_err(|_| -16)?;
         if !e.tracked_tsgs.reserve_one() || !e.tracked_channels.reserve_one() {
@@ -461,9 +489,9 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
             return Err(-116);
         }
         match (&self.phase, base) {
-            (Phase::Fresh | Phase::Removed, None)
-                if e.vram_cursor == r.instance + BYTES
-                    && e.read_pri_register(ccsr(r)) == Some(0) => {}
+            (Phase::Fresh | Phase::Removed, None) if e.vram_cursor == r.instance + BYTES => {
+                verify_vacant(&e, r)?;
+            }
             (Phase::Submitted, Some(addr)) => verify_arm(&e, r, addr)?,
             _ => return Err(-16),
         }
@@ -482,9 +510,10 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
         }
         let mut e = self.engine.try_borrow_mut().map_err(|_| -16)?;
         verify_port(&mut e, r)?;
-        if e.vram_cursor != r.instance + BYTES || e.read_pri_register(ccsr(r)) != Some(0) {
+        if e.vram_cursor != r.instance + BYTES {
             return Err(-116);
         }
+        verify_vacant(&e, r)?;
         self.base = Some(base);
         self.phase = Phase::Mapping;
         let space = Space(r.instance);
@@ -571,6 +600,9 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
         if self.authority.current()? != self.port {
             return Err(-116);
         }
+        // Stay Withdrawing with tables, queue pin and allocator cursor
+        // retained if any part of the empty profile cannot be observed.
+        verify_vacant(&e, r)?;
         Space(r.instance).clear(&mut e)?;
         if prior != Phase::Mapping {
             if let Some(rl) = e.tsg_runlist_of(r.tsg) {
