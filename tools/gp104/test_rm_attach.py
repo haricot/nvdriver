@@ -1,6 +1,7 @@
 """Offline checks of RM ioctl envelopes, ordering, rejection and descriptor cleanup."""
 import contextlib
 import ctypes
+import io
 import json
 import os
 from pathlib import Path
@@ -111,6 +112,34 @@ class RmAttach(unittest.TestCase):
         self.assertEqual(data["attached"], [[], [256], []])
         rm.validate(json.loads(json.dumps(data)))
 
+    def test_only_explicit_runtime_pair_can_select_reserve(self):
+        output = io.StringIO()
+        with mock.patch.object(rm, "measure", return_value={}) as measure, \
+                contextlib.redirect_stdout(output):
+            for args in ([], ["--runtime"], ["--runtime", "--reserve-compute"]):
+                rm.main(args)
+            self.assertEqual(measure.call_args_list, [
+                mock.call(runtime=False, reserve_compute=False),
+                mock.call(runtime=True, reserve_compute=False),
+                mock.call(runtime=True, reserve_compute=True),
+            ])
+            measure.reset_mock()
+            for args in (["--reserve-compute"], ["--reserve-compute", "--runtime"],
+                         ["--runtime", "--runtime"], ["--runtime", "--reserve"],
+                         ["--runtime", "--reserve-compute", "--reserve-compute"]):
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, "unexpected arguments"):
+                    rm.main(args)
+            measure.assert_not_called()
+        self.assertEqual(output.getvalue(), "{}\n" * 3)
+
+    def test_invalid_profiles_do_not_read_the_host(self):
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError), \
+                mock.patch.object(os, "geteuid", side_effect=AssertionError):
+            for call in (rm.profile, rm.measure):
+                for args in ((False, True), (True, 1), (1, False), (True, "N"), (None, False)):
+                    with self.subTest(call=call, args=args), self.assertRaisesRegex(ValueError, "invalid profile"):
+                        call(*args)
+
     def test_report_requires_the_real_open_and_cleanup(self):
         import report
         prefix = "nvidia_rs 0000:01:00.0: "
@@ -206,13 +235,14 @@ class RmAttach(unittest.TestCase):
             if path.name == "cmdline":
                 return ("systemd.unit=multi-user.target module_blacklist=nvidia,nvidia_drm,"
                         "nvidia_uvm,nvidia_modeset,nvidia_peermem,nouveau")
-            return "N" if path.name == "gp104_rm_attach_check" else rm.PARAMETERS[path.name]
+            return wrong if path.name == name else rm.PARAMETERS[path.name]
 
         with mock.patch.object(os, "geteuid", return_value=0), \
                 mock.patch.object(Path, "exists", return_value=False), \
-                mock.patch.object(Path, "read_text", read), \
-                self.assertRaisesRegex(ValueError, "gp104_rm_attach_check"):
-            rm.measure()
+                mock.patch.object(Path, "read_text", read):
+            for name, wrong in (("gp104_rm_attach_check", "N"), ("gp104_rm_reserve_compute", "Y")):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                    rm.measure()
 
 
 if __name__ == "__main__":

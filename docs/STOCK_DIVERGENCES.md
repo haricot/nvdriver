@@ -196,6 +196,17 @@ markers alone do not attest successful retirement or CUDA coherence.
 Physical qualification of this cold profile and independent confirmation
 of firmware exclusions on the GX501 remain open.
 
+The Laboratory mode `gp104-rm-reserve` requires its own local confirmation
+after an isolated control and two visible keyboard signals. It selects the
+parameter explicitly and checks it before and after the RM client. The
+decoder requires both page numbers in order between the ACR placement
+and step 3. It checks the signed scrub window, a stable FwSec interval
+strictly below the claim, WPR and VPR, the separate client record and
+the final retirement and worker stop. The scrub masks alone never attest
+the final seven-list return. Only the complete sequence yields
+`RM_RESERVATION_13MIO=PASS`. The normal `gp104-rm-runtime` mode still
+requires the parameter off and rejects the extra pair.
+
 Preallocated storage retains the reservation, firmware and SEC2 queues
 through FECS discovery and RM shutdown. The production Linux image pair
 requires the PMU unload reply `0x1d`, released WPR1 and verified retirement

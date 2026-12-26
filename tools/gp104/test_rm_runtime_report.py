@@ -1,6 +1,8 @@
 """Replay the private control session with synthetic words, without device access."""
 from copy import deepcopy
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 import report
@@ -105,6 +107,7 @@ def restore_note(key, value):
 
 class RuntimeReport(unittest.TestCase):
     def setUp(self):
+        self.path = Path(self.enterContext(TemporaryDirectory()))
         trial = client.RuntimeClient()
         trial.setUp()
         self.addCleanup(trial.doCleanups)
@@ -114,9 +117,83 @@ class RuntimeReport(unittest.TestCase):
                       "fb.aperture": "3 3238002688 3246297087",
                       "rm-runtime.json": json.dumps(self.data)}
 
-    def verdict(self, lines, *, live=False, **override):
+    def verdict(self, lines, *, live=False, reserve_compute=False, **override):
         files = {**self.files, **override}
-        return report.rm_runtime_verdict(lambda k: files.get(k, ""), lines, live=live)
+        return report.rm_runtime_verdict(lambda k: files.get(k, ""), lines, live=live,
+                                         reserve_compute=reserve_compute)
+
+    def reserve_log(self):
+        boot = transcript()
+        begin = boot.index(restore_note(3, 0))
+        pair = [restore_note(0x601, 0x001fe200), restore_note(0x602, 0x001fef00)]
+        return [*boot[:7], *scrub_window(witnesses=True, pmc_echo=0x08000000),
+                *boot[7:begin], *pair, *boot[begin:-2],
+                restore_note(0x500, 0x00fffe02), restore_note(0x501, 0), *boot[-2:]]
+
+    def test_only_the_explicit_reserve_profile_accepts_both_physical_pages(self):
+        lines = self.reserve_log()
+        reserve = dict(self.data, profile="gp104-rm-reserve")
+        path = self.path
+        for name, value in self.files.items():
+            (path / name).write_text(value)
+        (path / "kernel.log").write_text("\n".join(lines))
+        mode = "gp104-rm-reserve"
+        self.assertFalse(report.verdict(path, "gp104-rm-runtime", live=True)[1])
+        self.assertFalse(report.verdict(path, mode, live=True)[1])
+        record = path / "rm-reserve.json"
+        record.write_text(json.dumps(reserve))
+        self.assertFalse(report.verdict(path, mode, live=True)[1])
+        (path / "rm-runtime.json").unlink()
+        result, ok = report.verdict(path, mode, live=True)
+        self.assertTrue(ok)
+        self.assertEqual(result["RM_RESERVATION_13MIO"], "PASS")
+        self.assertEqual(result["RM_RESERVATION_DEBUT"], "0x1fe200000")
+        self.assertEqual(result["RM_RESERVATION_FIN_EXCLUE"], "0x1fef00000")
+        self.assertEqual(result["RM_FWSEC"], "[0x1d300000,0x1fd300000)")
+        self.assertEqual(result["RM_SCRUB_LISTES_RESTITUEES"], "7/7")
+        self.assertEqual(result["LISTES_RESTITUEES"], "7/7")
+        self.assertEqual(result["COHERENCE_CUDA"], "NON_MESUREE")
+        record.write_text(json.dumps(self.data))
+        self.assertFalse(report.verdict(path, mode)[1])
+
+    def test_reserve_rejects_missing_displaced_or_unretired_grants_even_in_archives(self):
+        lines = self.reserve_log()
+        client = {"rm-runtime.json": "", "rm-reserve.json": json.dumps(dict(self.data, profile="gp104-rm-reserve"))}
+
+        def accepted(log):
+            result, ok = self.verdict(log, reserve_compute=True, **client)
+            if not ok:
+                self.assertEqual(result["RM_RESERVATION_13MIO"], "NON_CONFIRMEE")
+                self.assertNotIn("LISTES_RESTITUEES", result)
+            return ok
+
+        self.assertTrue(accepted(lines))
+        # A cursor already in position needs no correction.
+        self.assertTrue(accepted(lines[:-4] + lines[-2:]))
+        start = lines.index(restore_note(0x601, 0x1fe200))
+        pair = lines[start:start + 2]
+        ordinary = lines[:start] + lines[start + 2:]
+        self.assertFalse(accepted(ordinary))
+        for i in range(len(ordinary) + 1):
+            if i != start:
+                self.assertFalse(accepted(ordinary[:i] + pair + ordinary[i:]))
+        for replacement in (pair[::-1], [restore_note(0x601, 0x1fe700), pair[1]],
+                            [pair[0], restore_note(0x602, 0x1feeff)]):
+            self.assertFalse(accepted(lines[:start] + replacement + lines[start + 2:]))
+        for i, line in enumerate(lines):
+            if ("4c52" in line or "4c470eb" in line or "4c470ed" in line or "4c470d1" in line
+                    or "4c470d5" in line or "4c470df" in line or "runtime stop" in line):
+                with self.subTest(line=line):
+                    for replacement in ([], [line, line], [line + "0"]):
+                        self.assertFalse(accepted(lines[:i] + replacement + lines[i + 1:]))
+        for key, invalid in ((0xd14, 0), (0xd55, 0), (0xd58, 1), (0xdf1, 0), (0xe10, 0x686001d4),
+                             (0xe0e, 0xbad001d3), (0xe0d, 0xffffffff)):
+            self.assertFalse(accepted([sample(key, invalid) if f"4c47{key:04x}" in s else s for s in lines]))
+        # Equal fields are insufficient at zero size, adjacency or overlap.
+        for size in (0, 0x1e0f, 0x1e10):
+            self.assertFalse(accepted([s.replace(" 00001e00", f" {size:08x}") for s in lines]))
+        self.assertFalse(accepted(lines[:7] + lines[lines.index(restore_note(2, 0)):]))
+        self.assertFalse(accepted(lines[:-2] + teardown_failure()[-2:]))
 
     def test_post_scrub_refusal_is_distinct_from_last_rm_step(self):
         lines = [*transcript()[:7], *scrub_window(witnesses=False),

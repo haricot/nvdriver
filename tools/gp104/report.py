@@ -1486,6 +1486,11 @@ def valid_fecs_size(size):
     return 0x1000 <= size <= 0x200000 and size % 256 == 0
 
 
+def fwsec_extent(size, base):
+    start = (base & 0xfffff) << 20
+    return start, start + ((size & 0xffff) << 20)
+
+
 def _boot_inventory(w, layout_pages):
     """Cross-check a single parked window. No inference about unobserved VRAM."""
     generation = w[0xe91] | w[0xe92] << 32
@@ -1506,14 +1511,10 @@ def _boot_inventory(w, layout_pages):
 
     # FwSec +ca8 flags can change without moving the exclusion. Compare
     # the decoded half-open ranges against one another and the GR floor.
-    def fwsec(size, base):
-        start = (base & 0xfffff) << 20
-        return start, start + ((size & 0xffff) << 20)
-
     main = w[0xe74] << 12
-    start, end = fwsec(w[0xe0f], w[0xe10])
+    start, end = fwsec_extent(w[0xe0f], w[0xe10])
     if (any(_pri_bad(w[k]) for k in range(0xe0d, 0xe11))
-            or (start, end) != fwsec(w[0xe0d], w[0xe0e]) or not start < end <= main):
+            or (start, end) != fwsec_extent(w[0xe0d], w[0xe0e]) or not start < end <= main):
         return None
 
     # MaxqAcrReservation includes the alignment gap above the SEC2
@@ -2216,7 +2217,29 @@ def rm_quarantined_stop(tail, context, result, *, wpr_return):
                   FECS_CONTEXT_BYTES=f"{context:#x}", BAR1_USERD="PASS", **detail)
 
 
-def rm_runtime_verdict(read, lines, *, live=False):
+def rm_reserve_window(notes, base, result):
+    """Cross-check the earlier scrub window, distinct from final RM retirement."""
+    hold = [*enumerate(RM_HOLD, 0xd10), (0xd17, 127), (0xd1a, 4096),
+            (0xdf0, 1), (0xd4d, 4096), (0xd4c, 127), (0xe00, 1)]
+    closed = [*enumerate([*RM_HOLD[-2::-1], 0, 0, 0, 0, 0], 0xd50),
+              (0xdf1, 0x35), (0xd5b, 1), (0xeb4, 1)]
+    ca8 = range(0xe0d, 0xe11)
+    keys = {k for k, _ in hold + closed} | set(ca8)
+    rows = [(k, v) for k, v in notes if k in keys]
+    if (rows[:len(hold)] != hold or rows[-len(closed):] != closed
+            or [k for k, _ in rows[len(hold):-len(closed)]] != list(ca8)):
+        return False
+    result["RM_SCRUB_LISTES_RESTITUEES"] = "7/7"
+    w = dict(rows)
+    start, end = fwsec_extent(w[0xe0f], w[0xe10])
+    if (any(_pri_bad(w[k]) for k in ca8) or not start < end < base
+            or (start, end) != fwsec_extent(w[0xe0d], w[0xe0e])):
+        return False
+    result["RM_FWSEC"] = f"[{start:#x},{end:#x})"
+    return True
+
+
+def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False):
     """Cross-check the pinned module's messages, worker and completed client.
 
     Only the new 4c52 steps belong to the initial RM path. The earlier
@@ -2227,6 +2250,10 @@ def rm_runtime_verdict(read, lines, *, live=False):
     result = dict(RM_RUNTIME_ACTIVATION="NON_DEMONTREE", RM_ETAPE="SONDE",
                   RM_CLIENT_CLOSE="NON_CONFIRME", RUNLIST_OWNERSHIP="NON_ETABLIE",
                   VRAM_OWNERSHIP="NON_ETABLIE", COHERENCE_CUDA="NON_MESUREE")
+    if reserve_compute:
+        # This profile has no legacy archives without post-scrub witnesses.
+        live = True
+        result["RM_RESERVATION_13MIO"] = "NON_CONFIRMEE"
 
     def step(n, value=0):
         return f"bringup note 4c52{n:04x} {value:08x}"
@@ -2266,6 +2293,8 @@ def rm_runtime_verdict(read, lines, *, live=False):
         elif msg.startswith(("bringup note 4c47007", "bringup note 4c47031", "bringup note 4c47032")):
             sequence.append(msg)
         elif msg.startswith(("bringup note 4c470d", "bringup note 4c470e")):
+            if reserve_compute and sequence != start:
+                bad_window = True
             if msg.startswith(("bringup note 4c470eb", "bringup note 4c470ec",
                                "bringup note 4c470ed", "bringup note 4c470d76")):
                 has_wpr = True
@@ -2298,9 +2327,15 @@ def rm_runtime_verdict(read, lines, *, live=False):
     # halves of the signed loader's inclusive readback to the reservation.
     end = 0x1fef00000
     shadow, protected, code = acr_placement(end)
+    # Reservation::install emits the four ACR addresses first. Only the
+    # cold, parked and matched SD-34 claim emits both half-open page bounds.
+    base = end - (13 << 20)
+    if reserve_compute and not rm_reserve_window(window, base, result):
+        return result, False
+    pages = [step(0x601, base >> 12), step(0x602, end >> 12)] if reserve_compute else []
     expected = [
         *start, step(2),
-        *addresses(0x320, shadow, end, protected, code), step(3),
+        *addresses(0x320, shadow, end, protected, code), *pages, step(3),
         sample(0x328, 0), sample(0x310, 0), *addresses(0x312, protected, code - 1),
         step(4, context), sample(0x7a, 1), sample(0x7b, 0),
         sample(0x72, 0x73c10001), sample(0x72, 0x73c10002),
@@ -2325,14 +2360,18 @@ def rm_runtime_verdict(read, lines, *, live=False):
         return result, False
     markers = {"identity": "verified", "rm-closed": "verified", "rm-apertures": "runtime",
                "claims": "0 1 3", "detached": BDF, "fb.aperture": f"3 {0xc1000000} {0xc17e8fff}"}
+    client, other = ("rm-reserve.json", "rm-runtime.json") if reserve_compute else ("rm-runtime.json", "rm-reserve.json")
     if (any(read(key) != val for key, val in markers.items())
-            or any(read(name) for name in ("lsfm", "console", "rm-attach.json"))):
+            or any(read(name) for name in ("lsfm", "console", "rm-attach.json", other))):
         return result, False
     try:
-        data = json.loads(read("rm-runtime.json"))
-        rm_client().validate_runtime(data)
+        data = json.loads(read(client))
+        rm_client().validate_runtime(data, reserve_compute=reserve_compute)
     except ValueError:
         return result, False
+    if reserve_compute:
+        result.update(RM_RESERVATION_13MIO="PASS", RM_RESERVATION_DEBUT=f"{base:#x}",
+                      RM_RESERVATION_FIN_EXCLUE=f"{end:#x}")
     result.update(RM_RUNTIME_ACTIVATION="PASS", RM_GPU_ID=f"0x{data['gpu_id']:08x}",
                   RM_WORKER_PID=data["workers"][1][0]["pid"], RM_CLIENT_IN_USE="0 1 0",
                   RM_CLIENT_CLOSE="PASS", RM_RUNTIME_STOP="PASS", DISPLAY_HANDOFF="PASS",
@@ -2350,8 +2389,8 @@ def verdict(directory, mode, *, live=False):
 
     result = dict.fromkeys(FIELDS, "NON_ATTEINT")
     lines = read("kernel.log").splitlines()
-    if mode == "gp104-rm-runtime":
-        return rm_runtime_verdict(read, lines, live=live)
+    if mode in ("gp104-rm-runtime", "gp104-rm-reserve"):
+        return rm_runtime_verdict(read, lines, live=live, reserve_compute=mode == "gp104-rm-reserve")
     messages = [m[1] for line in lines if (m := PREFIX.search(line))]
     events = [m for m in messages if m.startswith(("gp104 ", "bringup note 4c47"))]
     if mode == "gp104-rm-attach":

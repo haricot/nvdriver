@@ -6,7 +6,7 @@ led=/sys/class/leds/asus::kbd_backlight
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 uses_keyboard_signal() {
-    [[ ${mode:-} == @(pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach|gp104-rm-runtime) ]]
+    [[ ${mode:-} == @(pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach|gp104-rm-runtime|gp104-rm-reserve) ]]
 }
 
 health() {
@@ -45,7 +45,8 @@ lab_boot() {
 # The runtime and attach use the same private misc nodes. Enabling the
 # first owner also requires an explicit firmware operation and display loss.
 rm_probe_arguments() {
-    probe_args=(gp104_rm_reserve_compute=0 hardware_inventory=0 driver_version=580.178.04 strict_version_check=1
+    local reserve=0
+    probe_args=(hardware_inventory=0 driver_version=580.178.04 strict_version_check=1
                 gsp_abi=580 compat_chardev_major=0 NVreg_DeviceFileMode=0600)
     protection=0
     case "$mode" in
@@ -53,12 +54,17 @@ rm_probe_arguments() {
             runtime=0 handoff=0 resource_mode=--rm-attach
             probe_args+=(gp104_rm_attach_check=1)
             rm_options=() rm_limit=15s ;;
-        gp104-rm-runtime)
+        gp104-rm-runtime|gp104-rm-reserve)
             runtime=1 handoff=1 resource_mode=--rm-runtime
             probe_args+=(gp104_rm_runtime=1 gp104_rm_initial=1 gp104_nvdec_scrub=1)
-            rm_options=(--runtime) rm_limit=30s ;;
+            rm_options=(--runtime) rm_limit=30s
+            if [[ $mode == gp104-rm-reserve ]]; then
+                reserve=1
+                rm_options+=(--reserve-compute)
+            fi ;;
         *) fail "Profil RM inconnu" ;;
     esac
+    probe_args+=("gp104_rm_reserve_compute=$reserve")
 }
 
 verify_acr_images() {
@@ -85,7 +91,7 @@ verify_rm_inputs() {
         grep -q "^$flag:" <<<"$params" || fail "Module sans $flag"
     done
     if [[ $mode == gp104-rm-attach ]]; then return 0; fi
-    [[ $mode == gp104-rm-runtime ]] || fail "Profil RM inconnu"
+    [[ $mode == gp104-rm-@(runtime|reserve) ]] || fail "Profil RM inconnu"
     for flag in gp104_rm_initial gp104_rm_runtime gp104_nvdec_scrub gp104_display_handoff runtime_engines; do
         grep -q "^$flag:" <<<"$params" || fail "Module sans $flag"
     done
@@ -96,17 +102,18 @@ verify_rm_inputs() {
 
 verify_module_parameters() {
     local directory=$1 pair expected=N runtime=Y dma=N scan=N surface=N retained=N
-    local rm=N handoff=Y active=N diagnostic
+    local rm=N handoff=Y active=N reserve=N diagnostic
     if [[ ${2:-} == gp104-rm-attach ]]; then
         rm=Y runtime=N handoff=N
-    elif [[ ${2:-} == gp104-rm-runtime ]]; then
+    elif [[ ${2:-} == gp104-rm-@(runtime|reserve) ]]; then
         active=Y
+        if [[ $2 == gp104-rm-reserve ]]; then reserve=Y; fi
     fi
     if [[ $rm == Y || $active == Y ]]; then
         [[ $(<"$directory/hardware_inventory") == N ]] || fail "Diagnostic concurrent"
     fi
     if [[ $rm == Y || $active == Y || -e $directory/gp104_rm_reserve_compute ]]; then
-        [[ $(<"$directory/gp104_rm_reserve_compute") == N ]] || fail "Parameter gp104_rm_reserve_compute"
+        [[ $(<"$directory/gp104_rm_reserve_compute") == "$reserve" ]] || fail "Parameter gp104_rm_reserve_compute"
     fi
     for pair in gp104_rm_initial gp104_rm_runtime; do
         if [[ $active == Y || -e $directory/$pair ]]; then
@@ -228,10 +235,10 @@ last_status() {
     if [[ -s $path/result.log ]]; then
         cat "$path/result.log"
         if grep -q '^LAB_EXIT=' "$path/result.log"; then return 0; fi
-        if grep -qx 'MODE=gp104-rm-runtime' "$path/launch.log"; then
+        if grep -Eqx 'MODE=gp104-rm-(runtime|reserve)' "$path/launch.log"; then
             echo "Rapport RM incomplet. Ne pas relancer."
         fi
-    elif grep -Eqx 'MODE=gp104-rm-(attach|runtime)' "$path/launch.log"; then
+    elif grep -Eqx 'MODE=gp104-rm-(attach|runtime|reserve)' "$path/launch.log"; then
         echo "Rapport RM absent. Ne pas relancer."
     elif grep -Eqx 'MODE=(nvdec-(observe|capacity|qualification|scrub-trial)|gp104-(vram|acr|fecs|golden|residency)-check)' "$path/launch.log"; then
         echo "Rapport NVDEC absent. Aucune restitution confirmée. Ne pas relancer."
@@ -344,15 +351,23 @@ confirm_local() {
         echo "La carte peut rester indisponible jusqu’au redémarrage manuel, qui peut se bloquer."
         echo "Entrée seule pour annuler. Ne rien taper à l’aveugle."
         echo "CONFIRMATION_ECRAN=EN_ATTENTE"
-    elif [[ $mode == gp104-rm-runtime ]]; then
-        confirmation="OUI RM ACTIF"
+    elif [[ $mode == gp104-rm-@(runtime|reserve) ]]; then
         echo "Retrait de simpledrm dès la sonde. La console disparaît sans console de remplacement."
         echo "Première ouverture RM avec firmware NVDEC, SEC2, FECS et GR, écritures en VRAM et suspension des sept listes."
-        echo "La plage de contrôle de 8 Mio reste à confirmer sur cette carte. Aucune soumission CUDA."
+        if [[ $mode == gp104-rm-reserve ]]; then
+            confirmation="RESERVER 13 MIO"
+            token=RESERVATION_13MIO
+            echo "Réservation de 13 Mio de VRAM à froid. Les écritures de contrôle restent dans les 8 Mio supérieurs."
+            echo "Les 5 Mio supplémentaires restent sans écriture. Aucun transfert DMA de calcul. Aucune soumission CUDA."
+        else
+            confirmation="OUI RM ACTIF"
+            token=RM_ACTIF
+            echo "La plage de contrôle de 8 Mio reste à confirmer sur cette carte. Aucune soumission CUDA."
+        fi
         echo "La fermeture tentera de restituer les listes. Le pilote restera lié, sans récupération automatique."
         echo "Un écran noir ou un gel peut imposer un redémarrage manuel qui peut lui aussi se bloquer."
         echo "Garder une session root de secours indépendante ouverte. Entrée seule pour annuler. Ne rien saisir à l’aveugle."
-        echo "CONFIRMATION_RM_ACTIF=EN_ATTENTE"
+        echo "CONFIRMATION_${token}=EN_ATTENTE"
     elif [[ $mode == gp104-rm-attach ]]; then
         confirmation="OUI RM"
         echo "Ouverture RM sur la carte et lecture BAR0, avec conservation de simpledrm."
@@ -382,7 +397,7 @@ confirm_local() {
     if [[ $mode == pmu-observe ]]; then echo "CONFIRMATION_PMU=ACCEPTEE"; fi
     if [[ $mode == dma-observe ]]; then echo "CONFIRMATION_DMA=ACCEPTEE"; fi
     if [[ $mode == gp104-rm-attach ]]; then echo "CONFIRMATION_RM=ACCEPTEE"; fi
-    if [[ $mode == gp104-rm-runtime ]]; then echo "CONFIRMATION_RM_ACTIF=ACCEPTEE"; fi
+    if [[ $mode == gp104-rm-@(runtime|reserve) ]]; then echo "CONFIRMATION_${token}=ACCEPTEE"; fi
     if [[ $mode == scan-observe ]]; then echo "CONFIRMATION_ECRAN=ACCEPTEE"; fi
     if [[ $mode == surface-observe ]]; then echo "CONFIRMATION_EVO=ACCEPTEE"; fi
 }
@@ -397,7 +412,7 @@ start_user() {
     exec 8>"$state/prepare.lock"
     flock -n 8 || fail "Concurrent preparation or attempt"
     if [[ $mode != check && -s $state/last/launch.log ]] &&
-            grep -Eqx 'CONFIRMATION_RM(_ACTIF)?=ACCEPTEE' "$state/last/launch.log"; then
+            grep -Eqx 'CONFIRMATION_(RM(_ACTIF)?|RESERVATION_13MIO)=ACCEPTEE' "$state/last/launch.log"; then
         fail "Essai RM déjà confirmé. Conserver le rapport sans relancer."
     fi
     if [[ $mode != check && -s $state/last/launch.log ]] &&
@@ -463,7 +478,7 @@ start_user() {
                 fi
                 [[ ! -e $state/last ]] || fail "Essai déjà enregistré. Consulter le rapport."
             fi
-        elif [[ $mode == @(gp104-rm-attach|gp104-rm-runtime) ]]; then
+        elif [[ $mode == gp104-rm-@(attach|runtime|reserve) ]]; then
             [[ -z ${SSH_CONNECTION:-} && -t 0 && -t 1 && -t 2 ]] || fail "Console locale requise"
             verify_rm_inputs "$state/nvidia_rs.ko"
         else
@@ -489,7 +504,7 @@ start_user() {
     git merge-base --is-ancestor "$head" HEAD || fail "Unknown build"
     git diff --quiet "$head" HEAD -- . ':(exclude)tools/gp104/' ':(exclude)docs/GP104_MAXQ_LAB.md' ||
         fail "Driver or validation inputs changed. Run prepare."
-    if [[ $mode == gp104-rm-runtime ]]; then
+    if [[ $mode == gp104-rm-@(runtime|reserve) ]]; then
         echo "CONTROLES_REUSSIS=$lab_offline_passed/$lab_offline_total FACULTATIFS_OMIS=$lab_offline_skipped BUILD=$head"
     else
         echo "HORS_LIGNE=${lab_offline_total}/${lab_offline_total} BUILD=$head"
@@ -540,10 +555,12 @@ start_control() {
     if uses_keyboard_signal; then
         [[ -t 0 ]] || fail "Confirmation locale requise"
     fi
-    if [[ $mode == gp104-rm-runtime ]]; then
+    if [[ $mode == gp104-rm-@(runtime|reserve) ]]; then
         rm_local_control || fail "Console texte locale requise pour RM"
-        [[ ! -e $dir/rm-runtime.confirmed ]] || fail "Activation RM déjà confirmée"
     fi
+    [[ ! -e $dir/rm-runtime.confirmed && ! -L $dir/rm-runtime.confirmed &&
+       ! -e $dir/rm-reserve.confirmed && ! -L $dir/rm-reserve.confirmed ]] ||
+        fail "Essai RM déjà confirmé pour ce démarrage"
     if [[ $mode == inventory || $mode == handoff ]]; then
         parent=$PPID
         while (( parent > 1 )); do
@@ -590,9 +607,9 @@ start_control() {
             echo "Signal de fin sur Verr. Maj. Deux allumages, quatre secondes de pause, deux allumages."
         fi
         confirm_local
-        if [[ $mode == gp104-rm-runtime ]]; then
-            # The root-owned record binds consent to one boot, run and module.
-            printf '%s %s %s\n' "$run" "$head" "$digest" > "$dir/rm-runtime.confirmed"
+        if [[ $mode == gp104-rm-@(runtime|reserve) ]]; then
+            # Bind consent to this boot, profile, run and exact module.
+            printf '%s %s %s\n' "$run" "$head" "$digest" > "$dir/${mode#gp104-}.confirmed"
             sync -f "$dir"
         fi
     fi

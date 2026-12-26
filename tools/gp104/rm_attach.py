@@ -2,7 +2,7 @@
 
 The x86-64 envelopes are those of tools/check_rmapi_binary.py (580.178.04).
 The attached device and IN_USE lifetime are checked against the replacement's
-GpuTable and Node. In the runtime trial only, first open also waits for
+GpuTable and Node. In both runtime trials, first open also waits for
 the parked control worker. The caller must separately check its kernel
 stop message because close(2) cannot report the result of the final fput.
 """
@@ -44,6 +44,7 @@ PARAMETERS.update(gp104_rm_attach_check="Y", pci_target=BDF, bringup="0",
 RUNTIME_PARAMETERS = dict(PARAMETERS, gp104_rm_attach_check="N", gp104_rm_runtime="Y",
                           gp104_rm_initial="Y", runtime_engines="Y",
                           gp104_display_handoff="Y", gp104_nvdec_scrub="Y")
+RESERVE_PARAMETERS = dict(RUNTIME_PARAMETERS, gp104_rm_reserve_compute="Y")
 PF_KTHREAD = 0x00200000  # include/linux/sched.h
 
 
@@ -64,8 +65,20 @@ def valid_client(handle):
     return type(handle) is int and handle >> 20 == 0xc1d and handle != 0xc1d0f000
 
 
-def profile(runtime=False):
+def selected_profile(runtime, reserve_compute):
+    """The caller selects a profile independently of the observed module or JSON."""
+    require(type(runtime) is bool and type(reserve_compute) is bool
+            and (runtime or not reserve_compute), "invalid profile")
+    if reserve_compute:
+        return "gp104-rm-reserve", RESERVE_PARAMETERS
+    if runtime:
+        return "gp104-rm-runtime", RUNTIME_PARAMETERS
+    return "gp104-rm-attach", PARAMETERS
+
+
+def profile(runtime=False, reserve_compute=False):
     """Check cached PCI identity, apertures and active Laboratory configuration."""
+    _, parameters = selected_profile(runtime, reserve_compute)
     require(os.geteuid() == 0 and not int(Path("/proc/sys/kernel/tainted").read_text()) & 128,
             "root and healthy kernel required")
     args = Path("/proc/cmdline").read_text().split()
@@ -74,7 +87,6 @@ def profile(runtime=False):
     require("systemd.unit=multi-user.target" in args, "Laboratory only")
     for m in ("nvidia", "nvidia_drm", "nvidia_uvm", "nvidia_modeset", "nvidia_peermem", "nouveau"):
         require(m in excluded and not (MODULE.parent / m).exists(), m)
-    parameters = RUNTIME_PARAMETERS if runtime else PARAMETERS
     for name, value in parameters.items():
         require((MODULE / "parameters" / name).read_text().strip() == value, name)
     require((PCI / "driver").resolve(strict=True) == Path("/sys/bus/pci/drivers/nvidia_rs")
@@ -239,10 +251,11 @@ def validate(data):
         require(json.dumps(data[key]) == json.dumps(value), key)
 
 
-def validate_runtime(data):
+def validate_runtime(data, reserve_compute=False):
     """Validate the client's worker observations and all original control replies."""
+    expected, _ = selected_profile(True, reserve_compute)
     require(type(data) is dict and type(data.get("schema")) is int and data["schema"] == 2
-            and data.get("profile") == "gp104-rm-runtime", "runtime profile")
+            and data.get("profile") == expected, "runtime profile")
     record = data.copy()
     samples = record.pop("workers", None)
     require(type(samples) is list and len(samples) == 4, "runtime worker samples")
@@ -255,7 +268,7 @@ def validate_runtime(data):
     validate(record)
 
 
-def measure(runtime=False):
+def measure(runtime=False, reserve_compute=False):
     def stage(label):
         if runtime:
             print(f"GP104_RM_STAGE={label}", file=sys.stderr, flush=True)
@@ -266,8 +279,9 @@ def measure(runtime=False):
         data["workers"].append(workers)
         return identity
 
+    name, _ = selected_profile(runtime, reserve_compute)
     stage("profile")
-    initial = profile(runtime)
+    initial = profile(runtime, reserve_compute)
     irq, revision, bar0 = initial
     require(0 <= irq <= 0xffff and 0 <= revision < 255, "PCI metadata")
     if runtime:
@@ -303,9 +317,9 @@ def measure(runtime=False):
 
         probed()
         attached(0)
-        require(profile(runtime) == initial, "changed before attach")
+        require(profile(runtime, reserve_compute) == initial, "changed before attach")
         if runtime:
-            data.update(schema=2, profile="gp104-rm-runtime", workers=[])
+            data.update(schema=2, profile=name, workers=[])
             sample(False)
         stage("gpu-open")
         # No retry or additional ioctl on any failure. Last close retires the
@@ -340,18 +354,23 @@ def measure(runtime=False):
         attached(0)
         probed()
         data["freed"].append(free(fd, client, 0, client))
-    require(profile(runtime) == initial, "changed after detach")
+    require(profile(runtime, reserve_compute) == initial, "changed after detach")
     if runtime:
-        validate_runtime(data)
+        validate_runtime(data, reserve_compute)
     else:
         validate(data)
     stage("complete")
     return data
 
 
+def main(args):
+    require(args in ([], ["--runtime"], ["--runtime", "--reserve-compute"]), "unexpected arguments")
+    data = measure(runtime=bool(args), reserve_compute=len(args) == 2)
+    print(json.dumps(data, sort_keys=True))
+
+
 if __name__ == "__main__":
     try:
-        require(sys.argv[1:] in ([], ["--runtime"]), "unexpected arguments")
-        print(json.dumps(measure(runtime=len(sys.argv) == 2), sort_keys=True))
+        main(sys.argv[1:])
     except (OSError, ValueError, IndexError, struct.error) as error:
         sys.exit(str(error))

@@ -3,6 +3,7 @@ import contextlib
 import io
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import unittest
 
@@ -54,6 +55,49 @@ class Laboratory(unittest.TestCase):
 
     def write(self, name, text):
         (self.directory / name).write_text(text)
+
+    def test_worker_consumes_only_this_reservation_consent(self):
+        source = Path(__file__).with_name("laboratory.sh").read_text()
+        start = source.index('verified_live || fail "Missing isolated control"')
+        # Isolate the worker checks from the service, live probe and journal.
+        check = """
+            mode=$1 dir=. run=run head=head digest=digest
+            fail() { echo "$*"; exit 17; }
+            verified_live() { return 0; }
+            sync() { :; }
+        """ + source[start:source.index('out=$(mktemp', start)]
+
+        def verify(profile, expected):
+            result = subprocess.run(["bash", "-euc", check, "mock", "gp104-rm-" + profile],
+                                    cwd=self.directory, text=True, capture_output=True, timeout=4)
+            self.assertEqual(result.returncode, expected, (profile, result.stdout, result.stderr))
+
+        record = "run head digest\n"
+        marker = self.directory / "rm-reserve.confirmed"
+        runtime = self.directory / "rm-runtime.confirmed"
+        attempt = self.directory / "rm-reserve.attempt"
+        verify("reserve", 17)
+        runtime.write_text(record)
+        verify("reserve", 17)
+        verify("runtime", 0)
+        marker.write_text(record)
+        verify("reserve", 17)
+        verify("runtime", 17)
+        runtime.unlink()
+        verify("runtime", 17)
+        verify("attach", 17)
+        old = marker.rename(self.directory / "previous.confirmed")
+        marker.symlink_to(old)
+        verify("reserve", 17)
+        marker.unlink()
+        for field in ("run", "head", "digest"):
+            marker.write_text(record.replace(field, "old"))
+            verify("reserve", 17)
+        self.assertFalse(attempt.exists())
+        marker.write_text(record)
+        verify("reserve", 0)
+        self.assertTrue(marker.samefile(attempt))
+        verify("reserve", 17)
 
     def check_resources(self):
         with contextlib.redirect_stdout(io.StringIO()):

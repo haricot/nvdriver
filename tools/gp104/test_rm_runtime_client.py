@@ -24,15 +24,34 @@ class RuntimeClient(unittest.TestCase):
         self.addCleanup(self.wire.doCleanups)
         self.stderr = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
-    def run_client(self, samples=SAMPLES):
+    def measure_client(self, samples, reserve_compute):
         self.wire.issued, self.wire.opened, self.wire.closed = 0, [], []
-        with mock.patch.object(rm, "profile", return_value=(19, 0xa1, 0xdb000000)) as profile, \
-                mock.patch.object(rm, "runtime_workers", side_effect=samples), \
+        with mock.patch.object(rm, "runtime_workers", side_effect=samples), \
                 mock.patch.object(rm, "node", self.wire.descriptor), \
                 mock.patch.object(rm.fcntl, "ioctl", self.wire.reply):
-            data = rm.measure(runtime=True)
-            self.assertEqual(profile.call_args_list, [mock.call(True)] * 3)
+            return rm.measure(runtime=True, reserve_compute=reserve_compute)
+
+    def run_client(self, samples=SAMPLES, reserve_compute=False):
+        with mock.patch.object(rm, "profile", return_value=(19, 0xa1, 0xdb000000)) as profile:
+            data = self.measure_client(samples, reserve_compute)
+            self.assertEqual(profile.call_args_list, [mock.call(True, reserve_compute)] * 3)
             return data
+
+    def test_reserve_record_is_distinct_with_the_same_client_and_worker(self):
+        ordinary = self.run_client()
+        reserve = self.run_client(reserve_compute=True)
+        self.assertEqual(reserve, dict(ordinary, profile="gp104-rm-reserve"))
+        self.assertEqual(self.wire.issued, 19)
+        self.assertEqual(self.wire.closed, [rm.GPU, rm.CTL])
+        rm.validate_runtime(json.loads(json.dumps(reserve)), reserve_compute=True)
+        with self.assertRaises(ValueError):
+            rm.validate(reserve)
+        for data, flag in ((ordinary, True), (reserve, False), (reserve, 1), (ordinary, None),
+                           (dict(reserve, profile="gp104-rm-attach"), True),
+                           (dict(reserve, profile="gp104-rm-unknown"), True),
+                           (dict(reserve, workers=[[], [], [], []]), True)):
+            with self.subTest(name=data["profile"], reserve=flag), self.assertRaises(ValueError):
+                rm.validate_runtime(data, reserve_compute=flag)
 
     def test_worker_brackets_same_19_requests(self):
         data = self.run_client()
@@ -88,12 +107,7 @@ class RuntimeClient(unittest.TestCase):
             with self.subTest(worker=worker), self.assertRaises(ValueError):
                 rm.validate_runtime(bad)
 
-    def test_exact_profile_and_framebuffer_removal(self):
-        switches = dict(gp104_rm_initial="Y", gp104_rm_runtime="Y", runtime_engines="Y",
-                        gp104_display_handoff="Y", gp104_nvdec_scrub="Y", gp104_rm_attach_check="N")
-        self.assertEqual(rm.RUNTIME_PARAMETERS, dict(rm.PARAMETERS, **switches))
-        for name, value in switches.items():
-            self.assertNotEqual(rm.PARAMETERS[name], value)
+    def runtime_files(self):
         files = dict(rm.RUNTIME_PARAMETERS, tainted="0", irq="19", revision="a1", vendor="10de",
                      device="1be0", subsystem_vendor="1043", subsystem_device="1bf0",
                      cmdline="systemd.unit=multi-user.target module_blacklist=nvidia,nvidia_drm,"
@@ -110,18 +124,46 @@ class RuntimeClient(unittest.TestCase):
         self.enterContext(mock.patch.object(Path, "resolve", lambda p, strict: {
             rm.PCI / "driver": Path("/sys/bus/pci/drivers/nvidia_rs"),
             rm.PCI / "driver/module": rm.MODULE}[p]))
-        self.assertEqual(rm.profile(True), (19, 0xa1, 0xdb000000))
-        with mock.patch.dict(files, gp104_rm_reserve_compute="Y"), \
-                self.assertRaisesRegex(ValueError, "gp104_rm_reserve_compute"):
-            rm.profile(True)
-        for name in switches:
-            with self.subTest(name=name), mock.patch.dict(files, {name: rm.PARAMETERS[name]}), \
-                    self.assertRaisesRegex(ValueError, name):
-                rm.profile(True)
-        for parent, name in ((graphics, "fb0"), (rm.PCI, "simple-framebuffer.0")):
-            with mock.patch.dict(dirs, {parent: [parent / name]}), \
-                    self.assertRaisesRegex(ValueError, "display handoff"):
-                rm.profile(True)
+        return files, dirs
+
+    def test_exact_profile_and_framebuffer_removal(self):
+        switches = dict(gp104_rm_initial="Y", gp104_rm_runtime="Y", runtime_engines="Y",
+                        gp104_display_handoff="Y", gp104_nvdec_scrub="Y", gp104_rm_attach_check="N")
+        self.assertEqual(rm.RUNTIME_PARAMETERS, dict(rm.PARAMETERS, **switches))
+        self.assertEqual(rm.PARAMETERS["gp104_rm_reserve_compute"], "N")
+        self.assertEqual(rm.RESERVE_PARAMETERS, dict(rm.RUNTIME_PARAMETERS, gp104_rm_reserve_compute="Y"))
+        for name, value in switches.items():
+            self.assertNotEqual(rm.PARAMETERS[name], value)
+        files, dirs = self.runtime_files()
+        for reserve in (False, True):
+            files["gp104_rm_reserve_compute"] = "Y" if reserve else "N"
+            self.assertEqual(rm.profile(True, reserve), (19, 0xa1, 0xdb000000))
+            with self.assertRaisesRegex(ValueError, "gp104_rm_reserve_compute"):
+                rm.profile(True, not reserve)
+            for name in switches:
+                with self.subTest(name=name, reserve=reserve), mock.patch.dict(files, {name: rm.PARAMETERS[name]}), \
+                        self.assertRaisesRegex(ValueError, name):
+                    rm.profile(True, reserve)
+            for parent, name in ((Path("/sys/class/graphics"), "fb0"), (rm.PCI, "simple-framebuffer.0")):
+                with mock.patch.dict(dirs, {parent: [parent / name]}), \
+                        self.assertRaisesRegex(ValueError, "display handoff"):
+                    rm.profile(True, reserve)
+
+    def test_reserve_parameter_is_reread_before_each_open_and_after_close(self):
+        files, _ = self.runtime_files()
+        files["gp104_rm_reserve_compute"] = "Y"
+        self.assertEqual(self.measure_client(SAMPLES, True)["profile"], "gp104-rm-reserve")
+        for step, count, closed in ((0, 0, []), (1, 5, [rm.CTL]), (2, 19, [rm.GPU, rm.CTL])):
+            values = iter(["Y"] * step + ["N"])
+
+            def read(path):
+                return next(values) if path.name == "gp104_rm_reserve_compute" else files[path.name]
+
+            with self.subTest(step=step), mock.patch.object(Path, "read_text", read):
+                with self.assertRaisesRegex(ValueError, "gp104_rm_reserve_compute"):
+                    self.measure_client(SAMPLES, True)
+                self.assertEqual(self.wire.issued, count)
+                self.assertEqual(self.wire.closed, closed)
 
 
 class WorkerSnapshot(unittest.TestCase):
