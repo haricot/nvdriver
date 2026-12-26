@@ -173,7 +173,17 @@ fn gp104_resident_private_lost_lease_never_rewinds() {
             } else {
                 assert_eq!(io.runlist_writes.len(), 4);
                 let base = m.engine.runlist_bufs[0][0];
-                assert!(io.vram.range(base..base + 16).all(|(_, &word)| word == 0));
+                if fail_at == 3 {
+                    // The owner refused the drain. Even the old list is
+                    // retained as-is, despite the completed empty flip.
+                    assert_eq!(io.vram[&base], 0x0600_e000);
+                    assert_eq!(io.vram[&(base + 12)], 0x001f_e21c);
+                    assert_eq!(io.vram[&(m.engine.vram_cursor + 0x210)], 4);
+                } else {
+                    // After erasure the last grant check can still veto
+                    // returning the heap to the control owner.
+                    assert!(io.vram.range(base..base + 16).all(|(_, &word)| word == 0));
+                }
                 assert!(m.engine.check_gp104_control(m.engine.pci).is_err());
             }
         });
