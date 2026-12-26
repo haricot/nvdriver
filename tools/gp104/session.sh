@@ -45,7 +45,7 @@ lab_boot() {
 # The runtime and attach use the same private misc nodes. Enabling the
 # first owner also requires an explicit firmware operation and display loss.
 rm_probe_arguments() {
-    probe_args=(hardware_inventory=0 driver_version=580.178.04 strict_version_check=1
+    probe_args=(gp104_rm_reserve_compute=0 hardware_inventory=0 driver_version=580.178.04 strict_version_check=1
                 gsp_abi=580 compat_chardev_major=0 NVreg_DeviceFileMode=0600)
     protection=0
     case "$mode" in
@@ -81,6 +81,11 @@ verify_nvdec_images() {
 verify_rm_inputs() {
     local params flag
     params=$(modinfo -F parm "$1") || fail "Module RM illisible"
+    for flag in gp104_rm_attach_check gp104_rm_reserve_compute; do
+        grep -q "^$flag:" <<<"$params" || fail "Module sans $flag"
+    done
+    if [[ $mode == gp104-rm-attach ]]; then return 0; fi
+    [[ $mode == gp104-rm-runtime ]] || fail "Profil RM inconnu"
     for flag in gp104_rm_initial gp104_rm_runtime gp104_nvdec_scrub gp104_display_handoff runtime_engines; do
         grep -q "^$flag:" <<<"$params" || fail "Module sans $flag"
     done
@@ -99,6 +104,9 @@ verify_module_parameters() {
     fi
     if [[ $rm == Y || $active == Y ]]; then
         [[ $(<"$directory/hardware_inventory") == N ]] || fail "Diagnostic concurrent"
+    fi
+    if [[ $rm == Y || $active == Y || -e $directory/gp104_rm_reserve_compute ]]; then
+        [[ $(<"$directory/gp104_rm_reserve_compute") == N ]] || fail "Parameter gp104_rm_reserve_compute"
     fi
     for pair in gp104_rm_initial gp104_rm_runtime; do
         if [[ $active == Y || -e $directory/$pair ]]; then
@@ -457,8 +465,7 @@ start_user() {
             fi
         elif [[ $mode == @(gp104-rm-attach|gp104-rm-runtime) ]]; then
             [[ -z ${SSH_CONNECTION:-} && -t 0 && -t 1 && -t 2 ]] || fail "Console locale requise"
-            modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_rm_attach_check:' >/dev/null || fail "Module sans test RM"
-            if [[ $mode == gp104-rm-runtime ]]; then verify_rm_inputs "$state/nvidia_rs.ko"; fi
+            verify_rm_inputs "$state/nvidia_rs.ko"
         else
             modinfo -F parm "$state/nvidia_rs.ko" | grep '^gp104_pmu_observe:' >/dev/null || fail "Module sans observation PMU"
         fi

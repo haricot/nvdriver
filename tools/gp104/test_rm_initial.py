@@ -12,7 +12,11 @@ class InitialProbe(unittest.TestCase):
     def test_firmware_admission_and_unwind(self):
         source = SOURCE.read_text()
         params = re.findall(r"^static bool gp104_[a-z_]+;$", source, re.M)
-        code = FIXTURE + "\n".join(params) + "\n"
+        self.assertIn("static bool gp104_rm_reserve_compute;", params)
+        self.assertIn("module_param(gp104_rm_reserve_compute, bool, 0400);", source)
+        admit = re.search(r"error = nv_rs_gp104_initial_admit\([^;]+\);", source)
+        self.assertIsNotNone(admit)
+        code = FIXTURE + "\n".join(params) + "\n" + SELECTED.replace("INITIAL_ADMIT", admit[0])
         for name in ("gp104_other_paths", "gp104_probe_with_images", "nv_rs_probe"):
             match = re.search(r"^static (?:int|bool) " + name +
                               r"\([^;{]+\)\n\{.*?^\}\n", source, re.M | re.S)
@@ -20,9 +24,11 @@ class InitialProbe(unittest.TestCase):
             code += match[0]
         with tempfile.TemporaryDirectory() as work:
             exe = Path(work) / "probe"
-            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c",
-                            "-", "-o", str(exe)], input=code + CHECKS, text=True, check=True)
-            subprocess.run([exe], capture_output=True, check=True)
+            for flags in ([], ["-DNV_RS_PCI_TEST_EDU"]):
+                with self.subTest(flags=flags):
+                    subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", *flags, "-x", "c",
+                                    "-", "-o", str(exe)], input=code + CHECKS, text=True, check=True)
+                    subprocess.run([exe], capture_output=True, check=True)
 
 
 FIXTURE = r"""
@@ -47,10 +53,11 @@ struct pci_device_id {
     int dummy;
 };
 struct firmware {
-    int id;
+    int data;
 };
 static const struct firmware f[] = {{1}, {2}, {3}};
 static int requested, released, stage, pins, failure, called, with_images;
+static int dispatched, dispatch_error;
 static bool setup, runtime, engines, protection;
 static const char *pci_target = "0000:01:00.0";
 struct gp104_images {
@@ -83,7 +90,7 @@ static bool nv_rs_gp104_protection_diagnostic(void) { return protection; }
 #define nv_rs_bringup_bar1() 0
 #define nv_rs_gpu_pm_quarantine_state(x) 0
 #define nv_rs_pci_gp104_handoff_allowed(x) 1
-#define gp104_dispatch(x) 0
+#define gp104_dispatch(x) (++dispatched, dispatch_error)
 static int request_firmware_direct(const struct firmware **out, const char *name, int *dev) {
     (void)dev;
     int n = requested++;
@@ -99,8 +106,8 @@ static int request_firmware_direct(const struct firmware **out, const char *name
 }
 static void release_firmware(const struct firmware *ptr) {
     if (ptr) {
-        assert(!(released & (1 << ptr->id)));
-        released |= 1 << ptr->id;
+        assert(!(released & (1 << ptr->data)));
+        released |= 1 << ptr->data;
     }
 }
 static int gp104_nvdec_image(const struct gp104_images *fw) {
@@ -121,15 +128,29 @@ static int gp104_scrubber_image(const struct firmware *fw) {
 #define pm_runtime_put_noidle(a) (--pins)
 #define pm_runtime_active(a) (failure != 6)
 #define pci_channel_offline(a) 0
+"""
+
+SELECTED = r"""
+static int nv_rs_gp104_initial_admit(struct pci_dev *p, void *lease, int ls, int scrubber,
+                                     unsigned int reserve_compute) {
+    assert(p && lease && ls == 2 && scrubber == 3);
+    assert(reserve_compute == (unsigned int)gp104_rm_reserve_compute);
+    return failure == 7 ? -EIO : 0;
+}
 static int nv_rs_probe_selected(struct pci_dev *p, struct gp104_images *fw) {
-    (void)p;
+    struct pci_dev *pdev = p;
+    void *lease = p;
+    int error = 0;
     called++;
     with_images = !!fw;
     if (fw) {
         assert(!released && pins == 1 && stage == 2 && fw->ls == &f[1] &&
                fw->scrubber == &f[2]);
     }
-    return failure == 7 ? -EIO : 0;
+    if (gp104_rm_initial) {
+        INITIAL_ADMIT
+    }
+    return error;
 }
 """
 
@@ -137,27 +158,44 @@ CHECKS = r"""
 
 int main(void) {
     struct pci_dev p = {0};
+    assert(!gp104_rm_reserve_compute);
+#ifdef NV_RS_PCI_TEST_EDU
+    (void)gp104_other_paths;
+    (void)dispatch_error;
+    gp104_rm_reserve_compute = true;
+    assert(nv_rs_probe(&p, NULL) == -EINVAL);
+    gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = true;
+    assert(nv_rs_probe(&p, NULL) == -EINVAL);
+    assert(!dispatched && !called && !requested && !pins);
+#else
     int n = 0;
-    for (unsigned i = 0; i < 64; i++) {
-        gp104_rm_initial = true;
+    for (unsigned i = 0; i < 192; i++) {
+        gp104_rm_initial = i < 128;
+        gp104_rm_reserve_compute = i >= 64;
         runtime = !!(i & 1);
         gp104_nvdec_scrub = !!(i & 2);
         engines = !!(i & 4);
         gp104_display_handoff = !!(i & 8);
         setup = !!(i & 16);
         gp104_nvdec_qualify = !!(i & 32);
-        requested = called = released = stage = 0;
+        dispatched = requested = called = released = stage = 0;
         int rc = nv_rs_probe(&p, NULL);
-        if (i == 15) {
-            assert(!rc && called == 1 && with_images && requested == 3 && released == 14);
+        if (i == 15 || i == 79) {
+            assert(!rc && dispatched == 1 && called == 1 && with_images && requested == 3 && released == 14);
         } else {
-            assert(rc < 0 && !called && !requested && !released);
+            assert(rc == -EINVAL && !dispatched && !called && !requested && !released);
         }
         assert(!pins);
         n++;
     }
-    runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = true;
+    gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = true;
     setup = gp104_nvdec_qualify = false;
+    pci_target = "*";
+    assert(nv_rs_probe(&p, NULL) == -EINVAL && !dispatched && !called && !requested);
+    pci_target = pci_name(&p);
+    dispatch_error = -EBUSY;
+    assert(nv_rs_probe(&p, NULL) == -EBUSY && dispatched == 1 && !called && !requested);
+    dispatch_error = 0;
     for (failure = 1; failure <= 7; failure++) {
         requested = called = released = stage = 0;
         int rc = nv_rs_probe(&p, NULL);
@@ -167,6 +205,7 @@ int main(void) {
     }
     failure = 0;
     requested = called = released = stage = 0;
+    gp104_rm_reserve_compute = false;
     gp104_rm_initial = false;
     assert(nv_rs_probe(&p, NULL) == -EINVAL && !called && !requested);
     gp104_nvdec_scrub = false;
@@ -184,5 +223,6 @@ int main(void) {
            released == 14 && !pins);
     printf("host-only admission: %d initial cases and 5 transfer/attach/lab controls PASS\n",
            n);
+#endif
 }
 """

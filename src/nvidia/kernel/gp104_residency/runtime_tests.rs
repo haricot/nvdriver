@@ -280,9 +280,23 @@ fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
 
 #[test]
 fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
+    use nv_rs_core::fifo::load::gp104::window::InitialArena::{Control, ReserveCompute};
     crate::rmapi_node::with_vacant_node_for_test(|| {
-        for case in 0..=24 {
-            let accepted = matches!(case, 20 | 22);
+        for (arena, case) in [Control, ReserveCompute]
+            .into_iter()
+            .flat_map(|a| (0..=30).map(move |c| (a, c)))
+        {
+            // 0x1e10 puts the last MiB of FwSec inside the extension. An
+            // adjacent FwSec limit also leaves no space for the withheld gap.
+            let size = match case {
+                27 => 0x1e10,
+                28 => 0x1e0f,
+                29 => 0x1e0e,
+                30 => 0x1e14,
+                _ => 0x1e00,
+            };
+            let accepted =
+                matches!(case, 20 | 22 | 29) || (arena == Control && matches!(case, 27 | 28));
             board_unlocked(if accepted { 14 } else { 0 }, |_, raw| {
                 // SAFETY: no physical PCI device and only this test has access.
                 let lease = unsafe { GpuLease::acquire_pinned(raw) }.unwrap();
@@ -290,6 +304,7 @@ fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
                 snap.vpr_info |= 0x10;
                 snap.wpr2 = [0x001d_3004, 0x01ef_fe05];
                 set(0x10e5fc, 0x2060_01d3);
+                set(0x10e5f4, size);
                 set(0x12006c, 4);
                 match case {
                     0 => set(0x2240c, 0),
@@ -307,6 +322,7 @@ fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
                 configure(0, snap);
                 let result = runtime::initial::exercise_initial(
                     &lease,
+                    arena,
                     &mut scheduler(),
                     &mut NoLaunch(true),
                     || match case {
@@ -317,8 +333,10 @@ fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
                         12 => unsafe { fixture_transfer_revoke() },
                         _ => {}
                     },
-                    || {
+                    |selected| {
                         assert!(case >= 13);
+                        assert_eq!(selected, arena);
+                        let mut reserved = selected.span();
                         let mut updated = snap_after_scrub();
                         use nv_rs_core::fifo::load::gp104::window::{
                             InitialScrubReport, ScrubTrialReport,
@@ -335,8 +353,8 @@ fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
                             wpr2_active_after: false,
                             pmc_restored: true,
                             quarantined: false,
-                            fwsec_before: [0x1e00, 0x2060_01d3],
-                            fwsec_after: [0x1e00, 0x6860_01d3],
+                            fwsec_before: [size, 0x2060_01d3],
+                            fwsec_after: [size, 0x6860_01d3],
                         };
                         match case {
                             13 => result.pmc_restored = false,
@@ -356,18 +374,37 @@ fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
                                 }
                             }
                             24 => vpr[2] ^= 0x20,
+                            25 => {
+                                reserved = if selected == Control {
+                                    ReserveCompute.span()
+                                } else {
+                                    Control.span()
+                                }
+                            }
+                            26 => reserved.end -= 4096,
                             _ => {}
                         }
                         configure(0, updated);
                         set(0x10e5fc, result.fwsec_after[1]);
-                        Ok(InitialScrubReport { scrub: result, vpr })
+                        Ok(InitialScrubReport {
+                            scrub: result,
+                            vpr,
+                            reserved,
+                        })
                     },
                 );
-                assert_eq!(result.is_ok(), accepted, "case {case}: {result:?}");
+                assert_eq!(
+                    result.is_ok(),
+                    accepted,
+                    "{arena:?} case {case}: {result:?}"
+                );
+                if matches!(case, 25 | 26) {
+                    assert_eq!(result, Err(-116));
+                }
                 // SAFETY: read the serial mock's handoff counter only.
                 assert_eq!(
                     unsafe { fixture_probe_opened() },
-                    u32::from((9..=20).contains(&case) || case >= 22),
+                    u32::from(matches!(case,9..=20|22..=26) || accepted),
                     "case {case}"
                 );
                 if accepted {

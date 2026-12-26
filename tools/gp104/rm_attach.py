@@ -36,7 +36,7 @@ gp104_protection_diagnostic gp104_pmu_observe gp104_dma_observe
 gp104_scan_observe gp104_surface_observe gp104_schedule_window
 gp104_nvdec_observe gp104_nvdec_capacity gp104_nvdec_qualify gp104_nvdec_scrub
 gp104_vram_check gp104_acr_check gp104_fecs_check gp104_golden_check
-gp104_residency_check""".split()
+gp104_residency_check gp104_rm_reserve_compute""".split()
 PARAMETERS = dict.fromkeys(OFF, "N")
 PARAMETERS.update(gp104_rm_attach_check="Y", pci_target=BDF, bringup="0",
                   driver_version=VERSION, strict_version_check="Y", gsp_abi="580",

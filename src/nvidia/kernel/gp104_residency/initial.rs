@@ -6,7 +6,6 @@ use crate::pci::LinuxPci;
 use core::{mem::MaybeUninit, num::NonZeroU64};
 use nv_rs_core::{
     fifo::load::gp104::window,
-    gpu::{gp104_acr_lifecycle::MaxqAcrReservation, gp104_vram_check::GP104_STAGE_BASE},
     mmu::{
         gp10x_geometry::ReservationInventory,
         gp10x_probe,
@@ -15,33 +14,23 @@ use nv_rs_core::{
     },
     rmapi::gp10x_layout::USER_GRANULE,
 };
+pub(super) use window::InitialArena;
 
-// Stock divergence SD-34. Keep both sides of the bounded boot arena
-// reserved, including both ends of _nv060399rm's potential VGA move.
-// The control engine needs one frame of heap geometry. No client can
-// allocate that frame and the entire interval remains in the same claim.
-const ARENA: Range = Range {
-    start: GP104_STAGE_BASE - MaxqAcrReservation::BOOT_BYTES,
-    end: GP104_STAGE_BASE,
-};
-const EXCLUDED: [Range; 2] = [
-    Range {
-        start: 0,
-        end: ARENA.start,
-    },
-    Range {
-        start: ARENA.end,
-        end: maxq::TOP,
-    },
-];
-const REQUEST: GeometryRequest = GeometryRequest {
-    alignment: USER_GRANULE,
-    internal_bytes: MaxqAcrReservation::BOOT_BYTES - USER_GRANULE,
-    min_user_bytes: USER_GRANULE,
-};
+// Stock divergence SD-34. The initial issuer has no departing client.
+// Seal a single range before general allocation. The one frame of heap
+// geometry is private, even if the outer reservation is larger than boot.
+fn request(arena: InitialArena) -> GeometryRequest {
+    GeometryRequest {
+        alignment: USER_GRANULE,
+        internal_bytes: arena.bytes() - USER_GRANULE,
+        min_user_bytes: USER_GRANULE,
+    }
+}
 
 pub(super) struct Survey {
     pub(super) posted: posted::Posted,
+    pub(super) arena: InitialArena,
+    reserved: Option<Range>,
     fwsec: Range,
     vpr: Range,
     firmware: [Range; 2],
@@ -52,17 +41,19 @@ impl Survey {
     #[inline(never)]
     fn capture<'a>(
         io: &mut LinuxPci,
+        arena: InitialArena,
         ledger: &mut probe::Ledger,
         table: &mut RegionTable,
         slot: &'a mut MaybeUninit<Self>,
     ) -> Result<&'a mut Self, i32> {
+        let span = arena.span();
         let (posted, original) = posted::Posted::capture(io, ledger)?;
         let capacity = posted.capacity;
         let cycle = posted.cycle;
         let regs = cycle.snapshot;
         let envelope = regs.protection_envelope(maxq::TOP);
         if !cycle.firmware_boot(maxq::TOP)
-            || envelope.interval_conflicts(ARENA.start, ARENA.end - ARENA.start)
+            || envelope.interval_conflicts(span.start, span.end - span.start)
         {
             return Err(-16);
         }
@@ -85,7 +76,7 @@ impl Survey {
         if regs.vpr_end_word >> 4 < regs.vpr_start_word >> 4
             || [fwsec, vpr]
                 .iter()
-                .any(|r| r.end > maxq::TOP || (r.start < ARENA.end && r.end > ARENA.start))
+                .any(|r| r.end > maxq::TOP || (r.start < span.end && r.end > span.start))
         {
             return Err(-16);
         }
@@ -98,8 +89,8 @@ impl Survey {
             - gp10x_reservations::VBIOS_GUARD_BYTES
             - nv_rs_core::gpu::gp104_vram_check::GP104_STAGE_BYTES;
         if fwsec.start <= maxq::WORK.end
-            || fwsec.end >= ARENA.start
-            || staging != ARENA.end
+            || fwsec.end >= span.start
+            || staging != span.end
             || staging > maxq::DEST.start
         {
             return Err(-16);
@@ -121,14 +112,24 @@ impl Survey {
             },
             Range {
                 start: fwsec.end,
-                end: ARENA.start,
+                end: span.start,
             },
         ];
         if !table.regions().is_empty() {
             return Err(-116);
         }
         table.push(original).map_err(|_| -28)?;
-        for r in EXCLUDED {
+        // Preserve both sides, including both ends of _nv060399rm's VGA move.
+        for r in [
+            Range {
+                start: 0,
+                end: span.start,
+            },
+            Range {
+                start: span.end,
+                end: maxq::TOP,
+            },
+        ] {
             table
                 .insert(Region {
                     base: r.start,
@@ -143,6 +144,8 @@ impl Survey {
         // through the probe would require a kernel memcpy.
         Ok(slot.write(Self {
             posted,
+            arena,
+            reserved: None,
             fwsec,
             vpr,
             firmware,
@@ -163,11 +166,12 @@ impl Survey {
         if input.owner.id != self.id()
             || input.registers != self.posted.cycle.snapshot
             || input.snapshot.capacity != self.posted.capacity
-            || input.request != REQUEST
+            || input.request != request(self.arena)
+            || self.reserved != Some(self.arena.span())
         {
             return Err(-116);
         }
-        Ok(ARENA)
+        self.reserved.ok_or(-116)
     }
 
     // A cold firmware image still has its locked, aligned WPR2/VPR.
@@ -178,7 +182,7 @@ impl Survey {
         &mut self,
         lease: &GpuLease,
         samples: &mut [TopologyScratch; 2],
-        run: impl FnOnce() -> Result<window::InitialScrubReport, i32>,
+        run: impl FnOnce(InitialArena) -> Result<window::InitialScrubReport, i32>,
     ) -> Result<(), i32> {
         current(lease)?;
         // SAFETY: same task, continuous power and locked PCI configuration
@@ -201,10 +205,15 @@ impl Survey {
         };
         let before = handoff::protection_cycle(&mut access)?;
         self.posted.revalidate(access.io, before)?;
-        let window::InitialScrubReport { scrub: report, vpr } = run()?;
+        let window::InitialScrubReport {
+            scrub: report,
+            vpr,
+            reserved,
+        } = run(self.arena)?;
         current(lease)?;
         let after = handoff::protection_cycle(&mut access)?;
-        if report.quarantined
+        if reserved != self.arena.span()
+            || report.quarantined
             || !report.halted_cleanly
             || report.mailbox0 != 0
             || !report.pmc_restored
@@ -216,6 +225,10 @@ impl Survey {
         {
             return Err(-116);
         }
+        // BootInventory checked its own FIFO token. Its cache generation
+        // is distinct from this PCI lease's CaptureId. Retain the endpoints
+        // from the same pinned slot through the last generation check.
+        self.reserved = Some(reserved);
         self.posted.cycle = after;
         Ok(())
     }
@@ -248,6 +261,9 @@ impl Survey {
             return Err(-16);
         }
         current(lease)?;
+        if self.reserved != Some(self.arena.span()) {
+            return Err(-116);
+        }
         let capacity = self.posted.capacity;
         let registers = cycle.snapshot;
         let vpr = Some(core::slice::from_ref(&self.vpr));
@@ -286,7 +302,7 @@ impl Survey {
                 vpr,
             },
             registers,
-            request: REQUEST,
+            request: request(self.arena),
             regions,
             scratch,
         }))
@@ -314,12 +330,18 @@ impl Slot {
     /// # Safety
     /// One call on exclusively held zeroed static storage under the
     /// selected PCI probe's device lock, before registration.
-    unsafe fn admit(&mut self, pci: *mut c_void) -> Result<(), i32> {
+    unsafe fn admit(&mut self, pci: *mut c_void, arena: InitialArena) -> Result<(), i32> {
         inventory::check_local_vacancy()?;
         // SAFETY: caller provides the private live BAR0 lease through return.
         let survey = unsafe {
             LinuxPci::with_probe_bar(pci, |io| {
-                Survey::capture(io, &mut self.ledger, &mut self.regions, &mut self.survey)
+                Survey::capture(
+                    io,
+                    arena,
+                    &mut self.ledger,
+                    &mut self.regions,
+                    &mut self.survey,
+                )
             })?
         };
         self.ledger.consume(survey.id().generation.get())?;
@@ -349,7 +371,7 @@ impl Slot {
     fn initialize(&'static mut self, lease: &GpuLease) -> Result<&'static mut Deposit, i32> {
         // SAFETY: only a successful admit publishes a slot to the worker.
         let survey = unsafe { self.survey.assume_init_mut() };
-        survey.release_video(lease, &mut self.samples, || {
+        survey.release_video(lease, &mut self.samples, |arena| {
             // SAFETY: both signed inputs were pinned before the console
             // handoff. One unused boot inventory, exact drained adapter.
             unsafe {
@@ -358,6 +380,7 @@ impl Slot {
                     &mut self.boot,
                     &self.records,
                     &self.scrubber,
+                    arena,
                 )
             }
         })?;
@@ -407,10 +430,16 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
     pci: *mut c_void,
     records: *const u8,
     scrubber: *const u8,
+    reserve_compute: u32,
 ) -> i32 {
     if pci.is_null() || pdev.is_null() || records.is_null() || scrubber.is_null() {
         return -19;
     }
+    let arena = match reserve_compute {
+        0 => InitialArena::Control,
+        1 => InitialArena::ReserveCompute,
+        _ => return -22,
+    };
     if ISSUED.swap(true, Ordering::AcqRel) {
         return -16;
     }
@@ -432,7 +461,7 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
         nv_rs_core::le::idx::copy(dst, bytes);
     }
     // SAFETY: the caller holds this exact PCI function throughout.
-    if let Err(rc) = unsafe { slot.admit(pci) } {
+    if let Err(rc) = unsafe { slot.admit(pci, arena) } {
         return rc;
     }
     PENDING.store(slot, Ordering::Release);
@@ -443,10 +472,11 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
 #[cfg(test)]
 pub(in super::super) fn exercise_initial(
     lease: &GpuLease,
+    arena: InitialArena,
     scheduler: &mut fifo::Storage,
     firmware: &mut dyn FirmwareOwner,
     after: impl FnOnce(),
-    scrub: impl FnOnce() -> Result<window::InitialScrubReport, i32>,
+    scrub: impl FnOnce(InitialArena) -> Result<window::InitialScrubReport, i32>,
 ) -> Result<(), i32> {
     let pci = lease.pci_token();
     inventory::check_local_vacancy()?;
@@ -460,7 +490,7 @@ pub(in super::super) fn exercise_initial(
     // SAFETY: this fixture holds the live mock BAR through the capture.
     let survey = unsafe {
         LinuxPci::with_probe_bar(pci, |io| {
-            Survey::capture(io, &mut ledger, &mut regions, &mut slot)
+            Survey::capture(io, arena, &mut ledger, &mut regions, &mut slot)
         })?
     };
     ledger.consume(survey.id().generation.get())?;
@@ -490,9 +520,16 @@ pub(in super::super) fn exercise_initial(
     owner.pci = pci;
     owner.stage()?;
     let layout = owner.layout.as_ref().unwrap();
-    assert_eq!(layout.grant_range(), ARENA);
+    assert_eq!(layout.grant_range(), arena.span());
     let mut real = MaybeUninit::uninit();
-    firmware::MaxqFirmware::init(&mut real).preflight(layout.binding())?;
+    let check = firmware::MaxqFirmware::init(&mut real);
+    match arena {
+        InitialArena::Control => check.preflight(layout.binding())?,
+        InitialArena::ReserveCompute => {
+            assert_eq!(check.preflight(layout.binding()), Err(-116));
+            check.preflight_transfer(layout)?;
+        }
+    }
     assert!(layout.binding().projection.preflight(0xeb100).is_ok());
     owner.reserve(lease)?;
     assert!(owner
@@ -507,6 +544,11 @@ pub(in super::super) fn exercise_initial(
     assert!(matches!(phase, Retirement::Inventory));
     assert!(!ledger.quarantined());
     assert_eq!(regions.regions().len(), 3);
-    assert!(!regions.regions()[1].reserved);
+    let free = &regions.regions()[1];
+    assert!(!free.reserved);
+    assert_eq!(
+        (free.base, free.limit + 1),
+        (arena.span().start, arena.span().end)
+    );
     Ok(())
 }

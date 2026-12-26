@@ -193,8 +193,14 @@ impl<'a, 'b> Runtime<'a, 'b> {
         let layout = pending.as_ref().map_err(|rc| *rc)?;
         self.loan.inventory.stage_span(layout.grant_range())?;
         match self.loan.origin {
-            Origin::Initial(_) => self.firmware.preflight(layout.binding())?,
-            Origin::Transfer(..) => self.firmware.preflight_transfer(layout)?,
+            Origin::Initial(survey) if survey.arena == initial::InitialArena::Control => {
+                self.firmware.preflight(layout.binding())?
+            }
+            // Same physical placement requirements. The cold issuer proves
+            // its range under the scrub lease, never through an SD-33 loan.
+            Origin::Initial(_) | Origin::Transfer(..) => {
+                self.firmware.preflight_transfer(layout)?
+            }
         }
         layout.retain_control(&mut self.layout);
         self.recheck_offer()
@@ -385,6 +391,14 @@ impl<'a, 'b> Runtime<'a, 'b> {
             .ok_or(-116)?;
         if !layout.matches_claim(claim) {
             return Err(-116);
+        }
+        if matches!(self.loan.origin, Origin::Initial(s) if s.arena == initial::InitialArena::ReserveCompute)
+        {
+            // SD-34. Only after parking and installing the exact claim.
+            // Report half-open physical page bounds, never a DMA verdict.
+            let span = layout.grant_range();
+            crate::adapter_start::gp104_rm_note(lease, 0x601, (span.start >> 12) as u32);
+            crate::adapter_start::gp104_rm_note(lease, 0x602, (span.end >> 12) as u32);
         }
         self.firmware.modes(&mut guard)
     }

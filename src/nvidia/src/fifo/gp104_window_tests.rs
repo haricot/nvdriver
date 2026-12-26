@@ -3260,6 +3260,32 @@ fn golden_check_trial_success_sparse_and_quarantine() {
 }
 
 #[test]
+fn initial_compute_reservation_changes_no_scrub_or_scheduler_operations() {
+    let blob = ScrubSim::synthetic_scrubber();
+    for rotation in [None, Some(WprRotation::Halt), Some(WprRotation::Retire)] {
+        let mut io = ScrubSim::initial_boot(rotation);
+        let mut cold = ScrubSim::initial_boot(rotation);
+        let control = Model::storage().run_initial_scrub(&mut io, &blob).unwrap();
+        let mut slot = Model::storage();
+        let reserved = slot
+            .reserve_first_owner(&mut cold, &blob, InitialArena::ReserveCompute)
+            .unwrap();
+        assert_eq!(reserved.scrub, control.scrub);
+        assert_eq!(reserved.vpr, control.vpr);
+        assert_eq!(control.reserved.start, 0x1_fe70_0000);
+        assert_eq!(reserved.reserved.start, 0x1_fe20_0000);
+        assert_eq!(reserved.reserved.end, 0x1_fef0_0000);
+        assert_eq!(control.reserved.end, reserved.reserved.end);
+        assert_eq!(io.post_halt_reads, cold.post_halt_reads);
+        assert_eq!(io.inner.scheduler, cold.inner.scheduler);
+        assert_eq!(cold.inner.scheduler, 0);
+        assert_eq!(io.scrub_notes, cold.scrub_notes);
+        assert!(slot.run_initial_scrub(&mut cold, &blob).is_err());
+        assert_eq!(cold.starts, 1);
+    }
+}
+
+#[test]
 fn initial_scrub_preserves_boot_positions_after_wpr_rotation() {
     let blob = ScrubSim::synthetic_scrubber();
     for rotation in [WprRotation::Halt, WprRotation::Retire] {

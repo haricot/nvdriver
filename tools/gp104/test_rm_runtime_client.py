@@ -111,6 +111,9 @@ class RuntimeClient(unittest.TestCase):
             rm.PCI / "driver": Path("/sys/bus/pci/drivers/nvidia_rs"),
             rm.PCI / "driver/module": rm.MODULE}[p]))
         self.assertEqual(rm.profile(True), (19, 0xa1, 0xdb000000))
+        with mock.patch.dict(files, gp104_rm_reserve_compute="Y"), \
+                self.assertRaisesRegex(ValueError, "gp104_rm_reserve_compute"):
+            rm.profile(True)
         for name in switches:
             with self.subTest(name=name), mock.patch.dict(files, {name: rm.PARAMETERS[name]}), \
                     self.assertRaisesRegex(ValueError, name):

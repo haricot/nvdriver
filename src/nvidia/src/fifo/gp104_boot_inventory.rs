@@ -8,6 +8,7 @@ use super::{Owner, ScrubIo};
 use crate::{
     gpu::{
         gp104_acr_lifecycle::MaxqAcrReservation,
+        gp104_compute::Layout,
         gp104_fecs_lifecycle::GoldenTrialReport,
         gp104_vram_check::{GP104_STAGE_BASE, GP104_STAGE_BYTES},
         gp10x_vpr_scrub::ProtectionSnapshot,
@@ -18,6 +19,30 @@ use crate::{
         vram::Range,
     },
 };
+
+/// SD-34. Only a sole first owner may select a cold reservation. Neither
+/// selection gives the RM control client a larger heap or a DMA grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialArena {
+    Control,
+    ReserveCompute,
+}
+
+impl InitialArena {
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::Control => MaxqAcrReservation::BOOT_BYTES,
+            Self::ReserveCompute => Layout::RESIDENT_BYTES,
+        }
+    }
+
+    pub const fn span(self) -> Range {
+        Range {
+            start: GP104_STAGE_BASE - self.bytes(),
+            end: GP104_STAGE_BASE,
+        }
+    }
+}
 
 // Zero-initialized in the PCI provider's devres allocation. The slot is
 // single-use, even on failure. Only the measurements survive retirement.
@@ -122,7 +147,11 @@ impl BootInventory {
     // Stock divergence SD-34. The initial control allocator has no
     // Golden image. Exclude its whole heap and secure tail, including
     // padding, from the independently established boot floor to staging.
-    pub(super) fn reserve_control(&mut self, owner: Owner) -> Result<(), i32> {
+    pub(super) fn reserve_initial(
+        &mut self,
+        owner: Owner,
+        arena: InitialArena,
+    ) -> Result<Range, i32> {
         // The hardware protection floor above is independent of the
         // requested size. Nouveau gp102_ram_new reserves the final MiB.
         // On this boot keep the entire GP104 staging area below it too.
@@ -130,11 +159,12 @@ impl BootInventory {
         let ceiling = top
             .checked_sub(VBIOS_GUARD_BYTES + GP104_STAGE_BYTES)
             .ok_or(-16)?;
-        let base = ceiling
-            .checked_sub(MaxqAcrReservation::BOOT_BYTES)
-            .ok_or(-16)?;
+        let base = ceiling.checked_sub(arena.bytes()).ok_or(-16)?;
         if owner.cache_generation().ok_or(-116)?.get() != self.generation
             || self.end != ceiling
+            // The cold PCI survey requires a nonempty withheld interval
+            // above FwSec. Never accept adjacency in just one inventory.
+            || base <= self.floor
             || !self.reserve_contiguous(Range {
                 start: base,
                 end: self.shadow,
@@ -142,7 +172,12 @@ impl BootInventory {
         {
             return Err(-16);
         }
-        Ok(())
+        // Return the actual endpoints installed under this FIFO owner.
+        // The separate PCI survey must reconcile these before publication.
+        Ok(Range {
+            start: self.main,
+            end: self.end,
+        })
     }
 
     pub(super) fn reserve_gr(&mut self, span: Range) -> bool {
@@ -342,16 +377,33 @@ mod tests {
         let owner = EngineCache::<10>::new(GpuId(0x100)).unwrap().owner();
         // Increase the independently sampled FwSec extent by enough to
         // cover the first MiB of the heap, leaving the SEC2 tail intact.
-        for size in [0x1e00, 0x1e15] {
-            let mut inv = BootInventory::default();
-            inv.observe_surfaces(SURFACES).unwrap();
-            let mut snap = snapshot();
-            let words = [size, BEFORE[1]];
-            snap.fwsec_scratch = Some(words);
-            inv.reserve_acr(owner, 0x208, maxq::TOP, words, &snap)
-                .unwrap();
-            assert_eq!(inv.reserve_control(owner).is_ok(), size == 0x1e00);
-            assert!(inv.reserve_control(owner).is_err());
+        let other = EngineCache::<10>::new(GpuId(0x100)).unwrap().owner();
+        for (arena, limit) in [
+            (InitialArena::Control, 0x1e14),
+            (InitialArena::ReserveCompute, 0x1e0f),
+        ] {
+            for size in [0x1e00, 0x1e0e, 0x1e0f, 0x1e10, 0x1e13, 0x1e14, 0x1e15] {
+                let mut inv = BootInventory::default();
+                inv.observe_surfaces(SURFACES).unwrap();
+                let mut snap = snapshot();
+                let words = [size, BEFORE[1]];
+                snap.fwsec_scratch = Some(words);
+                inv.reserve_acr(owner, 0x208, maxq::TOP, words, &snap)
+                    .unwrap();
+                assert_eq!(inv.reserve_initial(other, arena), Err(-16));
+                let result = inv.reserve_initial(owner, arena);
+                if size < limit {
+                    assert_eq!(result, Ok(arena.span()));
+                    assert_eq!(inv.reserve_initial(owner, InitialArena::Control), Err(-16));
+                    assert_eq!(
+                        inv.reserve_initial(owner, InitialArena::ReserveCompute),
+                        Err(-16)
+                    );
+                } else {
+                    assert_eq!(result, Err(-16));
+                    assert_eq!(inv.main, 0);
+                }
+            }
         }
     }
 

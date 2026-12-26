@@ -162,11 +162,39 @@ WPR1, posted 8 GiB, and the original primary VESA surface. Transport
 faults and ambiguous endpoints prevent admission. Both VGA locations
 stay excluded. The powered first-open task must keep the PCI and power
 references, drain DMA, inspect 4096 channels and seven empty lists, and
-verify the scrub and both protection cycles. The boot inventory and the
-fresh region table must agree on the complete 8 MiB interval below
-staging. All other bytes stay excluded. This isolates control allocations
-while preserving the programmed scanout. The private allocator never
-imports an earlier owner's clients or accepts a warm takeover.
+verify the scrub and both protection cycles. The default reservation is
+8 MiB immediately below staging. All other bytes stay excluded. The private
+allocator never imports an earlier owner's clients or accepts a warm takeover.
+
+The optional `gp104_rm_reserve_compute` parameter selects one cold 13 MiB
+reservation before heap creation. Only the initial RM profile can request it.
+The ordinary Laboratory profiles explicitly keep it off. This selection
+does not attest the absence of a previous owner. The first owner still
+requires a firmware-only boot with prior drivers excluded. It checks the
+same signed scrub and PCI lifetime as the 8 MiB profile. There is no
+fallback between sizes or to the SD-33 transfer path.
+
+In 580.178.04, `_nv045505rm` records the FwSec extent in MiB from the
+low 16 bits of 0x10e5f4 and low 20 bits of 0x10e5fc. The stock allocator
+can split the original descriptor into several heaps. A private resident
+layout needs a single region. The cold PCI survey thus excludes both
+sides of the chosen range before handoff. The signed scrub provider
+independently derives its floor from FwSec and the display, and its
+ceiling from capacity minus staging and the VBIOS guard. Both require
+a nonempty gap above FwSec. At a base of 0x1d3 MiB and size of 0x1e10
+MiB this check rejects 13 MiB before display removal while 8 MiB fits.
+The provider checks its own FIFO generation, then returns the actual
+bounds. A mismatch with the pinned PCI survey stops startup in quarantine.
+
+The extended profile emits 4c520601 and 4c520602 only after the seven
+lists are parked and the matching reservation installed. These are the
+start and exclusive end in 4 KiB pages (0x1fe200 and 0x1fef00). The
+control engine still uses only the upper 8 MiB. The lower 5 MiB stay
+unavailable to clients, with no new VRAM writes or DMA enablement.
+The entire reservation remains held through verified teardown. These
+markers alone do not attest successful retirement or CUDA coherence.
+Physical qualification of this cold profile and independent confirmation
+of firmware exclusions on the GX501 remain open.
 
 Preallocated storage retains the reservation, firmware and SEC2 queues
 through FECS discovery and RM shutdown. The production Linux image pair

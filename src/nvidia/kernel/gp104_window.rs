@@ -376,6 +376,7 @@ pub(crate) unsafe fn initial_scrub(
     storage: &mut Storage,
     records: &[u8; 960],
     blob: &[u8; 3840],
+    arena: nv_rs_core::fifo::load::gp104::window::InitialArena,
 ) -> Result<nv_rs_core::fifo::load::gp104::window::InitialScrubReport, i32> {
     unsafe extern "C" fn current(pci: *mut c_void, _: *mut c_void) -> i32 {
         // SAFETY: this synchronous callback borrows the pinned runtime
@@ -388,7 +389,7 @@ pub(crate) unsafe fn initial_scrub(
     }
     let mut window = scrub_window(pci, core::ptr::null_mut(), current, records);
     window.owned()?;
-    let report = storage.run_initial_scrub(&mut window, blob)?;
+    let report = storage.reserve_first_owner(&mut window, blob, arena)?;
     window.owned()?;
     Ok(report)
 }

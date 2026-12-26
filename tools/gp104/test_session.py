@@ -127,7 +127,8 @@ class Session(unittest.TestCase):
         command = f'bdf={gates.BDF}; fail() {{ exit 1; }}; verify_module_parameters . '
         self.shell(command + "gp104-rm-attach")
         for name in ("gp104_display_handoff", "gp104_dma_observe", "runtime_engines",
-                     "gp104_residency_check", "live_pci_irq", "gp104_rm_attach_check"):
+                     "gp104_residency_check", "live_pci_irq", "gp104_rm_attach_check",
+                     "gp104_rm_reserve_compute"):
             with self.subTest(parameter=name):
                 (self.root / name).write_text("Y" if params[name] == "N" else "N")
                 with self.assertRaises(subprocess.CalledProcessError):
@@ -150,6 +151,7 @@ class Session(unittest.TestCase):
             self.assertEqual(output[0].strip(), first)
             settings = dict(x.split("=", 1) for x in output[1:])
             self.assertEqual(len(output) - 1, len(settings))
+            self.assertEqual(settings.pop("gp104_rm_reserve_compute"), "0")
             self.assertEqual(settings.pop("hardware_inventory"), "0")
             self.assertEqual(settings.pop("driver_version"), rm_attach.VERSION)
             self.assertEqual(settings.pop("strict_version_check"), "1")
@@ -171,7 +173,7 @@ class Session(unittest.TestCase):
         for mode in ("gp104-rm-attach", "gp104-residency-check", "local"):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.shell(command + mode)
-        for name in ("gp104_rm_initial", "gp104_rm_runtime", "gp104_rm_attach_check",
+        for name in ("gp104_rm_initial", "gp104_rm_runtime", "gp104_rm_attach_check", "gp104_rm_reserve_compute",
                      "gp104_display_handoff", "gp104_protection_diagnostic", "runtime_engines",
                      "gp104_nvdec_qualify", "gp104_retained_console", "gp104_nvdec_scrub",
                      "gp104_dma_observe", "gp104_schedule_window", "hardware_inventory"):
@@ -184,10 +186,16 @@ class Session(unittest.TestCase):
     def test_rm_runtime_firmware_checked_before_handoff(self):
         command = """
             fail() { exit 17; }
-            modinfo() { printf '%s:\\n' gp104_rm_initial gp104_rm_runtime gp104_nvdec_scrub gp104_display_handoff runtime_engines; }
+            modinfo() { printf '%s:\\n' gp104_rm_attach_check gp104_rm_reserve_compute gp104_rm_initial gp104_rm_runtime gp104_nvdec_scrub gp104_display_handoff runtime_engines; }
             python3() { echo "$*"; [[ "$*" != *"$bad"* ]]; }
             verify_rm_inputs module
         """
+        for profile in ("gp104-rm-attach", "gp104-rm-runtime"):
+            with self.subTest(profile=profile), self.assertRaises(subprocess.CalledProcessError) as failed:
+                self.shell(f"mode={profile}; bad=absent; " + command.replace("gp104_rm_reserve_compute", ""))
+            self.assertEqual(failed.exception.returncode, 17)
+        self.assertEqual(self.shell("mode=gp104-rm-attach; bad=absent; " + command).stdout, "")
+        command = "mode=gp104-rm-runtime; " + command
         output = self.shell("bad=absent; " + command).stdout.splitlines()
         self.assertEqual(len(output), 4)
         for stage in ("gp104-nvdec-prod.bin", "gp104-lsfm.bin", "--scrubber", "--acr-set"):
@@ -206,6 +214,11 @@ class Session(unittest.TestCase):
             (self.root / name).write_text(value + "\n")
         cmd = f'bdf={gates.BDF}; fail() {{ exit 1; }}; verify_module_parameters . '
         self.shell(cmd + "dma-observe")
+        reserve = self.root / "gp104_rm_reserve_compute"
+        reserve.write_text("Y")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.shell(cmd + "dma-observe")
+        reserve.write_text("N")
         retained = self.root / "gp104_retained_console"
         with self.assertRaises(subprocess.CalledProcessError):
             self.shell(cmd + "mire-observe")

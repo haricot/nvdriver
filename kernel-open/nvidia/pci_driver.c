@@ -27,7 +27,8 @@
 #include "hwmon_adapter.h"
 extern int nv_rs_gp104_fifo_observe(struct nv_rs_pci *lease, void *scratch);
 extern int nv_rs_gp104_initial_admit(struct pci_dev *pdev, struct nv_rs_pci *pci,
-                                     const u8 *ls_data, const u8 *scrubber_data);
+                                     const u8 *ls_data, const u8 *scrubber_data,
+                                     unsigned int reserve_compute);
 extern int nv_rs_gp104_runtime_admit(struct pci_dev *pdev, struct nv_rs_pci *pci);
 extern int nv_rs_gp104_scan_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
 extern int nv_rs_gp104_surface_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
@@ -78,6 +79,11 @@ static bool gp104_rm_initial;
 module_param(gp104_rm_initial, bool, 0400);
 MODULE_PARM_DESC(gp104_rm_initial,
     "GP104 Max-Q firmware boot only, first RM owner requires gp104_rm_runtime and gp104_nvdec_scrub");
+
+static bool gp104_rm_reserve_compute;
+module_param(gp104_rm_reserve_compute, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_reserve_compute,
+    "GP104 Max-Q first RM owner only, reserve 13 MiB with the 8 MiB boot limit and DMA disabled");
 
 static bool gp104_display_handoff;
 module_param(gp104_display_handoff, bool, 0400);
@@ -925,7 +931,7 @@ static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
 
 static bool gp104_competing_paths(struct pci_dev *pdev)
 {
-    return nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime() ||
+    return gp104_rm_reserve_compute || nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime() ||
            gp104_other_paths(pdev, false);
 }
 #endif
@@ -942,28 +948,32 @@ static int gp104_attach_unbound(struct pci_dev *pdev)
 
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
+    const bool rm_attach = nv_rs_gp104_rm_attach_check();
+    const bool rm_runtime = nv_rs_gp104_rm_runtime();
     int error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     error = nv_rs_probe_admitted(pdev);
     if (error) return error;
-#ifndef NV_RS_PCI_TEST_EDU
-    if (gp104_rm_initial && (!nv_rs_gp104_rm_runtime() || !gp104_nvdec_scrub))
+    if (gp104_rm_reserve_compute && !gp104_rm_initial)
         return -EINVAL;
-    error = gp104_dispatch(pdev);
-    if (error) return error;
-    if (nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime()) {
+#ifndef NV_RS_PCI_TEST_EDU
+    if (gp104_rm_initial && (!rm_runtime || !gp104_nvdec_scrub))
+        return -EINVAL;
+    if (rm_attach || rm_runtime) {
         if (!pci_target || strcmp(pci_target, "0000:01:00.0") ||
             strcmp(pci_name(pdev), pci_target) ||
-            (nv_rs_gp104_rm_attach_check() && nv_rs_gp104_rm_runtime()) ||
-            gp104_other_paths(pdev, nv_rs_gp104_rm_runtime()) ||
+            (rm_attach && rm_runtime) || gp104_other_paths(pdev, rm_runtime) ||
             !nv_rs_pci_gp104_handoff_allowed(pdev))
             return -EINVAL;
+    }
+    error = gp104_dispatch(pdev);
+    if (error) return error;
+    if (rm_attach || rm_runtime)
         return gp104_rm_initial ? gp104_probe_with_images(pdev) :
                                   nv_rs_probe_selected(pdev, NULL);
-    }
 #else
-    if (gp104_rm_initial || nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime())
+    if (gp104_rm_initial || rm_attach || rm_runtime)
         return -EINVAL;
 #endif
     /* Never evict a console via wildcard binding, normal startup or a
@@ -1210,7 +1220,8 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
         if (!error) {
             if (gp104_rm_initial)
                 error = nv_rs_gp104_initial_admit(pdev, lease, fw->ls->data,
-                                                   fw->scrubber->data);
+                                                   fw->scrubber->data,
+                                                   gp104_rm_reserve_compute ? 1u : 0u);
             else
                 error = nv_rs_gp104_runtime_admit(pdev, lease);
         }

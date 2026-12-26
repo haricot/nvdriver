@@ -113,8 +113,8 @@ impl Firmware {
         Ok(())
     }
 
-    /// SD-33. The PCI recipient has validated a separate allocator's
-    /// complete grant. Never infer that grant from a boot binding.
+    /// SD-33/34. Check placement for the entire resident reservation from
+    /// a lender or the sole cold PCI allocator. This grants no ownership.
     pub fn preflight_transfer(
         &self,
         layout: &crate::gpu::gp104_compute::Layout,

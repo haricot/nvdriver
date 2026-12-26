@@ -88,9 +88,9 @@ pub struct Layout {
 }
 
 impl Layout {
-    // Stock divergence SD-33. This is the size of one independently
-    // transferred allocation, never an extension of the boot allocator.
-    const RESIDENT_BYTES: u64 = 13 << 20;
+    // Stock divergences SD-33/34. One contiguous reservation, including
+    // the boot tail. No use of the lower extension by the control engine.
+    pub(crate) const RESIDENT_BYTES: u64 = 13 << 20;
     const BOOT_FLOOR: u64 =
         GP104_STAGE_BASE - MaxqAcrReservation::BOOT_BYTES + gp10x_layout::USER_GRANULE;
 

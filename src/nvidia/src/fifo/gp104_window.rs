@@ -23,6 +23,7 @@ use cursors::Cursors;
 mod binding;
 #[path = "gp104_boot_inventory.rs"]
 mod boot_inventory;
+pub use boot_inventory::InitialArena;
 #[path = "gp104_handoff.rs"]
 pub mod handoff;
 #[path = "gp104_lsfm.rs"]
@@ -109,6 +110,7 @@ pub struct ScrubTrialReport {
 pub struct InitialScrubReport {
     pub scrub: ScrubTrialReport,
     pub vpr: [u32; 3],
+    pub reserved: crate::mmu::vram::Range,
 }
 
 impl ScrubTrialReport {
@@ -1282,6 +1284,19 @@ impl Storage {
         io: &mut impl ScrubIo,
         blob: &[u8],
     ) -> Result<InitialScrubReport, i32> {
+        self.reserve_first_owner(io, blob, InitialArena::Control)
+    }
+
+    /// SD-34. Select the extent once, before the signed scrub. The boot
+    /// inventory owns it under its own cache token. The PCI caller retains
+    /// this storage, power and all exclusions until verified RM retirement.
+    #[inline(never)]
+    pub fn reserve_first_owner(
+        &mut self,
+        io: &mut impl ScrubIo,
+        blob: &[u8],
+        arena: InitialArena,
+    ) -> Result<InitialScrubReport, i32> {
         use crate::mmu::gp10x_reservations::maxq::TOP;
         self.require_unused()?;
         let boot = handoff::protection_cycle(io)?;
@@ -1317,9 +1332,13 @@ impl Storage {
             report.fwsec_before,
             &cycle.snapshot,
         )?;
-        self.inventory.reserve_control(owner)?;
+        let reserved = self.inventory.reserve_initial(owner, arena)?;
         io.owned()?;
-        Ok(InitialScrubReport { scrub: report, vpr })
+        Ok(InitialScrubReport {
+            scrub: report,
+            vpr,
+            reserved,
+        })
     }
 
     /// Runs the bounded scrub trial and, only when VPR/WPR2 are released and

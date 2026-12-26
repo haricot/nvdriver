@@ -71,6 +71,7 @@ if [[ $mode == prepare ]]; then
         modinfo -F parm "$ko" | grep '^gp104_rm_attach_check:'
         modinfo -F parm "$ko" | grep '^gp104_rm_runtime:'
         modinfo -F parm "$ko" | grep '^gp104_rm_initial:'
+        modinfo -F parm "$ko" | grep '^gp104_rm_reserve_compute:'
         modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
         modinfo -F parm "$ko" | grep '^gp104_dma_observe:'
         modinfo -F parm "$ko" | grep '^gp104_scan_observe:'
@@ -236,9 +237,8 @@ protection=
 handoff=1
 resource_mode=$mode
 if [[ $mode == @(gp104-rm-attach|gp104-rm-runtime) ]]; then
-    modinfo -F parm "$ko" | grep '^gp104_rm_attach_check:'
+    verify_rm_inputs "$ko"
     rm_probe_arguments
-    if [[ $mode == gp104-rm-runtime ]]; then verify_rm_inputs "$ko"; fi
 elif [[ $mode == pmu-observe ]]; then
     modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
     probe_args=(gp104_pmu_observe=1)
