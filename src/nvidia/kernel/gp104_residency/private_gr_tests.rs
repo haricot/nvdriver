@@ -58,6 +58,30 @@ fn consume_list(io: &mut MockPramin, reg: u64, value: u32) {
     io.plain_regs.insert(0x2100, 1 << 30);
 }
 
+// Model the command bits separately from the read-only status. The
+// post-ENABLE sample was observed on Max-Q. The pre-command sample
+// comes from the 580 trace. Successful quiescence is synthetic here.
+fn private_ccsr(io: &mut MockPramin, reg: u64, value: u32) {
+    match (reg, value) {
+        (0x800000, inst) => {
+            io.plain_regs.insert(reg, inst);
+            if inst != 0 {
+                io.plain_regs.insert(0x800004, 0x1100_0000);
+            }
+        }
+        (0x800004, command) => {
+            let next = match command & 0xc00 {
+                0x400 => 0x1100_0001,
+                0x800 => 0,
+                0 => command,
+                _ => panic!("conflicting CCSR commands"),
+            };
+            io.plain_regs.insert(reg, next);
+        }
+        _ => panic!("unexpected private slot {reg:x}"),
+    }
+}
+
 fn private_fixture() -> (
     Model<'static, 'static, 'static>,
     gp104_compute::Buffers,
@@ -88,6 +112,7 @@ fn private_fixture() -> (
             io.plain_regs.insert(0x2390 + 4 * i as u64, word);
         }
         io.sched_disabled = 0x7f;
+        io.ccsr_effect = Some(private_ccsr);
         io.pfifo_effect = Some(consume_list);
         io.plain_regs.insert(0x2280, 0);
         io.plain_regs.insert(0x2a00, 0);
@@ -180,7 +205,9 @@ fn gp104_resident_private_cycle() {
     });
     assert!(
         obs.is_ok(),
-        "{obs:?} calls={calls} cursor={:x} floor={floor:x} writes={:x?}",
+        "{obs:?} step={:?} sample={:x?} calls={calls} cursor={:x} floor={floor:x} writes={:x?}",
+        probe.step,
+        probe.sample,
         m.engine.vram_cursor,
         m.mock.with(|io| io.runlist_writes.clone())
     );
@@ -205,6 +232,16 @@ fn gp104_resident_private_cycle() {
         assert_eq!(io.sched_disabled, 0x7f);
         assert_eq!(io.plain_regs[&0x800000], 0);
         assert_eq!(io.plain_regs[&0x800004], 0);
+        assert_eq!(
+            io.ccsr_writes,
+            [
+                (0x800004, 0),
+                (0x800000, 0x801f_e21c),
+                (0x800004, 0x1100_0400),
+                (0x800004, 0x1100_0801),
+                (0x800000, 0),
+            ]
+        );
         assert_eq!(io.runlist_writes.len(), 4);
         let base = m.engine.runlist_bufs[0][0];
         assert!(io.vram.range(base..base + 16).all(|(_, &word)| word == 0));
@@ -331,15 +368,17 @@ fn gp104_resident_private_failed_bind_publish_or_preempt_pins_image() {
             2 => io.fail_runlist_write = Some(0x2274),
             3 => io.fail_tsg_preempt_write = true,
             // Two lane checks, runlist selection, echo, enable, then
-            // _nv027717rm decodes a recovery state on the first read.
+            // PENDING without ENABLE or BUSY is not a valid enabled slot.
             4 => {
                 io.read_seq
                     .insert(0x800004, [0, 0, 0, 0, 0, 1 << 24, 0].into());
             }
-            // The same recovery flag can first appear after SUBMIT.
+            // The invalid state can also first appear after SUBMIT.
             _ => {
-                io.read_seq
-                    .insert(0x800004, [0, 0, 0, 0, 0, 0, 0, 1 << 24, 0].into());
+                io.read_seq.insert(
+                    0x800004,
+                    [0, 0, 0, 0, 0x11000000, 0x11000001, 0x11000001, 1 << 24, 0].into(),
+                );
             }
         });
         let mut probe = PrivateProbe::new();
@@ -693,6 +732,74 @@ fn gp104_resident_private_drain_cannot_hide_a_late_list_change() {
             }
             assert_eq!(io.vram[&(m.engine.vram_cursor + 0x210)], 4);
             assert_eq!(io.read64(m.engine.runlist_bufs[0][0]), 0x0600e000);
+        });
+    }
+}
+
+#[test]
+fn gp104_resident_private_ccsr_phase_and_copy_isolation() {
+    use gp104_ce::SlotCheck::*;
+    for state in 0..16 {
+        for bits in 0..8 {
+            let raw = state << 24 | (bits >> 2) << 28 | (bits & 3);
+            // The complete stock enable wrapper accepts the observed
+            // 0x11000001. Only idle/enabled and this pending/busy state
+            // satisfy the suspended owner's additional checks.
+            let expected = matches!(raw, 1 | 0x1100_0001);
+            for check in [AfterEnable, BeforePreempt] {
+                assert_eq!(check.accepts(0, raw), expected, "{raw:x}");
+                for unexpected in [1 << 16, 1 << 22, 1 << 23, 1 << 31] {
+                    assert!(!check.accepts(0, raw | unexpected));
+                }
+            }
+            assert_eq!(AfterPreempt.accepts(0, raw), raw == 0);
+            for list in [5, 6] {
+                let ce = raw | (u32::from(list) << 16);
+                let flags = nv_rs_core::mmu::gv100_channel::channel_status_flags(ce);
+                assert_eq!(AfterEnable.accepts(list, ce), flags & 0x1c == 0);
+                assert!(BeforePreempt.accepts(list, ce));
+                assert!(!BeforePreempt.accepts(list, raw));
+            }
+        }
+    }
+}
+
+#[test]
+fn gp104_resident_private_pending_cannot_prove_retirement() {
+    for late in [false, true] {
+        let (mut m, b, floor, saved) = private_fixture();
+        m.mock.with(|io| {
+            io.ccsr_effect = Some(|io, reg, value| {
+                private_ccsr(io, reg, value);
+                if reg == 0x800004 && value & 0x800 != 0 {
+                    io.plain_regs.insert(reg, 0x1100_0000);
+                }
+            });
+            if late {
+                io.ccsr_effect = Some(private_ccsr);
+                io.pfifo_effect = Some(|io, reg, value| {
+                    consume_list(io, reg, value);
+                    if reg == 0x2274 && value == 0 {
+                        io.plain_regs.insert(0x800004, 0x1100_0001);
+                    }
+                });
+            }
+        });
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| Ok(()));
+        assert_eq!(result.unwrap_err(), -116);
+        assert_private_report(
+            &probe,
+            if late { 30 } else { 25 },
+            Some((0x800004, 0x1100_0000 | u32::from(late))),
+            None,
+        );
+        assert_ne!(m.engine.rm_default_pdb, 0);
+        m.mock.with(|io| {
+            assert_eq!(io.sched_disabled, 0x7f);
+            assert_eq!(io.runlist_writes.len(), if late { 4 } else { 2 });
+            assert!(io.ccsr_unbinds.is_empty());
+            assert_eq!(io.plain_regs[&0x800000], 0x801f_e21c);
         });
     }
 }

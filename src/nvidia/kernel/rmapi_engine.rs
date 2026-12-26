@@ -14595,6 +14595,7 @@ mod tests {
         fail_runlist_write: Option<u64>,
         // Optional hardware model. A failed submit never reaches the consumer.
         pfifo_effect: Option<fn(&mut MockPramin, u64, u32)>,
+        ccsr_effect: Option<fn(&mut MockPramin, u64, u32)>,
         runlist_status: u32,
         runlist_status_reads: usize,
         runlist_preempt_val: u32,
@@ -14671,6 +14672,7 @@ mod tests {
                 fail_ccsr_write: None,
                 fail_runlist_write: None,
                 pfifo_effect: None,
+                ccsr_effect: None,
                 runlist_status: 0,
                 runlist_status_reads: 0,
                 runlist_preempt_val: 0,
@@ -14887,7 +14889,9 @@ mod tests {
             if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset) {
                 self.ccsr_writes.push((offset, val));
                 // Only model slots explicitly installed by a fixture.
-                if let Some(word) = self.plain_regs.get_mut(&offset) {
+                if let Some(effect) = self.ccsr_effect {
+                    effect(self, offset, val);
+                } else if let Some(word) = self.plain_regs.get_mut(&offset) {
                     *word = if offset % 8 == 0 { val } else { val & !0xc00 };
                 }
             }

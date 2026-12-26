@@ -62,6 +62,60 @@ def construct():
         assert f.q(obj + offset) == f.by_name[f"_nv{name}rm"]
 
 
+def check_enable_dispatch():
+    # CHID 0, already bound. The 0x1c predicate selects another HAL
+    # call. It does not by itself determine the enable result.
+    channel, hw = f.allocate(0x900), f.allocate(0x700)
+    f.wq(channel + 0x470, hw)
+    f.wq(channel + 0x398, f.allocate(0x700))
+    f.wd(hw + 0x274, 0)
+    f.wd(f.GPU + 0xcb0, 0)
+    predicate = f.q(f.OFIFO + 0x390)
+    on_match = f.q(f.OFIFO + 0x588)
+    assert on_match == f.by_name["_nv027821rm"]
+    # ENDBR64, XOR EAX,EAX, RET. Observe execution without stubbing the return.
+    assert bytes(f.cpu.mem_read(on_match, 7)) == bytes.fromhex("f30f1efa31c0c3")
+    trace = []
+
+    def observe(cpu, pc, size, data):
+        if pc == predicate:
+            assert (cpu.reg_read(f.UC_X86_REG_RCX), cpu.reg_read(f.UC_X86_REG_R8)) == (0x1c, 0)
+        trace.append(pc)
+
+    matched = [on_match, on_match + 4, on_match + 6]
+    hooks = [f.cpu.hook_add(f.UC_HOOK_CODE, observe, begin=pc, end=pc) for pc in [predicate, *matched]]
+    events = f.state["events"]
+    hits = 0
+    for state in range(16):
+        for bits in range(8):
+            # Sweep bits 28, 27:24 and 1:0. Only the post-enable sample
+            # 0x11000001 was captured on this GP104. All reads are simulated.
+            raw = state << 24 | (bits >> 2) << 28 | (bits & 3)
+            before = raw & ~1
+            f.wd(channel + 0x378, 1)
+            f.wd(channel + 0x3d8, 0)
+            f.state["case"]["reads"][0x800004] = [before, raw]
+            events.clear()
+            trace.clear()
+            assert f.call("_nv027689rm", f.GPU, f.OFIFO, channel) & 0xff == 1
+            assert events == [f"r:800004:{before:x}", f"w:800004:{before | 0x400:x}", f"r:800004:{raw:x}"]
+            dispatch = state in (1, 2, 3, 4, 8, 10, 11, 12, 13, 14)
+            assert trace == [predicate] + (matched if dispatch else []), (hex(raw), trace)
+            hits += dispatch
+            assert f.d(channel + 0x378) == 3
+            events.clear()
+            f.state["case"]["reads"][0x800004] = [raw]
+            assert f.call("_nv027688rm", f.GPU, f.OFIFO, channel) & 0xff == 1
+            assert events == [f"r:800004:{raw:x}", f"w:800004:{raw | 0x800:x}"]
+            assert f.d(channel + 0x378) == 1
+            if raw == 0x11000001:
+                print("PASS GP104 CHID=0 CCSR=11000001 enable=1 disable=1 dispatch=390,588")
+    for hook in hooks:
+        f.cpu.hook_del(hook)
+    assert hits == 80
+    print("PASS GP104 synthetic CCSR readbacks=128 dispatch+588=80")
+
+
 def check():
     construct()
     # Model the final bus flush only. Execute the full RAMFC constructor
@@ -99,6 +153,7 @@ def check():
             assert not rc & 0xffffffff
             assert f.state["events"] == ["w:2270:1fe234", f"w:2274:{rl << 20 | count:x}"]
         print(f"PASS GP104 CHID={chid} RL={rl} RAMFC=512 CCSR=enable,disable entries=2,0")
+    check_enable_dispatch()
 
 
 if __name__ == "__main__":

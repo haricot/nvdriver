@@ -533,6 +533,7 @@ fn switch(
             u32::from(m.channel),
             LIST,
             m.instance_address,
+            slot::SlotCheck::BeforePreempt,
             &mut probe.sample,
         )?;
     }
@@ -577,14 +578,28 @@ fn publish_parked(
     probe.step = Step::BindCcsr;
     slot::bind_slot(e, chid, LIST, m.instance_address, &mut probe.sample)?;
     probe.step = Step::BoundCcsr;
-    slot::verify_slot(e, chid, LIST, m.instance_address, &mut probe.sample)?;
+    slot::verify_slot(
+        e,
+        chid,
+        LIST,
+        m.instance_address,
+        slot::SlotCheck::BeforePreempt,
+        &mut probe.sample,
+    )?;
     parked(e, probe)?;
     let (loaded, first) = switch(e, initial, Some(m), probe)?;
     probe.step = Step::Preempt;
     probe.checked(e.uvm_disable_preempt_ce_channel(tsg, chid))?;
     probe.step = Step::AfterPreempt;
     parked(e, probe)?;
-    slot::verify_slot(e, chid, LIST, m.instance_address, &mut probe.sample)?;
+    slot::verify_slot(
+        e,
+        chid,
+        LIST,
+        m.instance_address,
+        slot::SlotCheck::AfterPreempt,
+        &mut probe.sample,
+    )?;
     let (empty, second) = switch(e, loaded, None, probe)?;
     probe.step = Step::IdlePbdma;
     parked(e, probe)?;
@@ -593,7 +608,14 @@ fn publish_parked(
     for lane in [0, 1] {
         slot::check_idle_samples(e, LIST, lane)?;
     }
-    slot::verify_slot(e, chid, LIST, m.instance_address, &mut probe.sample)?;
+    slot::verify_slot(
+        e,
+        chid,
+        LIST,
+        m.instance_address,
+        slot::SlotCheck::AfterPreempt,
+        &mut probe.sample,
+    )?;
     probe.step = Step::UnbindCcsr;
     slot::unbind_slot(e, chid, &mut probe.sample)?;
     probe.step = Step::VacantAfter;

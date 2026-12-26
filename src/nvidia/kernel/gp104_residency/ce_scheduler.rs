@@ -275,6 +275,44 @@ fn prepare_image(e: &LiveEngine, r: Route, base: u64) -> Result<(), i32> {
     verify_image(e, r, base)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SlotCheck {
+    AfterEnable,
+    BeforePreempt,
+    AfterPreempt,
+}
+
+impl SlotCheck {
+    pub(super) fn accepts(self, runlist: u8, raw: u32) -> bool {
+        if (raw >> 16) & 15 != u32::from(runlist) {
+            return false;
+        }
+        if runlist != 0 {
+            // Dedicated CE queues keep their existing admission check.
+            // They may be scheduled when observed later.
+            return !matches!(self, Self::AfterEnable)
+                || nv_rs_core::mmu::gv100_channel::channel_status_flags(raw) & 0x1c == 0;
+        }
+
+        // _nv027689rm uses _nv027717rm(mask=0x1c, any) to dispatch
+        // OBJFIFO+0x588. GP104 selects _nv027821rm, which returns OK
+        // without MMIO. PENDING can therefore accompany a successful
+        // enable. The suspended private GR list has a narrower contract:
+        // no NEXT, faults, active engine, other selector or unknown bits.
+        const ENABLE: u32 = 1;
+        const PENDING: u32 = 1 << 24;
+        const BUSY: u32 = 1 << 28;
+        match self {
+            Self::AfterEnable | Self::BeforePreempt => {
+                raw == ENABLE || raw == (ENABLE | PENDING | BUSY)
+            }
+            // Preemption, both PBDMAs, the empty list and the vacant slot
+            // are checked independently before giving back the allocation.
+            Self::AfterPreempt => raw == 0,
+        }
+    }
+}
+
 #[inline(never)]
 pub(super) fn bind_slot(
     e: &LiveEngine,
@@ -306,12 +344,8 @@ pub(super) fn bind_slot(
         u64::from(reg),
         nv_rs_core::fifo::ccsr_enable_command(status()?, true),
     )?;
-    // _nv027689rm asks _nv027717rm for any of the three recovery
-    // flags. A private owner cannot run shared FIFO recovery here.
     let raw = status()?;
-    if (raw >> 16) & 15 != u32::from(runlist)
-        || nv_rs_core::mmu::gv100_channel::channel_status_flags(raw) & 0x1c != 0
-    {
+    if !SlotCheck::AfterEnable.accepts(runlist, raw) {
         *sample = Some((reg, raw));
         return Err(-116);
     }
@@ -321,7 +355,14 @@ pub(super) fn bind_slot(
 #[inline(never)]
 fn verify_arm(e: &LiveEngine, r: Route, base: u64) -> Result<(), i32> {
     verify_image(e, r, base)?;
-    verify_slot(e, r.chid, r.runlist, r.instance, &mut None)
+    verify_slot(
+        e,
+        r.chid,
+        r.runlist,
+        r.instance,
+        SlotCheck::BeforePreempt,
+        &mut None,
+    )
 }
 
 pub(super) fn verify_slot(
@@ -329,6 +370,7 @@ pub(super) fn verify_slot(
     chid: u32,
     runlist: u8,
     instance: u64,
+    check: SlotCheck,
     sample: &mut Option<(u32, u32)>,
 ) -> Result<(), i32> {
     let instance = ccsr_binding(instance, Aperture::Video).map_err(|_| -22)?;
@@ -338,11 +380,7 @@ pub(super) fn verify_slot(
     if !slot_matches(e, ccsr(chid), instance, sample) {
         return Err(-116);
     }
-    if (status >> 16) & 15 != u32::from(runlist)
-        // List 0 stays suspended throughout the private GR cycle. On
-        // dedicated CE lists 3 and 8 may be normal scheduled states.
-        || (runlist == 0 && nv_rs_core::mmu::gv100_channel::channel_status_flags(status) & 0x1c != 0)
-    {
+    if !check.accepts(runlist, status) {
         *sample = Some((legacy_fifo::ccsr_status_reg(chid), status));
         return Err(-116);
     }
@@ -689,7 +727,14 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
             // _nv028267rm: stop admission and preempt before withdrawing
             // the list. A failed submit can still have reached PFIFO.
             verify_port(&mut e, r)?;
-            verify_slot(&e, r.chid, r.runlist, r.instance, &mut None)?;
+            verify_slot(
+                &e,
+                r.chid,
+                r.runlist,
+                r.instance,
+                SlotCheck::BeforePreempt,
+                &mut None,
+            )?;
             if e.tracked_channels.as_slice().last() != Some(&r.chid) {
                 return Err(-116);
             }
@@ -702,7 +747,14 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
             // both PFIFO samples while CCSR still points at this instance.
             // verify_vacant_slot repeats the veto after withdrawal.
             check_idle_samples(&e, r.runlist, r.pbdma)?;
-            verify_slot(&e, r.chid, r.runlist, r.instance, &mut None)?;
+            verify_slot(
+                &e,
+                r.chid,
+                r.runlist,
+                r.instance,
+                SlotCheck::AfterPreempt,
+                &mut None,
+            )?;
             unbind_slot(&e, r.chid, &mut None)?;
             self.authority.withdrawn(r)?;
         }
