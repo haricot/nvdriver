@@ -437,6 +437,17 @@ impl ClaimSource<'_, '_, '_> {
     }
 }
 
+fn saved_main_signature(mock: &MockPraminGuard, start: u64) -> (u32, u32) {
+    mock.with(|io| {
+        (start..start + u64::from(MAIN))
+            .step_by(4)
+            .fold((0, 0x811c_9dc5u32), |(n, h), p| {
+                let w = io.vram.get(&p).copied().unwrap_or(0);
+                (n + u32::from(w != 0), (h ^ w).wrapping_mul(0x0100_0193))
+            })
+    })
+}
+
 struct Model<'op, 'slot, 'io> {
     mock: MockPraminGuard,
     claim: ClaimSource<'op, 'slot, 'io>,
@@ -447,6 +458,7 @@ struct Model<'op, 'slot, 'io> {
     quiesced: bool,
     sparse: bool,
     stale_group_copy: bool,
+    private_ring: bool,
     wrong_buffer: bool,
     foreign_controller: bool,
 }
@@ -516,6 +528,7 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
             quiesced: false,
             sparse: false,
             stale_group_copy: false,
+            private_ring: false,
             wrong_buffer: false,
             foreign_controller: false,
         }
@@ -664,11 +677,21 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
                 );
             }
         });
-        // Two GPFIFO pages, input/output and the five Pascal packet pages.
-        let user = plan.binding().projection.user_region();
-        let size_bytes = PAGES.push + Bar1::PAGE - FIFO_VA;
-        assert!(user.last >= user.base + size_bytes - 1);
-        gp104_private::map_channel(e, table, &buffers, user.base, size_bytes, &handles)?;
+        if self.private_ring {
+            // Terminal CE has no CUDA payload. Keep both GPFIFO pages
+            // inside the same descending heap as private_gr::cycle.
+            let bytes = 2 * Bar1::PAGE;
+            let ring = e.alloc_vram(bytes, Bar1::PAGE).ok_or(status::NO_MEMORY)?;
+            let saved = saved_main_signature(&self.mock, e.gr_ctx_vram);
+            gp104_private::map_channel(e, table, &buffers, ring, bytes, &handles)?;
+            assert!(buffers.verify_private(&Self::gr_view(e, table), ring, saved));
+        } else {
+            // Two GPFIFO pages, input/output and the five Pascal packet pages.
+            let user = plan.binding().projection.user_region();
+            let size_bytes = PAGES.push + Bar1::PAGE - FIFO_VA;
+            assert!(user.last >= user.base + size_bytes - 1);
+            gp104_private::map_channel(e, table, &buffers, user.base, size_bytes, &handles)?;
+        }
         let obj = table.object(CLIENT, COMPUTE).unwrap();
         assert_eq!((obj.class, obj.engine), (0xc1c0, 1));
         let ch = table.channel(CLIENT, CHANNEL).unwrap();

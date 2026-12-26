@@ -242,8 +242,15 @@ mod scheduled {
         let top = gp104_fifo_topology();
         let mark = m.engine.vram_cursor;
         let start = mark - 7 * 4096;
-        assert_eq!(GP104_STAGE_BASE - start + USER_GRANULE, 0xcf9000);
-        assert_eq!(start - m.engine.vram_floor, 0x7000);
+        if terminal {
+            assert!(m.private_ring);
+            assert_eq!(mark, 0x1_fe21_c000);
+            assert_eq!(start, 0x1_fe21_5000);
+            assert_eq!(start - m.engine.vram_floor, 5 * Bar1::PAGE);
+        } else {
+            assert_eq!(GP104_STAGE_BASE - start + USER_GRANULE, 0xcf9000);
+            assert_eq!(start - m.engine.vram_floor, 0x7000);
+        }
         let before = m.mock.with(|io| {
             for (i, &word) in top.device_words[..64].iter().enumerate() {
                 io.plain_regs.insert(0x22700 + 4 * i as u64, word);
@@ -434,10 +441,27 @@ mod scheduled {
 
     fn exercise(terminal: bool) {
         transfer::with_test_cession(|held, layout, pci| {
-            let m = Model::registered(held, layout, pci);
+            let mut m = Model::registered(held, layout, pci);
+            m.private_ring = terminal;
+            let guard = layout.grant_range().start..layout.binding().projection.internal().start;
+            if terminal {
+                assert_eq!(guard.end - guard.start, USER_GRANULE);
+                m.mock.with(|io| {
+                    for p in guard.clone().step_by(4) {
+                        io.vram.insert(p, 0x5a5a_a5a5 ^ p as u32);
+                    }
+                });
+            }
             let mut tx = Transaction::new(compute_plan(layout, MAIN), During(m, terminal));
             tx.activate().unwrap();
             tx.retire().unwrap();
+            if terminal {
+                tx.backend().0.mock.with(|io| {
+                    for p in guard.step_by(4) {
+                        assert_eq!(io.vram.get(&p), Some(&(0x5a5a_a5a5 ^ p as u32)));
+                    }
+                });
+            }
             Ok(())
         })
         .unwrap();

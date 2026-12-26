@@ -50,15 +50,7 @@ fn private_fixture() -> (
             (0x800004, 0),
         ]);
     });
-    let saved = m.mock.with(|io| {
-        let start = m.engine.gr_ctx_vram;
-        (start..start + u64::from(MAIN))
-            .step_by(4)
-            .fold((0, 0x811c_9dc5u32), |(n, h), p| {
-                let w = io.vram.get(&p).copied().unwrap_or(0);
-                (n + u32::from(w != 0), (h ^ w).wrapping_mul(0x0100_0193))
-            })
-    });
+    let saved = saved_main_signature(&m.mock, m.engine.gr_ctx_vram);
     (m, b, floor, saved)
 }
 
