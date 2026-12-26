@@ -14,18 +14,20 @@ import test_rm_attach as client
 
 WORKER = dict(name="nvidia_rs_rt0", pid=431, start_ticks=720, flags=0x00208040)
 SAMPLES = [[], [], [WORKER], [dict(WORKER, flags=0x00208000)], []]
-PROFILES = ((False, False, False, False, "gp104-rm-runtime"),
-            (True, False, False, False, "gp104-rm-reserve"),
-            (True, True, False, False, "gp104-rm-extension"),
-            (True, False, True, False, "gp104-rm-gr"),
-            (True, False, True, True, "gp104-rm-pfifo"))
+PROFILES = ((False, False, False, False, False, "gp104-rm-runtime"),
+            (True, False, False, False, False, "gp104-rm-reserve"),
+            (True, True, False, False, False, "gp104-rm-extension"),
+            (True, False, True, False, False, "gp104-rm-gr"),
+            (True, False, True, True, False, "gp104-rm-pfifo"),
+            (True, False, True, True, True, "gp104-rm-execute"))
 
 
-def profile_switches(reserve, extension, hold, pfifo):
+def profile_switches(reserve, extension, hold, pfifo, execute):
     return {"gp104_rm_reserve_compute": "Y" if reserve else "N",
             "gp104_rm_test_extension": "Y" if extension else "N",
             "gp104_rm_hold_gr": "Y" if hold else "N",
-            "gp104_rm_pfifo": "Y" if pfifo else "N"}
+            "gp104_rm_pfifo": "Y" if pfifo else "N",
+            "gp104_rm_execute": "Y" if execute else "N"}
 
 
 class RuntimeClient(unittest.TestCase):
@@ -36,45 +38,60 @@ class RuntimeClient(unittest.TestCase):
         self.addCleanup(self.wire.doCleanups)
         self.stderr = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
-    def measure_client(self, samples, reserve_compute, test_extension=False, hold_gr=False, pfifo=False):
+    def measure_client(self, samples, reserve_compute, test_extension=False, hold_gr=False, pfifo=False, execute=False):
         self.wire.issued, self.wire.opened, self.wire.closed = 0, [], []
         with mock.patch.object(rm, "runtime_workers", side_effect=samples), \
                 mock.patch.object(rm, "node", self.wire.descriptor), \
                 mock.patch.object(rm.fcntl, "ioctl", self.wire.reply):
             return rm.measure(runtime=True, reserve_compute=reserve_compute,
-                              test_extension=test_extension, hold_gr=hold_gr, pfifo=pfifo)
+                              test_extension=test_extension, hold_gr=hold_gr, pfifo=pfifo, execute=execute)
 
-    def run_client(self, samples=SAMPLES, reserve_compute=False, test_extension=False, hold_gr=False, pfifo=False):
+    def run_client(self, samples=SAMPLES, reserve_compute=False, test_extension=False, hold_gr=False, pfifo=False, execute=False):
         with mock.patch.object(rm, "profile", return_value=(19, 0xa1, 0xdb000000)) as profile:
-            data = self.measure_client(samples, reserve_compute, test_extension, hold_gr, pfifo)
-            self.assertEqual(profile.call_args_list, [mock.call(True, reserve_compute, test_extension, hold_gr, pfifo)] * 3)
+            flags = (reserve_compute, test_extension, hold_gr, pfifo, execute)
+            data = self.measure_client(samples, *flags)
+            self.assertEqual(profile.call_args_list, [mock.call(True, *flags)] * 3)
             return data
 
     def test_runtime_profiles_are_distinct_with_the_same_client_and_worker(self):
         ordinary = self.run_client()
-        for reserve, extension, hold, pfifo, name in PROFILES:
-            data = self.run_client(reserve_compute=reserve, test_extension=extension, hold_gr=hold, pfifo=pfifo)
+        for *flags, name in PROFILES:
+            data = self.run_client(SAMPLES, *flags)
             self.assertEqual(data, dict(ordinary, profile=name))
             self.assertEqual(self.wire.issued, 19)
             self.assertEqual(self.wire.closed, [rm.GPU, rm.CTL])
-            rm.validate_runtime(json.loads(json.dumps(data)), reserve, extension, hold, pfifo)
+            rm.validate_runtime(json.loads(json.dumps(data)), *flags)
             with self.assertRaises(ValueError):
                 rm.validate(data)
-            others = [p for _, _, _, _, p in PROFILES if p != name]
+            others = [p for *_, p in PROFILES if p != name]
             for other in others + ["gp104-rm-attach", "gp104-rm-unknown"]:
                 with self.subTest(expected=name, actual=other), self.assertRaisesRegex(ValueError, "runtime profile"):
-                    rm.validate_runtime(dict(data, profile=other), reserve, extension, hold, pfifo)
+                    rm.validate_runtime(dict(data, profile=other), *flags)
             with self.assertRaises(ValueError):
-                rm.validate_runtime(dict(data, workers=[[], [], [], []]), reserve, extension, hold, pfifo)
+                rm.validate_runtime(dict(data, workers=[[], [], [], []]), *flags)
 
     def test_invalid_runtime_selection_cannot_validate_a_saved_record(self):
         data = self.run_client(reserve_compute=True, test_extension=True)
         for flags in ((1, True), (None, False), (False, True), (True, 1), (True, None),
                       (True, False, 1), (True, False, None), (False, False, True), (True, True, True),
                       (True, False, False, True), (False, False, True, True),
-                      (True, True, True, True), (True, False, True, 1)):
+                      (True, True, True, True), (True, False, True, 1),
+                      (True, False, True, False, True), (True, False, True, True, 1),
+                      (True, True, True, True, True)):
             with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "invalid profile"):
                 rm.validate_runtime(data, *flags)
+
+    def test_execute_needs_every_prerequisite_and_excludes_extension(self):
+        from itertools import product
+        valid = {(True, *flags): name for *flags, name in PROFILES}
+        valid[(False,) * 6] = "gp104-rm-attach"
+        for flags in product((False, True), repeat=6):
+            with self.subTest(flags=flags):
+                if flags in valid:
+                    self.assertEqual(rm.selected_profile(*flags)[0], valid[flags])
+                else:
+                    with self.assertRaisesRegex(ValueError, "invalid profile"):
+                        rm.selected_profile(*flags)
 
     def test_worker_brackets_same_19_requests(self):
         data = self.run_client()
@@ -157,32 +174,34 @@ class RuntimeClient(unittest.TestCase):
         self.assertEqual(rm.PARAMETERS["gp104_rm_test_extension"], "N")
         self.assertEqual(rm.PARAMETERS["gp104_rm_hold_gr"], "N")
         self.assertEqual(rm.PARAMETERS["gp104_rm_pfifo"], "N")
+        self.assertEqual(rm.PARAMETERS["gp104_rm_execute"], "N")
         self.assertEqual(rm.RESERVE_PARAMETERS, dict(rm.RUNTIME_PARAMETERS, gp104_rm_reserve_compute="Y"))
         self.assertEqual(rm.EXTENSION_PARAMETERS, dict(rm.RESERVE_PARAMETERS, gp104_rm_test_extension="Y"))
         self.assertEqual(rm.GR_PARAMETERS, dict(rm.RESERVE_PARAMETERS, gp104_rm_hold_gr="Y"))
         self.assertEqual(rm.PFIFO_PARAMETERS, dict(rm.GR_PARAMETERS, gp104_rm_pfifo="Y"))
+        self.assertEqual(rm.EXECUTE_PARAMETERS, dict(rm.PFIFO_PARAMETERS, gp104_rm_execute="Y"))
         for name, value in switches.items():
             self.assertNotEqual(rm.PARAMETERS[name], value)
         files, dirs = self.runtime_files()
-        for reserve, extension, hold, pfifo, profile in PROFILES:
-            files.update(profile_switches(reserve, extension, hold, pfifo))
-            self.assertEqual(rm.profile(True, reserve, extension, hold, pfifo), (19, 0xa1, 0xdb000000))
+        for *flags, profile in PROFILES:
+            files.update(profile_switches(*flags))
+            self.assertEqual(rm.profile(True, *flags), (19, 0xa1, 0xdb000000))
             for name in switches:
                 with self.subTest(name=name, profile=profile), \
                         mock.patch.dict(files, {name: rm.PARAMETERS[name]}), \
                         self.assertRaisesRegex(ValueError, name):
-                    rm.profile(True, reserve, extension, hold, pfifo)
+                    rm.profile(True, *flags)
             for parent, name in ((Path("/sys/class/graphics"), "fb0"), (rm.PCI, "simple-framebuffer.0")):
                 with mock.patch.dict(dirs, {parent: [parent / name]}), \
                         self.assertRaisesRegex(ValueError, "display handoff"):
-                    rm.profile(True, reserve, extension, hold, pfifo)
+                    rm.profile(True, *flags)
 
     def test_parameters_are_reread_before_each_open_and_after_close(self):
         files, _ = self.runtime_files()
-        for reserve, extension, hold, pfifo, profile in PROFILES:
-            switches = profile_switches(reserve, extension, hold, pfifo)
+        for *flags, profile in PROFILES:
+            switches = profile_switches(*flags)
             files.update(switches)
-            self.assertEqual(self.measure_client(SAMPLES, reserve, extension, hold, pfifo)["profile"], profile)
+            self.assertEqual(self.measure_client(SAMPLES, *flags)["profile"], profile)
             for name, value in switches.items():
                 changed = "N" if value == "Y" else "Y"
                 for step, count, closed in ((0, 0, []), (1, 5, [rm.CTL]), (2, 19, [rm.GPU, rm.CTL])):
@@ -194,7 +213,7 @@ class RuntimeClient(unittest.TestCase):
                     with self.subTest(profile=profile, name=name, step=step), \
                             mock.patch.object(Path, "read_text", read):
                         with self.assertRaisesRegex(ValueError, name):
-                            self.measure_client(SAMPLES, reserve, extension, hold, pfifo)
+                            self.measure_client(SAMPLES, *flags)
                         self.assertEqual(self.wire.issued, count)
                         self.assertEqual(self.wire.closed, closed)
 

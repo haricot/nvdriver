@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Private RM table for one Pascal graphics TSG and a single, empty GPFIFO.
+//! Private RM table for one Pascal graphics TSG and a single GPFIFO.
 //! Handles live only inside this table. No client lookup or userspace mapping.
 use super::{
     gp104_ce as slot, legacy_fifo, status, Aperture, Engine, Gp104GrView, LiveEngine, NvStatus,
@@ -25,6 +25,8 @@ use nv_rs_core::{
     },
 };
 
+#[path = "execute.rs"]
+mod execute;
 #[path = "pfifo_probe.rs"]
 mod pfifo_probe;
 pub(crate) use pfifo_probe::{Probe, Step};
@@ -236,8 +238,8 @@ pub(super) fn view<'a>(
     }
 }
 
-// No input, output, QMD or pushbuffer. Unlike the CUDA fixture, this path
-// allocates even the ring inside the descending heap, above the 64 KiB guard.
+// Both profiles allocate the full ring inside the descending heap.
+// The optional host packet and signal never overlap either page.
 const RING_BYTES: u64 = pascal::ENTRIES as u64 * 8;
 const LIST: u8 = 0;
 
@@ -298,6 +300,7 @@ fn verify_image(
     b: &Buffers,
     ring: u64,
     saved: (u32, u32),
+    executed: bool,
 ) -> Result<RunlistChannel, i32> {
     let c = t.channel(CLIENT, CHANNEL).ok_or(-116)?;
     let g = t.group(CLIENT, TSG).ok_or(-116)?;
@@ -316,7 +319,9 @@ fn verify_image(
         || g.id >= 4096
         || c.runqueue != 0
         || c.userd_aperture != Aperture::Video
-        || c.instance.address != e.vram_cursor
+        || e.vram_cursor
+            .checked_add(if executed { 2 * PAGE } else { 0 })
+            != Some(c.instance.address)
         || c.instance.aperture != Aperture::Video
         || t.member_count(CLIENT, TSG) != 1
         || c.gpfifo != FIFO_VA
@@ -339,6 +344,18 @@ fn verify_image(
         false,
     );
     for off in (0..nv_rs_core::rmapi::channel_image::RAMFC_BYTES).step_by(4) {
+        // After actual scheduling the channel has live DMA cursor state.
+        // Recheck the USERD and GPFIFO bindings, privilege and channel
+        // controls. The original, all-word check still gates both profiles
+        // before publication and the parked profile after withdrawal.
+        if executed
+            && !matches!(
+                off,
+                8 | 12 | 0x48 | 0x4c | 0x84 | 0x94 | 0x9c | 0xe4 | 0xe8 | 0xf4 | 0xf8
+            )
+        {
+            continue;
+        }
         let expected = match off {
             8 => lo,
             12 => hi,
@@ -550,10 +567,11 @@ struct Switched {
 
 /// Use the checked private PFIFO primitives. The generic channel_free can
 /// enter shared GR recovery after a timeout, forbidden under this owner.
-/// No public RM table, user mappings, runnable group or kick is involved.
+/// A kick requires a separately prepared command and a one-shot PCI ticket.
 #[inline(never)]
 fn publish_parked(
     e: &mut LiveEngine,
+    command: Option<&execute::Command>,
     m: RunlistChannel,
     probe: &mut Probe,
 ) -> Result<Switched, i32> {
@@ -588,6 +606,9 @@ fn publish_parked(
     )?;
     parked(e, probe)?;
     let (loaded, first) = switch(e, initial, Some(m), probe)?;
+    if let Some(cmd) = command {
+        cmd.issue(e, loaded, probe)?;
+    }
     probe.step = Step::Preempt;
     probe.checked(e.uvm_disable_preempt_ce_channel(tsg, chid))?;
     probe.step = Step::AfterPreempt;
@@ -752,15 +773,28 @@ fn with_table(
     probe.step = Step::CheckPrepared;
     verify(e, Boundary::Prepared)?;
     probe.step = Step::ImageBefore;
-    let member = verify_image(e, t, b, ring, saved)?;
+    let member = verify_image(e, t, b, ring, saved, false)?;
     let root = e.rm_default_pdb;
-    let lists = publish_parked(e, member, probe)?;
+    let command = if probe.execute {
+        let cmd = execute::Command::prepare(e, t, member, ring, probe)?;
+        if e.rm_default_pdb != root || !b.verify_private(&view(e, t), ring, saved) {
+            return Err(-116);
+        }
+        Some(cmd)
+    } else {
+        None
+    };
+    let cursor = e.vram_cursor;
+    let lists = publish_parked(e, command.as_ref(), member, probe)?;
     probe.step = Step::RoutesAfter;
     slot::check_parked_routes(e)?;
     probe.step = Step::CheckAndDrain;
     verify(e, Boundary::Withdrawn)?;
+    if let Some(cmd) = &command {
+        cmd.finish(e, t, ring, probe)?;
+    }
     probe.step = Step::ImageAfter;
-    verify_image(e, t, b, ring, saved)?;
+    verify_image(e, t, b, ring, saved, command.is_some())?;
     probe.step = Step::CheckWithdrawal;
     parked(e, probe)?;
     lists.empty.confirm(e, 4)?;
@@ -792,7 +826,7 @@ fn with_table(
         ccsr,
         mask,
     };
-    if e.rm_default_pdb != root || e.vram_cursor != obs.instance || e.vram_floor != floor {
+    if e.rm_default_pdb != root || e.vram_cursor != cursor || e.vram_floor != floor {
         return Err(-116);
     }
     // After the empty flip, the owner has checked both PBDMAs, the
@@ -808,7 +842,7 @@ fn with_table(
         }
     }
     probe.step = Step::EraseTables;
-    clear(e, obs.instance, start, Some(root))?;
+    clear(e, cursor, start, Some(root))?;
     probe.step = Step::CheckFinal;
     parked(e, probe)?;
     verify(e, Boundary::Cleared)?;

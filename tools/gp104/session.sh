@@ -6,7 +6,7 @@ led=/sys/class/leds/asus::kbd_backlight
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 uses_keyboard_signal() {
-    [[ ${mode:-} == @(pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach|gp104-rm-runtime|gp104-rm-reserve|gp104-rm-extension|gp104-rm-gr|gp104-rm-pfifo) ]]
+    [[ ${mode:-} == @(pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach|gp104-rm-runtime|gp104-rm-reserve|gp104-rm-extension|gp104-rm-gr|gp104-rm-pfifo|gp104-rm-execute) ]]
 }
 
 health() {
@@ -45,7 +45,7 @@ lab_boot() {
 # The runtime and attach use the same private misc nodes. Enabling the
 # first owner also requires an explicit firmware operation and display loss.
 rm_probe_arguments() {
-    local reserve=0 extension=0 hold_gr=0 pfifo=0
+    local reserve=0 extension=0 hold_gr=0 pfifo=0 execute=0
     probe_args=(hardware_inventory=0 driver_version=580.178.04 strict_version_check=1
                 gsp_abi=580 compat_chardev_major=0 NVreg_DeviceFileMode=0600)
     protection=0
@@ -54,29 +54,33 @@ rm_probe_arguments() {
             runtime=0 handoff=0 resource_mode=--rm-attach
             probe_args+=(gp104_rm_attach_check=1)
             rm_options=() rm_limit=15s ;;
-        gp104-rm-runtime|gp104-rm-reserve|gp104-rm-extension|gp104-rm-gr|gp104-rm-pfifo)
+        gp104-rm-runtime|gp104-rm-reserve|gp104-rm-extension|gp104-rm-gr|gp104-rm-pfifo|gp104-rm-execute)
             runtime=1 handoff=1 resource_mode=--rm-runtime
             probe_args+=(gp104_rm_runtime=1 gp104_rm_initial=1 gp104_nvdec_scrub=1)
             rm_options=(--runtime) rm_limit=30s
-            if [[ $mode == gp104-rm-@(reserve|extension|gr|pfifo) ]]; then
+            if [[ $mode == gp104-rm-@(reserve|extension|gr|pfifo|execute) ]]; then
                 reserve=1
                 rm_options+=(--reserve-compute)
                 if [[ $mode == gp104-rm-extension ]]; then
                     extension=1
                     rm_options+=(--test-extension)
-                elif [[ $mode == gp104-rm-@(gr|pfifo) ]]; then
+                elif [[ $mode == gp104-rm-@(gr|pfifo|execute) ]]; then
                     hold_gr=1
                     rm_options+=(--hold-gr)
-                    if [[ $mode == gp104-rm-pfifo ]]; then
+                    if [[ $mode == gp104-rm-@(pfifo|execute) ]]; then
                         pfifo=1
                         rm_options+=(--pfifo)
+                    fi
+                    if [[ $mode == gp104-rm-execute ]]; then
+                        execute=1
+                        rm_options+=(--execute)
                     fi
                 fi
             fi ;;
         *) fail "Profil RM inconnu" ;;
     esac
     probe_args+=("gp104_rm_reserve_compute=$reserve" "gp104_rm_test_extension=$extension"
-                 "gp104_rm_hold_gr=$hold_gr" "gp104_rm_pfifo=$pfifo")
+                 "gp104_rm_hold_gr=$hold_gr" "gp104_rm_pfifo=$pfifo" "gp104_rm_execute=$execute")
 }
 
 verify_acr_images() {
@@ -99,11 +103,11 @@ verify_nvdec_images() {
 verify_rm_inputs() {
     local params flag
     params=$(modinfo -F parm "$1") || fail "Module RM illisible"
-    for flag in gp104_rm_attach_check gp104_rm_reserve_compute gp104_rm_test_extension gp104_rm_hold_gr gp104_rm_pfifo; do
+    for flag in gp104_rm_attach_check gp104_rm_reserve_compute gp104_rm_test_extension gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute; do
         grep -q "^$flag:" <<<"$params" || fail "Module sans $flag"
     done
     if [[ $mode == gp104-rm-attach ]]; then return 0; fi
-    [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo) ]] || fail "Profil RM inconnu"
+    [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo|execute) ]] || fail "Profil RM inconnu"
     for flag in gp104_rm_initial gp104_rm_runtime gp104_nvdec_scrub gp104_display_handoff runtime_engines; do
         grep -q "^$flag:" <<<"$params" || fail "Module sans $flag"
     done
@@ -115,15 +119,16 @@ verify_rm_inputs() {
 
 verify_module_parameters() {
     local directory=$1 pair expected=N runtime=Y dma=N scan=N surface=N retained=N
-    local rm=N handoff=Y active=N reserve=N extension=N hold_gr=N pfifo=N diagnostic
+    local rm=N handoff=Y active=N reserve=N extension=N hold_gr=N pfifo=N execute=N diagnostic
     if [[ ${2:-} == gp104-rm-attach ]]; then
         rm=Y runtime=N handoff=N
-    elif [[ ${2:-} == gp104-rm-@(runtime|reserve|extension|gr|pfifo) ]]; then
+    elif [[ ${2:-} == gp104-rm-@(runtime|reserve|extension|gr|pfifo|execute) ]]; then
         active=Y
-        if [[ $2 == gp104-rm-@(reserve|extension|gr|pfifo) ]]; then reserve=Y; fi
+        if [[ $2 == gp104-rm-@(reserve|extension|gr|pfifo|execute) ]]; then reserve=Y; fi
         if [[ $2 == gp104-rm-extension ]]; then extension=Y; fi
-        if [[ $2 == gp104-rm-@(gr|pfifo) ]]; then hold_gr=Y; fi
-        if [[ $2 == gp104-rm-pfifo ]]; then pfifo=Y; fi
+        if [[ $2 == gp104-rm-@(gr|pfifo|execute) ]]; then hold_gr=Y; fi
+        if [[ $2 == gp104-rm-@(pfifo|execute) ]]; then pfifo=Y; fi
+        if [[ $2 == gp104-rm-execute ]]; then execute=Y; fi
     fi
     if [[ $rm == Y || $active == Y ]]; then
         [[ $(<"$directory/hardware_inventory") == N ]] || fail "Diagnostic concurrent"
@@ -205,7 +210,7 @@ verify_module_parameters() {
     if [[ $active == Y ]]; then diagnostic=N; fi
     for pair in "pci_target:$bdf" bringup:0 runtime_engines:$runtime gp104_display_handoff:$handoff \
         gp104_protection_diagnostic:$diagnostic gp104_cold_topology:N enable_resizable_bar:N live_pci_irq:N \
-        gp104_rm_test_extension:$extension gp104_rm_hold_gr:$hold_gr gp104_rm_pfifo:$pfifo; do
+        gp104_rm_test_extension:$extension gp104_rm_hold_gr:$hold_gr gp104_rm_pfifo:$pfifo gp104_rm_execute:$execute; do
         [[ $(<"$directory/${pair%%:*}") == "${pair#*:}" ]] || fail "Parameter $pair"
     done
     if [[ ${2:-} == pmu-observe ]]; then expected=Y; fi
@@ -252,10 +257,10 @@ last_status() {
     if [[ -s $path/result.log ]]; then
         cat "$path/result.log"
         if grep -q '^LAB_EXIT=' "$path/result.log"; then return 0; fi
-        if grep -Eqx 'MODE=gp104-rm-(runtime|reserve|extension|gr|pfifo)' "$path/launch.log"; then
+        if grep -Eqx 'MODE=gp104-rm-(runtime|reserve|extension|gr|pfifo|execute)' "$path/launch.log"; then
             echo "Rapport RM incomplet. Ne pas relancer."
         fi
-    elif grep -Eqx 'MODE=gp104-rm-(attach|runtime|reserve|extension|gr|pfifo)' "$path/launch.log"; then
+    elif grep -Eqx 'MODE=gp104-rm-(attach|runtime|reserve|extension|gr|pfifo|execute)' "$path/launch.log"; then
         echo "Rapport RM absent. Ne pas relancer."
     elif grep -Eqx 'MODE=(nvdec-(observe|capacity|qualification|scrub-trial)|gp104-(vram|acr|fecs|golden|residency)-check)' "$path/launch.log"; then
         echo "Rapport NVDEC absent. Aucune restitution confirmée. Ne pas relancer."
@@ -368,7 +373,7 @@ confirm_local() {
         echo "La carte peut rester indisponible jusqu’au redémarrage manuel, qui peut se bloquer."
         echo "Entrée seule pour annuler. Ne rien taper à l’aveugle."
         echo "CONFIRMATION_ECRAN=EN_ATTENTE"
-    elif [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo) ]]; then
+    elif [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo|execute) ]]; then
         echo "Retrait de simpledrm dès la sonde. La console disparaît sans console de remplacement."
         echo "Première ouverture RM avec firmware NVDEC, SEC2, FECS et GR, écritures en VRAM et suspension des sept listes."
         if [[ $mode == gp104-rm-extension ]]; then
@@ -381,14 +386,23 @@ confirm_local() {
             echo "Risque de corruption de la VRAM si le firmware utilise cette zone à notre insu."
             echo "En cas de restauration incertaine, mise en quarantaine avec les listes suspendues."
             echo "Aucun transfert DMA de calcul. Aucune soumission CUDA."
-        elif [[ $mode == gp104-rm-@(gr|pfifo) ]]; then
-            if [[ $mode == gp104-rm-pfifo ]]; then
-                confirmation="VERIFIER PFIFO"
-                token=PFIFO
+        elif [[ $mode == gp104-rm-@(gr|pfifo|execute) ]]; then
+            if [[ $mode == gp104-rm-@(pfifo|execute) ]]; then
                 echo "À la fermeture, le pilote tentera de publier puis de retirer un canal GR privé sur la liste 0."
-                echo "La file GPFIFO reste vide, les sept listes suspendues et le bus master PCI coupé."
+                if [[ $mode == gp104-rm-execute ]]; then
+                    confirmation="EXECUTER PFIFO"
+                    token=EXECUTION_PFIFO
+                    echo "Le pilote tentera d’activer brièvement la liste 0 pour que le GPU écrive un sémaphore en VRAM via la GPFIFO."
+                    echo "Les six autres listes restent suspendues. Le bus master PCI reste coupé. Aucun échange DMA avec l’hôte."
+                    echo "Le pilote vérifiera la progression de la file et le sémaphore avant la restitution."
+                    echo "Si la suspension échoue, la liste 0 peut rester active et le pilote conservera les ressources en quarantaine."
+                else
+                    confirmation="VERIFIER PFIFO"
+                    token=PFIFO
+                    echo "La file GPFIFO reste vide, les sept listes suspendues et le bus master PCI coupé."
+                    echo "Le pilote contrôle les changements de base et de longueur. La lecture des descripteurs reste à démontrer."
+                fi
                 echo "Après retrait du canal, la liste vide peut conserver une adresse différente de son adresse initiale."
-                echo "Le pilote contrôle les changements de base et de longueur. La lecture des descripteurs reste à démontrer."
             else
                 confirmation="MAINTENIR GR"
                 token=GR_ACTIF
@@ -440,7 +454,7 @@ confirm_local() {
     if [[ $mode == pmu-observe ]]; then echo "CONFIRMATION_PMU=ACCEPTEE"; fi
     if [[ $mode == dma-observe ]]; then echo "CONFIRMATION_DMA=ACCEPTEE"; fi
     if [[ $mode == gp104-rm-attach ]]; then echo "CONFIRMATION_RM=ACCEPTEE"; fi
-    if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo) ]]; then echo "CONFIRMATION_${token}=ACCEPTEE"; fi
+    if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo|execute) ]]; then echo "CONFIRMATION_${token}=ACCEPTEE"; fi
     if [[ $mode == scan-observe ]]; then echo "CONFIRMATION_ECRAN=ACCEPTEE"; fi
     if [[ $mode == surface-observe ]]; then echo "CONFIRMATION_EVO=ACCEPTEE"; fi
 }
@@ -455,7 +469,7 @@ start_user() {
     exec 8>"$state/prepare.lock"
     flock -n 8 || fail "Concurrent preparation or attempt"
     if [[ $mode != check && -s $state/last/launch.log ]] &&
-            grep -Eqx 'CONFIRMATION_(RM(_ACTIF)?|RESERVATION_13MIO|EXTENSION|GR_ACTIF|PFIFO)=ACCEPTEE' "$state/last/launch.log"; then
+            grep -Eqx 'CONFIRMATION_(RM(_ACTIF)?|RESERVATION_13MIO|EXTENSION|GR_ACTIF|PFIFO|EXECUTION_PFIFO)=ACCEPTEE' "$state/last/launch.log"; then
         fail "Essai RM déjà confirmé. Conserver le rapport sans relancer."
     fi
     if [[ $mode != check && -s $state/last/launch.log ]] &&
@@ -521,7 +535,7 @@ start_user() {
                 fi
                 [[ ! -e $state/last ]] || fail "Essai déjà enregistré. Consulter le rapport."
             fi
-        elif [[ $mode == gp104-rm-@(attach|runtime|reserve|extension|gr|pfifo) ]]; then
+        elif [[ $mode == gp104-rm-@(attach|runtime|reserve|extension|gr|pfifo|execute) ]]; then
             [[ -z ${SSH_CONNECTION:-} && -t 0 && -t 1 && -t 2 ]] || fail "Console locale requise"
             verify_rm_inputs "$state/nvidia_rs.ko"
         else
@@ -547,7 +561,7 @@ start_user() {
     git merge-base --is-ancestor "$head" HEAD || fail "Unknown build"
     git diff --quiet "$head" HEAD -- . ':(exclude)tools/gp104/' ':(exclude)docs/GP104_MAXQ_LAB.md' ||
         fail "Driver or validation inputs changed. Run prepare."
-    if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo) ]]; then
+    if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo|execute) ]]; then
         echo "CONTROLES_REUSSIS=$lab_offline_passed/$lab_offline_total FACULTATIFS_OMIS=$lab_offline_skipped BUILD=$head"
     else
         echo "HORS_LIGNE=${lab_offline_total}/${lab_offline_total} BUILD=$head"
@@ -598,7 +612,7 @@ start_control() {
     if uses_keyboard_signal; then
         [[ -t 0 ]] || fail "Confirmation locale requise"
     fi
-    if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo) ]]; then
+    if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo|execute) ]]; then
         rm_local_control || fail "Console texte locale requise pour RM"
     fi
     for consent in "$dir"/rm-*.confirmed; do
@@ -650,7 +664,7 @@ start_control() {
             echo "Signal de fin sur Verr. Maj. Deux allumages, quatre secondes de pause, deux allumages."
         fi
         confirm_local
-        if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo) ]]; then
+        if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo|execute) ]]; then
             # Bind consent to this boot, profile, run and exact module.
             printf '%s %s %s %s\n' "$run" "$head" "$digest" "$mode" > "$dir/${mode#gp104-}.confirmed"
             sync -f "$dir"

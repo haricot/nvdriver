@@ -97,12 +97,17 @@ module_param(gp104_rm_hold_gr, bool, 0400);
 MODULE_PARM_DESC(gp104_rm_hold_gr,
     "GP104 Max-Q first RM owner only, retain GR with gp104_rm_reserve_compute and DMA disabled, exclusive with gp104_rm_test_extension");
 
-/* Separate opt-in. The private channel has no runnable consumer and
- * the PCI grant still requires bus mastering to be off. */
+/* This opt-in alone has no runnable consumer. Both profiles keep PCI
+ * bus mastering off. */
 static bool gp104_rm_pfifo;
 module_param(gp104_rm_pfifo, bool, 0400);
 MODULE_PARM_DESC(gp104_rm_pfifo,
     "Laboratory only, verify private PFIFO load and withdrawal under gp104_rm_hold_gr with all lists suspended");
+
+static bool gp104_rm_execute;
+module_param(gp104_rm_execute, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_execute,
+    "Laboratory only, allow one private channel 0 PFIFO command at RM close under gp104_rm_pfifo");
 
 static bool gp104_display_handoff;
 module_param(gp104_display_handoff, bool, 0400);
@@ -950,9 +955,19 @@ static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
 
 static bool gp104_competing_paths(struct pci_dev *pdev)
 {
-    return gp104_rm_pfifo || gp104_rm_hold_gr || gp104_rm_test_extension || gp104_rm_reserve_compute ||
+    return gp104_rm_execute || gp104_rm_pfifo || gp104_rm_hold_gr ||
+           gp104_rm_test_extension || gp104_rm_reserve_compute ||
            nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime() ||
            gp104_other_paths(pdev, false);
+}
+
+static unsigned int gp104_initial_mode(void)
+{
+    return (gp104_rm_reserve_compute ? 1u : 0u) |
+           (gp104_rm_test_extension ? 2u : 0u) |
+           (gp104_rm_hold_gr ? 4u : 0u) |
+           (gp104_rm_pfifo ? 8u : 0u) |
+           (gp104_rm_execute ? 16u : 0u);
 }
 #endif
 
@@ -975,7 +990,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     error = nv_rs_probe_admitted(pdev);
     if (error) return error;
-    if ((gp104_rm_pfifo && !gp104_rm_hold_gr) ||
+    if ((gp104_rm_execute && !gp104_rm_pfifo) ||
+        (gp104_rm_pfifo && !gp104_rm_hold_gr) ||
         (gp104_rm_test_extension && gp104_rm_hold_gr) ||
         ((gp104_rm_test_extension || gp104_rm_hold_gr) && !gp104_rm_reserve_compute) ||
         (gp104_rm_reserve_compute && !gp104_rm_initial))
@@ -1141,7 +1157,7 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
         return -EINVAL;
 #ifndef NV_RS_PCI_TEST_EDU
     if (rm_runtime)
-        error = nv_rs_pci_open_gp104_runtime(pdev, &lease);
+        error = nv_rs_pci_open_gp104_runtime(pdev, &lease, gp104_initial_mode());
     else
 #endif
         error = (fw || rm_check) ? nv_rs_pci_open_gp104_exclusive(pdev, &lease) :
@@ -1248,16 +1264,13 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
          * the protected firmware boot. A transfer needs a pinned lender.
          * Neither may fall back to the other after a failed admission.
          * Initial mode 0 is control, 1 reserves 13 MiB, 3 tests the
-         * extension and 5 retains GR. No other mode is admitted. */
+         * extension, 5 retains GR, 13 checks the suspended PFIFO
+         * and 29 permits a single private submission at close. */
         error = nv_rs_pci_gp104_runtime_ready(lease);
         if (!error) {
             if (gp104_rm_initial)
                 error = nv_rs_gp104_initial_admit(pdev, lease, fw->ls->data,
-                                                   fw->scrubber->data,
-                                                   (gp104_rm_reserve_compute ? 1u : 0u) |
-                                                   (gp104_rm_test_extension ? 2u : 0u) |
-                                                   (gp104_rm_hold_gr ? 4u : 0u) |
-                                                   (gp104_rm_pfifo ? 8u : 0u));
+                                                   fw->scrubber->data, gp104_initial_mode());
             else
                 error = nv_rs_gp104_runtime_admit(pdev, lease);
         }

@@ -845,3 +845,5 @@ fn gp104_resident_private_pending_cannot_prove_retirement() {
         });
     }
 }
+
+include!("execute_tests.rs");

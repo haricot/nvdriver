@@ -75,6 +75,7 @@ if [[ $mode == prepare ]]; then
         modinfo -F parm "$ko" | grep '^gp104_rm_test_extension:'
         modinfo -F parm "$ko" | grep '^gp104_rm_hold_gr:'
         modinfo -F parm "$ko" | grep '^gp104_rm_pfifo:'
+        modinfo -F parm "$ko" | grep '^gp104_rm_execute:'
         modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
         modinfo -F parm "$ko" | grep '^gp104_dma_observe:'
         modinfo -F parm "$ko" | grep '^gp104_scan_observe:'
@@ -113,13 +114,13 @@ PY
 fi
 source tools/gp104/session.sh
 case "$mode" in
-    check|status|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach|gp104-rm-runtime|gp104-rm-reserve|gp104-rm-extension|gp104-rm-gr|gp104-rm-pfifo)
+    check|status|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach|gp104-rm-runtime|gp104-rm-reserve|gp104-rm-extension|gp104-rm-gr|gp104-rm-pfifo|gp104-rm-execute)
         (( $# == 1 )) || fail "Un seul profil de laboratoire est autorisé"
         (( EUID != 0 )) || fail "Start from an unprivileged session"
         start_user
         exit 0 ;;
     control|worker) (( EUID == 0 )) || fail "Internal mode" ;;
-    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach|gp104-rm-runtime|gp104-rm-reserve|gp104-rm-extension|gp104-rm-gr|gp104-rm-pfifo|status|decode" ;;
+    *) fail "Usage: $0 prepare|check|local|live|handoff|inventory|pmu-observe|dma-observe|scan-observe|surface-observe|mire-observe|window-observe|nvdec-observe|nvdec-capacity|nvdec-qualification|nvdec-scrub-trial|gp104-vram-check|gp104-acr-check|gp104-fecs-check|gp104-golden-check|gp104-residency-check|gp104-rm-attach|gp104-rm-runtime|gp104-rm-reserve|gp104-rm-extension|gp104-rm-gr|gp104-rm-pfifo|gp104-rm-execute|status|decode" ;;
 esac
 phase=$mode
 mode=${2:-}
@@ -153,11 +154,11 @@ for consent in "$dir"/rm-*.confirmed; do
     [[ ! -L $consent && ( ! -e $consent || $consent == "$dir/${mode#gp104-}.confirmed" ) ]] ||
         fail "Confirmation locale RM incompatible"
 done
-if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo) ]]; then
+if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo|execute) ]]; then
     consent="$dir/${mode#gp104-}.confirmed"
     [[ -f $consent ]] && printf '%s %s %s %s\n' "$run" "$head" "$digest" "$mode" | cmp -s - "$consent" ||
         fail "Confirmation locale RM absente ou périmée"
-    if [[ $mode == gp104-rm-@(reserve|extension|gr|pfifo) ]]; then
+    if [[ $mode == gp104-rm-@(reserve|extension|gr|pfifo|execute) ]]; then
         # Consume this approval under the boot lock even if setup fails before insmod.
         ln -T "$consent" "$dir/${mode#gp104-}.attempt" || fail "Impossible d’enregistrer la tentative unique"
         sync -f "$dir"
@@ -199,7 +200,7 @@ finish() {
     {
         echo "REPORT=$out"
         echo "LIVE=PASS VALIDATION=${lab_validation_total:-36}/${lab_validation_total:-36}"
-        if [[ $mode == gp104-rm-@(attach|runtime|reserve|extension|gr|pfifo) ]]; then
+        if [[ $mode == gp104-rm-@(attach|runtime|reserve|extension|gr|pfifo|execute) ]]; then
             echo "RM_BUILD=$head"
             echo "RM_MODULE_SHA256=$digest"
             echo "RM_KERNEL=$release"
@@ -251,7 +252,7 @@ runtime=1
 protection=
 handoff=1
 resource_mode=$mode
-if [[ $mode == gp104-rm-@(attach|runtime|reserve|extension|gr|pfifo) ]]; then
+if [[ $mode == gp104-rm-@(attach|runtime|reserve|extension|gr|pfifo|execute) ]]; then
     verify_rm_inputs "$ko"
     rm_probe_arguments
 elif [[ $mode == pmu-observe ]]; then
@@ -312,8 +313,8 @@ elif [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-
         probe_args+=(gp104_surface_observe=1)
     fi
 fi
-if [[ $mode != gp104-rm-@(attach|runtime|reserve|extension|gr|pfifo) ]]; then
-    probe_args+=(gp104_rm_test_extension=0 gp104_rm_hold_gr=0 gp104_rm_pfifo=0)
+if [[ $mode != gp104-rm-@(attach|runtime|reserve|extension|gr|pfifo|execute) ]]; then
+    probe_args+=(gp104_rm_test_extension=0 gp104_rm_hold_gr=0 gp104_rm_pfifo=0 gp104_rm_execute=0)
 fi
 objcopy --dump-section .note.gnu.build-id="$out/build-id" "$ko" "$out/elf-copy"
 [[ -s $out/build-id ]] || fail "No ELF build ID"
@@ -388,10 +389,10 @@ fi
 echo verified > "$out/identity"
 (( resources_rc == 0 )) || fail "BAR resource check failed"
 [[ $(realpath -e "$pci/driver") == /sys/bus/pci/drivers/nvidia_rs ]] || fail "Probe failed"
-if [[ $mode == gp104-rm-@(attach|runtime|reserve|extension|gr|pfifo) ]]; then
+if [[ $mode == gp104-rm-@(attach|runtime|reserve|extension|gr|pfifo|execute) ]]; then
     phase=rm
     echo "BEFORE_RM_OPEN=$mode"
-    if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo) ]]; then
+    if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo|execute) ]]; then
         # Preserve evidence at the handoff boundary. The last close
         # replaces the after.* snapshots below, even on a failed recheck.
         mkdir "$out/pre-open"
@@ -406,7 +407,7 @@ if [[ $mode == gp104-rm-@(attach|runtime|reserve|extension|gr|pfifo) ]]; then
     health
     snapshot after
     python3 -IB tools/gp104/resources.py "$out" after "$resource_mode"
-    if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo) ]]; then
+    if [[ $mode == gp104-rm-@(runtime|reserve|extension|gr|pfifo|execute) ]]; then
         [[ $(realpath -e "$pci/driver") == /sys/bus/pci/drivers/nvidia_rs ]] || fail "PCI driver changed"
         cmp "$out/build-id" /sys/module/nvidia_rs/notes/.note.gnu.build-id
         verify_module_parameters /sys/module/nvidia_rs/parameters "$mode"

@@ -129,6 +129,7 @@ pub(crate) struct Runtime<'a, 'b> {
     extension: Option<&'a mut extension::Probe>,
     hold_gr: bool,
     pfifo: bool,
+    execute: bool,
     // Set only by a successful bind on this exclusively borrowed scheduler.
     bound_control: Option<Owner>,
 }
@@ -161,6 +162,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             extension: None,
             hold_gr: false,
             pfifo: false,
+            execute: false,
             bound_control: None,
         }
     }
@@ -564,6 +566,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
     // resident GR exit, without ever touching the private PFIFO slot.
     pub(crate) fn cancel_private_channel(&mut self) {
         self.pfifo = false;
+        self.execute = false;
     }
 
     // Only the first cold owner can select this terminal operation.
@@ -721,6 +724,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             .map_err(|_| -116)?;
         let words = saved.words();
         let mut drain = None;
+        probe.execute = core::mem::take(&mut self.execute);
         let observed = crate::rmapi_engine::gp104_private::cycle(
             engine,
             &buffers,
@@ -762,6 +766,11 @@ impl<'a, 'b> Runtime<'a, 'b> {
             .finish_gr_channel(guard, held, claim, saved)?;
         for (index, word) in observed.words(drain.ok_or(-116)?).into_iter().enumerate() {
             crate::adapter_start::gp104_rm_note(lease, 0x630 + index as u16, word);
+        }
+        if let Some(proof) = &probe.execution {
+            for (i, &word) in proof.iter().enumerate() {
+                crate::adapter_start::gp104_rm_note(lease, 0x650 + i as u16, word);
+            }
         }
         Ok(words)
     }

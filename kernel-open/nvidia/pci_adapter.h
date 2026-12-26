@@ -109,7 +109,8 @@ struct nv_rs_gp104_screen {
  * another binding. Only after independent owner approval and explicit
  * display consent may the probe call handoff, before publishing any key.
  * The firmware display may still fetch pixels after Linux detaches. */
-int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out);
+int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out,
+                                 unsigned int initial_mode);
 int nv_rs_pci_gp104_runtime_ready(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_runtime_handoff(struct nv_rs_pci *pci);
 /* First open only. Serialize begin through end on one powered GPU task.
@@ -118,6 +119,9 @@ int nv_rs_pci_gp104_runtime_handoff(struct nv_rs_pci *pci);
  * and retain the owner. None of these calls supplies VRAM or FIFO rights. */
 int nv_rs_pci_gp104_runtime_begin(struct nv_rs_pci *pci, struct nv_rs_gp104_screen *screen);
 int nv_rs_pci_gp104_runtime_current(struct nv_rs_pci *pci);
+/* Terminal worker only. Requires validated private mappings, staged
+ * descriptor and suspended list 0. No second submission on this lease. */
+int nv_rs_pci_gp104_private_put(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_runtime_drain(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_runtime_end(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *pci, u64 bar3,

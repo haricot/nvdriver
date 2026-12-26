@@ -14595,6 +14595,8 @@ mod tests {
         fail_runlist_write: Option<u64>,
         // Optional hardware model. A failed submit never reaches the consumer.
         pfifo_effect: Option<fn(&mut MockPramin, u64, u32)>,
+        private_schedule: Option<fn(&mut MockPramin, u32)>,
+        private_put: Option<fn(&mut MockPramin, u64) -> Result<(), i32>>,
         ccsr_effect: Option<fn(&mut MockPramin, u64, u32)>,
         runlist_status: u32,
         runlist_status_reads: usize,
@@ -14672,6 +14674,8 @@ mod tests {
                 fail_ccsr_write: None,
                 fail_runlist_write: None,
                 pfifo_effect: None,
+                private_schedule: None,
+                private_put: None,
                 ccsr_effect: None,
                 runlist_status: 0,
                 runlist_status_reads: 0,
@@ -14880,6 +14884,9 @@ mod tests {
                     return Err(status::INVALID_STATE);
                 }
                 self.sched_disabled = val;
+                if let Some(effect) = self.private_schedule {
+                    effect(self, val);
+                }
                 return Ok(());
             }
             if self.fail_ccsr_write == Some(offset) {
@@ -15034,6 +15041,19 @@ mod tests {
                 return None;
             }
             Some(p.pci_read32(offset))
+        })
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    pub(super) fn mock_private_put(pci: *mut c_void, userd: u64) -> Result<(), i32> {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
+            return Err(-19);
+        }
+        MOCK_PRAMIN.with(|m| {
+            let mut slot = m.borrow_mut();
+            let io = slot.as_mut().ok_or(-19)?;
+            let put = io.private_put.take().ok_or(-13)?;
+            put(io, userd)
         })
     }
 

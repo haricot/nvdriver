@@ -51,12 +51,23 @@ pub(crate) enum Step {
     Generation = 41,
     EraseGr = 42,
     GrAfter = 43,
+    ExecAllocation = 44,
+    ExecPrepare = 45,
+    ExecPut = 46,
+    ExecEnable = 47,
+    ExecWait = 48,
+    ExecSuspend = 49,
+    ExecReadback = 50,
+    ExecErase = 51,
 }
 
 pub(crate) struct Probe {
     pub step: Step,
     pub sample: Option<(u32, u32)>,
     pub rm: Option<u32>,
+    pub(crate) execute: bool,
+    pub(crate) execution: Option<[u32; 12]>,
+    pub(super) progress: Option<[u32; 4]>,
 }
 
 impl Probe {
@@ -65,6 +76,9 @@ impl Probe {
             step: Step::GrBefore,
             sample: None,
             rm: None,
+            execute: false,
+            execution: None,
+            progress: None,
         }
     }
 
@@ -102,6 +116,10 @@ impl Probe {
             note(0x645, value);
         } else if let Some(status) = self.rm {
             note(0x646, status);
+        } else if let Some(progress) = self.progress {
+            for (i, word) in progress.into_iter().enumerate() {
+                note(0x660 + i as u16, word);
+            }
         }
     }
 }

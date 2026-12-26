@@ -327,6 +327,7 @@ pub(super) struct Slot {
     test_extension: bool,
     hold_gr: bool,
     pfifo: bool,
+    execute: bool,
     extension: extension::Probe,
 }
 
@@ -410,6 +411,7 @@ impl Slot {
         owner.pci = self.pci;
         owner.hold_gr = self.hold_gr;
         owner.pfifo = self.pfifo;
+        owner.execute = self.execute;
         if self.test_extension {
             owner.extension = Some(&mut self.extension);
         }
@@ -446,7 +448,7 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
     }
     let arena = match reserve_compute {
         0 => InitialArena::Control,
-        1 | 3 | 5 | 13 => InitialArena::ReserveCompute,
+        1 | 3 | 5 | 13 | 29 => InitialArena::ReserveCompute,
         _ => return -22,
     };
     if ISSUED.swap(true, Ordering::AcqRel) {
@@ -461,8 +463,9 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
         &mut *p
     };
     slot.test_extension = reserve_compute == 3;
-    slot.hold_gr = matches!(reserve_compute, 5 | 13);
-    slot.pfifo = reserve_compute == 13;
+    slot.hold_gr = matches!(reserve_compute, 5 | 13 | 29);
+    slot.pfifo = matches!(reserve_compute, 13 | 29);
+    slot.execute = reserve_compute == 29;
     // SAFETY: verified, pinned firmware. Do not retain pointers into the
     // probe's Linux firmware handles or emit an out-of-line kernel copy.
     for (dst, src) in [

@@ -36,7 +36,7 @@ gp104_protection_diagnostic gp104_pmu_observe gp104_dma_observe
 gp104_scan_observe gp104_surface_observe gp104_schedule_window
 gp104_nvdec_observe gp104_nvdec_capacity gp104_nvdec_qualify gp104_nvdec_scrub
 gp104_vram_check gp104_acr_check gp104_fecs_check gp104_golden_check
-gp104_residency_check gp104_rm_reserve_compute gp104_rm_test_extension gp104_rm_hold_gr gp104_rm_pfifo""".split()
+gp104_residency_check gp104_rm_reserve_compute gp104_rm_test_extension gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute""".split()
 PARAMETERS = dict.fromkeys(OFF, "N")
 PARAMETERS.update(gp104_rm_attach_check="Y", pci_target=BDF, bringup="0",
                   driver_version=VERSION, strict_version_check="Y", gsp_abi="580",
@@ -48,6 +48,7 @@ RESERVE_PARAMETERS = dict(RUNTIME_PARAMETERS, gp104_rm_reserve_compute="Y")
 EXTENSION_PARAMETERS = dict(RESERVE_PARAMETERS, gp104_rm_test_extension="Y")
 GR_PARAMETERS = dict(RESERVE_PARAMETERS, gp104_rm_hold_gr="Y")
 PFIFO_PARAMETERS = dict(GR_PARAMETERS, gp104_rm_pfifo="Y")
+EXECUTE_PARAMETERS = dict(PFIFO_PARAMETERS, gp104_rm_execute="Y")
 PF_KTHREAD = 0x00200000  # include/linux/sched.h
 
 
@@ -68,14 +69,17 @@ def valid_client(handle):
     return type(handle) is int and handle >> 20 == 0xc1d and handle != 0xc1d0f000
 
 
-def selected_profile(runtime, reserve_compute, test_extension=False, hold_gr=False, pfifo=False):
+def selected_profile(runtime, reserve_compute, test_extension=False, hold_gr=False, pfifo=False, execute=False):
     """The caller selects a profile independently of the observed module or JSON."""
-    require(all(type(flag) is bool for flag in (runtime, reserve_compute, test_extension, hold_gr, pfifo))
+    require(all(type(flag) is bool for flag in (runtime, reserve_compute, test_extension, hold_gr, pfifo, execute))
             and (runtime or not reserve_compute)
             and (reserve_compute or not (test_extension or hold_gr))
             and not (test_extension and hold_gr)
-            and (hold_gr or not pfifo),
+            and (hold_gr or not pfifo)
+            and (pfifo or not execute),
             "invalid profile")
+    if execute:
+        return "gp104-rm-execute", EXECUTE_PARAMETERS
     if pfifo:
         return "gp104-rm-pfifo", PFIFO_PARAMETERS
     if hold_gr:
@@ -89,9 +93,9 @@ def selected_profile(runtime, reserve_compute, test_extension=False, hold_gr=Fal
     return "gp104-rm-attach", PARAMETERS
 
 
-def profile(runtime=False, reserve_compute=False, test_extension=False, hold_gr=False, pfifo=False):
+def profile(runtime=False, reserve_compute=False, test_extension=False, hold_gr=False, pfifo=False, execute=False):
     """Check cached PCI identity, apertures and active Laboratory configuration."""
-    _, parameters = selected_profile(runtime, reserve_compute, test_extension, hold_gr, pfifo)
+    _, parameters = selected_profile(runtime, reserve_compute, test_extension, hold_gr, pfifo, execute)
     require(os.geteuid() == 0 and not int(Path("/proc/sys/kernel/tainted").read_text()) & 128,
             "root and healthy kernel required")
     args = Path("/proc/cmdline").read_text().split()
@@ -264,9 +268,9 @@ def validate(data):
         require(json.dumps(data[key]) == json.dumps(value), key)
 
 
-def validate_runtime(data, reserve_compute=False, test_extension=False, hold_gr=False, pfifo=False):
+def validate_runtime(data, reserve_compute=False, test_extension=False, hold_gr=False, pfifo=False, execute=False):
     """Validate the client's worker observations and all original control replies."""
-    expected, _ = selected_profile(True, reserve_compute, test_extension, hold_gr, pfifo)
+    expected, _ = selected_profile(True, reserve_compute, test_extension, hold_gr, pfifo, execute)
     require(type(data) is dict and type(data.get("schema")) is int and data["schema"] == 2
             and data.get("profile") == expected, "runtime profile")
     record = data.copy()
@@ -281,7 +285,7 @@ def validate_runtime(data, reserve_compute=False, test_extension=False, hold_gr=
     validate(record)
 
 
-def measure(runtime=False, reserve_compute=False, test_extension=False, hold_gr=False, pfifo=False):
+def measure(runtime=False, reserve_compute=False, test_extension=False, hold_gr=False, pfifo=False, execute=False):
     def stage(label):
         if runtime:
             print(f"GP104_RM_STAGE={label}", file=sys.stderr, flush=True)
@@ -292,9 +296,10 @@ def measure(runtime=False, reserve_compute=False, test_extension=False, hold_gr=
         data["workers"].append(workers)
         return identity
 
-    name, _ = selected_profile(runtime, reserve_compute, test_extension, hold_gr, pfifo)
+    flags = (runtime, reserve_compute, test_extension, hold_gr, pfifo, execute)
+    name, _ = selected_profile(*flags)
     stage("profile")
-    initial = profile(runtime, reserve_compute, test_extension, hold_gr, pfifo)
+    initial = profile(*flags)
     irq, revision, bar0 = initial
     require(0 <= irq <= 0xffff and 0 <= revision < 255, "PCI metadata")
     if runtime:
@@ -330,7 +335,7 @@ def measure(runtime=False, reserve_compute=False, test_extension=False, hold_gr=
 
         probed()
         attached(0)
-        require(profile(runtime, reserve_compute, test_extension, hold_gr, pfifo) == initial, "changed before attach")
+        require(profile(*flags) == initial, "changed before attach")
         if runtime:
             data.update(schema=2, profile=name, workers=[])
             sample(False)
@@ -367,9 +372,9 @@ def measure(runtime=False, reserve_compute=False, test_extension=False, hold_gr=
         attached(0)
         probed()
         data["freed"].append(free(fd, client, 0, client))
-    require(profile(runtime, reserve_compute, test_extension, hold_gr, pfifo) == initial, "changed after detach")
+    require(profile(*flags) == initial, "changed after detach")
     if runtime:
-        validate_runtime(data, reserve_compute, test_extension, hold_gr, pfifo)
+        validate_runtime(data, reserve_compute, test_extension, hold_gr, pfifo, execute)
     else:
         validate(data)
     stage("complete")
@@ -378,11 +383,13 @@ def measure(runtime=False, reserve_compute=False, test_extension=False, hold_gr=
 
 def main(args):
     reserve = ["--runtime", "--reserve-compute"]
+    pfifo = reserve + ["--hold-gr", "--pfifo"]
     require(args in ([], reserve[:1], reserve, reserve + ["--test-extension"], reserve + ["--hold-gr"],
-                     reserve + ["--hold-gr", "--pfifo"]),
+                     pfifo, pfifo + ["--execute"]),
             "unexpected arguments")
     data = measure(runtime=bool(args), reserve_compute=len(args) >= 2,
-                   test_extension="--test-extension" in args, hold_gr="--hold-gr" in args, pfifo="--pfifo" in args)
+                   test_extension="--test-extension" in args, hold_gr="--hold-gr" in args,
+                   pfifo="--pfifo" in args, execute="--execute" in args)
     print(json.dumps(data, sort_keys=True))
 
 

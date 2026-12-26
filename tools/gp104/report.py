@@ -1900,7 +1900,8 @@ def rm_client():
         sys.path.pop(0)
 
 
-RM_RUNTIME_MODES = ("gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension", "gp104-rm-gr", "gp104-rm-pfifo")
+RM_RUNTIME_MODES = ("gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension",
+                    "gp104-rm-gr", "gp104-rm-pfifo", "gp104-rm-execute")
 RM_RECORDS = {mode: mode.removeprefix("gp104-") + ".json" for mode in ("gp104-rm-attach", *RM_RUNTIME_MODES)}
 
 
@@ -2306,6 +2307,8 @@ def rm_extension_error(rows, key, phase, result):
 # report a transition on list 0, even when the final state is empty.
 RM_PFIFO_LOADED = (0x1fec20, 2)
 RM_PFIFO_EMPTY = (0x1fec10, 0)
+RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n}" for n in range(3, 7))
+RM_EXEC_KEYS = range(0x650, 0x65c)
 RM_PFIFO_WORDS = (
     0x1fe21c, 0x1fe229, 0x1fe22a, 0x1fe22c,  # instance, root, GPFIFO, promoted group pages
     0, 0,                                    # CHID, TSG
@@ -2324,6 +2327,8 @@ RM_PFIFO_STEPS = (
     "VERIFICATION_RETRAIT", "REPOS_PBDMA", "DELIAISON_CCSR", "VACANCE_APRES", "ROUTES_APRES",
     "CONTROLE_ET_DRAINAGE", "IMAGE_APRES", "CONTROLE_RETRAIT", "EFFACEMENT_LISTE", "EFFACEMENT_TABLES",
     "CONTROLE_FINAL", "ALLOCATEUR_FINAL", "GENERATION", "EFFACEMENT_GR", "GR_APRES",
+    "EXEC_ALLOCATION", "EXEC_PREPARATION", "EXEC_GP_PUT", "EXEC_ACTIVATION",
+    "EXEC_ATTENTE", "EXEC_SUSPENSION", "EXEC_RELECTURE", "EXEC_EFFACEMENT",
 )
 
 
@@ -2346,9 +2351,9 @@ def rm_pfifo_sample(stage, reg, value, rc):
             and reg in (0x200, 0x2100, 0x2630, 0x2a00, 0x400700, 0x40060c, 0x409b00))
 
 
-def rm_pfifo_error(rows, result, *, late, before, pmc, context):
+def rm_pfifo_error(rows, result, *, late, before, pmc, context, execute):
     """Report only a single contiguous refusal on the private channel path."""
-    notes = [row for row in rows if row.startswith(("bringup note 4c52063", "bringup note 4c52064"))]
+    notes = [row for row in rows if row.startswith(RM_PFIFO_PREFIXES)]
     if not notes or notes != rows[:len(notes)]:
         return
     values = {}
@@ -2363,6 +2368,10 @@ def rm_pfifo_error(rows, result, *, late, before, pmc, context):
     detail = {}
     extra = codes[:-1]
     stage = values.get(0x643)
+    if execute and stage is None:
+        # All execute modules include the failing step. Only older,
+        # suspended-list archives may lack it.
+        return
     if extra[:3] == (0x640, 0x641, 0x642):
         stages = {1: "AVANT_PUBLICATION", 2: "LISTE_CHARGEE", 3: "LISTE_VIDE", 4: "APRES_DRAINAGE"}
         phase = values[0x640]
@@ -2377,10 +2386,17 @@ def rm_pfifo_error(rows, result, *, late, before, pmc, context):
             return
         detail["RM_PFIFO_ETAPE" if stage is None else "RM_PFIFO_PHASE_LISTE"] = stages[phase]
         detail.update(RM_PFIFO_BASE_LUE=f"{values[0x641]:08x}", RM_PFIFO_ETAT_LU=f"{values[0x642]:08x}")
+    elif extra == (0x643, 0x660, 0x661, 0x662, 0x663):
+        # A failed poll can report a partial advance or a wrong semaphore.
+        # Its last sample never substitutes for the success observations.
+        if not 46 <= stage <= 50 or values[0x663] & 0x80000001 != 1:
+            return
+        detail.update(RM_PFIFO_GP_GET_LU=values[0x660], RM_PFIFO_GP_PUT_LU=values[0x661],
+                      RM_PFIFO_SIGNAL_LU=f"{values[0x662]:08x}", RM_PFIFO_JETON=f"{values[0x663]:08x}")
     elif extra not in ((), (0x643,), (0x643, 0x644, 0x645), (0x643, 0x646)):
         return
     if stage is not None:
-        if not 0 < stage < len(RM_PFIFO_STEPS) or late != (stage == 43):
+        if not 0 < stage < len(RM_PFIFO_STEPS) or late != (stage == 43) or (stage > 43 and not execute):
             return
         detail["RM_PFIFO_ETAPE"] = RM_PFIFO_STEPS[stage]
     if 0x644 in values:
@@ -2403,12 +2419,12 @@ def rm_pfifo_error(rows, result, *, late, before, pmc, context):
                       RM_RUNTIME_STOP="ECHEC", RM_RESTITUTION="NON_CONFIRMEE")
 
 
-def rm_gr_cycle(rows, context, result, *, pfifo=False):
+def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
     """Check the private GR binding across RM publication and its retirement before shutdown."""
     before_save = (0x620, 0x621, 0x622, 0x623, 0x629, 5)
     after_save = (0x624, 0x625, 0x626, 0x627, 0x628, 0x62a)
     channel = range(0x630, 0x63f) if pfifo else ()
-    keys = (*before_save, *channel, *after_save)
+    keys = (*before_save, *channel, *(RM_EXEC_KEYS if execute else ()), *after_save)
     words = {}
     for key, row in zip(keys, rows):
         note = re.fullmatch(r"bringup note 4c52([0-9a-f]{4}) ([0-9a-f]{8})", row)
@@ -2420,7 +2436,7 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False):
             # A final GR check can still fail after the PFIFO witnesses.
             if pfifo and key in (0x630, 0x624):
                 rm_pfifo_error(rows[len(words):], result, late=key == 0x624,
-                               before=words[0x623], pmc=words[0x629], context=context)
+                               before=words[0x623], pmc=words[0x629], context=context, execute=execute)
             if code == (0x62f if 5 in words else 0x62e) and -4095 <= (rc := _signed_i32(raw)) < 0:
                 result.update(RM_GR_ETAPE="RETRAIT" if 5 in words else "LIAISON", RM_GR_RC=rc)
             return None
@@ -2437,6 +2453,13 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False):
         # pairs also for a refusal during the final GR check.
         if key == 0x63e and (tuple(words[k] for k in channel[:-1]) != RM_PFIFO_WORDS or raw > 3):
             return None
+        if key == 0x65b:
+            # A single submission with a fresh VRAM signal, checked while
+            # list 0 alone runs and again after withdrawal and PCI drain.
+            token = words[0x655]
+            expected = (0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 1, token, 0x7f, token)
+            if token & 0x80000001 != 1 or tuple(words[k] for k in RM_EXEC_KEYS) != expected:
+                return None
     if len(words) != len(keys):
         return None
     after, count, checksum, retired, removed, pmc_after = (words[k] for k in after_save)
@@ -2463,8 +2486,10 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False):
         fields.update(RM_PFIFO_TRANSITIONS="2/2", RM_PFIFO_RETRAIT="PASS", RM_PFIFO_LISTE=0,
                       RM_PFIFO_RESTITUTION="MASQUE_DE_SUSPENSION_7/7",
                       RM_PFIFO_BASE_INITIALE="RESTITUTION_NON_DEMONTREE",
-                      RM_PFIFO_LECTURE_DESCRIPTEURS="NON_DEMONTREE", RM_PFIFO_EXECUTION="NON_DEMONTREE",
-                      RM_PFIFO_ORDONNANCEMENT="SUSPENDU", RM_PFIFO_CANAL=words[0x634], RM_PFIFO_TSG=words[0x635],
+                      RM_PFIFO_LECTURE_DESCRIPTEURS="PASS" if execute else "NON_DEMONTREE",
+                      RM_PFIFO_EXECUTION="PASS" if execute else "NON_DEMONTREE",
+                      RM_PFIFO_ORDONNANCEMENT="LISTE_0_ACTIVE_PUIS_SUSPENDUE" if execute else "SUSPENDU",
+                      RM_PFIFO_CANAL=words[0x634], RM_PFIFO_TSG=words[0x635],
                       RM_PFIFO_INSTANCE_PHYS=f"{words[0x630] << 12:#x}",
                       RM_PFIFO_RACINE_PHYS=f"{words[0x631] << 12:#x}",
                       RM_PFIFO_GPFIFO_PHYS=f"{words[0x632] << 12:#x}",
@@ -2473,11 +2498,20 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False):
                       RM_PFIFO_BASE_VIDE=f"{words[0x638]:#x}", RM_PFIFO_LONGUEUR_VIDE=words[0x639],
                       RM_PFIFO_MASQUE_EVENEMENTS=f"{words[0x63e]:#x}",
                       RM_PFIFO_EVENEMENTS=f"{words[0x63e].bit_count()}/2")
+    if execute:
+        fields.update(RM_PFIFO_PUSH_PHYS=f"{words[0x650] << 12:#x}",
+                      RM_PFIFO_SIGNAL_PHYS=f"{words[0x651] << 12:#x}",
+                      RM_PFIFO_GP_GET_AVANT=words[0x652], RM_PFIFO_GP_PUT_AVANT=words[0x653],
+                      RM_PFIFO_SIGNAL_AVANT=f"{words[0x654]:08x}", RM_PFIFO_JETON=f"{words[0x655]:08x}",
+                      RM_PFIFO_GP_PUT=words[0x656], RM_PFIFO_MASQUE_ACTIF=f"{words[0x657]:#x}",
+                      RM_PFIFO_GP_GET=words[0x658], RM_PFIFO_SIGNAL=f"{words[0x659]:08x}",
+                      RM_PFIFO_MASQUE_SUSPENDU=f"{words[0x65a]:#x}",
+                      RM_PFIFO_SIGNAL_APRES_DRAINAGE=f"{words[0x65b]:08x}")
     return fields, rows[len(keys):]
 
 
 def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_extension=False, hold_gr=False,
-                       pfifo=False):
+                       pfifo=False, execute=False):
     """Cross-check the pinned module's messages, worker and completed client.
 
     Only the new 4c52 steps belong to the initial RM path. The earlier
@@ -2494,12 +2528,15 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
         result["RM_RESERVATION_13MIO"] = "NON_CONFIRMEE"
     if pfifo:
         result.update(RM_PFIFO_TRANSITIONS="NON_CONFIRMEES", RM_PFIFO_RETRAIT="NON_CONFIRME")
-        if not hold_gr:
-            return result, False
     if hold_gr:
         result["RM_GR_RESIDENCE"] = "NON_ETABLIE"
-        if not reserve_compute or test_extension:
-            return result, False
+    if execute:
+        result.update(RM_PFIFO_LECTURE_DESCRIPTEURS="NON_DEMONTREE", RM_PFIFO_EXECUTION="NON_DEMONTREE")
+    try:
+        client = rm_client()
+        mode, _ = client.selected_profile(True, reserve_compute, test_extension, hold_gr, pfifo, execute)
+    except ValueError:
+        return result, False
     if test_extension:
         result.update(RM_EXTENSION_PRAMIN="NON_CONFIRME", RM_EXTENSION_RESTAURATION="NON_CONFIRMEE")
 
@@ -2560,8 +2597,7 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
                     or previous.startswith(("bringup note 4c52061", "bringup note 4c470315 "))):
                 return result, False
             if hold_gr and (previous == step(5) or previous.startswith(
-                    ("bringup note 4c470075 ", "bringup note 4c52062",
-                     "bringup note 4c52063", "bringup note 4c52064"))):
+                    ("bringup note 4c470075 ", "bringup note 4c52062", *RM_PFIFO_PREFIXES))):
                 return result, False
 
     if not (has_wpr or bad_window) and sequence == [*start, "gp104 rm first open rc=-95"]:
@@ -2630,7 +2666,7 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
     tail = sequence[len(expected):]
     gr = {}
     if hold_gr:
-        cycle = rm_gr_cycle(tail, context, result, pfifo=pfifo)
+        cycle = rm_gr_cycle(tail, context, result, pfifo=pfifo, execute=execute)
         if cycle is None:
             return result, False
         gr, tail = cycle
@@ -2664,11 +2700,9 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
             or any(read(name) for name in ("lsfm", "console"))):
         return result, False
     try:
-        client = rm_client()
-        mode, _ = client.selected_profile(True, reserve_compute, test_extension, hold_gr, pfifo)
         data = rm_record(read, mode)
         client.validate_runtime(data, reserve_compute=reserve_compute, test_extension=test_extension,
-                                hold_gr=hold_gr, pfifo=pfifo)
+                                hold_gr=hold_gr, pfifo=pfifo, execute=execute)
     except ValueError:
         return result, False
     if reserve_compute:
@@ -2698,15 +2732,16 @@ def verdict(directory, mode, *, live=False):
     result = dict.fromkeys(FIELDS, "NON_ATTEINT")
     lines = read("kernel.log").splitlines()
     if mode in RM_RUNTIME_MODES:
+        execute = mode == "gp104-rm-execute"
+        pfifo = mode == "gp104-rm-pfifo" or execute
         return rm_runtime_verdict(read, lines, live=live, reserve_compute=mode != "gp104-rm-runtime",
                                   test_extension=mode == "gp104-rm-extension",
-                                  hold_gr=mode in ("gp104-rm-gr", "gp104-rm-pfifo"), pfifo=mode == "gp104-rm-pfifo")
+                                  hold_gr=mode == "gp104-rm-gr" or pfifo, pfifo=pfifo, execute=execute)
     messages = [m[1] for line in lines if (m := PREFIX.search(line))]
     events = [m for m in messages if m.startswith(("gp104 ", "bringup note 4c47"))]
     if mode == "gp104-rm-attach":
         return rm_verdict(read, messages, events)
-    if any(m.startswith(("bringup note 4c52061", "bringup note 4c52062",
-                         "bringup note 4c52063", "bringup note 4c52064")) for m in messages):
+    if any(m.startswith(("bringup note 4c52061", "bringup note 4c52062", *RM_PFIFO_PREFIXES)) for m in messages):
         return result, False
     probe = [m for m in events if m.startswith("gp104 ")]
     notes = [(int(m[1], 16), int(m[2], 16)) for msg in events if (m := NOTE.fullmatch(msg))]

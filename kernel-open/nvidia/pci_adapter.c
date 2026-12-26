@@ -264,6 +264,8 @@ struct nv_rs_pci {
     bool gp104_userd_sampled;
     unsigned int gp104_userd_echoes;
     bool gp104_runtime_published;
+    bool gp104_execute;
+    u64 gp104_put_ticket;
     enum { COMPUTE_READY, COMPUTE_HELD, COMPUTE_DONE, COMPUTE_REVOKED } gp104_compute;
     struct task_struct *gp104_task;
 #endif
@@ -1005,6 +1007,7 @@ static void gp104_compute_finish_locked(struct nv_rs_pci *p, bool retired)
 {
     if (p->gp104_compute == COMPUTE_DONE)
         return;
+    p->gp104_put_ticket = 0;
     p->gp104_task = NULL;
     if (p->gp104_compute == COMPUTE_HELD)
         pci_cfg_access_unlock(p->pdev);
@@ -2340,7 +2343,8 @@ put_power:
 /* stock divergence SD-33. The Linux RM owner accepts a transferred
  * BOOTFB, never an overlapping unowned display. The opt-in probe must
  * obtain the independent GPU grants before it requests this transfer. */
-int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out)
+int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out,
+                                 unsigned int initial_mode)
 {
     u32 sample;
     int error;
@@ -2348,6 +2352,11 @@ int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out)
     if (!out)
         return -EINVAL;
     *out = NULL;
+    /* Bind the probe's validated mode to this private allocation, never
+     * to a global parameter consulted by a later call. */
+    if (initial_mode != 0 && initial_mode != 1 && initial_mode != 3 &&
+        initial_mode != 5 && initial_mode != 13 && initial_mode != 29)
+        return -EINVAL;
     if (!pdev || !gp104_pci_active(pdev) || !nv_rs_pci_is_primary_display(pdev))
         return -ENODEV;
     if (!pci_cfg_access_trylock(pdev))
@@ -2355,6 +2364,8 @@ int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out)
     /* No ReBAR, relaxed ordering change or earlier binding's DMA drain. */
     error = gp104_config_bars_current(pdev) && !nv_rs_dma_pci_sample(pdev, &sample) ?
             nv_rs_pci_open_mode(pdev, out, NV_RS_GP104_RUNTIME) : -ESTALE;
+    if (!error)
+        (*out)->gp104_execute = initial_mode == 29;
     pci_cfg_access_unlock(pdev);
     return error;
 }
@@ -2599,6 +2610,75 @@ int nv_rs_pci_gp104_compute_abandon(struct nv_rs_pci *p, u64 token)
 int nv_rs_pci_gp104_runtime_current(struct nv_rs_pci *p)
 {
     return gp104_compute_call(p, p ? p->gp104_ticket : 0, GP104_CHECK, true);
+}
+
+/* Stock divergence SD-34. Only the closing worker can stage the private
+ * two-entry list after RM publication. Rust verifies its base, channel,
+ * mappings, command and signal. The final adapter veto holds access across
+ * the whole transaction, including unmap. Never install this temporary
+ * mapping in p->bar1 or grant general writes through the USERD echo path.
+ *
+ * 580.178.04 libcuda 0x460be3 / 0x433f00 / 0x460c31: SFENCE, one dword
+ * GP_PUT at +0x8c, SFENCE. The posted-write readback is not completion. */
+int nv_rs_pci_gp104_private_put(struct nv_rs_pci *p)
+{
+    const unsigned int page = 4096, put = 0x8c, slot = 512;
+    void __iomem *userd;
+    unsigned int offset;
+    int bar, error = -EACCES;
+
+    if (!p)
+        return -EINVAL;
+    if (!mutex_trylock(&p->access))
+        return -EBUSY;
+    if (!p->gp104_runtime || !p->gp104_execute || !p->gp104_runtime_published ||
+        !p->gp104_ticket || p->gp104_put_ticket != p->gp104_ticket)
+        goto out;
+    error = gp104_compute_boundary_locked(p);
+    if (error)
+        goto out;
+    /* Consume before even trying the mapping. A failed operation cannot
+     * be retried on this ticket, including a failed posted-write check. */
+    p->gp104_put_ticket = 0;
+    bar = nv_rs_pci_bar_index(p->pdev, 1);
+    if (pci_resource_len(p->pdev, bar) < GP104_USERD_VA + page ||
+        p->length < 0x2630 + sizeof(u32)) {
+        error = -ERANGE;
+        goto out;
+    }
+    userd = pci_iomap_range(p->pdev, bar, GP104_USERD_VA, page);
+    if (!userd) {
+        error = -ENOMEM;
+        goto out;
+    }
+    error = gp104_compute_boundary_locked(p);
+    if (error)
+        goto unmap;
+    /* The complete cold channel 0 USERD must still be blank, including
+     * both pointer pairs checked by _nv027839rm. */
+    for (offset = 0; offset < slot; offset += sizeof(u32)) {
+        if (readl(userd + offset)) {
+            error = -ESTALE;
+            goto unmap;
+        }
+    }
+    /* _nv027787rm list 0 status and _nv028277rm scheduler mask. */
+    if (readl(p->bar0 + 0x2284) != 2 || readl(p->bar0 + 0x2630) != 0x7f) {
+        error = -ESTALE;
+        goto unmap;
+    }
+    nv_rs_pci_context_wc_flush();
+    writel(1, userd + put);
+    nv_rs_pci_context_wc_flush();
+    if (readl(userd + put) != 1)
+        error = -EIO;
+unmap:
+    pci_iounmap(p->pdev, userd);
+    if (!error)
+        error = gp104_compute_boundary_locked(p);
+out:
+    mutex_unlock(&p->access);
+    return error;
 }
 
 int nv_rs_pci_gp104_runtime_drain(struct nv_rs_pci *p)
@@ -3397,6 +3477,8 @@ int nv_rs_pci_publish_runtime_ready(struct nv_rs_pci *p, void (*fn)(void *), voi
             error = -ESTALE;
         if (!error) {
             p->gp104_runtime_published = true;
+            if (p->gp104_execute)
+                p->gp104_put_ticket = p->gp104_ticket;
             fn(ctx);
         }
         mutex_unlock(&p->access);

@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: MIT
+//! A single host-class release on the private Pascal channel. No external
+//! command, VA, mapping, channel or scheduling bit is accepted.
+use super::{
+    clear, view, Channels, Engine, List, LiveEngine, Probe, RunlistChannel, Step, FIFO_VA, PAGE,
+    RING_BYTES, SCHED_DISABLE_REG,
+};
+use nv_rs_core::{
+    channels::{GpEntry, HostFormat},
+    fifo::USERD_BYTES,
+    gpu::gp104_compute::GrReadback,
+    mmu::{v2_map::encode_v2_pte, vram::Range},
+};
+
+const PUSH: u64 = FIFO_VA + RING_BYTES;
+const SIGNAL: u64 = PUSH + PAGE;
+const PARKED: u32 = 0x7f;
+const RUNNING: u32 = PARKED & !1;
+
+// 580.178.04 uvm_hal_maxwell_host_semaphore_release with clear push flags.
+// uvm_hal_wfi_membar dispatches host +18 and +20 to Maxwell WFI and
+// Pascal MEMBAR_SYS. RELEASE_SIZE_4BYTE, explicit WFI already emitted.
+// The entry itself uses libcuda's C06F USER writer (0x433f20), never
+// the privileged UVM GPFIFO encoder.
+fn packet(token: u32) -> [u32; 12] {
+    [
+        0x2001_001e,
+        0,
+        0x2004_000a,
+        0,
+        0,
+        0,
+        0x2800_0000,
+        0x2004_0004,
+        (SIGNAL >> 32) as u32,
+        SIGNAL as u32,
+        token,
+        0x0110_0002,
+    ]
+}
+fn descriptor() -> Result<u64, i32> {
+    GpEntry::encode(HostFormat::PascalUser, PUSH, 48, false)
+        .map(|d| d.0)
+        .map_err(|_| -22)
+}
+
+pub(super) struct Command {
+    start: u64,
+    userd: u64,
+    token: u32,
+}
+impl Command {
+    // Extend the leaf already covering the GPFIFO. No new table may
+    // appear below the instance in the descending heap.
+    #[inline(never)]
+    pub(super) fn prepare(
+        e: &mut LiveEngine,
+        table: &Channels,
+        m: RunlistChannel,
+        ring: u64,
+        p: &mut Probe,
+    ) -> Result<Self, i32> {
+        p.step = Step::ExecAllocation;
+        if m.channel != 0
+            || m.tsg != 0
+            || m.instance_address != e.vram_cursor
+            || e.live_pascal_userd().ok_or(-116)?.data != m.userd_address
+            || m.instance_address != 0x1_fe21_c000
+            || ring != 0x1_fe22_a000
+            || !e.tracked_channels.is_empty()
+            || !e.tracked_tsgs.is_empty()
+        {
+            return Err(-116);
+        }
+        let start = e.alloc_vram(2 * PAGE, PAGE).ok_or(-28)?;
+        if start + 2 * PAGE != m.instance_address {
+            return Err(-116);
+        }
+        clear(e, start, m.instance_address, None)?;
+        let cmd = Self {
+            start,
+            userd: m.userd_address,
+            token: (crate::clock::LinuxClock.monotonic_ns() as u32 & 0x7fff_ffff) | 1,
+        };
+        for (va, pa, ro) in [(PUSH, start, true), (SIGNAL, start + PAGE, false)] {
+            e.map_rm_default_vram_with_flags(va, pa, PAGE, 0, ro, false, false)
+                .map_err(|_| -5)?;
+        }
+        p.step = Step::ExecPrepare;
+        cmd.mappings(e, table, ring)?;
+        for (i, w) in packet(cmd.token).into_iter().enumerate() {
+            e.pramin_write32_checked(start + 4 * i as u64, w)
+                .map_err(|_| -5)?;
+        }
+        e.pramin_write64_checked(ring, descriptor()?)
+            .map_err(|_| -5)?;
+        e.flush_bus_checked().map_err(|_| -5)?;
+        cmd.image(e, ring, 0)?;
+        Ok(cmd)
+    }
+
+    fn mappings(&self, e: &LiveEngine, table: &Channels, ring: u64) -> Result<(), i32> {
+        let v = view(e, table);
+        let link = v.gr_link().ok_or(-116)?;
+        if e.vram_cursor != self.start
+            || self.start < e.vram_floor
+            || link.instance != self.start + 2 * PAGE
+            || link.root + PAGE != ring
+            || link.gpfifo != FIFO_VA
+            || e.pt_quiescence_unconfirmed()
+            || e.live_pascal_userd().ok_or(-116)?.data != self.userd
+        {
+            return Err(-116);
+        }
+        let tables = Range {
+            start: link.instance + PAGE,
+            end: ring,
+        };
+        for (va, pa, ro) in [
+            (FIFO_VA, ring, false),
+            (FIFO_VA + PAGE, ring + PAGE, false),
+            (PUSH, self.start, true),
+            (SIGNAL, self.start + PAGE, false),
+        ] {
+            if v.gr_pte(link.root, tables, va) != Some(encode_v2_pte(pa, 0, 0, ro, false)) {
+                return Err(-116);
+            }
+        }
+        Ok(())
+    }
+    #[inline(never)]
+    fn image(&self, e: &LiveEngine, ring: u64, result: u32) -> Result<(), i32> {
+        let entry = descriptor()?;
+        let words = packet(self.token);
+        for (base, size, data) in [
+            (ring, RING_BYTES, &[entry as u32, (entry >> 32) as u32][..]),
+            (self.start, PAGE, &words[..]),
+            (self.start + PAGE, PAGE, &[result][..]),
+        ] {
+            for off in (0..size).step_by(4) {
+                if e.pramin_read32_checked(base + off)
+                    != Some(data.get(off as usize / 4).copied().unwrap_or(0))
+                {
+                    return Err(-116);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sample(&self, e: &LiveEngine, p: &mut Probe) -> Result<[u32; 3], i32> {
+        p.progress = None;
+        // _nv027839rm compares the VRAM USERD GP_GET and GP_PUT pair.
+        let get = e.pramin_read32_checked(self.userd + 0x88).ok_or(-5)?;
+        let put = e.pramin_read32_checked(self.userd + 0x8c).ok_or(-5)?;
+        let signal = e.pramin_read32_checked(self.start + PAGE).ok_or(-5)?;
+        p.progress = Some([get, put, signal, self.token]);
+        Ok([get, put, signal])
+    }
+    #[cfg(not(test))]
+    fn put(&self, e: &LiveEngine) -> Result<(), i32> {
+        unsafe extern "C" {
+            fn nv_rs_pci_gp104_private_put(pci: *mut core::ffi::c_void) -> i32;
+        }
+        // SAFETY: pinned by the worker through retirement. C independently
+        // verifies the ticket and restricts the store to channel zero.
+        match unsafe { nv_rs_pci_gp104_private_put(e.pci) } {
+            0 => Ok(()),
+            rc => Err(rc),
+        }
+    }
+    #[cfg(test)]
+    fn put(&self, e: &LiveEngine) -> Result<(), i32> {
+        super::super::tests::mock_private_put(e.pci, self.userd)
+    }
+
+    fn running(&self, e: &LiveEngine, loaded: List) -> Result<u32, i32> {
+        let mask = e.read_pri_register(SCHED_DISABLE_REG as u32).ok_or(-5)?;
+        if mask != RUNNING
+            || List::read(e)? != loaded
+            || e.read_pri_register(0x2100) != Some(0)
+            || e.read_pri_register(super::EVENTS) != Some(0)
+            || e.read_pri_register(super::gr::PMC_ENABLE)
+                != Some(super::PMC_OFF | super::SEC2_RESET_BIT | super::GR_RESET_BIT)
+        {
+            return Err(-116);
+        }
+        Ok(mask)
+    }
+    #[inline(never)]
+    fn wait(&self, e: &LiveEngine, loaded: List, p: &mut Probe) -> Result<[u32; 3], i32> {
+        let start = crate::clock::LinuxClock.monotonic_ns();
+        let mask = self.running(e, loaded)?;
+        p.step = Step::ExecWait;
+        let (mut advanced, mut released) = (false, false);
+        for _ in 0..50_000 {
+            self.running(e, loaded)?;
+            let [get, put, signal] = self.sample(e, p)?;
+            if put != 1
+                || get > 1
+                || (advanced && get != 1)
+                || (signal != 0 && signal != self.token)
+                || (released && signal == 0)
+            {
+                return Err(-116);
+            }
+            advanced = get == 1;
+            released = signal == self.token;
+            if crate::clock::LinuxClock.monotonic_ns().wrapping_sub(start) >= 50_000_000 {
+                break;
+            }
+            if advanced && released {
+                self.running(e, loaded)?;
+                return Ok([mask, get, signal]);
+            }
+            core::hint::spin_loop();
+        }
+        Err(-110)
+    }
+
+    #[inline(never)]
+    pub(super) fn issue(&self, e: &LiveEngine, loaded: List, p: &mut Probe) -> Result<(), i32> {
+        super::parked(e, p)?;
+        p.step = Step::ExecPut;
+        if loaded.entries != 2
+            || List::read(e)? != loaded
+            || self.userd != e.live_pascal_userd().ok_or(-116)?.data
+        {
+            return Err(-116);
+        }
+        let initial = self.sample(e, p)?;
+        if initial != [0; 3] {
+            return Err(-116);
+        }
+        self.put(e)?;
+        e.flush_pascal_bar1()?;
+        let posted = self.sample(e, p)?;
+        if posted != [0, 1, 0] {
+            return Err(-116);
+        }
+        p.step = Step::ExecEnable;
+        let disabled = e.read_pri_register(SCHED_DISABLE_REG as u32).ok_or(-5)?;
+        if disabled != PARKED || List::read(e)? != loaded || e.read_pri_register(0x2100) != Some(0)
+        {
+            return Err(-116);
+        }
+        // _nv028277rm. Only list zero can run. From the first attempted
+        // enable, no exit (including a posted-write failure) can skip the
+        // re-park attempt. An uncertain result pins the entire generation.
+        let result = e
+            .write_pascal_register(SCHED_DISABLE_REG, disabled & !1)
+            .and_then(|_| self.wait(e, loaded, p));
+        let phase = p.step;
+        p.step = Step::ExecSuspend;
+        e.write_pascal_register(SCHED_DISABLE_REG, disabled)?;
+        let mask = e.read_pri_register(SCHED_DISABLE_REG as u32).ok_or(-5)?;
+        if mask != PARKED {
+            return Err(-116);
+        }
+        p.step = phase;
+        let [active, get, signal] = result?;
+        p.step = Step::ExecSuspend;
+        if self.sample(e, p)? != [1, 1, self.token] {
+            return Err(-116);
+        }
+        p.progress = None;
+        p.execution = Some([
+            (self.start >> 12) as u32,
+            ((self.start + PAGE) >> 12) as u32,
+            initial[0],
+            initial[1],
+            initial[2],
+            self.token,
+            posted[1],
+            active,
+            get,
+            signal,
+            mask,
+            0,
+        ]);
+        Ok(())
+    }
+
+    // Called only after preemption, two idle PBDMAs, unbind, the full
+    // parked observation and the independent PCI drain.
+    #[inline(never)]
+    pub(super) fn finish(
+        &self,
+        e: &mut LiveEngine,
+        table: &Channels,
+        ring: u64,
+        p: &mut Probe,
+    ) -> Result<(), i32> {
+        p.step = Step::ExecReadback;
+        self.mappings(e, table, ring)?;
+        let retired = self.sample(e, p)?;
+        if retired != [1, 1, self.token] {
+            return Err(-116);
+        }
+        self.image(e, ring, self.token)?;
+        p.progress = None;
+        p.step = Step::ExecErase;
+        if e.userd_clear(e.gpu_id, self.userd, USERD_BYTES as u32) != super::status::OK {
+            return Err(-5);
+        }
+        clear(e, self.start, self.start + 2 * PAGE, None)?;
+        clear(e, ring, ring + RING_BYTES, None)?;
+        p.execution.as_mut().ok_or(-116)?[11] = retired[2];
+        Ok(())
+    }
+}
