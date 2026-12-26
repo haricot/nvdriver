@@ -265,19 +265,21 @@ impl Layout {
         fecs: &super::gp10x_fecs::Discovery,
         attrib_bytes: u32,
     ) -> Option<u64> {
+        Some(self.control_buffers(fecs, attrib_bytes)?.group.1.start)
+    }
+
+    pub(super) fn control_buffers(
+        &self,
+        fecs: &super::gp10x_fecs::Discovery,
+        attrib_bytes: u32,
+    ) -> Option<Buffers> {
         if fecs.id() != self.binding.id
             || !self.maxq_transfer()
             || !self.fits_maxq_boot(fecs.allocations())
         {
             return None;
         }
-        Some(
-            Self::place_buffers(fecs.allocations(), attrib_bytes)
-                .ok()?
-                .group
-                .1
-                .start,
-        )
+        Self::place_buffers(fecs.allocations(), attrib_bytes).ok()
     }
 
     fn place_buffers(

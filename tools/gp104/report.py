@@ -1900,7 +1900,7 @@ def rm_client():
         sys.path.pop(0)
 
 
-RM_RUNTIME_MODES = ("gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension")
+RM_RUNTIME_MODES = ("gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension", "gp104-rm-gr")
 RM_RECORDS = {mode: mode.removeprefix("gp104-") + ".json" for mode in ("gp104-rm-attach", *RM_RUNTIME_MODES)}
 
 
@@ -2294,7 +2294,49 @@ def rm_extension_error(rows, key, phase, result):
     return index + 1
 
 
-def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_extension=False):
+def rm_gr_cycle(rows, context, result):
+    """Check the private GR binding across RM publication and its retirement before shutdown."""
+    keys = (0x620, 0x621, 0x622, 0x623, 0x629, 5, 0x624, 0x625, 0x626, 0x627, 0x628, 0x62a)
+    words = {}
+    for key, row in zip(keys, rows):
+        note = re.fullmatch(r"bringup note 4c52([0-9a-f]{4}) ([0-9a-f]{8})", row)
+        if not note:
+            return None
+        code, raw = int(note[1], 16), int(note[2], 16)
+        if code != key:
+            # A failed bind or retirement grants no part of the success verdict.
+            if code == (0x62f if 5 in words else 0x62e) and -4095 <= (rc := _signed_i32(raw)) < 0:
+                result.update(RM_GR_ETAPE="RETRAIT" if 5 in words else "LIAISON", RM_GR_RC=rc)
+            return None
+        words[key] = raw
+    if len(words) != len(keys):
+        return None
+    main, attrib, instance, before, pmc_before, published, after, count, checksum, retired, removed, pmc_after = words.values()
+    # Each PMC note follows the driver's empty-list, topology and channel checks.
+    # Require the entire active GR/SEC2 value at both boundaries. CE stays disabled.
+    if pmc_before != 0x40007121 or pmc_after != 0x40007121:
+        return None
+    # Match gr_golden::bound_video_instance and context_retired. Bit 30
+    # is independent of the target/page. A retired context may lose its page.
+    if ((main, attrib, instance) != (0x1fe74d, 0x1fe31a, 0x1fe221)
+            or published or removed
+            or any(_pri_bad(v) or (v & 0xbfffffff) != (0x80000000 | instance) for v in (before, after))
+            or not 64 <= count <= context // 4
+            or _pri_bad(retired) or retired & 0x80000000):
+        return None
+    # The checksum is a raw u32 over the fresh save, not a PRI read.
+    fields = dict(RM_GR_RESIDENCE="LIEE_PENDANT_CLIENT_PUIS_RETIREE", RM_GR_TAMPONS="PASS",
+                  RM_GR_SAUVEGARDE="PASS", RM_GR_RETRAIT="PASS", RM_GR_MAIN_PHYS=f"{main << 12:#x}",
+                  RM_GR_ATTRIB_PHYS=f"{attrib << 12:#x}", RM_GR_INSTANCE_PHYS=f"{instance << 12:#x}",
+                  RM_GR_CUR_CTX_AVANT=f"{before:08x}", RM_GR_CUR_CTX_APRES=f"{after:08x}",
+                  RM_GR_PMC_AVANT=f"{pmc_before:08x}", RM_GR_PMC_APRES=f"{pmc_after:08x}",
+                  RM_CE="DESACTIVE_LISTES_VIDES",
+                  RM_GR_CUR_CTX_RETRAIT=f"{retired:08x}", RM_GR_MAIN_NON_NULS=count,
+                  RM_GR_MAIN_CHECKSUM=f"{checksum:08x}")
+    return fields, rows[len(keys):]
+
+
+def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_extension=False, hold_gr=False):
     """Cross-check the pinned module's messages, worker and completed client.
 
     Only the new 4c52 steps belong to the initial RM path. The earlier
@@ -2309,6 +2351,10 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
         # This profile has no legacy archives without post-scrub witnesses.
         live = True
         result["RM_RESERVATION_13MIO"] = "NON_CONFIRMEE"
+    if hold_gr:
+        result["RM_GR_RESIDENCE"] = "NON_ETABLIE"
+        if not reserve_compute or test_extension:
+            return result, False
     if test_extension:
         result.update(RM_EXTENSION_PRAMIN="NON_CONFIRME", RM_EXTENSION_RESTAURATION="NON_CONFIRMEE")
 
@@ -2362,11 +2408,15 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
                     window.append((int(note[1], 16), int(note[2], 16)))
                 else:
                     bad_window = True
-        elif (test_extension and sequence and msg.startswith("bringup note ")
-              and (sequence[-1] in (step(3), wpr_pair[1])
-                   or sequence[-1].startswith(("bringup note 4c52061", "bringup note 4c470315 ")))):
+        elif (test_extension or hold_gr) and sequence and msg.startswith("bringup note "):
             # An unrelated device note must not split the PRAMIN or GR observations.
-            return result, False
+            previous = sequence[-1]
+            if (previous in (step(3), wpr_pair[1])
+                    or previous.startswith(("bringup note 4c52061", "bringup note 4c470315 "))):
+                return result, False
+            if hold_gr and (previous == step(5)
+                            or previous.startswith(("bringup note 4c470075 ", "bringup note 4c52062"))):
+                return result, False
 
     if not (has_wpr or bad_window) and sequence == [*start, "gp104 rm first open rc=-95"]:
         rm_scrub_refusal(window, result)
@@ -2412,6 +2462,7 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
             return result, False
         sequence = sequence[len(before):]
         after = [step(0x614, granules), step(0x615, tested)]
+    if test_extension or hold_gr:
         # GX501VIK only. Match the current FECS word, the observed topology
         # and the group bound from the descending resident allocation plan.
         # These are sizing observations, never a promoted GR channel.
@@ -2425,11 +2476,21 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
         *projection, step(4, context), sample(0x7a, 1), sample(0x7b, 0),
         sample(0x72, 0x73c10001), sample(0x72, 0x73c10002),
         sample(0x73, 0x8c3efffe), sample(0x73, 0x8c3efffd), sample(0x75, 0x10000200),
-        step(5), step(6),
     ]
+    if not hold_gr:
+        expected.append(step(5))
     if sequence[:len(expected)] != expected:
         return result, False
     tail = sequence[len(expected):]
+    gr = {}
+    if hold_gr:
+        cycle = rm_gr_cycle(tail, context, result)
+        if cycle is None:
+            return result, False
+        gr, tail = cycle
+    if tail[:1] != [step(6)]:
+        return result, False
+    tail = tail[1:]
     # Optional after withdrawal. The two words attest only the completed
     # parked check and must agree with the original selector position.
     wpr_return = {}
@@ -2458,9 +2519,9 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
         return result, False
     try:
         client = rm_client()
-        mode, _ = client.selected_profile(True, reserve_compute, test_extension)
+        mode, _ = client.selected_profile(True, reserve_compute, test_extension, hold_gr)
         data = rm_record(read, mode)
-        client.validate_runtime(data, reserve_compute=reserve_compute, test_extension=test_extension)
+        client.validate_runtime(data, reserve_compute=reserve_compute, test_extension=test_extension, hold_gr=hold_gr)
     except ValueError:
         return result, False
     if reserve_compute:
@@ -2469,8 +2530,9 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
     if test_extension:
         result.update(RM_EXTENSION_PRAMIN="PASS", RM_EXTENSION_GRANULES=f"{granules}/{granules}",
                       RM_EXTENSION_OCTETS_PAR_MOTIF=tested, RM_EXTENSION_MOTIFS="2/2",
-                      RM_EXTENSION_RESTAURATION="PASS", RM_GR_ATTRIB_OCTETS="0x40f800",
-                      RM_GR_GROUPE_PROJETE="0x1fe22c000", RM_GR_RESIDENCE="NON_ETABLIE")
+                      RM_EXTENSION_RESTAURATION="PASS", RM_GR_RESIDENCE="NON_ETABLIE")
+    if test_extension or hold_gr:
+        result.update(RM_GR_ATTRIB_OCTETS="0x40f800", RM_GR_GROUPE_PROJETE="0x1fe22c000", **gr)
     result.update(RM_RUNTIME_ACTIVATION="PASS", RM_GPU_ID=f"0x{data['gpu_id']:08x}",
                   RM_WORKER_PID=data["workers"][1][0]["pid"], RM_CLIENT_IN_USE="0 1 0",
                   RM_CLIENT_CLOSE="PASS", RM_RUNTIME_STOP="PASS", DISPLAY_HANDOFF="PASS",
@@ -2490,12 +2552,12 @@ def verdict(directory, mode, *, live=False):
     lines = read("kernel.log").splitlines()
     if mode in RM_RUNTIME_MODES:
         return rm_runtime_verdict(read, lines, live=live, reserve_compute=mode != "gp104-rm-runtime",
-                                  test_extension=mode == "gp104-rm-extension")
+                                  test_extension=mode == "gp104-rm-extension", hold_gr=mode == "gp104-rm-gr")
     messages = [m[1] for line in lines if (m := PREFIX.search(line))]
     events = [m for m in messages if m.startswith(("gp104 ", "bringup note 4c47"))]
     if mode == "gp104-rm-attach":
         return rm_verdict(read, messages, events)
-    if any(m.startswith("bringup note 4c52061") for m in messages):
+    if any(m.startswith(("bringup note 4c52061", "bringup note 4c52062")) for m in messages):
         return result, False
     probe = [m for m in events if m.startswith("gp104 ")]
     notes = [(int(m[1], 16), int(m[2], 16)) for msg in events if (m := NOTE.fullmatch(msg))]

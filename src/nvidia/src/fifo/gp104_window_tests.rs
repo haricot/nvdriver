@@ -7,6 +7,7 @@ use std::vec::Vec;
 struct Model {
     fifo: Option<Owner>,
     swap_fifo: Option<u32>,
+    fifo_override: Option<(u32, u32)>,
     wpr1_needs_acr: bool,
     scheduler: u32,
     wpr: u32,
@@ -185,6 +186,11 @@ impl gp10x_probe::Io for Model {
     type Error = i32;
     fn read32(&mut self, reg: u32) -> Result<u32, i32> {
         self.check()?;
+        if let Some((at, value)) = self.fifo_override {
+            if at == reg {
+                return Ok(value);
+            }
+        }
         let policy = self.qualify
             && matches!(
                 reg,
@@ -1917,6 +1923,59 @@ impl gp10x_probe::Io for ScrubSim {
         }
         self.inner.write32(reg, value)
     }
+}
+
+#[test]
+fn live_gr_rechecks_the_parked_ce_routes_and_every_channel_without_writes() {
+    let mut io = ScrubSim::initial_boot(None);
+    io.halted = true;
+    io.vpr_info = 0x2a;
+    io.released_bounds = Some([[0x00ff_0000, 1]; 3]);
+    io.wpr2 = [0x1fff_fe04, 5];
+    let mut slot = Model::storage();
+    slot.prepare(&mut io).unwrap();
+    let cache = slot.cache.published(slot.cache.owner()).unwrap();
+    let cycle = handoff::protection_cycle(&mut io).unwrap();
+    let parked =
+        handoff::Parked::transfer(&mut io, &cache, &mut slot.scratch, &slot.topology, cycle)
+            .unwrap();
+    let writes = io.inner.writes.len();
+    let mut check =
+        |io: &mut ScrubSim| parked.verify_live_gr(io, &cache, &mut slot.scratch, &slot.topology);
+    assert_eq!(check(&mut io), Err(-116));
+    io.inner.pmc_extra = 0x5000;
+    assert_eq!(check(&mut io), Ok(0x40007121));
+    for (reg, value) in [
+        (0x800000, 1),
+        (0x800004, 0x50000),
+        (0x807ff8, 1),
+        (0x807ffc, 0x60000),
+        (0x3088, 1 << 15),
+        (0x308c, 1 << 15),
+        (0x2668, 1 << 31),
+        (0x2670, 1 << 31),
+        (0x22ac, 1),
+        (0x22b4, 1),
+        (PREEMPT, 1),
+    ] {
+        io.inner.fifo_override = Some((reg, value));
+        assert!(check(&mut io).is_err(), "{reg:x}");
+    }
+    io.inner.fifo_override = None;
+    for bit in [6, 7, 21, 22] {
+        io.inner.pmc_extra = 0x5000 | (1 << bit);
+        assert_eq!(check(&mut io), Err(-116));
+    }
+    io.inner.pmc_extra = 0x5000;
+    io.inner.activity = true;
+    assert_eq!(check(&mut io), Err(-116));
+    io.inner.activity = false;
+    io.inner.bit_delta = 1;
+    assert!(check(&mut io).is_err());
+    io.inner.bit_delta = 0;
+    io.inner.scheduler &= !(1 << 5);
+    assert_eq!(check(&mut io), Err(-16));
+    assert_eq!(io.inner.writes.len(), writes);
 }
 
 #[test]

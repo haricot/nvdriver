@@ -83,6 +83,10 @@ unsafe impl FirmwareOwner for MaxqFirmware {
             .start(guard, claim, verified, binding, fw.graphics().registers())
     }
 
+    fn gr_firmware(&mut self) -> &mut Firmware {
+        &mut self.0
+    }
+
     fn live_attrib_bytes(&self) -> Option<u32> {
         self.0.live_attrib_bytes()
     }

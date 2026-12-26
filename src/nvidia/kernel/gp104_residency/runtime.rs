@@ -6,6 +6,12 @@
 mod extension;
 #[path = "initial.rs"]
 pub(super) mod initial;
+#[derive(Clone, Copy)]
+enum GrBoundary {
+    Bind,
+    Retire,
+}
+
 #[path = "posted.rs"]
 mod posted;
 use super::{super::retained::status, cession::Loan, physical::Access, *};
@@ -64,6 +70,7 @@ pub(crate) unsafe trait FirmwareOwner {
         binding: Binding,
     ) -> Result<(), i32>;
     fn discovery(&self) -> Result<&Discovery, i32>;
+    fn gr_firmware(&mut self) -> &mut nv_rs_core::gpu::gp104_fecs_lifecycle::retained::Firmware;
     fn live_attrib_bytes(&self) -> Option<u32>;
     fn unload(
         &mut self,
@@ -118,6 +125,7 @@ pub(crate) struct Runtime<'a, 'b> {
     parked: Option<handoff::Parked>,
     secure: Option<Reservation>,
     extension: Option<&'a mut extension::Probe>,
+    hold_gr: bool,
 }
 
 impl<'a, 'b> Runtime<'a, 'b> {
@@ -146,6 +154,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             parked: None,
             secure: None,
             extension: None,
+            hold_gr: false,
         }
     }
 
@@ -440,7 +449,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
         };
         firmware.start_graphics(&mut guard, secure, binding)?;
         let (main, _) = self.verified_runtime_layout(&mut guard)?;
-        if self.extension.is_some() {
+        if self.extension.is_some() || self.hold_gr {
             // Report geometry only. Even a failed projection must leave the
             // live firmware on its regular stop and restitution path.
             let bytes = self.firmware.live_attrib_bytes().unwrap_or(0);
@@ -519,7 +528,145 @@ impl<'a, 'b> Runtime<'a, 'b> {
                 channels,
             )
             .map_err(|_| -116)?;
-        self.generation()
+        self.generation()?;
+        if self.hold_gr {
+            self.gr_boundary(guard, engine, GrBoundary::Bind)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_gr(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        engine: &mut LiveEngine,
+    ) -> Result<(), i32> {
+        if self.hold_gr {
+            self.gr_boundary(guard, engine, GrBoundary::Retire)?;
+        }
+        Ok(())
+    }
+
+    // Only the first owner can opt into this experiment. Keep all seven
+    // lists parked and the legacy heap closed across the worker sleep.
+    #[inline(never)]
+    fn gr_boundary(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        engine: &mut LiveEngine,
+        point: GrBoundary,
+    ) -> Result<(), i32> {
+        let result = self.gr_operation(guard, engine, point);
+        if let Err(rc) = result {
+            if let Some(lease) = self.pin.as_ref() {
+                let code = match point {
+                    GrBoundary::Bind => 0x62e,
+                    GrBoundary::Retire => 0x62f,
+                };
+                crate::adapter_start::gp104_rm_note(lease, code, rc as u32);
+            }
+            // Only -ESTALE excludes all automatic activation rollback.
+            return Err(-116);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn gr_operation(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        engine: &mut LiveEngine,
+        point: GrBoundary,
+    ) -> Result<(), i32> {
+        use crate::adapter_start::gp104_rm_note;
+        if !matches!(self.loan.origin, Origin::Initial(s) if s.arena == initial::InitialArena::ReserveCompute)
+            || self.extension.is_some()
+            || !self.hold_gr
+        {
+            return Err(-116);
+        }
+        let (bytes, control, _) = self.gr_parked(guard)?;
+        engine.check_gp104_control(self.pci)?;
+        let held = self.layout.as_ref().ok_or(-116)?;
+        let secure = self.secure.as_ref().ok_or(-116)?;
+        let claim = secure.claim.as_ref().ok_or(-116)?;
+        let floor = control.internal_floor();
+        let initial = self.firmware.discovery()?.allocations();
+        if engine.gpu_id != held.binding().id.gpu_id
+            || engine.vram_floor != floor
+            || engine.vram_cursor_init != control.internal_cursor()
+            || engine.gr_ctx_vram != initial.main_context().start
+            || engine.gr_ctx_sizes[0].size != u64::from(bytes)
+            || engine.vram_cursor
+                != match point {
+                    GrBoundary::Bind => initial.remaining().end,
+                    GrBoundary::Retire => floor,
+                }
+        {
+            return Err(-116);
+        }
+        let mut words = [0; 5];
+        let (code, n) = match point {
+            GrBoundary::Bind => {
+                let files = secure.firmware().ok_or(-116)?.graphics().golden_files()?;
+                engine.vram_cursor = floor;
+                let bound = self
+                    .firmware
+                    .gr_firmware()
+                    .bind_gr(guard, held, claim, files)?;
+                for (word, value) in words.iter_mut().zip(bound) {
+                    *word = value;
+                }
+                (0x620, 4)
+            }
+            GrBoundary::Retire => {
+                words = self.firmware.gr_firmware().retire_gr(guard, held, claim)?;
+                (0x624, 5)
+            }
+        };
+        let (_, _, pmc) = self.gr_parked(guard)?;
+        let lease = self.pin.as_ref().ok_or(-116)?;
+        for (i, &word) in words.iter().enumerate().take(n) {
+            gp104_rm_note(lease, code + i as u16, word);
+        }
+        gp104_rm_note(
+            lease,
+            match point {
+                GrBoundary::Bind => 0x629,
+                GrBoundary::Retire => 0x62a,
+            },
+            pmc,
+        );
+        Ok(())
+    }
+
+    // The pre-ACR WPR and PMU snapshot is comparable only after unload.
+    // Revalidate the live FIFO separately, using the original publication.
+    #[inline(never)]
+    fn gr_parked(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+    ) -> Result<(u32, LegacyVramLayout, u32), i32> {
+        let (bytes, control) = self.verified_runtime_layout(guard)?;
+        let lease = self.pin.as_ref().ok_or(-116)?;
+        let secure = self.secure.as_ref().ok_or(-116)?;
+        secure.check_storage(guard, secure.claim.as_ref().ok_or(-116)?)?;
+        let s = &mut *self.loan.scheduler;
+        let cache = s
+            .cache
+            .published(self.token.ok_or(-116)?)
+            .map_err(|_| -116)?;
+        let parked = self.parked.as_ref().ok_or(-116)?;
+        let pmc = parked.verify_live_gr(
+            &mut Access {
+                lease,
+                io: guard.gp104_residency_io().1,
+                ticket: None,
+            },
+            &cache,
+            &mut s.scratch,
+            &s.topology,
+        )?;
+        Ok((bytes, control, pmc))
     }
 
     pub(crate) fn check_stop(&self, lease: &GpuLease) -> Result<(), i32> {

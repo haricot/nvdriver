@@ -12,7 +12,7 @@ import unittest
 
 import gates
 
-RM_ACTIVE = ("gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension")
+RM_ACTIVE = ("gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension", "gp104-rm-gr")
 
 
 class Session(unittest.TestCase):
@@ -96,7 +96,7 @@ class Session(unittest.TestCase):
         parameters = dict(pci_target=gates.BDF, bringup="0", runtime_engines="Y",
                           gp104_display_handoff="Y", gp104_protection_diagnostic="Y",
                           gp104_cold_topology="N", enable_resizable_bar="N", live_pci_irq="N",
-                          gp104_rm_test_extension="N")
+                          gp104_rm_test_extension="N", gp104_rm_hold_gr="N")
         for name, value in parameters.items():
             (self.root / name).write_text(value + "\n")
         command = f'bdf={gates.BDF}; fail() {{ exit 1; }}; verify_module_parameters .'
@@ -132,7 +132,7 @@ class Session(unittest.TestCase):
         self.shell(command + "gp104-rm-attach")
         for name in ("gp104_display_handoff", "gp104_dma_observe", "runtime_engines",
                      "gp104_residency_check", "live_pci_irq", "gp104_rm_attach_check",
-                     "gp104_rm_reserve_compute", "gp104_rm_test_extension"):
+                     "gp104_rm_reserve_compute", "gp104_rm_test_extension", "gp104_rm_hold_gr"):
             with self.subTest(parameter=name):
                 (self.root / name).write_text("Y" if params[name] == "N" else "N")
                 with self.assertRaises(subprocess.CalledProcessError):
@@ -152,14 +152,16 @@ class Session(unittest.TestCase):
         for mode, first in [("gp104-rm-attach", "0 0 0 --rm-attach 15s"),
                             ("gp104-rm-runtime", "1 1 0 --rm-runtime 30s --runtime"),
                             ("gp104-rm-reserve", "1 1 0 --rm-runtime 30s --runtime --reserve-compute"),
-                            ("gp104-rm-extension", "1 1 0 --rm-runtime 30s --runtime --reserve-compute --test-extension")]:
+                            ("gp104-rm-extension", "1 1 0 --rm-runtime 30s --runtime --reserve-compute --test-extension"),
+                            ("gp104-rm-gr", "1 1 0 --rm-runtime 30s --runtime --reserve-compute --hold-gr")]:
             output = self.shell(f"mode={mode}; " + args).stdout.splitlines()
             self.assertEqual(output[0].strip(), first)
             settings = dict(x.split("=", 1) for x in output[1:])
             self.assertEqual(len(output) - 1, len(settings))
-            reserved = mode in ("gp104-rm-reserve", "gp104-rm-extension")
+            reserved = mode in ("gp104-rm-reserve", "gp104-rm-extension", "gp104-rm-gr")
             self.assertEqual(settings.pop("gp104_rm_reserve_compute"), "1" if reserved else "0")
             self.assertEqual(settings.pop("gp104_rm_test_extension"), "1" if mode == "gp104-rm-extension" else "0")
+            self.assertEqual(settings.pop("gp104_rm_hold_gr"), "1" if mode == "gp104-rm-gr" else "0")
             self.assertEqual(settings.pop("hardware_inventory"), "0")
             self.assertEqual(settings.pop("driver_version"), rm_attach.VERSION)
             self.assertEqual(settings.pop("strict_version_check"), "1")
@@ -176,7 +178,8 @@ class Session(unittest.TestCase):
         command = f'bdf={gates.BDF}; fail() {{ exit 1; }}; verify_module_parameters . '
         for mode, params in (("gp104-rm-runtime", rm_attach.RUNTIME_PARAMETERS),
                              ("gp104-rm-reserve", rm_attach.RESERVE_PARAMETERS),
-                             ("gp104-rm-extension", rm_attach.EXTENSION_PARAMETERS)):
+                             ("gp104-rm-extension", rm_attach.EXTENSION_PARAMETERS),
+                             ("gp104-rm-gr", rm_attach.selected_profile(True, True, hold_gr=True)[1])):
             for name, value in params.items():
                 (self.root / name).write_text(value + "\n")
             self.shell(command + mode)
@@ -185,7 +188,8 @@ class Session(unittest.TestCase):
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.shell(command + other)
             for name in ("gp104_rm_initial", "gp104_rm_runtime", "gp104_rm_attach_check", "gp104_rm_reserve_compute",
-                         "gp104_rm_test_extension", "gp104_display_handoff", "gp104_protection_diagnostic", "runtime_engines",
+                         "gp104_rm_test_extension", "gp104_rm_hold_gr", "gp104_display_handoff",
+                         "gp104_protection_diagnostic", "runtime_engines",
                          "gp104_nvdec_qualify", "gp104_retained_console", "gp104_nvdec_scrub",
                          "gp104_dma_observe", "gp104_schedule_window", "hardware_inventory"):
                 with self.subTest(profile=mode, parameter=name):
@@ -193,13 +197,13 @@ class Session(unittest.TestCase):
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.shell(command + mode)
                     (self.root / name).write_text(params[name])
-            for name in ("gp104_rm_test_extension", "gp104_rm_reserve_compute"):
+            for name in ("gp104_rm_test_extension", "gp104_rm_reserve_compute", "gp104_rm_hold_gr"):
                 (self.root / name).unlink()
                 with self.subTest(profile=mode, missing=name), self.assertRaises(subprocess.CalledProcessError):
                     self.shell(command + mode)
                 (self.root / name).write_text(params[name])
 
-    def test_extension_requires_a_local_confirmation(self):
+    def test_rm_runtime_requires_a_local_confirmation(self):
         for mode in RM_ACTIVE:
             with self.subTest(profile=mode):
                 command = f"""
@@ -210,17 +214,18 @@ class Session(unittest.TestCase):
                     start_control
                 """
                 with self.assertRaises(subprocess.CalledProcessError) as error:
-                    self.shell(command + " <<< 'TESTER EXTENSION'")
+                    phrase = "MAINTENIR GR" if mode == "gp104-rm-gr" else "TESTER EXTENSION"
+                    self.shell(command + f" <<< '{phrase}'")
                 self.assertEqual(error.exception.stdout, "Confirmation locale requise\n")
                 self.assertEqual(list(self.root.glob("*.confirmed")), [])
 
-    def test_worker_enables_pramin_writes_only_for_extension(self):
+    def test_worker_keeps_extension_patterns_and_gr_exclusive(self):
         source = Path(__file__).with_name("laboratory.sh").read_text()
         start = source.index("probe_args=()")
         # Isolate argument selection. No module, device or worker starts.
         select = """
             ko=fixture
-            verify_rm_inputs() { :; }
+            verify_rm_inputs() { echo "preflight $mode $1"; }
             modinfo() { :; }
             grep() { :; }
         """ + source[start:source.index("objcopy --dump-section", start)]
@@ -228,19 +233,28 @@ class Session(unittest.TestCase):
                      "gp104-residency-check", "gp104-rm-attach", *RM_ACTIVE):
             with self.subTest(mode=mode):
                 result = self.shell(f"mode={mode}; " + select + 'printf "%s\\n" "${probe_args[@]}"')
+                self.assertEqual([arg for arg in result.stdout.splitlines() if arg.startswith("preflight ")],
+                                 [f"preflight {mode} fixture"] if mode.startswith("gp104-rm-") else [])
                 self.assertEqual([arg for arg in result.stdout.splitlines()
                                   if arg.startswith("gp104_rm_test_extension=")],
                                  ["gp104_rm_test_extension=" + ("1" if mode == "gp104-rm-extension" else "0")])
+                self.assertEqual([arg for arg in result.stdout.splitlines()
+                                  if arg.startswith("gp104_rm_hold_gr=")],
+                                 ["gp104_rm_hold_gr=" + ("1" if mode == "gp104-rm-gr" else "0")])
 
     def test_rm_runtime_firmware_checked_before_handoff(self):
+        import nvdec_image
+        assets = {name for name, _, _ in nvdec_image.ACR_SET}
+        for netlist in ("sw_ctx", "sw_bundle_init", "sw_method_init"):
+            self.assertIn(f"gr/{netlist}.bin.zst", assets)
         command = """
             fail() { exit 17; }
-            modinfo() { printf '%s:\\n' gp104_rm_attach_check gp104_rm_reserve_compute gp104_rm_test_extension gp104_rm_initial gp104_rm_runtime gp104_nvdec_scrub gp104_display_handoff runtime_engines; }
+            modinfo() { printf '%s:\\n' gp104_rm_attach_check gp104_rm_reserve_compute gp104_rm_test_extension gp104_rm_hold_gr gp104_rm_initial gp104_rm_runtime gp104_nvdec_scrub gp104_display_handoff runtime_engines; }
             python3() { echo "$*"; [[ "$*" != *"$bad"* ]]; }
             verify_rm_inputs module
         """
         for profile in ("gp104-rm-attach", *RM_ACTIVE):
-            for name in ("gp104_rm_test_extension", "gp104_rm_reserve_compute"):
+            for name in ("gp104_rm_test_extension", "gp104_rm_reserve_compute", "gp104_rm_hold_gr"):
                 with self.subTest(profile=profile, missing=name), self.assertRaises(subprocess.CalledProcessError) as failed:
                     self.shell(f"mode={profile}; bad=absent; " + command.replace(name, ""))
                 self.assertEqual(failed.exception.returncode, 17)
@@ -249,6 +263,7 @@ class Session(unittest.TestCase):
             script = f"mode={profile}; " + command
             output = self.shell("bad=absent; " + script).stdout.splitlines()
             self.assertEqual(len(output), 4)
+            self.assertIn("-IB tools/gp104/nvdec_image.py --acr-set --check-file /usr/lib/firmware/nvidia/gp104", output)
             for stage in ("gp104-nvdec-prod.bin", "gp104-lsfm.bin", "--scrubber", "--acr-set"):
                 with self.subTest(profile=profile, stage=stage):
                     self.assertTrue(any(stage in line and "--check-file" in line for line in output))
@@ -261,7 +276,7 @@ class Session(unittest.TestCase):
                           gp104_display_handoff="Y", gp104_protection_diagnostic="N",
                           gp104_cold_topology="N", enable_resizable_bar="N", live_pci_irq="N",
                           gp104_dma_observe="Y", gp104_pmu_observe="N", hardware_inventory="N",
-                          gp104_rm_test_extension="N")
+                          gp104_rm_test_extension="N", gp104_rm_hold_gr="N")
         for name, value in parameters.items():
             (self.root / name).write_text(value + "\n")
         cmd = f'bdf={gates.BDF}; fail() {{ exit 1; }}; verify_module_parameters . '
@@ -427,6 +442,7 @@ class Session(unittest.TestCase):
                            ("gp104-rm-runtime", "OUI RM ACTIF"),
                            ("gp104-rm-reserve", "RESERVER 13 MIO"),
                            ("gp104-rm-extension", "TESTER EXTENSION"),
+                           ("gp104-rm-gr", "MAINTENIR GR"),
                            ("dma-observe", "OUI DMA"), ("scan-observe", "OUI ECRAN"),
                            ("surface-observe", "OUI EVO"), ("mire-observe", "OUI MIRE"),
                            ("window-observe", "OUI LISTES"), ("nvdec-observe", "OUI NVDEC"),
@@ -451,6 +467,16 @@ class Session(unittest.TestCase):
                     self.assertEqual([s for s in prompt.splitlines() if s.startswith("CONFIRMATION_")],
                                      ["CONFIRMATION_EXTENSION=EN_ATTENTE", "CONFIRMATION_EXTENSION=ACCEPTEE"])
                     self.assertNotIn("RESERVER 13 MIO", prompt)
+                    self.assertNotIn("sans écriture", prompt)
+                elif mode == "gp104-rm-gr":
+                    for warning in ("sans console de remplacement", "13 Mio", "5 Mio supplémentaires",
+                                    "écritures temporaires des tampons en VRAM", "contexte GR lié pendant le contrôle du client RM",
+                                    "retrait explicite", "corruption de la VRAM", "quarantaine",
+                                    "Aucun transfert DMA de calcul", "Aucune soumission CE"):
+                        self.assertIn(warning, prompt)
+                    self.assertEqual([s for s in prompt.splitlines() if s.startswith("CONFIRMATION_")],
+                                     ["CONFIRMATION_GR_ACTIF=EN_ATTENTE", "CONFIRMATION_GR_ACTIF=ACCEPTEE"])
+                    self.assertNotIn("TESTER EXTENSION", prompt)
                     self.assertNotIn("sans écriture", prompt)
                 elif mode == "gp104-rm-reserve":
                     self.assertIn("CONFIRMATION_RESERVATION_13MIO=ACCEPTEE", prompt)
@@ -493,7 +519,8 @@ class Session(unittest.TestCase):
                           "OUI VRAM", "OUI VRAM ", "OUI ACR", "OUI ACR ", "OUI FECS", "OUI FECS ",
                           "OUI GOLDEN", "OUI GOLDEN ", "OUI RM", "OUI RM ACTIF", "OUI RM ACTIF ",
                           "RESERVER 13 MIO", "RESERVER 13 MIO ", "RESERVER 8 MIO",
-                          "TESTER EXTENSION", "TESTER EXTENSION ", "TESTER", "OUI RESIDENCE"):
+                          "TESTER EXTENSION", "TESTER EXTENSION ", "TESTER", "OUI RESIDENCE",
+                          "MAINTENIR GR", "MAINTENIR GR ", " MAINTENIR GR"):
                 if other != word:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.shell(command + f' <<< "{other}"')
@@ -504,7 +531,7 @@ class Session(unittest.TestCase):
         last = self.root / "last"
         last.mkdir()
         for token in ("NVDEC", "CAPACITE", "QUALIFICATION", "SCRUB", "VRAM", "ACR", "FECS", "GOLDEN",
-                      "RM", "RM_ACTIF", "RESERVATION_13MIO", "EXTENSION"):
+                      "RM", "RM_ACTIF", "RESERVATION_13MIO", "EXTENSION", "GR_ACTIF"):
             (last / "launch.log").write_text(f"CONFIRMATION_{token}=ACCEPTEE\n")
             for mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial",
                          "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check",
@@ -569,9 +596,13 @@ class Session(unittest.TestCase):
                 ("RESERVATION_13MIO", 0, "OUI RM ACTIF", False), ("RESERVATION_13MIO", 0, "RESERVER 13 MIO", True),
                 ("RESERVATION_13MIO", 0, "TESTER EXTENSION", False), ("EXTENSION", 1, "TESTER EXTENSION", False),
                 ("EXTENSION", 0, "", False), ("EXTENSION", 0, "RESERVER 13 MIO", False),
-                ("EXTENSION", 0, "OUI RM ACTIF", False), ("EXTENSION", 0, "TESTER EXTENSION", True)):
+                ("EXTENSION", 0, "OUI RM ACTIF", False), ("EXTENSION", 0, "TESTER EXTENSION", True),
+                ("GR_ACTIF", 1, "MAINTENIR GR", False), ("GR_ACTIF", 0, "", False),
+                ("GR_ACTIF", 0, "TESTER EXTENSION", False), ("GR_ACTIF", 0, "RESERVER 13 MIO", False),
+                ("GR_ACTIF", 0, "OUI RM ACTIF", False), ("GR_ACTIF", 0, "MAINTENIR GR", True)):
             mode = {"ECRAN": "scan-observe", "EVO": "surface-observe", "RM_ACTIF": "gp104-rm-runtime",
-                    "RESERVATION_13MIO": "gp104-rm-reserve", "EXTENSION": "gp104-rm-extension"}.get(
+                    "RESERVATION_13MIO": "gp104-rm-reserve", "EXTENSION": "gp104-rm-extension",
+                    "GR_ACTIF": "gp104-rm-gr"}.get(
                         name, name.lower() + "-observe")
             master, slave = pty.openpty()
             try:
@@ -587,6 +618,7 @@ class Session(unittest.TestCase):
             self.assertEqual("MOCK_DISPATCH" in p.stdout, success)
             self.assertEqual(p.returncode == 0, success)
             self.assertEqual("TESTER EXTENSION" in p.stdout, name == "EXTENSION" and not signal_rc)
+            self.assertEqual("MAINTENIR GR" in p.stdout, name == "GR_ACTIF" and not signal_rc)
             if name == "EXTENSION" and not signal_rc:
                 self.assertLess(p.stdout.index("MOCK_SIGNAL=2"), p.stdout.index("TESTER EXTENSION"))
             for profile in RM_ACTIVE:
@@ -598,7 +630,7 @@ class Session(unittest.TestCase):
 
     def test_runtime_one_bounded_client_and_no_close_marker_after_timeout(self):
         source = Path(__file__).with_name("laboratory.sh").read_text()
-        start = source.index('if [[ $mode == gp104-rm-@(attach|runtime|reserve|extension) ]]; then',
+        start = source.index('if [[ $mode == gp104-rm-@(attach|runtime|reserve|extension|gr) ]]; then',
                              source.index('fail "Probe failed"'))
         trial = source[start:source.index('\ncapture\nprobe_mode=', start)]
         for mode, result in itertools.product(RM_ACTIVE, (0, 1, 124, 137)):
@@ -631,7 +663,8 @@ class Session(unittest.TestCase):
                     self.assertEqual(error.returncode, 17)
                     ran = error
                 extra = {"gp104-rm-runtime": "", "gp104-rm-reserve": " --reserve-compute",
-                         "gp104-rm-extension": " --reserve-compute --test-extension"}[mode]
+                         "gp104-rm-extension": " --reserve-compute --test-extension",
+                         "gp104-rm-gr": " --reserve-compute --hold-gr"}[mode]
                 self.assertEqual(ran.stderr.splitlines(), [
                     "command=-k 2s 30s python3 -IB tools/gp104/rm_attach.py --runtime" + extra])
                 self.assertIn(f"BEFORE_RM_OPEN={mode}", ran.stdout)

@@ -117,10 +117,10 @@ class RuntimeReport(unittest.TestCase):
                       "fb.aperture": "3 3238002688 3246297087",
                       "rm-runtime.json": json.dumps(self.data)}
 
-    def verdict(self, lines, *, live=False, reserve_compute=False, test_extension=False, **override):
+    def verdict(self, lines, *, live=False, reserve_compute=False, test_extension=False, hold_gr=False, **override):
         files = {**self.files, **override}
         return report.rm_runtime_verdict(lambda k: files.get(k, ""), lines, live=live,
-                                         reserve_compute=reserve_compute, test_extension=test_extension)
+                                         reserve_compute=reserve_compute, test_extension=test_extension, hold_gr=hold_gr)
 
     def reserve_log(self):
         boot = transcript()
@@ -129,6 +129,144 @@ class RuntimeReport(unittest.TestCase):
         return [*boot[:7], *scrub_window(witnesses=True, pmc_echo=0x08000000),
                 *boot[7:begin], *pair, *boot[begin:-2],
                 restore_note(0x500, 0x00fffe02), restore_note(0x501, 0), *boot[-2:]]
+
+    def gr_log(self):
+        lines = self.reserve_log()
+        for stage, key, words in [
+                (restore_note(4, 0xeb100), 0x616, (0x40f800, 0x1fe22c)),
+                (restore_note(5, 0), 0x620, (0x1fe74d, 0x1fe31a, 0x1fe221, 0x801fe221)),
+                (restore_note(5, 0), 0x629, (0x40007121,)),
+                (restore_note(6, 0), 0x624, (0x801fe221, 13732, 0x052984b3, 0x001fe221, 0)),
+                (restore_note(6, 0), 0x62a, (0x40007121,))]:
+            i = lines.index(stage)
+            lines[i:i] = [restore_note(key + j, value) for j, value in enumerate(words)]
+        return lines
+
+    def gr_verdict(self, lines, **override):
+        files = {"rm-runtime.json": "", "rm-gr.json": json.dumps(dict(self.data, profile="gp104-rm-gr"))}
+        result, ok = self.verdict(lines, reserve_compute=True, hold_gr=True, **{**files, **override})
+        self.assertEqual(result["COHERENCE_CUDA"], "NON_MESUREE")
+        self.assertFalse(any(k.startswith("RM_EXTENSION_") for k in result))
+        if not ok:
+            self.assertEqual(result["RM_GR_RESIDENCE"], "NON_ETABLIE")
+            self.assertEqual(result["RM_RESERVATION_13MIO"], "NON_CONFIRMEE")
+            self.assertEqual(result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
+            for key in ("RM_GR_TAMPONS", "RM_GR_SAUVEGARDE", "RM_GR_RETRAIT", "LISTES_RESTITUEES",
+                        "RM_GR_PMC_AVANT", "RM_GR_PMC_APRES", "RM_CE"):
+                self.assertNotIn(key, result)
+        return result, ok
+
+    def test_gr_requires_its_own_client_and_both_fifo_returns(self):
+        lines = self.gr_log()
+        mode = "gp104-rm-gr"
+        for name, value in self.files.items():
+            if name != "rm-runtime.json":
+                (self.path / name).write_text(value)
+        (self.path / "kernel.log").write_text("\n".join(lines))
+        self.assertFalse(report.verdict(self.path, mode)[1])
+        (self.path / "rm-gr.json").write_text(json.dumps(dict(self.data, profile=mode)))
+        result, ok = report.verdict(self.path, mode, live=True)
+        self.assertTrue(ok)
+        self.assertEqual(result, self.gr_verdict(lines)[0])
+        self.assertEqual({k: v for k, v in result.items() if k.startswith("RM_GR_")}, {
+            "RM_GR_RESIDENCE": "LIEE_PENDANT_CLIENT_PUIS_RETIREE", "RM_GR_TAMPONS": "PASS",
+            "RM_GR_SAUVEGARDE": "PASS", "RM_GR_RETRAIT": "PASS", "RM_GR_ATTRIB_OCTETS": "0x40f800",
+            "RM_GR_GROUPE_PROJETE": "0x1fe22c000", "RM_GR_MAIN_PHYS": "0x1fe74d000",
+            "RM_GR_ATTRIB_PHYS": "0x1fe31a000", "RM_GR_INSTANCE_PHYS": "0x1fe221000",
+            "RM_GR_CUR_CTX_AVANT": "801fe221", "RM_GR_CUR_CTX_APRES": "801fe221",
+            "RM_GR_PMC_AVANT": "40007121", "RM_GR_PMC_APRES": "40007121",
+            "RM_GR_CUR_CTX_RETRAIT": "001fe221", "RM_GR_MAIN_NON_NULS": 13732,
+            "RM_GR_MAIN_CHECKSUM": "052984b3"})
+        self.assertEqual(result["RM_CE"], "DESACTIVE_LISTES_VIDES")
+        for key in ("RM_RUNTIME_ACTIVATION", "RM_RUNTIME_STOP", "RM_CLIENT_CLOSE", "RM_RESERVATION_13MIO"):
+            self.assertEqual(result[key], "PASS")
+        self.assertEqual(result["RM_SCRUB_LISTES_RESTITUEES"], "7/7")
+        self.assertEqual(result["LISTES_RESTITUEES"], "7/7")
+        self.assertTrue(self.gr_verdict(lines[:-4] + lines[-2:])[1])
+        for key in ("identity", "rm-closed", "rm-apertures", "claims", "fb.aperture", "detached"):
+            self.assertFalse(self.gr_verdict(lines, **{key: ""})[1])
+        for other in ("attach", "runtime", "reserve", "extension"):
+            self.assertFalse(self.gr_verdict(lines, **{f"rm-{other}.json": "{}"})[1])
+            wrong = json.dumps(dict(self.data, profile=f"gp104-rm-{other}"))
+            self.assertFalse(self.gr_verdict(lines, **{"rm-gr.json": wrong})[1])
+        for other in (self.reserve_log(), self.extension_log(), lines[:-2] + teardown_failure()[-2:]):
+            self.assertFalse(self.gr_verdict(other)[1])
+        self.assertFalse(self.extension_verdict(lines)[1])
+        self.assertFalse(self.gr_verdict(lines, test_extension=True)[1])
+        self.assertFalse(self.verdict(lines, hold_gr=True)[1])
+
+    def test_gr_needs_one_exact_ordered_binding_and_save(self):
+        lines = self.gr_log()
+        start = lines.index(restore_note(0x616, 0x40f800))
+        for i in [lines.index(sample(0xd50, 0x3f)), lines.index(restore_note(0x601, 0x1fe200)),
+                  lines.index(restore_note(0x602, 0x1fef00)), *range(start, len(lines))]:
+            line = lines[i]
+            with self.subTest(line=line):
+                for replacement in ([], [line, line], [line + "0"]):
+                    self.assertFalse(self.gr_verdict(lines[:i] + replacement + lines[i + 1:])[1])
+                if i < len(lines) - 1:
+                    self.assertFalse(self.gr_verdict(lines[:i] + [lines[i+1], line] + lines[i+2:])[1])
+                if "4c52062" in line or "4c52061" in line:
+                    for j in (i, i + 1):
+                        self.assertFalse(self.gr_verdict(lines[:j] + [sample(0x123, 0)] + lines[j:])[1])
+        for code in (0x610, 0x614, 0x61e, 0x61f, 0x62e, 0x62f):
+            self.assertFalse(self.gr_verdict(lines[:start] + [restore_note(code, -5)] + lines[start:])[1])
+
+    def test_gr_rejects_any_pmc_drift_even_if_both_values_agree(self):
+        lines = self.gr_log()
+        pmc = 0x40007121
+        checkpoints = (0x629, 0x62a)
+        # Cover every bit including the CE enables. Also reject an old transcript
+        # with neither checkpoint, and a matching but wrong pair of observations.
+        markers = [restore_note(key, pmc) for key in checkpoints]
+        self.assertFalse(self.gr_verdict([row for row in lines if row not in markers])[1])
+        for keys in ((0x629,), (0x62a,), checkpoints):
+            for bit in range(32):
+                with self.subTest(keys=keys, bit=bit):
+                    changes = {restore_note(k, pmc): restore_note(k, pmc ^ (1 << bit)) for k in keys}
+                    self.assertFalse(self.gr_verdict([changes.get(row, row) for row in lines])[1])
+
+    def test_gr_requires_the_same_live_instance_and_checks_save_bounds(self):
+        lines = self.gr_log()
+
+        def changed(key, raw):
+            prefix = restore_note(key, 0)[:-8]
+            return self.gr_verdict([restore_note(key, raw) if s.startswith(prefix) else s for s in lines])
+
+        for key, values in [
+                (4, (0xeb200,)), (5, (1,)), (6, (1,)), (0x616, (0x40f801,)), (0x617, (0x1fe22d,)),
+                (0x620, (0x1fe74e,)), (0x621, (0x1fe31b,)), (0x622, (0x1fe220,)),
+                (0x623, (0x001fe221, 0x901fe221, 0x801fe222, 0xffffffff, 0xbad00001)),
+                (0x624, (0x001fe221, 0x901fe221, 0x801fe222, 0xffffffff, 0xbad00001)),
+                (0x625, (0, 63, 0xeb100 // 4 + 1)), (0x627, (0x801fe221, 0xffffffff, 0xbad00001)),
+                (0x628, (1, -5))]:
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.assertFalse(changed(key, value)[1])
+        for key, field, values in [
+                (0x623, "CUR_CTX_AVANT", (0xc01fe221,)), (0x624, "CUR_CTX_APRES", (0xc01fe221,)),
+                (0x625, "MAIN_NON_NULS", (64, 0xeb100 // 4)),
+                (0x626, "MAIN_CHECKSUM", (0, 0xffffffff, 0xbad00001)),
+                (0x627, "CUR_CTX_RETRAIT", (0, 0x401fe221))]:
+            for value in values:
+                result, ok = changed(key, value)
+                self.assertTrue(ok)
+                self.assertEqual(result["RM_GR_" + field], value if key == 0x625 else f"{value:08x}")
+
+    def test_gr_reports_signed_failures_without_claiming_a_clean_close(self):
+        lines = self.gr_log()
+        for key, phase, first in [(0x62e, "LIAISON", restore_note(0x620, 0x1fe74d)),
+                                   (0x62f, "RETRAIT", restore_note(0x624, 0x801fe221))]:
+            prefix = lines[:lines.index(first)]
+            for rc in (-116, -5, -4095):
+                result, ok = self.gr_verdict(prefix + [restore_note(key, rc)])
+                self.assertFalse(ok)
+                self.assertEqual(result["RM_GR_RC"], rc)
+                self.assertEqual(result["RM_GR_ETAPE"], phase)
+            for code, rc in ((key, 0), (key, 1), (key, -4096), (key ^ 1, -5)):
+                result, ok = self.gr_verdict(prefix + [restore_note(code, rc)])
+                self.assertFalse(ok)
+                self.assertNotIn("RM_GR_RC", result)
 
     def extension_log(self):
         lines = self.reserve_log()

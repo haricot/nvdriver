@@ -117,13 +117,15 @@ class RmAttach(unittest.TestCase):
         with mock.patch.object(rm, "measure", return_value={}) as measure, \
                 contextlib.redirect_stdout(output):
             for args in ([], ["--runtime"], ["--runtime", "--reserve-compute"],
-                         ["--runtime", "--reserve-compute", "--test-extension"]):
+                         ["--runtime", "--reserve-compute", "--test-extension"],
+                         ["--runtime", "--reserve-compute", "--hold-gr"]):
                 rm.main(args)
             self.assertEqual(measure.call_args_list, [
-                mock.call(runtime=False, reserve_compute=False, test_extension=False),
-                mock.call(runtime=True, reserve_compute=False, test_extension=False),
-                mock.call(runtime=True, reserve_compute=True, test_extension=False),
-                mock.call(runtime=True, reserve_compute=True, test_extension=True),
+                mock.call(runtime=False, reserve_compute=False, test_extension=False, hold_gr=False),
+                mock.call(runtime=True, reserve_compute=False, test_extension=False, hold_gr=False),
+                mock.call(runtime=True, reserve_compute=True, test_extension=False, hold_gr=False),
+                mock.call(runtime=True, reserve_compute=True, test_extension=True, hold_gr=False),
+                mock.call(runtime=True, reserve_compute=True, test_extension=False, hold_gr=True),
             ])
             measure.reset_mock()
             for args in (["--reserve-compute"], ["--reserve-compute", "--runtime"],
@@ -133,11 +135,18 @@ class RmAttach(unittest.TestCase):
                          ["--reserve-compute", "--test-extension"],
                          ["--runtime", "--test-extension", "--reserve-compute"],
                          ["--test-extension", "--runtime", "--reserve-compute"],
+                         ["--hold-gr"], ["--runtime", "--hold-gr"],
+                         ["--reserve-compute", "--hold-gr"],
+                         ["--runtime", "--hold-gr", "--reserve-compute"],
+                         ["--hold-gr", "--runtime", "--reserve-compute"],
+                         ["--runtime", "--reserve-compute", "--hold-gr", "--hold-gr"],
+                         ["--runtime", "--reserve-compute", "--hold-gr", "--test-extension"],
+                         ["--runtime", "--reserve-compute", "--test-extension", "--hold-gr"],
                          ["--runtime", "--reserve-compute", "--test-extension", "--test-extension"]):
                 with self.subTest(args=args), self.assertRaisesRegex(ValueError, "unexpected arguments"):
                     rm.main(args)
             measure.assert_not_called()
-        self.assertEqual(output.getvalue(), "{}\n" * 4)
+        self.assertEqual(output.getvalue(), "{}\n" * 5)
 
     def test_invalid_profiles_do_not_read_the_host(self):
         with mock.patch.object(Path, "read_text", side_effect=AssertionError), \
@@ -145,6 +154,9 @@ class RmAttach(unittest.TestCase):
             for call in (rm.profile, rm.measure):
                 for args in ((False, True), (True, 1), (1, False), (True, "N"), (None, False),
                              (False, False, True), (False, True, True), (True, False, True),
+                             (False, False, False, True), (False, True, False, True),
+                             (True, False, False, True), (True, True, True, True),
+                             (True, True, False, 1), (True, True, False, None),
                              (True, True, 1), (True, True, None), (True, True, "N")):
                     with self.subTest(call=call, args=args), self.assertRaisesRegex(ValueError, "invalid profile"):
                         call(*args)
@@ -250,7 +262,7 @@ class RmAttach(unittest.TestCase):
                 mock.patch.object(Path, "exists", return_value=False), \
                 mock.patch.object(Path, "read_text", read):
             for name, wrong in (("gp104_rm_attach_check", "N"), ("gp104_rm_reserve_compute", "Y"),
-                                ("gp104_rm_test_extension", "Y")):
+                                ("gp104_rm_test_extension", "Y"), ("gp104_rm_hold_gr", "Y")):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                     rm.measure()
 

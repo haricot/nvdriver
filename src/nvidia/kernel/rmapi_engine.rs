@@ -8653,6 +8653,36 @@ impl LiveEngine {
         self.pci = core::ptr::null_mut();
     }
 
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    fn gp104_control_identity(&self, pci: *mut c_void) -> Result<(), i32> {
+        if !self.active
+            || pci.is_null()
+            || self.pci != pci
+            || self.arch_mode != EngineArchMode::Pascal(ChipId::Gp104)
+        {
+            return Err(-19);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    pub(crate) fn check_gp104_control(&self, pci: *mut c_void) -> Result<(), i32> {
+        self.gp104_control_identity(pci)?;
+        if !self.gp104_control_quiet() {
+            return Err(-116);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    fn gp104_control_quiet(&self) -> bool {
+        self.used_runlists == 0
+            && self.tracked_channels.is_empty()
+            && self.tracked_tsgs.is_empty()
+            && !self.pt_quiescence_unconfirmed()
+            && self.live_pascal_userd().is_some()
+    }
+
     /// Only the RM control session can use this short teardown. There are
     /// no user mappings, runnable channels, KMS or UVM clients to revoke.
     /// A foreign binding or any sign of submission forbids reclamation.
@@ -8663,20 +8693,9 @@ impl LiveEngine {
         pci: *mut c_void,
         current: bool,
     ) -> Result<(), i32> {
-        if !self.active
-            || pci.is_null()
-            || self.pci != pci
-            || self.arch_mode != EngineArchMode::Pascal(ChipId::Gp104)
-        {
-            return Err(-19);
-        }
-        if !current
-            || self.used_runlists != 0
-            || !self.tracked_channels.is_empty()
-            || !self.tracked_tsgs.is_empty()
-            || self.pt_quiescence_unconfirmed()
-            || self.live_pascal_userd().is_none()
-        {
+        self.gp104_control_identity(pci)?;
+        // A lost PCI generation forbids even the USERD register reads.
+        if !current || !self.gp104_control_quiet() {
             self.quarantine_gp104_control();
             return Err(-116);
         }

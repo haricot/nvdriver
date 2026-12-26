@@ -1570,7 +1570,33 @@ struct GoldenScratchLayout {
     pte_attrib_count: usize,
 }
 
+fn golden_regions<'a>(
+    golden: GoldenFirmwareSet<'a>,
+    topo: &Topology,
+    gpc_tpc_counts: [u8; 32],
+) -> GoldenRegions<'a> {
+    GoldenRegions {
+        sw_bundle_init: golden.sw_bundle_init,
+        sw_ctx_load: golden.sw_ctx,
+        sw_method_init: golden.sw_method_init,
+        sw_veid_bundle_init: &[],
+        gpc_tpc_counts,
+        gpc_count: topo.gpcs,
+        tpc_count: topo.tpc_total,
+    }
+}
+
 impl GoldenScratchLayout {
+    fn global_cbs(&self) -> GlobalCtxBuffers {
+        GlobalCtxBuffers {
+            bundle_cb_va: GOLDEN_BUNDLE_VA,
+            bundle_cb_size: GOLDEN_BUNDLE_BYTES,
+            pagepool_va: GOLDEN_PAGEPOOL_VA,
+            attrib_cb_va: GOLDEN_ATTRIB_VA,
+            attrib_cb_size: self.attrib_bytes_raw,
+        }
+    }
+
     fn place(
         total_vram_bytes: u64,
         snap_after_scrub: ProtectionSnapshot,
@@ -1586,7 +1612,24 @@ impl GoldenScratchLayout {
         if let Some((_, prot_end)) = env.conservative_protected_range {
             floor = floor.max(prot_end);
         }
-        let ceiling = acr_shadow & !0xfff;
+        Self::place_below(
+            floor,
+            acr_shadow & !0xfff,
+            ctx_bytes,
+            attrib_bytes_raw,
+            None,
+        )
+    }
+
+    // Only the transient trial packs MAIN and the global buffers below
+    // the tables. RM has already allocated MAIN and has a descending heap.
+    fn place_below(
+        floor: u64,
+        ceiling: u64,
+        ctx_bytes: u32,
+        attrib_bytes_raw: u32,
+        resident: Option<(crate::mmu::vram::Range, &super::gp104_compute::Buffers)>,
+    ) -> Result<Self, GoldenStageError> {
         if ceiling <= floor {
             return Err(GoldenStageError::ScratchPlacementFailed);
         }
@@ -1625,10 +1668,31 @@ impl GoldenScratchLayout {
         let pde2 = take(0x1000)?;
         let pde3 = take(0x1000)?;
         let inst_phys = take(0x1000)?;
-        let attrib_phys = take(attrib_alloc)?;
-        let pagepool_phys = take(u64::from(GOLDEN_PAGEPOOL_BYTES))?;
-        let bundle_phys = take(u64::from(GOLDEN_BUNDLE_BYTES))?;
-        let ctx_phys = take(ctx_alloc)?;
+        let (attrib_phys, pagepool_phys, bundle_phys, ctx_phys) =
+            if let Some((main, buffers)) = resident {
+                let [(_, bundle), (_, pool), (_, attrib)] = buffers.globals;
+                if main.end.checked_sub(main.start) != Some(ctx_alloc)
+                    || bundle.end != main.start
+                    || pool.end != bundle.start
+                    || attrib.end != pool.start
+                    || attrib.end.checked_sub(attrib.start) != Some(attrib_alloc)
+                    || pool.end.checked_sub(pool.start) != Some(u64::from(GOLDEN_PAGEPOOL_BYTES))
+                    || bundle.end.checked_sub(bundle.start) != Some(u64::from(GOLDEN_BUNDLE_BYTES))
+                    || buffers.methods.end != attrib.start
+                    || buffers.group.1.end != buffers.methods.start
+                    || ceiling != buffers.group.1.start
+                {
+                    return Err(GoldenStageError::ScratchPlacementFailed);
+                }
+                (attrib.start, pool.start, bundle.start, main.start)
+            } else {
+                (
+                    take(attrib_alloc)?,
+                    take(u64::from(GOLDEN_PAGEPOOL_BYTES))?,
+                    take(u64::from(GOLDEN_BUNDLE_BYTES))?,
+                    take(ctx_alloc)?,
+                )
+            };
         Ok(Self {
             ctx_phys,
             ctx_alloc,
@@ -1947,22 +2011,8 @@ fn golden_execute_phase<I: AcrIo, T>(
         }
     }
 
-    let regions = GoldenRegions {
-        sw_bundle_init: golden.sw_bundle_init,
-        sw_ctx_load: golden.sw_ctx,
-        sw_method_init: golden.sw_method_init,
-        sw_veid_bundle_init: &[],
-        gpc_tpc_counts,
-        gpc_count: topo.gpcs,
-        tpc_count: topo.tpc_total,
-    };
-    let global_cbs = GlobalCtxBuffers {
-        bundle_cb_va: GOLDEN_BUNDLE_VA,
-        bundle_cb_size: GOLDEN_BUNDLE_BYTES,
-        pagepool_va: GOLDEN_PAGEPOOL_VA,
-        attrib_cb_va: GOLDEN_ATTRIB_VA,
-        attrib_cb_size: layout.attrib_bytes_raw,
-    };
+    let regions = golden_regions(*golden, topo, gpc_tpc_counts);
+    let global_cbs = layout.global_cbs();
     let (out, failed) = {
         let mut gr_io = GrGoldenIo {
             io,
@@ -2277,7 +2327,11 @@ fn run_golden<I: AcrIo, T>(
 }
 
 #[cfg(test)]
+#[path = "gp104_fecs_lifecycle"]
 mod tests {
+    #[path = "live_tests.rs"]
+    mod live_tests;
+
     use crate::gpu::gp104_fixture::{simulated_fecs_words, snap_after_scrub};
     extern crate std;
 

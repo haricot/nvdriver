@@ -92,6 +92,11 @@ module_param(gp104_rm_test_extension, bool, 0400);
 MODULE_PARM_DESC(gp104_rm_test_extension,
     "GP104 Max-Q first RM owner only, test and restore PRAMIN samples in the 5 MiB extension of gp104_rm_reserve_compute");
 
+static bool gp104_rm_hold_gr;
+module_param(gp104_rm_hold_gr, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_hold_gr,
+    "GP104 Max-Q first RM owner only, retain GR with gp104_rm_reserve_compute and DMA disabled, exclusive with gp104_rm_test_extension");
+
 static bool gp104_display_handoff;
 module_param(gp104_display_handoff, bool, 0400);
 MODULE_PARM_DESC(gp104_display_handoff,
@@ -938,7 +943,7 @@ static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
 
 static bool gp104_competing_paths(struct pci_dev *pdev)
 {
-    return gp104_rm_test_extension || gp104_rm_reserve_compute ||
+    return gp104_rm_hold_gr || gp104_rm_test_extension || gp104_rm_reserve_compute ||
            nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime() ||
            gp104_other_paths(pdev, false);
 }
@@ -963,7 +968,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     error = nv_rs_probe_admitted(pdev);
     if (error) return error;
-    if ((gp104_rm_test_extension && !gp104_rm_reserve_compute) ||
+    if ((gp104_rm_test_extension && gp104_rm_hold_gr) ||
+        ((gp104_rm_test_extension || gp104_rm_hold_gr) && !gp104_rm_reserve_compute) ||
         (gp104_rm_reserve_compute && !gp104_rm_initial))
         return -EINVAL;
 #ifndef NV_RS_PCI_TEST_EDU
@@ -976,8 +982,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
             !nv_rs_pci_gp104_handoff_allowed(pdev))
             return -EINVAL;
     }
-    if (gp104_rm_test_extension) {
-        /* SD-34 must reject even the attaching task's own SD-33 loan.
+    if (gp104_rm_test_extension || gp104_rm_hold_gr) {
+        /* Both cold profiles must reject even the attaching task's own SD-33 loan.
          * Check its quarantine under the same lock without delivery. */
         mutex_lock(&gp104_loan_lock);
         error = (gp104_blocked || gp104_pending) ? -EBUSY : 0;
@@ -1233,15 +1239,16 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
         /* Stock divergences SD-33 and SD-34. The initial allocator checks
          * the protected firmware boot. A transfer needs a pinned lender.
          * Neither may fall back to the other after a failed admission.
-         * Initial mode 0 is control, 1 reserves 13 MiB, 3 also tests the
-         * extension. Mode 2 lacks its reservation and is never admitted. */
+         * Initial mode 0 is control, 1 reserves 13 MiB, 3 tests the
+         * extension and 5 retains GR. No other mode is admitted. */
         error = nv_rs_pci_gp104_runtime_ready(lease);
         if (!error) {
             if (gp104_rm_initial)
                 error = nv_rs_gp104_initial_admit(pdev, lease, fw->ls->data,
                                                    fw->scrubber->data,
                                                    (gp104_rm_reserve_compute ? 1u : 0u) |
-                                                   (gp104_rm_test_extension ? 2u : 0u));
+                                                   (gp104_rm_test_extension ? 2u : 0u) |
+                                                   (gp104_rm_hold_gr ? 4u : 0u));
             else
                 error = nv_rs_gp104_runtime_admit(pdev, lease);
         }

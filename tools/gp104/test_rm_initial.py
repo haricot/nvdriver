@@ -12,13 +12,13 @@ class InitialProbe(unittest.TestCase):
     def test_firmware_admission_and_unwind(self):
         source = SOURCE.read_text()
         params = re.findall(r"^static bool gp104_[a-z_]+;$", source, re.M)
-        for flag in ("gp104_rm_reserve_compute", "gp104_rm_test_extension"):
+        for flag in ("gp104_rm_reserve_compute", "gp104_rm_test_extension", "gp104_rm_hold_gr"):
             self.assertIn(f"static bool {flag};", params)
             self.assertIn(f"module_param({flag}, bool, 0400);", source)
         admit = re.search(r"error = nv_rs_gp104_initial_admit\([^;]+\);", source)
         self.assertIsNotNone(admit)
         code = FIXTURE + "\n".join(params) + "\n" + SELECTED.replace("INITIAL_ADMIT", admit[0])
-        for name in ("gp104_other_paths", "gp104_probe_with_images", "nv_rs_probe"):
+        for name in ("gp104_other_paths", "gp104_competing_paths", "gp104_probe_with_images", "nv_rs_probe"):
             match = re.search(r"^static (?:int|bool) " + name +
                               r"\([^;{]+\)\n\{.*?^\}\n", source, re.M | re.S)
             self.assertIsNotNone(match, name)
@@ -145,7 +145,8 @@ SELECTED = r"""
 static int nv_rs_gp104_initial_admit(struct pci_dev *p, void *lease, int ls, int scrubber,
                                      unsigned int initial_mode) {
     assert(p && lease && ls == 2 && scrubber == 3);
-    assert(initial_mode == (gp104_rm_test_extension ? 3u : gp104_rm_reserve_compute ? 1u : 0u));
+    assert(initial_mode == (gp104_rm_hold_gr ? 5u : gp104_rm_test_extension ? 3u :
+                            gp104_rm_reserve_compute ? 1u : 0u));
     return failure == 7 ? -EIO : 0;
 }
 static int nv_rs_probe_selected(struct pci_dev *p, struct gp104_images *fw) {
@@ -169,13 +170,18 @@ CHECKS = r"""
 
 int main(void) {
     struct pci_dev p = {0};
-    assert(!gp104_rm_reserve_compute && !gp104_rm_test_extension);
+    assert(!gp104_rm_reserve_compute && !gp104_rm_test_extension && !gp104_rm_hold_gr);
+    assert(!gp104_competing_paths(&p));
+    gp104_rm_hold_gr = true;
+    assert(gp104_competing_paths(&p));
+    gp104_rm_hold_gr = false;
 #ifdef NV_RS_PCI_TEST_EDU
     (void)gp104_other_paths;
     (void)dispatch_error;
-    for (unsigned mode = 1; mode < 4; mode++) {
+    for (unsigned mode = 1; mode < 8; mode++) {
         gp104_rm_reserve_compute = !!(mode & 1);
         gp104_rm_test_extension = !!(mode & 2);
+        gp104_rm_hold_gr = !!(mode & 4);
         gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = false;
         assert(nv_rs_probe(&p, NULL) == -EINVAL);
         gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = true;
@@ -184,11 +190,12 @@ int main(void) {
     assert(!dispatched && !called && !requested && !pins);
 #else
     int n = 0;
-    for (unsigned i = 0; i < 512; i++) {
+    for (unsigned i = 0; i < 1024; i++) {
         gp104_rm_initial = !(i & 256);
         gp104_rm_reserve_compute = !!(i & 64);
         gp104_rm_test_extension = !!(i & 128);
-        if (!gp104_rm_initial && !gp104_rm_reserve_compute && !gp104_rm_test_extension)
+        gp104_rm_hold_gr = !!(i & 512);
+        if (!gp104_rm_initial && !gp104_rm_reserve_compute && !gp104_rm_test_extension && !gp104_rm_hold_gr)
             continue;  /* Ordinary transfer, attach and lab controls follow. */
         runtime = !!(i & 1);
         gp104_nvdec_scrub = !!(i & 2);
@@ -198,9 +205,10 @@ int main(void) {
         gp104_nvdec_qualify = !!(i & 32);
         loan_checks = dispatched = requested = called = released = stage = 0;
         int rc = nv_rs_probe(&p, NULL);
-        if (i == 15 || i == (15 | 64) || i == (15 | 64 | 128)) {
+        if (i == 15 || i == (15 | 64) || i == (15 | 64 | 128) || i == (15 | 64 | 512)) {
+            bool exclusive = gp104_rm_test_extension || gp104_rm_hold_gr;
             assert(!rc && called == 1 && with_images && requested == 3 && released == 14);
-            assert(dispatched == !gp104_rm_test_extension && loan_checks == gp104_rm_test_extension);
+            assert(dispatched == !exclusive && loan_checks == exclusive);
         } else {
             assert(rc == -EINVAL && !dispatched && !loan_checks && !called && !requested && !released);
         }
@@ -208,45 +216,51 @@ int main(void) {
         n++;
     }
     gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = true;
-    gp104_rm_reserve_compute = gp104_rm_test_extension = true;
+    gp104_rm_reserve_compute = true;
     setup = gp104_nvdec_qualify = false;
     bool *conflicts[] = {&gp104_vram_check, &gp104_residency_check, &gp104_golden_check,
                          &gp104_dma_observe, &gp104_schedule_window, &protection};
-    for (unsigned i = 0; i < sizeof(conflicts) / sizeof(*conflicts); i++) {
-        *conflicts[i] = true;
-        assert(nv_rs_probe(&p, NULL) == -EINVAL && !dispatched && !loan_checks && !called && !requested);
-        *conflicts[i] = false;
+    for (unsigned mode = 3; mode <= 5; mode += 2) {
+        gp104_rm_test_extension = mode == 3;
+        gp104_rm_hold_gr = mode == 5;
+        loan_checks = 0;
+        for (unsigned i = 0; i < sizeof(conflicts) / sizeof(*conflicts); i++) {
+            *conflicts[i] = true;
+            assert(nv_rs_probe(&p, NULL) == -EINVAL && !dispatched && !loan_checks && !called && !requested);
+            *conflicts[i] = false;
+        }
+        pci_target = "*";
+        assert(nv_rs_probe(&p, NULL) == -EINVAL && !dispatched && !called && !requested);
+        pci_target = pci_name(&p);
+        gp104_pending = &p;
+        assert(nv_rs_probe(&p, NULL) == -EBUSY && !dispatched && !called && !requested);
+        gp104_pending = NULL;
+        gp104_blocked = true;
+        assert(nv_rs_probe(&p, NULL) == -EBUSY && !dispatched && !called && !requested);
+        assert(loan_checks == 2 && !gp104_loan_lock);
+        gp104_blocked = false;
     }
-    pci_target = "*";
-    assert(nv_rs_probe(&p, NULL) == -EINVAL && !dispatched && !called && !requested);
-    pci_target = pci_name(&p);
-    gp104_pending = &p;
-    assert(nv_rs_probe(&p, NULL) == -EBUSY && !dispatched && !called && !requested);
-    gp104_pending = NULL;
-    gp104_blocked = true;
-    assert(nv_rs_probe(&p, NULL) == -EBUSY && !dispatched && !called && !requested);
-    assert(loan_checks == 2 && !gp104_loan_lock);
-    gp104_blocked = false;
-    gp104_rm_test_extension = false;
+    gp104_rm_test_extension = gp104_rm_hold_gr = false;
     dispatch_error = -EBUSY;
     assert(nv_rs_probe(&p, NULL) == -EBUSY && dispatched == 1 && !called && !requested);
     dispatch_error = 0;
-    for (unsigned mode = 0; mode < 4; mode++) {
-        if (mode == 2) continue;
+    for (unsigned mode = 0; mode <= 5; mode++) {
+        if (mode == 2 || mode == 4) continue;
         gp104_rm_reserve_compute = !!(mode & 1);
         gp104_rm_test_extension = !!(mode & 2);
+        gp104_rm_hold_gr = !!(mode & 4);
         for (failure = 1; failure <= 7; failure++) {
             dispatched = requested = called = released = stage = 0;
             int rc = nv_rs_probe(&p, NULL);
             assert(rc < 0 && !pins && called == (failure == 7));
-            assert(dispatched == !gp104_rm_test_extension && !gp104_loan_lock);
+            assert(dispatched == !(gp104_rm_test_extension || gp104_rm_hold_gr) && !gp104_loan_lock);
             assert(released == ((int[]){0, 0, 2, 6, 6, 14, 14, 14})[failure]);
             n++;
         }
     }
     failure = 0;
     requested = called = released = stage = 0;
-    gp104_rm_test_extension = gp104_rm_reserve_compute = false;
+    gp104_rm_hold_gr = gp104_rm_test_extension = gp104_rm_reserve_compute = false;
     gp104_rm_initial = false;
     assert(nv_rs_probe(&p, NULL) == -EINVAL && !called && !requested);
     gp104_nvdec_scrub = false;

@@ -237,6 +237,35 @@ impl AfterPmu<'_> {
 }
 
 impl Parked {
+    /// SD-34. Under live ACR and GR, the two LS engines have changed
+    /// power state. All CE reset bits must remain clear, the original
+    /// PTOP routes must still match and no channel may have appeared.
+    /// This is a veto only. It issues no runlist or DMA capability.
+    #[inline(never)]
+    pub fn verify_live_gr(
+        &self,
+        io: &mut impl Io,
+        cache: &Published<'_>,
+        scratch: &mut TopologyScratch,
+        topo: &Topology,
+    ) -> Result<u32, i32> {
+        use crate::gpu::{gp104_acr_lifecycle::SEC2_RESET_BIT, gp104_fecs_lifecycle::GR_RESET_BIT};
+        if cache.owner() != self.cache {
+            return Err(-116);
+        }
+        let (masks, engines) = scheduling_order(cache.records())?;
+        if !matches(&masks, &self.masks) || engines != self.engines {
+            return Err(-116);
+        }
+        let pmc = PMC_OFF | SEC2_RESET_BIT | GR_RESET_BIT;
+        parked_with_pmc(io, scratch, topo, pmc)?;
+        empty_channels(io, 0x7f)?;
+        parked_with_pmc(io, scratch, topo, pmc)?;
+        let observed = expect(io, 0x200, pmc)?;
+        io.owned()?;
+        Ok(observed)
+    }
+
     /// Consume the same nine-engine publication used by the allocator.
     /// Never issue PREEMPT, RUNLIST_BASE, SUBMIT or any CCSR write.
     #[inline(never)]

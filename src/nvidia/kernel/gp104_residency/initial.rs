@@ -325,6 +325,7 @@ pub(super) struct Slot {
     firmware: MaybeUninit<firmware::MaxqFirmware>,
     owner: MaybeUninit<Deposit>,
     test_extension: bool,
+    hold_gr: bool,
     extension: extension::Probe,
 }
 
@@ -406,6 +407,7 @@ impl Slot {
         // failures leave it in place with all other device resources.
         owner.pin = Some(unsafe { self.early_pin.assume_init_read() });
         owner.pci = self.pci;
+        owner.hold_gr = self.hold_gr;
         if self.test_extension {
             owner.extension = Some(&mut self.extension);
         }
@@ -442,7 +444,7 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
     }
     let arena = match reserve_compute {
         0 => InitialArena::Control,
-        1 | 3 => InitialArena::ReserveCompute,
+        1 | 3 | 5 => InitialArena::ReserveCompute,
         _ => return -22,
     };
     if ISSUED.swap(true, Ordering::AcqRel) {
@@ -457,6 +459,7 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
         &mut *p
     };
     slot.test_extension = reserve_compute == 3;
+    slot.hold_gr = reserve_compute == 5;
     // SAFETY: verified, pinned firmware. Do not retain pointers into the
     // probe's Linux firmware handles or emit an out-of-line kernel copy.
     for (dst, src) in [

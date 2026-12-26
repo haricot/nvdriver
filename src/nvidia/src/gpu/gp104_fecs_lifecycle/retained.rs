@@ -4,6 +4,9 @@
 //! serialized selectors, continuous power and the actual ACR completion.
 //! SD-34 distinguishes the PMU 0x1d protocol from the stock mode-6 response.
 use super::*;
+
+#[path = "live.rs"]
+mod live;
 use crate::gpu::{
     gp104_acr_lifecycle::{production_mode, publish_and_reset, TOP_SEC2},
     gp104_vram_check::GP104_STAGE_BASE,
@@ -71,6 +74,8 @@ enum Phase {
     Prepared,
     Reset,
     Live,
+    Resident,
+    Retired,
     Stopped,
     Unloaded,
     Interrupted,
@@ -85,7 +90,7 @@ pub struct Firmware {
     queues: Option<Queues>,
     report: FecsTrialReport,
     discovery: Option<Discovery>,
-    attrib_bytes: Option<u32>,
+    topology: Option<Topology>,
 }
 
 impl Firmware {
@@ -98,7 +103,7 @@ impl Firmware {
             queues: None,
             report: FecsTrialReport::empty(),
             discovery: None,
-            attrib_bytes: None,
+            topology: None,
         }
     }
 
@@ -196,7 +201,7 @@ impl Firmware {
         let topo = init_gr_nonctx(io, nonctx, report).map_err(FecsStageError::errno)?;
         // Reuse the topology already read by nonctx. No additional MMIO,
         // scratch allocation, or fallback to a previous Golden trial.
-        self.attrib_bytes = topo.pascal_topology().ok().map(|(_, _, bytes)| bytes);
+        self.topology = Some(topo);
         self.queues = Some(sec2_ls_and_bootstrap(io, report).map_err(FecsStageError::errno)?);
         let arena = projection.internal();
         start_fecs_and_discover(io, arena.end - arena.start, report)
@@ -209,11 +214,15 @@ impl Firmware {
 
     pub fn live_attrib_bytes(&self) -> Option<u32> {
         self.discovery().ok()?;
-        self.attrib_bytes
+        self.topology
+            .as_ref()?
+            .pascal_topology()
+            .ok()
+            .map(|(_, _, bytes)| bytes)
     }
 
     pub fn discovery(&self) -> Result<&Discovery, i32> {
-        if self.phase != Phase::Live {
+        if !matches!(self.phase, Phase::Live | Phase::Resident | Phase::Retired) {
             return Err(-116);
         }
         self.discovery.as_ref().ok_or(-116)
@@ -221,7 +230,11 @@ impl Firmware {
 
     /// Retire the runtime engines before reuse of the shared code VA.
     pub fn stop(&mut self, io: &mut impl AcrIo) -> Result<(), i32> {
-        self.enter(Phase::Live)?;
+        self.enter(if self.phase == Phase::Retired {
+            Phase::Retired
+        } else {
+            Phase::Live
+        })?;
         let (gr, sec2, _) = stop_graphics(
             io,
             self.boot0,

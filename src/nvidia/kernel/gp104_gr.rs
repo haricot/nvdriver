@@ -48,6 +48,18 @@ impl NonContextInit {
         }
     }
 
+    pub(crate) fn golden_files(
+        &self,
+    ) -> Result<nv_rs_core::gpu::gp104_fecs_lifecycle::GoldenFirmwareSet<'_>, i32> {
+        use nv_rs_core::gpu::gp104_fecs_lifecycle::GoldenFirmwareSet;
+        let g = self.golden.as_ref().ok_or(-22)?;
+        Ok(GoldenFirmwareSet {
+            sw_ctx: g.context.bytes(),
+            sw_bundle_init: g.bundles.bytes(),
+            sw_method_init: g.methods.bytes(),
+        })
+    }
+
     /// Borrow the already validated rows for the shared Max-Q GR sequence.
     pub(crate) fn registers(&self) -> &[u8] {
         self.registers.bytes()

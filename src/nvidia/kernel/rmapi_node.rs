@@ -3970,13 +3970,14 @@ pub(crate) unsafe fn activate_gp104_runtime(
 #[inline(never)]
 pub(crate) unsafe fn deactivate_gp104_runtime(
     lease: &crate::gpu::GpuLease,
+    runtime: &mut crate::gp104_residency::compute::runtime::Runtime,
     current: bool,
 ) -> Result<(), i32> {
     // SAFETY: the worker has reacquired ApiGuard before withdrawal.
     let _node = unsafe { RmapiNodeLockGuard::acquire() };
     // Even when the operation lock can no longer be taken, remove the
     // software publication. Do not touch the lost device in that case.
-    let guard = if current {
+    let mut guard = if current {
         // SAFETY: the worker still has power and holds the outer RM locks.
         unsafe { lease.lock_register_io() }.ok()
     } else {
@@ -3997,7 +3998,10 @@ pub(crate) unsafe fn deactivate_gp104_runtime(
     if let Some(instance) = node.gpus.instance_of(gpu_id) {
         node.cache.flush(instance as u8);
     }
-    let may_restore = guard.is_some() && node.classes.memory.video_extent(gpu_id, 0).is_none();
+    let may_restore = node.classes.memory.video_extent(gpu_id, 0).is_none()
+        && guard
+            .as_mut()
+            .is_some_and(|g| runtime.finish_gr(g, engine).is_ok());
     engine.retire_gp104_control(pci, may_restore)?;
     node.classes.memory.clear_video_hold(gpu_id);
     Ok(())

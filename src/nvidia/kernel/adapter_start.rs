@@ -126,7 +126,7 @@ pub(crate) fn publish_gp104(
         gp104_rm_note(lease, 5, 0);
         let rc = nv_rs_runtime_park(lease.pci_token());
         let current = owner.check_stop(lease).is_ok();
-        crate::rmapi_node::deactivate_gp104_runtime(lease, current).map_err(|_| -116)?;
+        crate::rmapi_node::deactivate_gp104_runtime(lease, owner, current).map_err(|_| -116)?;
         if rc != 0 {
             return Err(rc);
         }

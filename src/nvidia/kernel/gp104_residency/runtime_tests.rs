@@ -41,6 +41,9 @@ unsafe impl FirmwareOwner for NoLaunch {
     ) -> Result<(), i32> {
         panic!("no graphics launch in this test")
     }
+    fn gr_firmware(&mut self) -> &mut nv_rs_core::gpu::gp104_fecs_lifecycle::retained::Firmware {
+        panic!("no physical GR")
+    }
     fn live_attrib_bytes(&self) -> Option<u32> {
         None
     }
