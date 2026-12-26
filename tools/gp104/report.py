@@ -2307,8 +2307,9 @@ def rm_extension_error(rows, key, phase, result):
 # report a transition on list 0, even when the final state is empty.
 RM_PFIFO_LOADED = (0x1fec20, 2)
 RM_PFIFO_EMPTY = (0x1fec10, 0)
-RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n}" for n in range(3, 7))
+RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n}" for n in range(3, 10))
 RM_EXEC_KEYS = range(0x650, 0x65c)
+RM_FIFO_OBSERVATIONS = range(0x670, 0x691)
 RM_PFIFO_WORDS = (
     0x1fe21c, 0x1fe229, 0x1fe22a, 0x1fe22c,  # instance, root, GPFIFO, promoted group pages
     0, 0,                                    # CHID, TSG
@@ -2328,8 +2329,63 @@ RM_PFIFO_STEPS = (
     "CONTROLE_ET_DRAINAGE", "IMAGE_APRES", "CONTROLE_RETRAIT", "EFFACEMENT_LISTE", "EFFACEMENT_TABLES",
     "CONTROLE_FINAL", "ALLOCATEUR_FINAL", "GENERATION", "EFFACEMENT_GR", "GR_APRES",
     "EXEC_ALLOCATION", "EXEC_PREPARATION", "EXEC_GP_PUT", "EXEC_ACTIVATION",
-    "EXEC_ATTENTE", "EXEC_SUSPENSION", "EXEC_RELECTURE", "EXEC_EFFACEMENT",
+    "EXEC_ATTENTE", "EXEC_SUSPENSION", "EXEC_RELECTURE", "EXEC_EFFACEMENT", "EXEC_CONFIG_FIFO",
 )
+
+
+def rm_fifo_observations(values, keys, *, stage=None):
+    """Decode whole groups only. A refusal may end before the next group."""
+    size = len(keys)
+    # Config precedes channel creation. The first snapshot precedes PUT.
+    # A transport fault can preclude the active or post-suspend reads.
+    # AFTER includes the two timing words and both PBDMA readbacks.
+    full = len(RM_FIFO_OBSERVATIONS)
+    if stage is None or 24 <= stage <= 42 or stage in (50, 51):
+        sizes = (full,)
+    elif 7 <= stage <= 23 or stage in (44, 45, 52):
+        sizes = (4,)
+    elif stage == 46:
+        sizes = (4, 9)
+    elif stage == 47:
+        sizes = (9,)
+    elif stage in (48, 49):
+        sizes = (9, 14, full)
+    else:
+        return None
+    if (size not in sizes or keys != tuple(RM_FIFO_OBSERVATIONS[:size])
+            or any(_pri_bad(values[k]) for k in keys if k not in (0x683, 0x684))):
+        return None
+    low, high, mask, userd = (values[k] for k in keys[:4])
+    # _nv017752rm writes BAR1 bits 39:26. The probe never reads 0x12d0.
+    # Match the BAR1 pinned by resources.py, ignoring PCI attributes.
+    expected = (low >> 26) | ((high & 255) << 6)
+    valid = (low & ~15, high, mask, userd) == (0xb0000000, 0, 0x7f, 0x10000200)
+    if valid == (stage == 52):
+        return None
+    fields = dict(RM_PFIFO_BAR1_BAS=f"{low:08x}", RM_PFIFO_BAR1_HAUT=f"{high:08x}",
+                  RM_PFIFO_BIF_LU="NON_MESURE", RM_PFIFO_BIF_ATTENDU=f"{expected:08x}",
+                  RM_PFIFO_MASQUE_INITIAL=f"{mask:08x}", RM_PFIFO_USERD_LU=f"{userd:08x}")
+    # Keep every bit. A cleared busy bit alone does not establish idle.
+    for offset, phase in ((4, "AVANT"), (9, "ACTIF"), (14, "APRES")):
+        if size <= offset:
+            break
+        if stage is None and values[keys[offset + 4]] != RM_PFIFO_LOADED[1]:
+            return None
+        for i, name in enumerate(("CCSR", "PBDMA0", "PBDMA1", "GR", "LISTE")):
+            fields[f"RM_PFIFO_{name}_{phase}"] = f"{values[keys[offset + i]]:08x}"
+    if size == full:
+        count, elapsed = values[0x683], values[0x684]
+        # A saturated duration is a real counter, not a PRI error word.
+        if not 1 <= count <= 50_000 or (stage is None and elapsed >= 50_000_000):
+            return None
+        fields.update(RM_PFIFO_ECHANTILLONS=count, RM_PFIFO_DUREE_NS=elapsed)
+        # GP_BASE, INTR0 and INTR1 are sampled without acknowledgement.
+        # They do not substitute for GP_GET or the independent VRAM signal.
+        for base, phase in ((0x685, "AVANT"), (0x68b, "APRES")):
+            for lane in (0, 1):
+                for i, name in enumerate(("BASE", "INTR0", "INTR1")):
+                    fields[f"RM_PFIFO_PBDMA{lane}_{name}_{phase}"] = f"{values[base + 3*lane + i]:08x}"
+    return fields
 
 
 def rm_pfifo_sample(stage, reg, value, rc):
@@ -2371,6 +2427,16 @@ def rm_pfifo_error(rows, result, *, late, before, pmc, context, execute):
     if execute and stage is None:
         # All execute modules include the failing step. Only older,
         # suspended-list archives may lack it.
+        return
+    if 0x670 in extra:
+        if not execute or late:
+            return
+        start = extra.index(0x670)
+        detail = rm_fifo_observations(values, extra[start:], stage=stage)
+        if detail is None:
+            return
+        extra = extra[:start]
+    if stage == 52 and (extra != (0x643,) or rc != (-116 if detail else -5)):
         return
     if extra[:3] == (0x640, 0x641, 0x642):
         stages = {1: "AVANT_PUBLICATION", 2: "LISTE_CHARGEE", 3: "LISTE_VIDE", 4: "APRES_DRAINAGE"}
@@ -2424,8 +2490,10 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
     before_save = (0x620, 0x621, 0x622, 0x623, 0x629, 5)
     after_save = (0x624, 0x625, 0x626, 0x627, 0x628, 0x62a)
     channel = range(0x630, 0x63f) if pfifo else ()
-    keys = (*before_save, *channel, *(RM_EXEC_KEYS if execute else ()), *after_save)
+    execution = (*RM_EXEC_KEYS, *RM_FIFO_OBSERVATIONS) if execute else ()
+    keys = (*before_save, *channel, *execution, *after_save)
     words = {}
+    diagnostic = {}
     for key, row in zip(keys, rows):
         note = re.fullmatch(r"bringup note 4c52([0-9a-f]{4}) ([0-9a-f]{8})", row)
         if not note:
@@ -2437,6 +2505,8 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
             if pfifo and key in (0x630, 0x624):
                 rm_pfifo_error(rows[len(words):], result, late=key == 0x624,
                                before=words[0x623], pmc=words[0x629], context=context, execute=execute)
+                if key == 0x624 and result.get("RM_PFIFO_ETAPE") == "GR_APRES":
+                    result.update(diagnostic)
             if code == (0x62f if 5 in words else 0x62e) and -4095 <= (rc := _signed_i32(raw)) < 0:
                 result.update(RM_GR_ETAPE="RETRAIT" if 5 in words else "LIAISON", RM_GR_RC=rc)
             return None
@@ -2459,6 +2529,10 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
             token = words[0x655]
             expected = (0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 1, token, 0x7f, token)
             if token & 0x80000001 != 1 or tuple(words[k] for k in RM_EXEC_KEYS) != expected:
+                return None
+        if key == RM_FIFO_OBSERVATIONS[-1]:
+            diagnostic = rm_fifo_observations(words, tuple(RM_FIFO_OBSERVATIONS))
+            if diagnostic is None:
                 return None
     if len(words) != len(keys):
         return None
@@ -2499,6 +2573,7 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
                       RM_PFIFO_MASQUE_EVENEMENTS=f"{words[0x63e]:#x}",
                       RM_PFIFO_EVENEMENTS=f"{words[0x63e].bit_count()}/2")
     if execute:
+        fields.update(diagnostic)
         fields.update(RM_PFIFO_PUSH_PHYS=f"{words[0x650] << 12:#x}",
                       RM_PFIFO_SIGNAL_PHYS=f"{words[0x651] << 12:#x}",
                       RM_PFIFO_GP_GET_AVANT=words[0x652], RM_PFIFO_GP_PUT_AVANT=words[0x653],

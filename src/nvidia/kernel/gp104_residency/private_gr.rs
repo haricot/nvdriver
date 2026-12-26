@@ -27,6 +27,8 @@ use nv_rs_core::{
 
 #[path = "execute.rs"]
 mod execute;
+#[path = "fifo_observation.rs"]
+mod fifo_observation;
 #[path = "pfifo_probe.rs"]
 mod pfifo_probe;
 pub(crate) use pfifo_probe::{Probe, Step};
@@ -754,6 +756,10 @@ fn with_table(
     probe.step = Step::CheckEntry;
     e.check_gp104_control(e.pci)?;
     verify(e, Boundary::Entry)?;
+    if probe.execute {
+        probe.step = Step::ExecConfig;
+        probe.fifo.check_config(e)?;
+    }
     probe.step = Step::Parked;
     parked(e, probe)?;
     probe.step = Step::Routes;

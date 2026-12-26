@@ -92,6 +92,10 @@ fn gp104_resident_private_execute_and_drain() {
         m.engine.vram_cursor
     );
     assert!(drained);
+    let samples = private_samples(&probe);
+    assert_eq!(samples.len(), 33);
+    assert_eq!(samples[19], 1);
+    assert!(samples[20] < 50_000_000);
     let proof = probe.execution.unwrap();
     let token = proof[5];
     assert_ne!(token, 0);
@@ -283,5 +287,156 @@ fn gp104_resident_private_execute_late_fault_pins_all_pages() {
         );
         assert_eq!(m.engine.vram_cursor, PRIVATE_PUSH);
         assert!(m.engine.check_gp104_control(m.engine.pci).is_err());
+    }
+}
+
+fn private_samples(p: &PrivateProbe) -> Vec<u32> {
+    let mut samples = Vec::new();
+    p.report_fifo(|k, v| {
+        assert_eq!(usize::from(k), 0x670 + samples.len());
+        samples.push(v);
+    });
+    samples
+}
+
+#[test]
+fn gp104_resident_private_execute_checks_inherited_bar_before_binding() {
+    for (reg, word, rc) in [
+        (0x88014, 0xc000000c, -116),
+        (0x88018, 1, -116),
+        (0x88014, u32::MAX, -5),
+        (0x88018, 0xbad00001, -5),
+    ] {
+        let (mut m, b, floor, saved) = private_fixture();
+        let mut p = PrivateProbe::new();
+        p.execute = true;
+        let old = m.engine.vram_cursor;
+        m.mock.with(|io| {
+            io.plain_regs.insert(reg, word);
+            io.private_put = Some(|_, _| panic!("GP_PUT before FIFO admission"));
+            io.private_schedule = Some(|_, _| panic!("schedule before FIFO admission"));
+        });
+        let err =
+            private_cycle(&mut m.engine, &b, floor, saved, &mut p, |_, _| Ok(())).unwrap_err();
+        assert_eq!((p.step as u32, err), (52, rc));
+        assert_eq!(m.engine.vram_cursor, old);
+        let sample = private_samples(&p);
+        assert_eq!(sample.len(), if rc == -116 { 4 } else { 0 });
+        if rc == -116 {
+            assert_eq!(sample[usize::from(reg == 0x88018)], word);
+        }
+        m.mock.with(|io| {
+            assert!(io.ccsr_writes.is_empty() && io.runlist_writes.is_empty());
+            assert_eq!(io.sched_disabled, 0x7f);
+        });
+    }
+}
+
+#[test]
+fn gp104_resident_private_execute_timeout_keeps_three_distinct_snapshots() {
+    // R32XKXM6 had PUT=1, GET=0 and no release. Lane and interrupt
+    // values below are synthetic and must not act as completion evidence.
+    let (mut m, b, floor, saved) = private_fixture();
+    let mut p = PrivateProbe::new();
+    p.execute = true;
+    m.mock.with(|io| {
+        io.private_put = Some(post_private);
+        io.plain_regs.insert(0x40108, 0x20);
+        io.private_schedule = Some(|io, mask| {
+            let active = mask == 0x7e;
+            io.plain_regs.extend([
+                (0x800004, if active { 0x12000001 } else { 1 }),
+                (0x3080, if active { 0x2000 } else { 0 }),
+                (0x3084, if active { 0xa000 } else { 0 }),
+                (0x2640, if active { 0x8000c000 } else { 0 }),
+                (0x40048, 0x400000),
+                (0x42148, 0x100),
+            ]);
+        });
+    });
+    let err = private_cycle(&mut m.engine, &b, floor, saved, &mut p, |_, point| {
+        assert!(!matches!(
+            point,
+            gp104_private::Boundary::Withdrawn | gp104_private::Boundary::Cleared
+        ));
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!((p.step as u32, err), (48, -110));
+    assert!(p.execution.is_none());
+    let samples = private_samples(&p);
+    assert_eq!(samples.len(), 33);
+    assert_eq!(&samples[..4], &[0xb000000c, 0, 0x7f, 0x10000200]);
+    assert_eq!(&samples[4..9], &[0x11000001, 0, 0, 0, 2]);
+    assert_eq!(
+        &samples[9..14],
+        &[0x12000001, 0x2000, 0xa000, 0x8000c000, 2]
+    );
+    assert_eq!(&samples[14..19], &[1, 0, 0, 0, 2]);
+    assert!((1..=50_000).contains(&samples[19]));
+    assert!(samples[19] == 50_000 || samples[20] >= 50_000_000);
+    assert_eq!(
+        &samples[21..],
+        &[0, 0x20, 0, 0, 0, 0, 0x400000, 0x20, 0, 0, 0, 0x100]
+    );
+    let mut notes = Vec::new();
+    p.report(|k, v| notes.push((k, v)));
+    assert_eq!(
+        &notes[..4],
+        &[(0x643, 48), (0x660, 0), (0x661, 1), (0x662, 0)]
+    );
+    assert_eq!(notes.len(), 38);
+    m.mock.with(|io| {
+        assert_eq!(io.sched_disabled, 0x7f);
+        assert_ne!(io.plain_regs[&0x800000], 0);
+        assert_eq!(io.runlist_status, 2);
+        assert_eq!(io.read64(PRIVATE_USERD + 0x88), 1 << 32);
+    });
+}
+
+#[test]
+fn gp104_resident_private_execute_failed_sample_never_allows_release() {
+    for (fault, step, count) in [(0, 46, 4), (1, 48, 9), (2, 49, 14), (3, 48, 14)] {
+        let (mut m, b, floor, saved) = private_fixture();
+        let mut p = PrivateProbe::new();
+        p.execute = true;
+        m.mock.with(|io| {
+            io.private_put = Some(post_private);
+            if fault == 0 {
+                io.plain_regs.insert(0x42108, u32::MAX);
+            }
+            io.private_schedule = Some(match fault {
+                0 => |_, _| panic!("missing preflight snapshot"),
+                1 => |io, mask| {
+                    if mask == 0x7e {
+                        io.plain_regs.insert(0x3084, 0xbad00000);
+                    }
+                },
+                2 => |io, mask| {
+                    execute_private(io, mask);
+                    if mask == 0x7f {
+                        io.plain_regs.insert(0x40148, u32::MAX);
+                    }
+                },
+                _ => |io, mask| {
+                    if mask == 0x7f {
+                        io.plain_regs.insert(0x42148, u32::MAX);
+                    }
+                },
+            });
+        });
+        let err =
+            private_cycle(&mut m.engine, &b, floor, saved, &mut p, |_, _| Ok(())).unwrap_err();
+        assert_eq!(
+            (p.step as u32, err),
+            (step, if fault == 3 { -110 } else { -5 })
+        );
+        assert_eq!(private_samples(&p).len(), count);
+        assert!(p.execution.is_none());
+        m.mock.with(|io| {
+            assert_eq!(io.sched_disabled, 0x7f);
+            assert_eq!(io.private_put.is_some(), fault == 0);
+            assert_ne!(io.plain_regs[&0x800000], 0);
+        });
     }
 }

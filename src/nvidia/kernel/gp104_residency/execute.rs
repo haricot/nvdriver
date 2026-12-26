@@ -206,7 +206,10 @@ impl Command {
             }
             advanced = get == 1;
             released = signal == self.token;
-            if crate::clock::LinuxClock.monotonic_ns().wrapping_sub(start) >= 50_000_000 {
+            p.fifo.poll(e)?;
+            let elapsed = crate::clock::LinuxClock.monotonic_ns().wrapping_sub(start);
+            p.fifo.elapsed(elapsed);
+            if elapsed >= 50_000_000 {
                 break;
             }
             if advanced && released {
@@ -232,6 +235,7 @@ impl Command {
         if initial != [0; 3] {
             return Err(-116);
         }
+        p.fifo.before(e)?;
         self.put(e)?;
         e.flush_pascal_bar1()?;
         let posted = self.sample(e, p)?;
@@ -256,6 +260,16 @@ impl Command {
         let mask = e.read_pri_register(SCHED_DISABLE_REG as u32).ok_or(-5)?;
         if mask != PARKED {
             return Err(-116);
+        }
+        // The schedule mask has already been restored and read back.
+        // Never add further reads after a transport or consistency fault.
+        if result.is_ok() {
+            p.fifo.after(e)?;
+        } else if phase == Step::ExecWait && result == Err(-110) {
+            // A missing post-suspend group must not overwrite the
+            // original timeout. Both paths retain the entire generation.
+            p.step = phase;
+            p.fifo.after(e).map_err(|_| -110)?;
         }
         p.step = phase;
         let [active, get, signal] = result?;

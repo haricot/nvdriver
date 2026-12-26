@@ -115,6 +115,8 @@ fn private_fixture() -> (
         io.ccsr_effect = Some(private_ccsr);
         io.pfifo_effect = Some(consume_list);
         io.plain_regs.insert(0x2280, 0);
+        io.plain_regs.insert(0x88014, 0xb000_000c);
+        io.plain_regs.insert(0x88018, 0);
         io.plain_regs.insert(0x2a00, 0);
         io.plain_regs.extend([
             (0x200, 0x40007121),
@@ -129,6 +131,12 @@ fn private_fixture() -> (
             (0x22ac, 0),
             (0x22b4, 0),
             (0x2100, 0),
+            (0x40048, 0),
+            (0x40108, 0),
+            (0x40148, 0),
+            (0x42048, 0),
+            (0x42108, 0),
+            (0x42148, 0),
             (0x3080, 0),
             (0x3084, 0),
             (0x2640, 0),

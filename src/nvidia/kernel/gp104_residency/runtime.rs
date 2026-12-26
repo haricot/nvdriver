@@ -771,6 +771,8 @@ impl<'a, 'b> Runtime<'a, 'b> {
             for (i, &word) in proof.iter().enumerate() {
                 crate::adapter_start::gp104_rm_note(lease, 0x650 + i as u16, word);
             }
+            probe
+                .report_fifo(|code, value| crate::adapter_start::gp104_rm_note(lease, code, value));
         }
         Ok(words)
     }

@@ -59,6 +59,7 @@ pub(crate) enum Step {
     ExecSuspend = 49,
     ExecReadback = 50,
     ExecErase = 51,
+    ExecConfig = 52,
 }
 
 pub(crate) struct Probe {
@@ -66,6 +67,7 @@ pub(crate) struct Probe {
     pub sample: Option<(u32, u32)>,
     pub rm: Option<u32>,
     pub(crate) execute: bool,
+    pub(super) fifo: super::fifo_observation::Observation,
     pub(crate) execution: Option<[u32; 12]>,
     pub(super) progress: Option<[u32; 4]>,
 }
@@ -77,6 +79,7 @@ impl Probe {
             sample: None,
             rm: None,
             execute: false,
+            fifo: Default::default(),
             execution: None,
             progress: None,
         }
@@ -109,6 +112,10 @@ impl Probe {
         slot::checked(status).inspect_err(|_| self.rm = Some(status.0))
     }
 
+    pub(crate) fn report_fifo(&self, note: impl FnMut(u16, u32)) {
+        self.fifo.report(note);
+    }
+
     pub(crate) fn report(&self, mut note: impl FnMut(u16, u32)) {
         note(0x643, self.step as u32);
         if let Some((reg, value)) = self.sample {
@@ -120,6 +127,10 @@ impl Probe {
             for (i, word) in progress.into_iter().enumerate() {
                 note(0x660 + i as u16, word);
             }
+        }
+        // A late GR failure follows the already emitted channel proof.
+        if self.step != Step::GrAfter {
+            self.report_fifo(note);
         }
     }
 }

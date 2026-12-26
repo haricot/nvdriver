@@ -105,6 +105,17 @@ def restore_note(key, value):
     return PREFIX + f"bringup note 4c52{key:04x} {value & 0xffffffff:08x}"
 
 
+def fifo_observations(config=(0xb000000c, 0, 0x7f, 0x10000200), count=17, elapsed=10101):
+    words = [*config,
+             0x11000001, 0, 0, 0, 2,
+             0x13000001, 0x3000, 0x8000, 0x8000a000, 2,
+             1, 0, 0, 0, 2,
+             count, elapsed,
+             0x1000, 0x20, 0x30, 0x4000, 0x50, 0x60,
+             0x7000, 0x80, 0x90, 0xa000, 0xb0, 0xc0]
+    return [restore_note(0x670 + j, value) for j, value in enumerate(words)]
+
+
 class RuntimeReport(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory()))
@@ -168,10 +179,11 @@ class RuntimeReport(unittest.TestCase):
         lines[i:i] = [restore_note(0x630 + j, value) for j, value in enumerate(words)]
         return lines
 
-    def execute_log(self, token=0x513da229, events=0):
+    def execute_log(self, token=0x513da229, events=0, **observed):
         lines = self.pfifo_log(events)
         i = lines.index(restore_note(0x624, 0x801fe221))
         observations = [0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 1, token, 0x7f, token]
+        lines[i:i] = fifo_observations(**observed)
         lines[i:i] = [restore_note(0x650 + j, value) for j, value in enumerate(observations)]
         return lines
 
@@ -215,6 +227,118 @@ class RuntimeReport(unittest.TestCase):
             }.items():
                 self.assertEqual(result[key], value)
 
+    def test_fifo_observations_keep_raw_states_separate_from_completion(self):
+        for low, count, elapsed in ((0xb0000000, 1, 0), (0xb000000c, 50000, 49999999)):
+            config = (low, 0, 0x7f, 0x10000200)
+            lines = self.execute_log(config=config, count=count, elapsed=elapsed)
+            result, ok = self.pfifo_verdict(lines, execute=True)
+            self.assertTrue(ok)
+            for name, value in {
+                "BAR1_BAS": f"{low:08x}", "BAR1_HAUT": "00000000", "MASQUE_INITIAL": "0000007f",
+                "BIF_ATTENDU": "0000002c", "BIF_LU": "NON_MESURE", "USERD_LU": "10000200",
+                "CCSR_AVANT": "11000001", "CCSR_ACTIF": "13000001", "CCSR_APRES": "00000001",
+                "PBDMA0_ACTIF": "00003000", "PBDMA1_ACTIF": "00008000", "GR_ACTIF": "8000a000",
+                "LISTE_AVANT": "00000002", "LISTE_ACTIF": "00000002", "LISTE_APRES": "00000002",
+                "ECHANTILLONS": count, "DUREE_NS": elapsed,
+                "PBDMA0_BASE_AVANT": "00001000", "PBDMA0_INTR0_AVANT": "00000020", "PBDMA0_INTR1_AVANT": "00000030",
+                "PBDMA1_BASE_AVANT": "00004000", "PBDMA1_INTR0_AVANT": "00000050", "PBDMA1_INTR1_AVANT": "00000060",
+                "PBDMA0_BASE_APRES": "00007000", "PBDMA0_INTR0_APRES": "00000080", "PBDMA0_INTR1_APRES": "00000090",
+                "PBDMA1_BASE_APRES": "0000a000", "PBDMA1_INTR0_APRES": "000000b0", "PBDMA1_INTR1_APRES": "000000c0",
+            }.items():
+                self.assertEqual(result["RM_PFIFO_" + name], value)
+
+    def test_execution_requires_all_ordered_fifo_groups_and_bounded_completion(self):
+        lines = self.execute_log()
+        start = lines.index(restore_note(0x670, 0xb000000c))
+        invalid = {0x670: 0xb400000c, 0x671: 1, 0x672: 0x7e, 0x673: 0x10000201,
+                   0x678: 0, 0x67d: 1, 0x682: 3, 0x683: 50001, 0x684: 50000000}
+        for i in range(start, start + 33):
+            key = 0x670 + i - start
+            row = lines[i]
+            with self.subTest(key=hex(key)):
+                replacements = [[], [row, row], [row + "0"], [row, sample(0x123, 0)],
+                                [restore_note(key, -1)], [restore_note(key, 0xbad01234)]]
+                if key in invalid:
+                    replacements.append([restore_note(key, invalid[key])])
+                for replacement in replacements:
+                    self.assertFalse(self.pfifo_verdict(lines[:i] + replacement + lines[i+1:], execute=True)[1])
+                self.assertFalse(self.pfifo_verdict(lines[:i] + [lines[i+1], row] + lines[i+2:], execute=True)[1])
+        self.assertFalse(self.pfifo_verdict(self.execute_log(count=0), execute=True)[1])
+        for count in (0, 21):
+            self.assertFalse(self.pfifo_verdict(lines[:start+count] + lines[start+33:], execute=True)[1])
+
+    def fifo_refusal(self, notes, *, stage=48, rc=-110, execute=True):
+        log = self.gr_log()
+        prefix = log[:log.index(restore_note(5, 0)) + 1]
+        lines = [*prefix, restore_note(0x643, stage), *notes, restore_note(0x63f, rc), *teardown_failure()[-2:]]
+        result, ok = self.pfifo_verdict(lines, execute=execute)
+        self.assertFalse(ok)
+        self.assertNotIn("PASS", result.values())
+        return result
+
+    def test_fifo_inherited_configuration_refusal_precedes_gp_put(self):
+        config = [0xb000000c, 0, 0x7f, 0x10000200]
+        for index, value in enumerate((0xb400000c, 1, 0x7e, 0)):
+            changed = config.copy()
+            changed[index] = value
+            notes = fifo_observations(changed)
+            result = self.fifo_refusal(notes[:4], stage=52, rc=-116)
+            self.assertEqual(result["RM_PFIFO_ETAPE"], "EXEC_CONFIG_FIFO")
+            self.assertEqual(result["RM_PFIFO_BIF_LU"], "NON_MESURE")
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            self.assertNotIn("RM_PFIFO_GP_PUT_LU", result)
+            for stage, rc, size in ((52, -5, 4), (52, -116, 9), (48, -110, 4)):
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(notes[:size], stage=stage, rc=rc))
+        self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(fifo_observations()[:4], stage=52, rc=-116))
+        missing = self.fifo_refusal([], stage=52, rc=-5)
+        self.assertEqual(missing["RM_PFIFO_ETAPE"], "EXEC_CONFIG_FIFO")
+        self.assertNotIn("RM_PFIFO_BAR1_BAS", missing)
+
+    def test_fifo_timeout_replays_R32XKXM6_and_rejects_split_snapshots(self):
+        samples = [restore_note(0x660 + i, value) for i, value in enumerate((0, 1, 0, 0x7b101f59))]
+        observations = fifo_observations(elapsed=0xffffffff)
+        for n in range(34):
+            result = self.fifo_refusal(samples + observations[:n])
+            if n not in (0, 9, 14, 33):
+                self.assertNotIn("RM_PFIFO_RC", result)
+                self.assertNotIn("RM_PFIFO_BAR1_BAS", result)
+                continue
+            self.assertEqual(result["RM_PFIFO_ETAPE"], "EXEC_ATTENTE")
+            self.assertEqual(result["RM_PFIFO_GP_GET_LU"], 0)
+            self.assertEqual(result["RM_PFIFO_GP_PUT_LU"], 1)
+            self.assertEqual(result["RM_PFIFO_SIGNAL_LU"], "00000000")
+            self.assertEqual(result["RM_PFIFO_JETON"], "7b101f59")
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            self.assertEqual(result["RM_RESTITUTION"], "NON_CONFIRMEE")
+            for size, name in ((4, "BAR1_BAS"), (9, "CCSR_AVANT"), (14, "CCSR_ACTIF"),
+                               (33, "CCSR_APRES"), (33, "DUREE_NS"), (33, "PBDMA0_BASE_AVANT"),
+                               (33, "PBDMA1_INTR1_APRES")):
+                self.assertEqual("RM_PFIFO_" + name in result, n >= size)
+        self.assertEqual(result["RM_PFIFO_DUREE_NS"], 0xffffffff)
+        self.assertEqual(result["RM_PFIFO_PBDMA1_INTR1_APRES"], "000000c0")
+        for notes in (observations[1:], observations[::-1], observations * 2,
+                      fifo_observations(count=0), fifo_observations(count=50001),
+                      observations[:-1] + [restore_note(0x690, 0xffffffff)],
+                      observations + [restore_note(0x690, 0xc0)],
+                      observations[:5] + [restore_note(0x675, 0xbad12345)] + observations[6:]):
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(samples + notes))
+        self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(observations, stage=25, execute=False))
+
+    def test_fifo_refused_observations_match_the_reached_operation(self):
+        notes = fifo_observations()
+        for stage, sizes in ((6, ()), (7, (4,)), (23, (4,)), (24, (33,)), (42, (33,)),
+                             (44, (4,)), (45, (4,)), (46, (4, 9)), (47, (9,)),
+                             (48, (9, 14, 33)), (49, (9, 14, 33)), (50, (33,)), (51, (33,))):
+            for n in (4, 9, 14, 19, 21, 33):
+                with self.subTest(stage=stage, size=n):
+                    result = self.fifo_refusal(notes[:n], stage=stage, rc=-5)
+                    self.assertEqual("RM_PFIFO_RC" in result, n in sizes)
+                    self.assertEqual("RM_PFIFO_BAR1_BAS" in result, n in sizes)
+        notes[13] = restore_note(0x67d, 3)
+        result = self.fifo_refusal(notes[:14], stage=48, rc=-116)
+        self.assertEqual(result["RM_PFIFO_LISTE_ACTIF"], "00000003")
+        self.assertNotIn("RM_PFIFO_LISTE_APRES", result)
+
     def test_execute_profile_cannot_be_substituted_or_mixed(self):
         lines = self.execute_log()
         mode = "gp104-rm-execute"
@@ -254,10 +378,11 @@ class RuntimeReport(unittest.TestCase):
             self.assertFalse(self.pfifo_verdict(self.execute_log(token), execute=True)[1])
         # A partial receipt cannot turn into a terminal GR failure diagnostic.
         late = [restore_note(0x643, 43), restore_note(0x63f, -116), *teardown_failure()[-2:]]
-        for i in range(start, start + 13):
+        end = lines.index(restore_note(0x624, 0x801fe221))
+        for i in range(start, end + 1):
             result, ok = self.pfifo_verdict(lines[:i] + late, execute=True)
             self.assertFalse(ok)
-            self.assertEqual(result.get("RM_PFIFO_ETAPE"), "GR_APRES" if i == start + 12 else None)
+            self.assertEqual(result.get("RM_PFIFO_ETAPE"), "GR_APRES" if i == end else None)
         for i in range(lines.index(restore_note(5, 0)) + 1, len(lines)):
             self.assertFalse(self.pfifo_verdict(lines[:i] + lines[i+1:], execute=True)[1])
         self.assertFalse(self.pfifo_verdict(lines[:-2] + teardown_failure()[-2:], execute=True)[1])
