@@ -359,6 +359,7 @@ pub(super) fn check_idle_samples(e: &LiveEngine, runlist: u8, pbdma: u8) -> Resu
     // These can veto retirement, never replace Exclusive::idle.
     for _ in 0..2 {
         if read(preempt::PREEMPT)? != 0
+            || !e.gp104_tsg_idle()
             || read(load::PBDMA_STATUS + 4 * u32::from(pbdma))? & 0xe000 != 0
             || read(load::ENGINE_STATUS + 8 * list)? & 0x8000_e000 != 0
             || read(preempt::PREEMPT)? != 0

@@ -5506,6 +5506,14 @@ impl LiveEngine {
         st
     }
 
+    // _nv028338rm tests PENDING in the TSG command register, distinct
+    // from the per-list mask at 0x2638. A completed command may retain
+    // its type and ID. Never overwrite an unconfirmed request.
+    fn gp104_tsg_idle(&self) -> bool {
+        self.read_pri_register(TSG_PREEMPT_REG as u32)
+            .is_some_and(|v| v & (1 << 20) == 0)
+    }
+
     /// Phase 1 of `_nv028267rm` UVM CE channel teardown: disable channel, preempt TSG, bus flush.
     #[inline(never)]
     pub fn uvm_disable_preempt_ce_channel(&mut self, hw_tsg_id: u32, hw_chid: u32) -> NvStatus {
@@ -5519,6 +5527,9 @@ impl LiveEngine {
                 self.exec_legacy_mmio_checked(legacy_fifo::ccsr_disable_mmio(hw_chid, cur))?;
             } else {
                 self.pci_write32_checked(reg, cur | 0x800)?;
+            }
+            if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) && !self.gp104_tsg_idle() {
+                return Err(status::INVALID_STATE);
             }
             self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (hw_tsg_id & 0xfff))?;
             let mut drained = false;

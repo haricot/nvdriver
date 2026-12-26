@@ -248,6 +248,7 @@ fn parked(e: &LiveEngine) -> Result<(), i32> {
             .is_some_and(gr::context_retired)
         || e.read_pri_register(0x2100) != Some(0)
         || e.read_pri_register(EVENTS) != Some(0)
+        || !e.gp104_tsg_idle()
         || e.scrub_ce.active
         || e.scrub_ce.retire_pending
         || e.scrub_ce.pending_sched_restore_mask != 0

@@ -235,7 +235,7 @@ fn gp104_resident_private_lost_lease_never_rewinds() {
 
 #[test]
 fn gp104_resident_private_refuses_unsafe_scheduler() {
-    for fault in 0..=12 {
+    for fault in 0..=15 {
         let (mut m, b, floor, saved) = private_fixture();
         let old = m.engine.vram_cursor;
         m.mock.with(|io| match fault {
@@ -251,7 +251,10 @@ fn gp104_resident_private_refuses_unsafe_scheduler() {
             9 => *io.plain_regs.get_mut(&0x22ac).unwrap() = 1 << 20,
             10 => *io.plain_regs.get_mut(&0x308c).unwrap() = 1 << 15,
             11 => *io.plain_regs.get_mut(&0x40060c).unwrap() = 1,
-            _ => *io.plain_regs.get_mut(&0x2004).unwrap() = 3,
+            12 => *io.plain_regs.get_mut(&0x2004).unwrap() = 3,
+            13 => io.tsg_preempt_read = Ok(1 << 20),
+            14 => io.tsg_preempt_read = Ok(0xbad0_0001),
+            _ => io.tsg_preempt_read = Err(status::INVALID_STATE),
         });
         let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(()));
         assert!(result.is_err(), "fault {fault}");
@@ -495,11 +498,46 @@ fn gp104_resident_private_stale_event_or_base_prevents_submission() {
 }
 
 #[test]
+fn gp104_resident_private_pending_tsg_blocks_preempt_and_detach() {
+    for late in [false, true] {
+        let (mut m, b, floor, saved) = private_fixture();
+        m.mock.with(|io| {
+            io.pfifo_effect = if late {
+                Some(|io, reg, value| {
+                    consume_list(io, reg, value);
+                    if reg == 0x2274 && value == 0 {
+                        io.tsg_preempt_read = Ok(1 << 20);
+                    }
+                })
+            } else {
+                Some(|io, reg, value| {
+                    consume_list(io, reg, value);
+                    if reg == 0x2a00 {
+                        // Pass the post-event sample, then race the command.
+                        io.read_seq.insert(0x2634, [0, 1 << 20].into());
+                    }
+                })
+            };
+        });
+        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(()));
+        assert!(result.is_err());
+        assert_ne!(m.engine.rm_default_pdb, 0);
+        m.mock.with(|io| {
+            assert_eq!(io.reg_writes.iter().any(|&(r, _)| r == 0x2634), late);
+            assert_eq!(io.runlist_writes.len(), if late { 4 } else { 2 });
+            assert!(io.ccsr_unbinds.is_empty());
+            assert_eq!(io.sched_disabled, 0x7f);
+        });
+    }
+}
+
+#[test]
 fn gp104_resident_private_masked_irq_still_requires_both_list_readbacks() {
     let (mut m, b, floor, saved) = private_fixture();
     m.mock.with(|io| {
         io.pfifo_effect = Some(|io, r, v| {
             assert_eq!(r, 0x2274);
+            io.tsg_preempt_read = Ok(0x0100_0fff);
             consume_list(io, r, v);
             io.plain_regs.insert(0x2a00, 0);
             io.plain_regs.insert(0x2100, 0);
