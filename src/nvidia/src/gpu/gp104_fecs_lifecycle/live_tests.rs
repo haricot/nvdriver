@@ -158,6 +158,12 @@ struct Trial {
 
 impl Trial {
     fn start() -> Self {
+        let mut rows = [0; 8];
+        rows[..4].copy_from_slice(&GPC_MMU_CONTROL.to_le_bytes());
+        Self::with_nonctx(&rows)
+    }
+
+    fn with_nonctx(rows: &[u8]) -> Self {
         let (layout, heap) = arena(1, 13 << 20);
         let mut slot = Residency::new();
         let claim = slot.reserve(heap).unwrap();
@@ -180,9 +186,7 @@ impl Trial {
             zeros: 0,
             ignore_selector: false,
         };
-        let mut rows = [0; 8];
-        rows[..4].copy_from_slice(&GPC_MMU_CONTROL.to_le_bytes());
-        fw.start(&mut io, &claim, verified, layout.binding(), &rows)
+        fw.start(&mut io, &claim, verified, layout.binding(), rows)
             .unwrap();
         let discovery = fw.discovery().unwrap();
         assert_eq!(discovery.id(), layout.binding().id);
@@ -214,7 +218,7 @@ impl Trial {
     fn methods(&self, expected: &[u32]) {
         let writes = &self.io.sim.fecs_method_writes;
         assert_eq!(writes.len(), 2 * expected.len(), "{writes:x?}");
-        for (pair, &method) in writes.chunks_exact(2).zip(expected) {
+        for (&pair, &method) in writes.as_chunks::<2>().0.iter().zip(expected) {
             assert_eq!(pair, [(0x40_9500, CURRENT), (0x40_9504, method)]);
         }
     }
@@ -284,6 +288,26 @@ fn live_gr_spans_the_client_and_retires_before_the_firmware() {
             .unwrap();
     assert_eq!(t.io.sim.pmu_runs, 1);
     assert!(t.slot.occupied().is_some());
+}
+
+// Exercise the full Linux rows where available, keeping the negative
+// tests above and below independent of the installed firmware.
+#[test]
+fn live_gr_replays_host_netlists_under_the_same_claim() {
+    let Some(pack) = HostPack::load() else {
+        return;
+    };
+    let mut t = Trial::with_nonctx(&pack.gr_nonctx);
+    let linked =
+        t.fw.bind_gr(&mut t.io, &t.layout, &t.claim, pack.golden_set())
+            .unwrap();
+    assert_eq!(linked[3], CURRENT);
+    t.methods(&[3]);
+    t.no_shutdown();
+    assert_eq!(t.retire().unwrap()[0], CURRENT);
+    t.methods(&[3, 9, 3, 1]);
+    assert!(t.io.sim.vram.is_empty());
+    t.fw.stop(&mut t.io).unwrap();
 }
 
 #[test]
