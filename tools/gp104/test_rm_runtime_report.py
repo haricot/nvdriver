@@ -342,6 +342,8 @@ class RuntimeReport(unittest.TestCase):
                  {"RM_PFIFO_REGISTRE": "00800004", "RM_PFIFO_VALEUR": "01000000"}),
                 (22, "EVENEMENT_CHARGEMENT", [restore_note(0x644, 0x2100), restore_note(0x645, 4)],
                  {"RM_PFIFO_REGISTRE": "00002100", "RM_PFIFO_VALEUR": "00000004"}),
+                (25, "CCSR_APRES_PREEMPTION", [restore_note(0x644, 0x800004), restore_note(0x645, 0x11000000)],
+                 {"RM_PFIFO_REGISTRE": "00800004", "RM_PFIFO_VALEUR": "11000000"}),
                 (43, "GR_APRES", [], {})):
             prefix = late if stage == 43 else early
             result, ok = self.pfifo_verdict([*prefix, restore_note(0x643, stage), *extra, *tail])
@@ -363,6 +365,31 @@ class RuntimeReport(unittest.TestCase):
         self.assertEqual(result["RM_PFIFO_ETAPE"], "SOUMISSION_CHARGEMENT")
         self.assertEqual(result["RM_PFIFO_BASE_LUE"], "001fec10")
         self.assertEqual(result["RM_PFIFO_ETAT_LU"], "00000000")
+
+    def test_pfifo_vacancy_does_not_confuse_bound_status_with_withdrawal(self):
+        lines = self.pfifo_log()
+        early = lines[:lines.index(restore_note(5, 0)) + 1]
+
+        def decode(stage, reg, raw, rc):
+            notes = [restore_note(0x643, stage), restore_note(0x644, reg),
+                     restore_note(0x645, raw), restore_note(0x63f, rc)]
+            result, ok = self.pfifo_verdict([*early, *notes, *teardown_failure()[-2:]])
+            self.assertFalse(ok)
+            return result
+
+        for stage, name in ((17, "VACANCE_AVANT"), (32, "VACANCE_APRES")):
+            for reg, raw in ((0x2638, 1), (0x2284, 2), (0x800000, 0x801fe21c), (0x800004, 0x11000000)):
+                result = decode(stage, reg, raw, -16)
+                self.assertEqual(result["RM_PFIFO_ETAPE"], name)
+                self.assertEqual(result["RM_PFIFO_REGISTRE"], f"{reg:08x}")
+                self.assertEqual(result["RM_PFIFO_VALEUR"], f"{raw:08x}")
+                self.assertEqual(result["RM_PFIFO_RC"], -16)
+                self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+                self.assertEqual(result["RM_RESTITUTION"], "NON_CONFIRMEE")
+            for reg, raw, rc in ((0x800004, 0, -16), (0x80000c, 1, -16), (0x800004, 1, -116),
+                                 (0x800004, 0xbad00001, -16), (0x800004, 0xffffffff, -16)):
+                self.assertNotIn("RM_PFIFO_ETAPE", decode(stage, reg, raw, rc))
+        self.assertNotIn("RM_PFIFO_ETAPE", decode(25, 0x800004, 0x11000000, -16))
 
     def test_pfifo_rejects_mixed_incomplete_or_displaced_failure_notes(self):
         lines = self.pfifo_log()

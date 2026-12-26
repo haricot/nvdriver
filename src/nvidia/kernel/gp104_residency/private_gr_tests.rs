@@ -58,21 +58,21 @@ fn consume_list(io: &mut MockPramin, reg: u64, value: u32) {
     io.plain_regs.insert(0x2100, 1 << 30);
 }
 
-// Model the command bits separately from the read-only status. The
-// post-ENABLE sample was observed on Max-Q. The pre-command sample
-// comes from the 580 trace. Successful quiescence is synthetic here.
+// Samples from separate Max-Q runs: enabled (I3x4ViE9), then disabled
+// but still bound after TSG preemption (qfSu69Ni). The first bound
+// sample comes from the 580 trace. Clearing status at unbind is a
+// simulated outcome, tested separately from a persistent status.
 fn private_ccsr(io: &mut MockPramin, reg: u64, value: u32) {
     match (reg, value) {
         (0x800000, inst) => {
             io.plain_regs.insert(reg, inst);
-            if inst != 0 {
-                io.plain_regs.insert(0x800004, 0x1100_0000);
-            }
+            io.plain_regs
+                .insert(0x800004, if inst == 0 { 0 } else { 0x1100_0000 });
         }
         (0x800004, command) => {
             let next = match command & 0xc00 {
                 0x400 => 0x1100_0001,
-                0x800 => 0,
+                0x800 => 0x1100_0000,
                 0 => command,
                 _ => panic!("conflicting CCSR commands"),
             };
@@ -336,6 +336,7 @@ fn gp104_resident_private_refuses_unsafe_scheduler() {
             0 => Some((0x2630, 0x7e)),
             1 => Some((0x409b00, 0x801fe221)),
             2 => Some((0x200, 0x40007123)),
+            3 => Some((0x800000, 0x80123456)),
             11 => Some((0x40060c, 1)),
             _ => None,
         };
@@ -752,54 +753,95 @@ fn gp104_resident_private_ccsr_phase_and_copy_isolation() {
                     assert!(!check.accepts(0, raw | unexpected));
                 }
             }
-            assert_eq!(AfterPreempt.accepts(0, raw), raw == 0);
+            assert_eq!(AfterPreempt.accepts(0, raw), matches!(raw, 0 | 0x1100_0000));
+            assert_eq!(StillIdle.accepts(0, raw), raw == 0);
+            for unexpected in [1 << 10, 1 << 16, 1 << 22, 1 << 23, 1 << 31] {
+                assert!(!AfterPreempt.accepts(0, raw | unexpected));
+            }
             for list in [5, 6] {
                 let ce = raw | (u32::from(list) << 16);
                 let flags = nv_rs_core::mmu::gv100_channel::channel_status_flags(ce);
                 assert_eq!(AfterEnable.accepts(list, ce), flags & 0x1c == 0);
                 assert!(BeforePreempt.accepts(list, ce));
+                assert!(AfterPreempt.accepts(list, ce));
                 assert!(!BeforePreempt.accepts(list, raw));
             }
         }
     }
 }
 
+// Script only STATUS. INST, TSG, the two list changes and both PBDMAs
+// still have to pass the normal checks. No extra reads for diagnostics.
+fn status_reads(io: &mut MockPramin, tail: &[u32]) {
+    // Two vacancies, selection and echo, before/after ENABLE, bound,
+    // loaded list, then the read for DISABLE.
+    let mut reads = vec![0, 0, 0, 0, 0x1100_0000];
+    reads.extend([0x1100_0001; 4]);
+    reads.extend_from_slice(tail);
+    io.read_seq.insert(0x800004, reads.into());
+}
+
 #[test]
-fn gp104_resident_private_pending_cannot_prove_retirement() {
-    for late in [false, true] {
+fn gp104_resident_private_disabled_can_quiesce_before_unbind() {
+    for disabled in [0, 0x1100_0000] {
         let (mut m, b, floor, saved) = private_fixture();
+        m.mock.with(|io| status_reads(io, &[disabled, 0, 0, 0, 0]));
+        let mut probe = PrivateProbe::new();
+        private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| Ok(())).unwrap();
         m.mock.with(|io| {
-            io.ccsr_effect = Some(|io, reg, value| {
-                private_ccsr(io, reg, value);
-                if reg == 0x800004 && value & 0x800 != 0 {
-                    io.plain_regs.insert(reg, 0x1100_0000);
-                }
-            });
-            if late {
-                io.ccsr_effect = Some(private_ccsr);
-                io.pfifo_effect = Some(|io, reg, value| {
-                    consume_list(io, reg, value);
-                    if reg == 0x2274 && value == 0 {
-                        io.plain_regs.insert(0x800004, 0x1100_0001);
-                    }
-                });
-            }
+            assert!(io.read_seq[&0x800004].is_empty());
+            assert_eq!(io.ccsr_unbinds, [0x800000]);
+            assert_eq!(io.runlist_writes.len(), 4);
         });
+    }
+}
+
+#[test]
+fn gp104_resident_private_rejects_reactivation_and_pending_regression() {
+    for (disabled, empty, step, bad) in [
+        (0x1100_0001, 0, 25, 0x1100_0001),
+        (0x1100_0000, 0x1100_0001, 30, 0x1100_0001),
+        (0, 0x1100_0000, 30, 0x1100_0000),
+    ] {
+        let (mut m, b, floor, saved) = private_fixture();
+        m.mock.with(|io| status_reads(io, &[disabled, empty, 0]));
         let mut probe = PrivateProbe::new();
         let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| Ok(()));
         assert_eq!(result.unwrap_err(), -116);
-        assert_private_report(
-            &probe,
-            if late { 30 } else { 25 },
-            Some((0x800004, 0x1100_0000 | u32::from(late))),
-            None,
-        );
+        assert_private_report(&probe, step, Some((0x800004, bad)), None);
         assert_ne!(m.engine.rm_default_pdb, 0);
         m.mock.with(|io| {
             assert_eq!(io.sched_disabled, 0x7f);
-            assert_eq!(io.runlist_writes.len(), if late { 4 } else { 2 });
+            assert_eq!(io.runlist_writes.len(), if step == 30 { 4 } else { 2 });
             assert!(io.ccsr_unbinds.is_empty());
             assert_eq!(io.plain_regs[&0x800000], 0x801f_e21c);
+            assert_eq!(io.read_seq[&0x800004].len(), if step == 30 { 1 } else { 2 });
+        });
+    }
+}
+
+#[test]
+fn gp104_resident_private_pending_cannot_prove_retirement() {
+    // Any pending/busy sample after clearing INST, including after
+    // drainage, must pin the image even if a later read would be zero.
+    for index in 0..3 {
+        let (mut m, b, floor, saved) = private_fixture();
+        let mut tail = [0x1100_0000, 0x1100_0000, 0, 0, 0, 0];
+        tail[index + 2] = 0x1100_0000;
+        m.mock.with(|io| status_reads(io, &tail));
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| Ok(()));
+        let (step, rc) = if index == 2 { (36, -116) } else { (32, -16) };
+        assert_eq!(result.unwrap_err(), rc);
+        assert_private_report(&probe, step, Some((0x800004, 0x1100_0000)), None);
+        assert_ne!(m.engine.rm_default_pdb, 0);
+        m.mock.with(|io| {
+            assert_eq!(io.sched_disabled, 0x7f);
+            assert_eq!(io.runlist_writes.len(), 4);
+            assert_eq!(io.ccsr_unbinds, [0x800000]);
+            assert_eq!(io.plain_regs[&0x800000], 0);
+            assert_eq!(io.read_seq[&0x800004].len(), 3 - index);
+            assert_eq!(io.vram[&(m.engine.vram_cursor + 0x210)], 4);
         });
     }
 }

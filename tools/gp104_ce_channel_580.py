@@ -58,7 +58,8 @@ def construct():
     assert f.call(f.q(f.KFIFO + 0x1f8), f.KFIFO) == 8
     for obj, offset, name in ((f.KFIFO, 0x2d0, "040207"), (f.KFIFO, 0x2c8, "040204"),
                               (f.OFIFO, 0x360, "027684"), (f.OFIFO, 0x368, "027719"),
-                              (f.OFIFO, 0x390, "027717"), (f.OFIFO, 0x3b8, "028203")):
+                              (f.OFIFO, 0x390, "027717"), (f.OFIFO, 0x3b8, "028203"),
+                              (f.OFIFO, 0x5e8, "028206")):
         assert f.q(obj + offset) == f.by_name[f"_nv{name}rm"]
 
 
@@ -116,6 +117,37 @@ def check_enable_dispatch():
     print("PASS GP104 synthetic CCSR readbacks=128 dispatch+588=80")
 
 
+def check_retirement_dispatch():
+    # Independent leaf calls on a disabled, still bound CHID 0. Only the
+    # post-preempt word was observed on Max-Q. Its persistence through the
+    # snapshot is simulated, with no assumption about post-unbind readback.
+    channel, hw = f.allocate(0x900), f.allocate(0x700)
+    f.wq(channel + 0x470, hw)
+    f.wd(hw + 0x274, 0)
+    f.wd(f.GPU + 0xcb0, 0)
+    f.wd(channel + 0x378, 1)
+    args = f.GPU, f.OFIFO, channel
+    events = f.state["events"]
+    # _nv027673rm checks all bits for each mask. _nv028129rm checks any
+    # bit of 7 for a diagnostic, which includes BUSY even with ENABLE clear.
+    masks = ((8, 1), (0x20, 1), (7, 0))
+    for raw, expected in ((0x02000000, (1, 0, 0)), (2, (0, 1, 0)), (0x11000000, (0, 0, 1))):
+        events.clear()
+        f.state["case"]["reads"][0x800004] = [raw]
+        assert tuple(f.call(f.q(f.OFIFO + 0x390), *args, *m) & 0xff for m in masks) == expected
+        assert events == [f"r:800004:{raw:x}"] * 3
+    # _nv028267rm ops 2 and 1 use separate registers and software fields.
+    events.clear()
+    f.state["case"]["reads"][0x800004] = [0x11000000]
+    assert f.call(f.q(f.OFIFO + 0x5e8), *args) == 0
+    assert events == ["r:800004:11000000"]
+    assert f.d(channel + 0x3c8) == 0x11000000 and f.d(channel + 0x378) == 1
+    assert f.call(f.q(f.OFIFO + 0x368), *args) == 0
+    assert events == ["r:800004:11000000", "w:800000:0"]
+    assert f.d(channel + 0x3c8) == 0x11000000 and f.d(channel + 0x378) == 0
+    print("PASS GP104 simulated CCSR=11000000 masks=0,0,1 snapshot=11000000 INST=0 bound=0")
+
+
 def check():
     construct()
     # Model the final bus flush only. Execute the full RAMFC constructor
@@ -154,6 +186,7 @@ def check():
             assert f.state["events"] == ["w:2270:1fe234", f"w:2274:{rl << 20 | count:x}"]
         print(f"PASS GP104 CHID={chid} RL={rl} RAMFC=512 CCSR=enable,disable entries=2,0")
     check_enable_dispatch()
+    check_retirement_dispatch()
 
 
 if __name__ == "__main__":

@@ -572,7 +572,7 @@ fn publish_parked(
     probe.step = Step::VacantBefore;
     // GR uses list/tag 0 and PBDMA 0 and 1 on this validated PTOP.
     for lane in [0, 1] {
-        slot::verify_vacant_slot(e, chid, LIST, lane)?;
+        slot::verify_vacant_slot(e, chid, LIST, lane, &mut probe.sample)?;
     }
     e.tracked_channels.push(chid).ok_or(-12)?;
     probe.step = Step::BindCcsr;
@@ -592,7 +592,7 @@ fn publish_parked(
     probe.checked(e.uvm_disable_preempt_ce_channel(tsg, chid))?;
     probe.step = Step::AfterPreempt;
     parked(e, probe)?;
-    slot::verify_slot(
+    let disabled = slot::verify_slot(
         e,
         chid,
         LIST,
@@ -613,14 +613,18 @@ fn publish_parked(
         chid,
         LIST,
         m.instance_address,
-        slot::SlotCheck::AfterPreempt,
+        if disabled == 0 {
+            slot::SlotCheck::StillIdle
+        } else {
+            slot::SlotCheck::AfterPreempt
+        },
         &mut probe.sample,
     )?;
     probe.step = Step::UnbindCcsr;
     slot::unbind_slot(e, chid, &mut probe.sample)?;
     probe.step = Step::VacantAfter;
     for lane in [0, 1] {
-        slot::verify_vacant_slot(e, chid, LIST, lane)?;
+        slot::verify_vacant_slot(e, chid, LIST, lane, &mut probe.sample)?;
     }
     parked(e, probe)?;
     empty.confirm(e, 3)?;

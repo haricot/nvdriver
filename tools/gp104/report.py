@@ -2331,6 +2331,10 @@ def rm_pfifo_sample(stage, reg, value, rc):
     """Only decode an actual PRI observation from this failing operation."""
     if _pri_bad(value):
         return False
+    # verify_vacant_slot rejects the first nonzero read before bind or
+    # after INST removal. The private GR route uses list 0 and CHID 0.
+    if stage in (17, 32) and rc == -16:
+        return reg in (0x2638, 0x2284, 0x800000, 0x800004) and value != 0
     # unbind_slot returns EIO for an interrupt pending before unbind.
     if stage == 31 and reg == 0x2100:
         return rc == -5 and value != 0

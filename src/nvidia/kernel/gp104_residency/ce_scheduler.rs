@@ -280,6 +280,7 @@ pub(super) enum SlotCheck {
     AfterEnable,
     BeforePreempt,
     AfterPreempt,
+    StillIdle,
 }
 
 impl SlotCheck {
@@ -306,9 +307,13 @@ impl SlotCheck {
             Self::AfterEnable | Self::BeforePreempt => {
                 raw == ENABLE || raw == (ENABLE | PENDING | BUSY)
             }
-            // Preemption, both PBDMAs, the empty list and the vacant slot
-            // are checked independently before giving back the allocation.
-            Self::AfterPreempt => raw == 0,
+            // _nv028338rm waits on TSG PREEMPT. _nv028206rm snapshots
+            // the still-bound channel before _nv027719rm clears INST.
+            // Max-Q can retain PENDING | BUSY with ENABLE cleared here.
+            // This permits withdrawal only. Never accept a return to
+            // pending after observing zero, or any residue once unbound.
+            Self::AfterPreempt => raw == 0 || raw == (PENDING | BUSY),
+            Self::StillIdle => raw == 0,
         }
     }
 }
@@ -363,6 +368,7 @@ fn verify_arm(e: &LiveEngine, r: Route, base: u64) -> Result<(), i32> {
         SlotCheck::BeforePreempt,
         &mut None,
     )
+    .map(|_| ())
 }
 
 pub(super) fn verify_slot(
@@ -372,7 +378,7 @@ pub(super) fn verify_slot(
     instance: u64,
     check: SlotCheck,
     sample: &mut Option<(u32, u32)>,
-) -> Result<(), i32> {
+) -> Result<u32, i32> {
     let instance = ccsr_binding(instance, Aperture::Video).map_err(|_| -22)?;
     let status = e
         .read_pri_register(legacy_fifo::ccsr_status_reg(chid))
@@ -384,7 +390,7 @@ pub(super) fn verify_slot(
         *sample = Some((legacy_fifo::ccsr_status_reg(chid), status));
         return Err(-116);
     }
-    Ok(())
+    Ok(status)
 }
 
 // Additional Max-Q veto at both ends of a private reservation. Match
@@ -397,16 +403,21 @@ pub(super) fn verify_vacant_slot(
     chid: u32,
     runlist: u8,
     pbdma: u8,
+    sample: &mut Option<(u32, u32)>,
 ) -> Result<(), i32> {
-    let read = |reg| e.read_pri_register(reg).ok_or(-5);
     let list = u32::from(runlist);
-    if read(preempt::PREEMPT)? != 0
-        || read(legacy_fifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE + 8 * list)? != 0
-        || read(ccsr(chid))? != 0
-        || read(legacy_fifo::ccsr_status_reg(chid))? != 0
-        || read(preempt::PREEMPT)? != 0
-    {
-        return Err(-16);
+    for reg in [
+        preempt::PREEMPT,
+        legacy_fifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE + 8 * list,
+        ccsr(chid),
+        legacy_fifo::ccsr_status_reg(chid),
+        preempt::PREEMPT,
+    ] {
+        let value = e.read_pri_register(reg).ok_or(-5)?;
+        if value != 0 {
+            *sample = Some((reg, value));
+            return Err(-16);
+        }
     }
     check_idle_samples(e, runlist, pbdma)
 }
@@ -602,7 +613,7 @@ impl<'a, 'e> Scheduler<'a, 'e> {
         {
             return Err(-16);
         }
-        verify_vacant_slot(&e, route.chid, route.runlist, route.pbdma)?;
+        verify_vacant_slot(&e, route.chid, route.runlist, route.pbdma, &mut None)?;
         e.runlist_buffer(u32::from(route.runlist))
             .map_err(|_| -16)?;
         if !e.tracked_tsgs.reserve_one() || !e.tracked_channels.reserve_one() {
@@ -641,7 +652,7 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
         }
         match (&self.phase, base) {
             (Phase::Fresh | Phase::Removed, None) if e.vram_cursor == r.instance + BYTES => {
-                verify_vacant_slot(&e, r.chid, r.runlist, r.pbdma)?;
+                verify_vacant_slot(&e, r.chid, r.runlist, r.pbdma, &mut None)?;
             }
             (Phase::Submitted, Some(addr)) => verify_arm(&e, r, addr)?,
             _ => return Err(-16),
@@ -664,7 +675,7 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
         if e.vram_cursor != r.instance + BYTES {
             return Err(-116);
         }
-        verify_vacant_slot(&e, r.chid, r.runlist, r.pbdma)?;
+        verify_vacant_slot(&e, r.chid, r.runlist, r.pbdma, &mut None)?;
         self.base = Some(base);
         self.phase = Phase::Mapping;
         let space = Space(r.instance);
@@ -763,7 +774,7 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
         }
         // Stay Withdrawing with tables, queue pin and allocator cursor
         // retained if any part of the empty profile cannot be observed.
-        verify_vacant_slot(&e, r.chid, r.runlist, r.pbdma)?;
+        verify_vacant_slot(&e, r.chid, r.runlist, r.pbdma, &mut None)?;
         Space(r.instance).clear(&mut e)?;
         if prior != Phase::Mapping {
             if let Some(rl) = e.tsg_runlist_of(r.tsg) {
