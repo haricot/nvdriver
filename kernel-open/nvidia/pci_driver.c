@@ -97,6 +97,13 @@ module_param(gp104_rm_hold_gr, bool, 0400);
 MODULE_PARM_DESC(gp104_rm_hold_gr,
     "GP104 Max-Q first RM owner only, retain GR with gp104_rm_reserve_compute and DMA disabled, exclusive with gp104_rm_test_extension");
 
+/* Separate opt-in. The private channel has no runnable consumer and
+ * the PCI grant still requires bus mastering to be off. */
+static bool gp104_rm_pfifo;
+module_param(gp104_rm_pfifo, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_pfifo,
+    "Laboratory only, verify private PFIFO load and withdrawal under gp104_rm_hold_gr with all lists suspended");
+
 static bool gp104_display_handoff;
 module_param(gp104_display_handoff, bool, 0400);
 MODULE_PARM_DESC(gp104_display_handoff,
@@ -943,7 +950,7 @@ static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
 
 static bool gp104_competing_paths(struct pci_dev *pdev)
 {
-    return gp104_rm_hold_gr || gp104_rm_test_extension || gp104_rm_reserve_compute ||
+    return gp104_rm_pfifo || gp104_rm_hold_gr || gp104_rm_test_extension || gp104_rm_reserve_compute ||
            nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime() ||
            gp104_other_paths(pdev, false);
 }
@@ -968,7 +975,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     error = nv_rs_probe_admitted(pdev);
     if (error) return error;
-    if ((gp104_rm_test_extension && gp104_rm_hold_gr) ||
+    if ((gp104_rm_pfifo && !gp104_rm_hold_gr) ||
+        (gp104_rm_test_extension && gp104_rm_hold_gr) ||
         ((gp104_rm_test_extension || gp104_rm_hold_gr) && !gp104_rm_reserve_compute) ||
         (gp104_rm_reserve_compute && !gp104_rm_initial))
         return -EINVAL;
@@ -1248,7 +1256,8 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
                                                    fw->scrubber->data,
                                                    (gp104_rm_reserve_compute ? 1u : 0u) |
                                                    (gp104_rm_test_extension ? 2u : 0u) |
-                                                   (gp104_rm_hold_gr ? 4u : 0u));
+                                                   (gp104_rm_hold_gr ? 4u : 0u) |
+                                                   (gp104_rm_pfifo ? 8u : 0u));
             else
                 error = nv_rs_gp104_runtime_admit(pdev, lease);
         }

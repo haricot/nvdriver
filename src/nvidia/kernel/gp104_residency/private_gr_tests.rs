@@ -1,5 +1,35 @@
 // SPDX-License-Identifier: MIT
 
+// Simulated PFIFO reads the submitted VRAM descriptor. It never uses the
+// engine's software flip or entry count to populate the current list.
+fn consume_list(io: &mut MockPramin, reg: u64, value: u32) {
+    assert_eq!(io.sched_disabled, 0x7f);
+    if reg == 0x2a00 {
+        assert_eq!(value, 1);
+        assert_eq!(io.plain_regs[&reg], value);
+        io.plain_regs.insert(reg, 0);
+        io.plain_regs.insert(0x2100, 0);
+        return;
+    }
+    assert_eq!(reg, 0x2274);
+    let writes = &io.runlist_writes;
+    let (base_reg, page) = writes[writes.len() - 2];
+    assert_eq!(base_reg, 0x2270);
+    if value == 2 {
+        let start = u64::from(page) << 12;
+        assert_eq!(io.read64(start), 0x0600_e000);
+        assert_eq!(io.read64(start + 8), 0x001f_e21c_0000_0000);
+        assert_eq!(io.plain_regs[&0x800000], 0x801f_e21c);
+    } else {
+        assert_eq!(value, 0);
+        assert_eq!(io.runlist_status, 2);
+    }
+    io.plain_regs.insert(0x2280, page);
+    io.runlist_status = value;
+    io.plain_regs.insert(0x2a00, 1);
+    io.plain_regs.insert(0x2100, 1 << 30);
+}
+
 fn private_fixture() -> (
     Model<'static, 'static, 'static>,
     gp104_compute::Buffers,
@@ -30,6 +60,9 @@ fn private_fixture() -> (
             io.plain_regs.insert(0x2390 + 4 * i as u64, word);
         }
         io.sched_disabled = 0x7f;
+        io.pfifo_effect = Some(consume_list);
+        io.plain_regs.insert(0x2280, 0);
+        io.plain_regs.insert(0x2a00, 0);
         io.plain_regs.extend([
             (0x200, 0x40007121),
             (0x409b00, 0x001fe221),
@@ -124,6 +157,13 @@ fn gp104_resident_private_cycle() {
     );
     let obs = obs.unwrap();
     assert_eq!(calls, 4);
+    assert_eq!(
+        obs.words(0),
+        [
+            0x1fe21c, 0x1fe229, 0x1fe22a, 0x1fe22c, 0, 0, 0x1fec20, 2, 0x1fec10, 0, 0, 0, 0x7f, 0,
+            3,
+        ]
+    );
     assert_eq!(obs.chid, 0);
     assert_eq!(obs.tsg, 0);
     assert_eq!(obs.group, b.group.1.start);
@@ -335,5 +375,158 @@ fn gp104_resident_private_lost_pramin_selector_blocks_store() {
         assert_eq!(io.vram[&dst], 0x1111);
         assert_eq!(io.win, 0x5a);
         assert!(io.read_seq[&PRAMIN_WIN_REG].is_empty());
+    });
+}
+
+#[test]
+fn gp104_resident_private_requires_live_pfifo_transitions() {
+    // All these cases could finish the original pending-bit wait. None
+    // permits unbinding the slot or recycling the channel image.
+    for fault in 0..12 {
+        let (mut m, b, floor, saved) = private_fixture();
+        m.mock.with(|io| match fault {
+            0 => io.pfifo_effect = None,
+            1 => {
+                io.pfifo_effect = Some(|io, r, v| {
+                    consume_list(io, r, v);
+                    io.plain_regs.insert(0x2280, 0x1fec10);
+                })
+            }
+            2 => {
+                io.pfifo_effect = Some(|io, r, v| {
+                    consume_list(io, r, v);
+                    io.runlist_status = 0;
+                })
+            }
+            3 => {
+                io.pfifo_effect = Some(|io, r, v| {
+                    if r != 0x2274 || v != 0 {
+                        consume_list(io, r, v);
+                    }
+                })
+            }
+            4 => {
+                io.pfifo_effect = Some(|io, r, v| {
+                    consume_list(io, r, v);
+                    if v == 0 {
+                        io.plain_regs.insert(0x2280, 0x1fec20);
+                    }
+                })
+            }
+            5 => {
+                io.pfifo_effect = Some(|io, r, v| {
+                    consume_list(io, r, v);
+                    io.plain_regs.insert(0x2a00, 3);
+                })
+            }
+            6 => {
+                io.pfifo_effect = Some(|io, r, v| {
+                    if r != 0x2a00 {
+                        consume_list(io, r, v);
+                    }
+                })
+            }
+            7 => {
+                io.pfifo_effect = Some(|io, r, v| {
+                    consume_list(io, r, v);
+                    io.plain_regs.insert(0x2100, 0x40000001);
+                })
+            }
+            8 => {
+                io.pfifo_effect = Some(|io, r, v| {
+                    consume_list(io, r, v);
+                    if r == 0x2a00 {
+                        io.plain_regs.insert(0x2280, 0xbad00001);
+                    }
+                })
+            }
+            9 => {
+                io.pfifo_effect = Some(|io, r, v| {
+                    consume_list(io, r, v);
+                    if r == 0x2274 {
+                        io.read_seq.insert(0x2284, [0xbad0_0001].into());
+                    }
+                })
+            }
+            10 => {
+                io.pfifo_effect = Some(|io, r, v| {
+                    consume_list(io, r, v);
+                    if r == 0x2274 && v == 0 {
+                        io.plain_regs.insert(0x3084, 1 << 13);
+                    }
+                })
+            }
+            _ => {
+                io.pfifo_effect = Some(|io, r, v| {
+                    consume_list(io, r, v);
+                    if v == 0 {
+                        io.runlist_status = 2;
+                    }
+                })
+            }
+        });
+        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(()));
+        assert!(result.is_err(), "fault {fault}");
+        assert_ne!(m.engine.rm_default_pdb, 0);
+        m.mock.with(|io| {
+            assert!(io.ccsr_unbinds.is_empty());
+            assert_eq!(io.sched_disabled, 0x7f);
+            assert_eq!(io.vram[&(m.engine.vram_cursor + 0x210)], 4);
+            if matches!(fault, 5 | 7) {
+                assert!(!io.reg_writes.iter().any(|&(r, _)| r == 0x2a00));
+            }
+        });
+    }
+}
+
+#[test]
+fn gp104_resident_private_stale_event_or_base_prevents_submission() {
+    for (reg, value) in [(0x2a00, 1), (0x2280, 0x1fec20), (0x2280, u32::MAX)] {
+        let (mut m, b, floor, saved) = private_fixture();
+        m.mock.with(|io| {
+            io.plain_regs.insert(reg, value);
+        });
+        assert!(gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(())).is_err());
+        m.mock.with(|io| {
+            assert!(io.ccsr_writes.is_empty() && io.runlist_writes.is_empty());
+            assert!(!io.reg_writes.iter().any(|&(r, _)| r == 0x2a00));
+        });
+    }
+}
+
+#[test]
+fn gp104_resident_private_masked_irq_still_requires_both_list_readbacks() {
+    let (mut m, b, floor, saved) = private_fixture();
+    m.mock.with(|io| {
+        io.pfifo_effect = Some(|io, r, v| {
+            assert_eq!(r, 0x2274);
+            consume_list(io, r, v);
+            io.plain_regs.insert(0x2a00, 0);
+            io.plain_regs.insert(0x2100, 0);
+        })
+    });
+    let obs = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(())).unwrap();
+    assert_eq!(
+        &obs.words(0)[6..],
+        &[0x1fec20, 2, 0x1fec10, 0, 0, 0, 0x7f, 0, 0]
+    );
+}
+
+#[test]
+fn gp104_resident_private_drain_cannot_hide_a_late_list_change() {
+    let (mut m, b, floor, saved) = private_fixture();
+    let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, point| {
+        if point == gp104_private::Boundary::Withdrawn {
+            m.mock.with(|io| {
+                io.plain_regs.insert(0x2280, 0x1fec20);
+            });
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err(), -116);
+    assert_ne!(m.engine.rm_default_pdb, 0);
+    m.mock.with(|io| {
+        assert_eq!(io.vram[&(m.engine.vram_cursor + 0x210)], 4);
+        assert_eq!(io.read64(m.engine.runlist_bufs[0][0]), 0x0600e000);
     });
 }

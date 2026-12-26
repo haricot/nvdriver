@@ -1900,7 +1900,7 @@ def rm_client():
         sys.path.pop(0)
 
 
-RM_RUNTIME_MODES = ("gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension", "gp104-rm-gr")
+RM_RUNTIME_MODES = ("gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension", "gp104-rm-gr", "gp104-rm-pfifo")
 RM_RECORDS = {mode: mode.removeprefix("gp104-") + ".json" for mode in ("gp104-rm-attach", *RM_RUNTIME_MODES)}
 
 
@@ -2294,9 +2294,54 @@ def rm_extension_error(rows, key, phase, result):
     return index + 1
 
 
-def rm_gr_cycle(rows, context, result):
+# Only the fixed 13 MiB Max-Q placement is eligible. Both updates must
+# report a transition on list 0, even when the final state is empty.
+RM_PFIFO_LOADED = (0x1fec20, 2)
+RM_PFIFO_EMPTY = (0x1fec10, 0)
+RM_PFIFO_WORDS = (
+    0x1fe21c, 0x1fe229, 0x1fe22a, 0x1fe22c,  # instance, root, GPFIFO, promoted group pages
+    0, 0,                                    # CHID, TSG
+    *RM_PFIFO_LOADED, *RM_PFIFO_EMPTY,       # current buffer page and length at each update
+    0, 0, 0x7f, 0,                           # vacant CCSR, all lists suspended, PCI drain
+)
+
+
+def rm_pfifo_error(rows, result):
+    """Report only a single contiguous refusal on the private channel path."""
+    notes = [row for row in rows if row.startswith(("bringup note 4c52063", "bringup note 4c52064"))]
+    if len(notes) not in (1, 4) or notes != rows[:len(notes)]:
+        return
+    codes = (0x63f,) if len(notes) == 1 else (0x640, 0x641, 0x642, 0x63f)
+    values = {}
+    for key, row in zip(codes, notes):
+        match = re.fullmatch(rf"bringup note 4c52{key:04x} ([0-9a-f]{{8}})", row)
+        if not match:
+            return
+        values[key] = int(match[1], 16)
+    rc = _signed_i32(values[0x63f])
+    if not -4095 <= rc < 0:
+        return
+    if 0x640 in values:
+        stages = {1: "AVANT_PUBLICATION", 2: "LISTE_CHARGEE", 3: "LISTE_VIDE", 4: "APRES_DRAINAGE"}
+        phase = values[0x640]
+        observed = values[0x641], values[0x642]
+        # List::mismatch reports ESTALE after two successful PRI reads.
+        # The old empty buffer at phase 1 has no fixed base.
+        expected = {2: RM_PFIFO_LOADED, 3: RM_PFIFO_EMPTY, 4: RM_PFIFO_EMPTY}
+        if (rc != -116 or phase not in stages or any(_pri_bad(v) for v in observed)
+                or observed == expected.get(phase)):
+            return
+        result.update(RM_PFIFO_ETAPE=stages[phase], RM_PFIFO_BASE_LUE=f"{values[0x641]:08x}",
+                      RM_PFIFO_ETAT_LU=f"{values[0x642]:08x}")
+    result["RM_PFIFO_RC"] = rc
+
+
+def rm_gr_cycle(rows, context, result, *, pfifo=False):
     """Check the private GR binding across RM publication and its retirement before shutdown."""
-    keys = (0x620, 0x621, 0x622, 0x623, 0x629, 5, 0x624, 0x625, 0x626, 0x627, 0x628, 0x62a)
+    before_save = (0x620, 0x621, 0x622, 0x623, 0x629, 5)
+    after_save = (0x624, 0x625, 0x626, 0x627, 0x628, 0x62a)
+    channel = range(0x630, 0x63f) if pfifo else ()
+    keys = (*before_save, *channel, *after_save)
     words = {}
     for key, row in zip(keys, rows):
         note = re.fullmatch(r"bringup note 4c52([0-9a-f]{4}) ([0-9a-f]{8})", row)
@@ -2305,13 +2350,21 @@ def rm_gr_cycle(rows, context, result):
         code, raw = int(note[1], 16), int(note[2], 16)
         if code != key:
             # A failed bind or retirement grants no part of the success verdict.
+            # A final GR check can still fail after the PFIFO witnesses.
+            if pfifo and (key == 0x630 or (key == 0x624 and code == 0x63f)):
+                rm_pfifo_error(rows[len(words):], result)
             if code == (0x62f if 5 in words else 0x62e) and -4095 <= (rc := _signed_i32(raw)) < 0:
                 result.update(RM_GR_ETAPE="RETRAIT" if 5 in words else "LIAISON", RM_GR_RC=rc)
             return None
         words[key] = raw
     if len(words) != len(keys):
         return None
-    main, attrib, instance, before, pmc_before, published, after, count, checksum, retired, removed, pmc_after = words.values()
+    # The last word records acknowledged list events. Either interrupt
+    # can be missed, but both current buffer/length pairs are mandatory.
+    if pfifo and (tuple(words[k] for k in channel[:-1]) != RM_PFIFO_WORDS or words[0x63e] > 3):
+        return None
+    main, attrib, instance, before, pmc_before, published = (words[k] for k in before_save)
+    after, count, checksum, retired, removed, pmc_after = (words[k] for k in after_save)
     # Each PMC note follows the driver's empty-list, topology and channel checks.
     # Require the entire active GR/SEC2 value at both boundaries. CE stays disabled.
     if pmc_before != 0x40007121 or pmc_after != 0x40007121:
@@ -2333,10 +2386,28 @@ def rm_gr_cycle(rows, context, result):
                   RM_CE="DESACTIVE_LISTES_VIDES",
                   RM_GR_CUR_CTX_RETRAIT=f"{retired:08x}", RM_GR_MAIN_NON_NULS=count,
                   RM_GR_MAIN_CHECKSUM=f"{checksum:08x}")
+    if pfifo:
+        # 7/7 counts restored suspension bits. The empty list can now
+        # have a different base. Current page and length identify the
+        # updates, without proving that PFIFO read the entries.
+        fields.update(RM_PFIFO_TRANSITIONS="2/2", RM_PFIFO_RETRAIT="PASS", RM_PFIFO_LISTE=0,
+                      RM_PFIFO_RESTITUTION="MASQUE_DE_SUSPENSION_7/7",
+                      RM_PFIFO_BASE_INITIALE="RESTITUTION_NON_DEMONTREE",
+                      RM_PFIFO_LECTURE_DESCRIPTEURS="NON_DEMONTREE", RM_PFIFO_EXECUTION="NON_DEMONTREE",
+                      RM_PFIFO_ORDONNANCEMENT="SUSPENDU", RM_PFIFO_CANAL=words[0x634], RM_PFIFO_TSG=words[0x635],
+                      RM_PFIFO_INSTANCE_PHYS=f"{words[0x630] << 12:#x}",
+                      RM_PFIFO_RACINE_PHYS=f"{words[0x631] << 12:#x}",
+                      RM_PFIFO_GPFIFO_PHYS=f"{words[0x632] << 12:#x}",
+                      RM_PFIFO_GROUPE_PHYS=f"{words[0x633] << 12:#x}",
+                      RM_PFIFO_BASE_CHARGEE=f"{words[0x636]:#x}", RM_PFIFO_LONGUEUR_CHARGEE=words[0x637],
+                      RM_PFIFO_BASE_VIDE=f"{words[0x638]:#x}", RM_PFIFO_LONGUEUR_VIDE=words[0x639],
+                      RM_PFIFO_MASQUE_EVENEMENTS=f"{words[0x63e]:#x}",
+                      RM_PFIFO_EVENEMENTS=f"{words[0x63e].bit_count()}/2")
     return fields, rows[len(keys):]
 
 
-def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_extension=False, hold_gr=False):
+def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_extension=False, hold_gr=False,
+                       pfifo=False):
     """Cross-check the pinned module's messages, worker and completed client.
 
     Only the new 4c52 steps belong to the initial RM path. The earlier
@@ -2351,6 +2422,10 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
         # This profile has no legacy archives without post-scrub witnesses.
         live = True
         result["RM_RESERVATION_13MIO"] = "NON_CONFIRMEE"
+    if pfifo:
+        result.update(RM_PFIFO_TRANSITIONS="NON_CONFIRMEES", RM_PFIFO_RETRAIT="NON_CONFIRME")
+        if not hold_gr:
+            return result, False
     if hold_gr:
         result["RM_GR_RESIDENCE"] = "NON_ETABLIE"
         if not reserve_compute or test_extension:
@@ -2414,8 +2489,9 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
             if (previous in (step(3), wpr_pair[1])
                     or previous.startswith(("bringup note 4c52061", "bringup note 4c470315 "))):
                 return result, False
-            if hold_gr and (previous == step(5)
-                            or previous.startswith(("bringup note 4c470075 ", "bringup note 4c52062"))):
+            if hold_gr and (previous == step(5) or previous.startswith(
+                    ("bringup note 4c470075 ", "bringup note 4c52062",
+                     "bringup note 4c52063", "bringup note 4c52064"))):
                 return result, False
 
     if not (has_wpr or bad_window) and sequence == [*start, "gp104 rm first open rc=-95"]:
@@ -2484,7 +2560,7 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
     tail = sequence[len(expected):]
     gr = {}
     if hold_gr:
-        cycle = rm_gr_cycle(tail, context, result)
+        cycle = rm_gr_cycle(tail, context, result, pfifo=pfifo)
         if cycle is None:
             return result, False
         gr, tail = cycle
@@ -2519,9 +2595,10 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
         return result, False
     try:
         client = rm_client()
-        mode, _ = client.selected_profile(True, reserve_compute, test_extension, hold_gr)
+        mode, _ = client.selected_profile(True, reserve_compute, test_extension, hold_gr, pfifo)
         data = rm_record(read, mode)
-        client.validate_runtime(data, reserve_compute=reserve_compute, test_extension=test_extension, hold_gr=hold_gr)
+        client.validate_runtime(data, reserve_compute=reserve_compute, test_extension=test_extension,
+                                hold_gr=hold_gr, pfifo=pfifo)
     except ValueError:
         return result, False
     if reserve_compute:
@@ -2552,12 +2629,14 @@ def verdict(directory, mode, *, live=False):
     lines = read("kernel.log").splitlines()
     if mode in RM_RUNTIME_MODES:
         return rm_runtime_verdict(read, lines, live=live, reserve_compute=mode != "gp104-rm-runtime",
-                                  test_extension=mode == "gp104-rm-extension", hold_gr=mode == "gp104-rm-gr")
+                                  test_extension=mode == "gp104-rm-extension",
+                                  hold_gr=mode in ("gp104-rm-gr", "gp104-rm-pfifo"), pfifo=mode == "gp104-rm-pfifo")
     messages = [m[1] for line in lines if (m := PREFIX.search(line))]
     events = [m for m in messages if m.startswith(("gp104 ", "bringup note 4c47"))]
     if mode == "gp104-rm-attach":
         return rm_verdict(read, messages, events)
-    if any(m.startswith(("bringup note 4c52061", "bringup note 4c52062")) for m in messages):
+    if any(m.startswith(("bringup note 4c52061", "bringup note 4c52062",
+                         "bringup note 4c52063", "bringup note 4c52064")) for m in messages):
         return result, False
     probe = [m for m in events if m.startswith("gp104 ")]
     notes = [(int(m[1], 16), int(m[2], 16)) for msg in events if (m := NOTE.fullmatch(msg))]

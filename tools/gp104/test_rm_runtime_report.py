@@ -117,10 +117,11 @@ class RuntimeReport(unittest.TestCase):
                       "fb.aperture": "3 3238002688 3246297087",
                       "rm-runtime.json": json.dumps(self.data)}
 
-    def verdict(self, lines, *, live=False, reserve_compute=False, test_extension=False, hold_gr=False, **override):
+    def verdict(self, lines, *, live=False, reserve_compute=False, test_extension=False, hold_gr=False, pfifo=False, **override):
         files = {**self.files, **override}
         return report.rm_runtime_verdict(lambda k: files.get(k, ""), lines, live=live,
-                                         reserve_compute=reserve_compute, test_extension=test_extension, hold_gr=hold_gr)
+                                         reserve_compute=reserve_compute, test_extension=test_extension,
+                                         hold_gr=hold_gr, pfifo=pfifo)
 
     def reserve_log(self):
         boot = transcript()
@@ -155,6 +156,129 @@ class RuntimeReport(unittest.TestCase):
                         "RM_GR_PMC_AVANT", "RM_GR_PMC_APRES", "RM_CE"):
                 self.assertNotIn(key, result)
         return result, ok
+
+    def pfifo_log(self, events=3):
+        lines = self.gr_log()
+        i = lines.index(restore_note(5, 0)) + 1
+        # Page numbers from the 13 MiB fixture. List 0 changes from its
+        # initial state to two entries and then points to a new empty buffer.
+        words = [0x1fe21c, 0x1fe229, 0x1fe22a, 0x1fe22c, 0, 0, 0x1fec20, 2, 0x1fec10, 0,
+                 0, 0, 0x7f, 0, events]
+        lines[i:i] = [restore_note(0x630 + j, value) for j, value in enumerate(words)]
+        return lines
+
+    def pfifo_verdict(self, lines, **override):
+        files = {"rm-runtime.json": "", "rm-pfifo.json": json.dumps(dict(self.data, profile="gp104-rm-pfifo"))}
+        result, ok = self.verdict(lines, reserve_compute=True, hold_gr=True, pfifo=True, **{**files, **override})
+        self.assertEqual(result["COHERENCE_CUDA"], "NON_MESUREE")
+        if not ok:
+            self.assertEqual(result["RM_PFIFO_TRANSITIONS"], "NON_CONFIRMEES")
+            self.assertEqual(result["RM_PFIFO_RETRAIT"], "NON_CONFIRME")
+            self.assertEqual(result["RM_GR_RESIDENCE"], "NON_ETABLIE")
+            self.assertEqual(result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
+            for key in ("RM_PFIFO_EVENEMENTS", "RM_PFIFO_CANAL", "RM_GR_RETRAIT", "LISTES_RESTITUEES"):
+                self.assertNotIn(key, result)
+        return result, ok
+
+    def test_pfifo_needs_both_current_buffers_even_if_no_events(self):
+        for mask, seen in enumerate(("0/2", "1/2", "1/2", "2/2")):
+            result, ok = self.pfifo_verdict(self.pfifo_log(mask))
+            self.assertTrue(ok)
+            self.assertEqual({k: v for k, v in result.items() if k.startswith("RM_PFIFO_")}, {
+                "RM_PFIFO_TRANSITIONS": "2/2", "RM_PFIFO_RETRAIT": "PASS", "RM_PFIFO_LISTE": 0,
+                "RM_PFIFO_ORDONNANCEMENT": "SUSPENDU", "RM_PFIFO_CANAL": 0, "RM_PFIFO_TSG": 0,
+                "RM_PFIFO_RESTITUTION": "MASQUE_DE_SUSPENSION_7/7",
+                "RM_PFIFO_BASE_INITIALE": "RESTITUTION_NON_DEMONTREE",
+                "RM_PFIFO_LECTURE_DESCRIPTEURS": "NON_DEMONTREE", "RM_PFIFO_EXECUTION": "NON_DEMONTREE",
+                "RM_PFIFO_INSTANCE_PHYS": "0x1fe21c000", "RM_PFIFO_RACINE_PHYS": "0x1fe229000",
+                "RM_PFIFO_GPFIFO_PHYS": "0x1fe22a000", "RM_PFIFO_GROUPE_PHYS": "0x1fe22c000",
+                "RM_PFIFO_BASE_CHARGEE": "0x1fec20", "RM_PFIFO_LONGUEUR_CHARGEE": 2,
+                "RM_PFIFO_BASE_VIDE": "0x1fec10", "RM_PFIFO_LONGUEUR_VIDE": 0,
+                "RM_PFIFO_MASQUE_EVENEMENTS": hex(mask), "RM_PFIFO_EVENEMENTS": seen})
+            self.assertEqual(result["RM_CE"], "DESACTIVE_LISTES_VIDES")
+            for key in ("RM_GR_TAMPONS", "RM_GR_RETRAIT", "RM_RUNTIME_ACTIVATION", "RM_RUNTIME_STOP",
+                        "RM_CLIENT_CLOSE", "RM_RESERVATION_13MIO", "PCI_DMA_DRAIN"):
+                self.assertEqual(result[key], "PASS")
+            for key in ("RM_SCRUB_LISTES_RESTITUEES", "LISTES_RESTITUEES"):
+                self.assertEqual(result[key], "7/7")
+
+    def test_pfifo_rejects_mixed_modes_and_unconfirmed_stop(self):
+        lines = self.pfifo_log()
+        mode = "gp104-rm-pfifo"
+        for name, value in self.files.items():
+            if name != "rm-runtime.json":
+                (self.path / name).write_text(value)
+        (self.path / "kernel.log").write_text("\n".join(lines))
+        self.assertFalse(report.verdict(self.path, mode)[1])
+        (self.path / "rm-pfifo.json").write_text(json.dumps(dict(self.data, profile=mode)))
+        self.assertEqual(report.verdict(self.path, mode, live=True), self.pfifo_verdict(lines))
+        self.assertFalse(self.gr_verdict(lines)[1])
+        self.assertFalse(self.verdict(lines, pfifo=True, reserve_compute=True)[1])
+        self.assertFalse(self.verdict(lines, pfifo=True, hold_gr=True)[1])
+        self.assertFalse(self.pfifo_verdict(lines, test_extension=True)[1])
+        for old in ("attach", "runtime", "reserve", "extension", "gr"):
+            wrong = json.dumps(dict(self.data, profile="gp104-rm-" + old))
+            self.assertFalse(self.pfifo_verdict(lines, **{f"rm-{old}.json": wrong})[1])
+            self.assertFalse(self.pfifo_verdict(lines, **{"rm-pfifo.json": wrong})[1])
+        for other in (self.gr_log(), self.extension_log(), lines[:-2] + teardown_failure()[-2:]):
+            self.assertFalse(self.pfifo_verdict(other)[1])
+
+    def test_pfifo_rejects_partial_out_of_order_or_stale_observations(self):
+        lines = self.pfifo_log()
+        start = lines.index(restore_note(5, 0)) + 1
+        for i in range(start, start + 15):
+            key = 0x630 + i - start
+            row = lines[i]
+            value = int(row.split()[-1], 16)
+            changed = 4 if key == 0x63e else value ^ 1
+            with self.subTest(key=hex(key)):
+                for replacement in ([], [row + "0"], [row, row], [restore_note(key, changed)],
+                                    [restore_note(key, -1)], [row, sample(0x123, 0)], [sample(0x123, 0), row]):
+                    self.assertFalse(self.pfifo_verdict(lines[:i] + replacement + lines[i+1:])[1])
+                self.assertFalse(self.pfifo_verdict(lines[:i] + [lines[i+1], row] + lines[i+2:])[1])
+        for k, value in ((0x636, 0x1fec10), (0x637, 0), (0x638, 0x1fec20), (0x639, 2)):
+            i = start + k - 0x630
+            self.assertFalse(self.pfifo_verdict(lines[:i] + [restore_note(k, value)] + lines[i+1:])[1])
+
+    def test_pfifo_refusals_never_convert_to_gr_success(self):
+        lines = self.gr_log()
+        i = lines.index(restore_note(5, 0)) + 1
+        for value in (0, 1, -5, -110, -116, -4096):
+            result, ok = self.pfifo_verdict(lines[:i] + [restore_note(0x63f, value)] + lines[i:])
+            self.assertFalse(ok)
+            self.assertEqual(result.get("RM_PFIFO_RC"), value if -4095 <= value < 0 else None)
+
+    def test_pfifo_reports_raw_diagnostics_only_for_a_complete_refusal(self):
+        lines = self.gr_log()
+        i = lines.index(restore_note(5, 0)) + 1
+        tail = teardown_failure()[-2:]
+        sample = [restore_note(0x641, 0x001fec20), restore_note(0x642, 0x00100002), restore_note(0x63f, -116)]
+        for phase, name in enumerate(("AVANT_PUBLICATION", "LISTE_CHARGEE", "LISTE_VIDE", "APRES_DRAINAGE"), 1):
+            notes = [restore_note(0x640, phase), *sample]
+            result, ok = self.pfifo_verdict(lines[:i] + notes + tail)
+            self.assertFalse(ok)
+            self.assertEqual(result["RM_PFIFO_ETAPE"], name)
+            self.assertEqual(result["RM_PFIFO_BASE_LUE"], "001fec20")
+            self.assertEqual(result["RM_PFIFO_ETAT_LU"], "00100002")
+            self.assertEqual(result["RM_PFIFO_RC"], -116)
+        for malformed in (notes[:-1], notes[1:], notes + notes, notes[::-1], [restore_note(0x640, 0), *sample],
+                          [restore_note(0x640, 5), *sample], [*notes[:2], *notes[3:]],
+                          [*notes[:-1], restore_note(0x63f, -110)],
+                          [notes[0], restore_note(0x641, 0xffffffff), *notes[2:]],
+                          [*notes[:2], restore_note(0x642, 0xbad00001), notes[-1]],
+                          [restore_note(0x640, 2), notes[1], restore_note(0x642, 2), notes[-1]],
+                          [notes[0], restore_note(0x641, 0x1fec10), restore_note(0x642, 0), notes[-1]]):
+            result, ok = self.pfifo_verdict(lines[:i] + malformed + tail)
+            self.assertFalse(ok)
+            self.assertNotIn("RM_PFIFO_RC", result)
+            self.assertNotIn("RM_PFIFO_ETAPE", result)
+        passed = self.pfifo_log()
+        self.assertFalse(self.pfifo_verdict(passed[:i] + notes + passed[i:])[1])
+        self.assertFalse(self.pfifo_verdict(passed[:i] + notes[:-1] + passed[i:])[1])
+        late = passed.index(restore_note(0x624, 0x801fe221))
+        result, ok = self.pfifo_verdict(passed[:late] + [restore_note(0x63f, -116)] + tail)
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_PFIFO_RC"], -116)
 
     def test_gr_requires_its_own_client_and_both_fifo_returns(self):
         lines = self.gr_log()

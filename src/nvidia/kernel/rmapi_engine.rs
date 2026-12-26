@@ -10752,7 +10752,15 @@ impl Engine for LiveEngine {
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         match runlist_wait_loop(
-            || self.pci_read32_checked(eng_rl_reg),
+            || {
+                let v = self.pci_read32_checked(eng_rl_reg)?;
+                // A transient PRI fault can have PENDING clear. Never
+                // release a GP104 list buffer on that sample.
+                if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) && v >> 20 == 0xbad {
+                    return Err(status::INVALID_STATE);
+                }
+                Ok(v)
+            },
             || unsafe { nv_rs_os_busy_us(1) },
         ) {
             Ok(()) => {
@@ -14574,6 +14582,8 @@ mod tests {
         ccsr_disables: Vec<u64>,
         fail_ccsr_write: Option<u64>,
         fail_runlist_write: Option<u64>,
+        // Optional hardware model. A failed submit never reaches the consumer.
+        pfifo_effect: Option<fn(&mut MockPramin, u64, u32)>,
         runlist_status: u32,
         runlist_status_reads: usize,
         runlist_preempt_val: u32,
@@ -14649,6 +14659,7 @@ mod tests {
                 ccsr_disables: Vec::new(),
                 fail_ccsr_write: None,
                 fail_runlist_write: None,
+                pfifo_effect: None,
                 runlist_status: 0,
                 runlist_status_reads: 0,
                 runlist_preempt_val: 0,
@@ -14879,6 +14890,11 @@ mod tests {
                 self.runlist_writes.push((offset, val));
                 if self.fail_runlist_write == Some(offset) {
                     return Err(status::INVALID_STATE);
+                }
+            }
+            if matches!(offset, RUNLIST_SUBMIT_REG | 0x2a00) {
+                if let Some(effect) = self.pfifo_effect {
+                    effect(self, offset, val);
                 }
             }
             if offset == RUNLIST_PREEMPT_REG && self.fail_runlist_preempt_write {

@@ -247,6 +247,7 @@ fn parked(e: &LiveEngine) -> Result<(), i32> {
             .read_pri_register(gr::GR_CUR_CTX)
             .is_some_and(gr::context_retired)
         || e.read_pri_register(0x2100) != Some(0)
+        || e.read_pri_register(EVENTS) != Some(0)
         || e.scrub_ce.active
         || e.scrub_ce.retire_pending
         || e.scrub_ce.pending_sched_restore_mask != 0
@@ -364,12 +365,73 @@ fn verify_image(
     })
 }
 
+// _nv027787rm (GP104 FIFO +4b0) snapshots status then base, stride
+// eight. _nv028203rm submits page and count through a different pair.
+// Compare the full raw values on list 0, target VRAM. PENDING clear
+// alone (_nv028191rm) cannot distinguish an ignored SUBMIT.
+const CURRENT_BASE: u32 = 0x2280;
+const CURRENT_STATUS: u32 = legacy_fifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE;
+const EVENTS: u32 = 0x2a00;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct List {
+    page: u32,
+    entries: u32,
+}
+
+impl List {
+    fn read(e: &LiveEngine) -> Result<Self, i32> {
+        let entries = e.read_pri_register(CURRENT_STATUS).ok_or(-5)?;
+        let page = e.read_pri_register(CURRENT_BASE).ok_or(-5)?;
+        Ok(Self { page, entries })
+    }
+
+    #[inline(never)]
+    fn mismatch(self, e: &LiveEngine, phase: u32) -> i32 {
+        // SAFETY: the owner still pins this PCI device. Report precisely
+        // the failing sample. Never re-read a potentially lost MMIO window.
+        unsafe {
+            super::nv_rs_bringup_note(e.pci, 0x4c52_0640, phase);
+            super::nv_rs_bringup_note(e.pci, 0x4c52_0641, self.page);
+            super::nv_rs_bringup_note(e.pci, 0x4c52_0642, self.entries);
+        }
+        -116
+    }
+
+    #[inline(never)]
+    fn confirm(self, e: &LiveEngine, phase: u32) -> Result<Self, i32> {
+        let observed = Self::read(e)?;
+        if observed != self {
+            return Err(observed.mismatch(e, phase));
+        }
+        Ok(observed)
+    }
+}
+
+// This worker owns all seven suspended lists and has no deferred
+// preemptions. _nv028230rm and _nv028259rm: never write the summary
+// register or change interrupt enables. Acknowledge only our own new
+// bit after verifying the switch. No event is required on a masked IRQ.
 #[inline(never)]
-fn verify_list(e: &LiveEngine, member: RunlistChannel, base: u64) -> Result<(), i32> {
-    let chid = u32::from(member.channel);
-    let tsg = u32::from(member.tsg);
+fn collect_event(e: &LiveEngine) -> Result<u32, i32> {
+    let summary = e.read_pri_register(0x2100).ok_or(-5)?;
+    let event = e.read_pri_register(EVENTS).ok_or(-5)?;
+    if summary & !super::PFIFO_INTR_0_RUNLIST_EVENT != 0 || event > 1 {
+        return Err(-116);
+    }
+    if event == 1 {
+        e.write_pascal_register(u64::from(EVENTS), event)?;
+    } else if summary != 0 {
+        return Err(-116);
+    }
+    parked(e)?;
+    Ok(event)
+}
+
+#[inline(never)]
+fn verify_entries(e: &LiveEngine, member: RunlistChannel, base: u64) -> Result<(), i32> {
     let header = legacy_fifo::encode_pascal_runlist_tsg(
-        tsg,
+        u32::from(member.tsg),
         1,
         member.timeslice_scale,
         member.timeslice_timeout,
@@ -378,29 +440,78 @@ fn verify_list(e: &LiveEngine, member: RunlistChannel, base: u64) -> Result<(), 
     let raw = fifo::single_channel_runlist(member).map_err(|_| -22)?;
     let entry =
         legacy_fifo::encode_pascal_runlist_channel([raw[4], raw[5], raw[6], raw[7]]).ok_or(-22)?;
-    if e.runlist_entries != 2
-        || e.used_runlists != 1
-        || e.runlist_flip[0] != 1
-        || e.tracked_channels.as_slice() != [chid]
-        || e.tracked_tsgs.len() != 1
-        || e.tsg_runlist_of(tsg) != Some(LIST)
-    {
-        return Err(-116);
-    }
     for (i, w) in header.iter().chain(&entry).enumerate() {
         if e.pramin_read32_checked(base + 4 * i as u64) != Some(*w) {
             return Err(-116);
         }
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn switch(
+    e: &mut LiveEngine,
+    before: List,
+    member: Option<RunlistChannel>,
+) -> Result<(List, u32), i32> {
+    let gpu = e.gpu_id;
+    let (idx, base, _) = e.runlist_buffer(0).map_err(|_| -116)?;
+    let page = (base >> 12) as u32;
+    let (count, phase) = if member.is_some() { (2, 2) } else { (0, 3) };
+    if idx != usize::from(member.is_none()) || before.page == page || before.entries == count {
+        return Err(-116);
+    }
+    slot::checked(e.runlist_wait(gpu, 0))?;
+    slot::checked(e.runlist_begin(gpu, 0))?;
+    if e.runlist_prefix_entries(gpu, 0) != 0 {
+        return Err(-16);
+    }
+    if let Some(m) = member {
+        slot::checked(e.append_single_runlist_channel(gpu, m))?;
+        e.flush_bus_checked().map_err(|_| -5)?;
+        verify_entries(e, m, base)?;
+    }
+    if e.runlist_entries != count || e.staged_runlist(0).map_err(|_| -116)?.1 != base {
+        return Err(-116);
+    }
     parked(e)?;
-    slot::verify_slot(e, chid, LIST, member.instance_address)
+    before.confirm(e, phase - 1)?;
+    slot::checked(e.runlist_submit(gpu, 0))?;
+    let actual = List {
+        page,
+        entries: count,
+    }
+    .confirm(e, phase)?;
+    let event = collect_event(e)?;
+    if e.used_runlists != 1 || usize::from(e.runlist_flip[0]) != 1 - idx {
+        return Err(-116);
+    }
+    if let Some(m) = member {
+        verify_entries(e, m, base)?;
+        if e.tracked_channels.as_slice() != [u32::from(m.channel)]
+            || e.tracked_tsgs.len() != 1
+            || e.tsg_runlist_of(u32::from(m.tsg)) != Some(LIST)
+        {
+            return Err(-116);
+        }
+        slot::verify_slot(e, u32::from(m.channel), LIST, m.instance_address)?;
+    }
+    actual.confirm(e, phase)?;
+    Ok((actual, event))
+}
+
+#[derive(Debug)]
+struct Switched {
+    loaded: List,
+    empty: List,
+    events: u32,
 }
 
 /// Use the checked private PFIFO primitives. The generic channel_free can
 /// enter shared GR recovery after a timeout, forbidden under this owner.
 /// No public RM table, user mappings, runnable group or kick is involved.
 #[inline(never)]
-fn publish_parked(e: &mut LiveEngine, m: RunlistChannel) -> Result<(), i32> {
+fn publish_parked(e: &mut LiveEngine, m: RunlistChannel) -> Result<Switched, i32> {
     let chid = u32::from(m.channel);
     let tsg = u32::from(m.tsg);
     let (idx, base, _) = e.runlist_buffer(0).map_err(|_| -116)?;
@@ -408,6 +519,10 @@ fn publish_parked(e: &mut LiveEngine, m: RunlistChannel) -> Result<(), i32> {
         return Err(-116);
     }
     parked(e)?;
+    let initial = List::read(e)?;
+    if initial.entries != 0 || initial.page == (base >> 12) as u32 {
+        return Err(initial.mismatch(e, 1));
+    }
     // GR uses list/tag 0 and PBDMA 0 and 1 on this validated PTOP.
     for lane in [0, 1] {
         slot::verify_vacant_slot(e, chid, LIST, lane)?;
@@ -416,21 +531,29 @@ fn publish_parked(e: &mut LiveEngine, m: RunlistChannel) -> Result<(), i32> {
     slot::bind_slot(e, chid, LIST, m.instance_address)?;
     slot::verify_slot(e, chid, LIST, m.instance_address)?;
     parked(e)?;
-    slot::submit_slot(e, 0, Some(m))?;
-    verify_list(e, m, base)?;
+    let (loaded, first) = switch(e, initial, Some(m))?;
     slot::checked(e.uvm_disable_preempt_ce_channel(tsg, chid))?;
     parked(e)?;
     slot::verify_slot(e, chid, LIST, m.instance_address)?;
-    slot::submit_slot(e, 0, None)?;
-    if e.runlist_flip[0] != 0 || e.runlist_entries != 0 || e.used_runlists != 1 {
-        return Err(-116);
-    }
+    let (empty, second) = switch(e, loaded, None)?;
     parked(e)?;
+    // Check both lanes before removing INST, while the instance and
+    // both tables are still pinned. Repeat after unbinding below.
+    for lane in [0, 1] {
+        slot::check_idle_samples(e, LIST, lane)?;
+    }
+    slot::verify_slot(e, chid, LIST, m.instance_address)?;
     slot::unbind_slot(e, chid)?;
     for lane in [0, 1] {
         slot::verify_vacant_slot(e, chid, LIST, lane)?;
     }
-    parked(e)
+    parked(e)?;
+    empty.confirm(e, 3)?;
+    Ok(Switched {
+        loaded,
+        empty,
+        events: first | (second << 1),
+    })
 }
 
 #[derive(Debug)]
@@ -441,6 +564,32 @@ pub(crate) struct Observation {
     pub group: u64,
     pub chid: u32,
     pub tsg: u32,
+    lists: Switched,
+    ccsr: [u32; 2],
+    mask: u32,
+}
+
+impl Observation {
+    // Successful completion includes the mandatory PCI drain at Withdrawn.
+    pub(crate) fn words(&self, pci_drain: i32) -> [u32; 15] {
+        [
+            (self.instance >> 12) as u32,
+            (self.root >> 12) as u32,
+            (self.ring >> 12) as u32,
+            (self.group >> 12) as u32,
+            self.chid,
+            self.tsg,
+            self.lists.loaded.page,
+            self.lists.loaded.entries,
+            self.lists.empty.page,
+            self.lists.empty.entries,
+            self.ccsr[0],
+            self.ccsr[1],
+            self.mask,
+            pci_drain as u32,
+            self.lists.events,
+        ]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -515,18 +664,33 @@ fn with_table(
     verify(e, Boundary::Prepared)?;
     let member = verify_image(e, t, b, ring, saved)?;
     let root = e.rm_default_pdb;
+    let lists = publish_parked(e, member)?;
+    slot::check_parked_routes(e)?;
+    verify(e, Boundary::Withdrawn)?;
+    verify_image(e, t, b, ring, saved)?;
+    parked(e)?;
+    lists.empty.confirm(e, 4)?;
+    let chid = u32::from(member.channel);
+    let status = legacy_fifo::ccsr_status_reg(chid);
+    let ccsr = [
+        e.read_pri_register(status - 4).ok_or(-5)?,
+        e.read_pri_register(status).ok_or(-5)?,
+    ];
+    let mask = e.read_pri_register(SCHED_DISABLE_REG as u32).ok_or(-5)?;
+    if ccsr != [0; 2] || mask != 0x7f {
+        return Err(-116);
+    }
     let obs = Observation {
         instance: member.instance_address,
         root,
         ring,
         group: b.group.1.start,
-        chid: u32::from(member.channel),
+        chid,
         tsg: u32::from(member.tsg),
+        lists,
+        ccsr,
+        mask,
     };
-    publish_parked(e, member)?;
-    slot::check_parked_routes(e)?;
-    verify(e, Boundary::Withdrawn)?;
-    verify_image(e, t, b, ring, saved)?;
     if e.rm_default_pdb != root || e.vram_cursor != obs.instance || e.vram_floor != floor {
         return Err(-116);
     }
@@ -544,6 +708,7 @@ fn with_table(
     clear(e, obs.instance, start, Some(root))?;
     parked(e)?;
     verify(e, Boundary::Cleared)?;
+    obs.lists.empty.confirm(e, 4)?;
     // Both flips have completed, the private slot is vacant and every
     // TSG and translation belongs to this single never-exported table.
     e.tracked_channels.pop();

@@ -65,9 +65,10 @@ class Laboratory(unittest.TestCase):
             start_user() { echo "selected $mode"; }
             fail() { echo "$*"; exit 17; }
         """ + source[start:source.index("phase=$mode", start)].replace("EUID", "1000")
-        for mode in ("gp104-rm-attach", "gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension", "gp104-rm-gr"):
+        for mode in ("gp104-rm-attach", "gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension", "gp104-rm-gr",
+                     "gp104-rm-pfifo"):
             for extra in ([], ["gp104-rm-reserve"], ["gp104-rm-extension"], ["--test-extension"],
-                          ["gp104-rm-gr"], ["--hold-gr"]):
+                          ["gp104-rm-gr"], ["--hold-gr"], ["gp104-rm-pfifo"], ["--pfifo"]):
                 result = subprocess.run(["bash", "-euc", check, "mock", mode, *extra],
                                         cwd=self.directory, text=True, capture_output=True, timeout=4)
                 self.assertEqual(result.returncode, 17 if extra else 0, (mode, extra, result.stdout, result.stderr))
@@ -93,7 +94,7 @@ class Laboratory(unittest.TestCase):
         def record(profile):
             return f"run head digest gp104-rm-{profile}\n"
 
-        profiles = ("runtime", "reserve", "extension", "gr")
+        profiles = ("runtime", "reserve", "extension", "gr", "pfifo")
         for profile in profiles:
             marker = self.directory / f"rm-{profile}.confirmed"
             attempt = marker.with_suffix(".attempt")
@@ -126,7 +127,7 @@ class Laboratory(unittest.TestCase):
             self.assertFalse(attempt.exists())
             marker.write_text(record(profile))
             verify(profile, 0)
-            if profile in ("reserve", "extension", "gr"):
+            if profile in ("reserve", "extension", "gr", "pfifo"):
                 self.assertTrue(marker.samefile(attempt))
                 verify(profile, 17)
                 marker.unlink()

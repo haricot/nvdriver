@@ -343,7 +343,7 @@ pub(super) fn verify_vacant_slot(
     check_idle_samples(e, runlist, pbdma)
 }
 
-fn check_idle_samples(e: &LiveEngine, runlist: u8, pbdma: u8) -> Result<(), i32> {
+pub(super) fn check_idle_samples(e: &LiveEngine, runlist: u8, pbdma: u8) -> Result<(), i32> {
     let read = |reg| e.read_pri_register(reg).ok_or(-5);
     let list = u32::from(runlist);
     if read(legacy_fifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE + 8 * list)? != 0 {
@@ -352,10 +352,14 @@ fn check_idle_samples(e: &LiveEngine, runlist: u8, pbdma: u8) -> Result<(), i32>
     // The pinned Max-Q publication (load_gp104::validate_records) has
     // FIFO tag == list for the two private routes. Repeat the passive
     // _nv027923rm / _nv027859rm samples as in gp104_fifo_observe.
+    // The full _nv027923rm and _nv028084rm channel states occupy
+    // bits 15:13. State 1 still selects a current channel or TSG even
+    // though the separate bit-15 output is zero. Require state 0 in
+    // this exclusive profile, rejecting unrecognized states too.
     // These can veto retirement, never replace Exclusive::idle.
     for _ in 0..2 {
         if read(preempt::PREEMPT)? != 0
-            || read(load::PBDMA_STATUS + 4 * u32::from(pbdma))? & (1 << 15) != 0
+            || read(load::PBDMA_STATUS + 4 * u32::from(pbdma))? & 0xe000 != 0
             || read(load::ENGINE_STATUS + 8 * list)? & 0x8000_e000 != 0
             || read(preempt::PREEMPT)? != 0
         {
@@ -663,6 +667,11 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
                 submit(&mut e, r, None)?;
             }
             self.authority.idle(r, base)?;
+            // An empty submission and a provider join must agree with
+            // both PFIFO samples while CCSR still points at this instance.
+            // verify_vacant_slot repeats the veto after withdrawal.
+            check_idle_samples(&e, r.runlist, r.pbdma)?;
+            verify_slot(&e, r.chid, r.runlist, r.instance)?;
             unbind_slot(&e, r.chid)?;
             self.authority.withdrawn(r)?;
         }

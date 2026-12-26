@@ -118,14 +118,16 @@ class RmAttach(unittest.TestCase):
                 contextlib.redirect_stdout(output):
             for args in ([], ["--runtime"], ["--runtime", "--reserve-compute"],
                          ["--runtime", "--reserve-compute", "--test-extension"],
-                         ["--runtime", "--reserve-compute", "--hold-gr"]):
+                         ["--runtime", "--reserve-compute", "--hold-gr"],
+                         ["--runtime", "--reserve-compute", "--hold-gr", "--pfifo"]):
                 rm.main(args)
             self.assertEqual(measure.call_args_list, [
-                mock.call(runtime=False, reserve_compute=False, test_extension=False, hold_gr=False),
-                mock.call(runtime=True, reserve_compute=False, test_extension=False, hold_gr=False),
-                mock.call(runtime=True, reserve_compute=True, test_extension=False, hold_gr=False),
-                mock.call(runtime=True, reserve_compute=True, test_extension=True, hold_gr=False),
-                mock.call(runtime=True, reserve_compute=True, test_extension=False, hold_gr=True),
+                mock.call(runtime=False, reserve_compute=False, test_extension=False, hold_gr=False, pfifo=False),
+                mock.call(runtime=True, reserve_compute=False, test_extension=False, hold_gr=False, pfifo=False),
+                mock.call(runtime=True, reserve_compute=True, test_extension=False, hold_gr=False, pfifo=False),
+                mock.call(runtime=True, reserve_compute=True, test_extension=True, hold_gr=False, pfifo=False),
+                mock.call(runtime=True, reserve_compute=True, test_extension=False, hold_gr=True, pfifo=False),
+                mock.call(runtime=True, reserve_compute=True, test_extension=False, hold_gr=True, pfifo=True),
             ])
             measure.reset_mock()
             for args in (["--reserve-compute"], ["--reserve-compute", "--runtime"],
@@ -135,6 +137,10 @@ class RmAttach(unittest.TestCase):
                          ["--reserve-compute", "--test-extension"],
                          ["--runtime", "--test-extension", "--reserve-compute"],
                          ["--test-extension", "--runtime", "--reserve-compute"],
+                         ["--pfifo"], ["--runtime", "--pfifo"], ["--runtime", "--reserve-compute", "--pfifo"],
+                         ["--runtime", "--reserve-compute", "--pfifo", "--hold-gr"],
+                         ["--runtime", "--reserve-compute", "--test-extension", "--pfifo"],
+                         ["--runtime", "--reserve-compute", "--hold-gr", "--pfifo", "--pfifo"],
                          ["--hold-gr"], ["--runtime", "--hold-gr"],
                          ["--reserve-compute", "--hold-gr"],
                          ["--runtime", "--hold-gr", "--reserve-compute"],
@@ -146,7 +152,7 @@ class RmAttach(unittest.TestCase):
                 with self.subTest(args=args), self.assertRaisesRegex(ValueError, "unexpected arguments"):
                     rm.main(args)
             measure.assert_not_called()
-        self.assertEqual(output.getvalue(), "{}\n" * 5)
+        self.assertEqual(output.getvalue(), "{}\n" * 6)
 
     def test_invalid_profiles_do_not_read_the_host(self):
         with mock.patch.object(Path, "read_text", side_effect=AssertionError), \
@@ -262,7 +268,7 @@ class RmAttach(unittest.TestCase):
                 mock.patch.object(Path, "exists", return_value=False), \
                 mock.patch.object(Path, "read_text", read):
             for name, wrong in (("gp104_rm_attach_check", "N"), ("gp104_rm_reserve_compute", "Y"),
-                                ("gp104_rm_test_extension", "Y"), ("gp104_rm_hold_gr", "Y")):
+                                ("gp104_rm_test_extension", "Y"), ("gp104_rm_hold_gr", "Y"), ("gp104_rm_pfifo", "Y")):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                     rm.measure()
 

@@ -228,6 +228,17 @@ mod scheduled {
         }
     }
 
+    fn set_topology(io: &mut MockPramin) {
+        let top = gp104_fifo_topology();
+        for (i, &word) in top.device_words[..64].iter().enumerate() {
+            io.plain_regs.insert(0x22700 + 4 * i as u64, word);
+        }
+        io.plain_regs.insert(0x2004, 4);
+        for (i, &word) in top.runlist_masks[..4].iter().enumerate() {
+            io.plain_regs.insert(0x2390 + 4 * i as u64, word);
+        }
+    }
+
     fn run(m: &mut Model<'_, '_, '_>, plan: &Plan, fault: Fault, terminal: bool) {
         let failure = if fault == Fault::LateReply {
             Break::LateReply
@@ -239,7 +250,6 @@ mod scheduled {
         let ClaimSource::Registered { held, .. } = &mut m.claim else {
             panic!()
         };
-        let top = gp104_fifo_topology();
         let mark = m.engine.vram_cursor;
         let start = mark - 7 * 4096;
         if terminal {
@@ -252,13 +262,7 @@ mod scheduled {
             assert_eq!(start - m.engine.vram_floor, 0x7000);
         }
         let before = m.mock.with(|io| {
-            for (i, &word) in top.device_words[..64].iter().enumerate() {
-                io.plain_regs.insert(0x22700 + 4 * i as u64, word);
-            }
-            io.plain_regs.insert(0x2004, 4);
-            for (i, &word) in top.runlist_masks[..4].iter().enumerate() {
-                io.plain_regs.insert(0x2390 + 4 * i as u64, word);
-            }
+            set_topology(io);
             if fault == Fault::Redirect {
                 io.plain_regs.insert(0x2398, 6);
             }
@@ -394,6 +398,148 @@ mod scheduled {
                 assert!(writes.is_empty());
             }
         });
+    }
+
+    // No queue producer or physical DMA. Inject a late status only after
+    // the provider reports idle and the driver has submitted the empty list.
+    struct LateStatus<'a> {
+        port: Port,
+        mock: &'a MockPraminGuard,
+        register: u64,
+        word: u32,
+        after_unbind: bool,
+    }
+
+    // SAFETY: this test owns a fresh in-memory board and synthetic mappings
+    // for the whole call. No client, adapter or thread can submit packets.
+    unsafe impl Exclusive for LateStatus<'_> {
+        fn current(&mut self) -> Result<Port, i32> {
+            Ok(self.port)
+        }
+        fn bound(&mut self, _: Route, _: u64) -> Result<(), i32> {
+            Ok(())
+        }
+        fn idle(&mut self, r: Route, _: u64) -> Result<(), i32> {
+            self.mock.with(|m| {
+                assert_eq!(
+                    m.runlist_writes.last(),
+                    Some(&(0x2274, u32::from(r.runlist) << 20))
+                );
+                if !self.after_unbind {
+                    m.read_seq
+                        .entry(self.register)
+                        .or_default()
+                        .extend([0, self.word]);
+                }
+            });
+            Ok(())
+        }
+        fn withdrawn(&mut self, _: Route) -> Result<(), i32> {
+            assert!(self.after_unbind);
+            self.mock.with(|m| {
+                m.read_seq.entry(0x80001c).or_default().push_back(0);
+                m.read_seq
+                    .entry(self.register)
+                    .or_default()
+                    .extend([0, self.word]);
+            });
+            Ok(())
+        }
+        fn park_dma(&mut self, _: Port) -> Result<(), i32> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn gp104_resident_ce_retains_tables_on_late_pbdma_or_engine_status() {
+        use crate::rmapi_engine::gp104_ce::Scheduler;
+        use transfer::{coherence::Binding, pascal_copy::Class};
+
+        for (ce, list, reg, word, after_unbind, rc) in [
+            // A valid channel, even though bit 15 is clear.
+            (2, 5, 0x3088, 0x2003, false, -16),
+            (3, 6, 0x308c, 0x3004, true, -16),
+            (2, 5, 0x3088, 0x4000, false, -16),
+            (3, 6, 0x308c, 0x6000, false, -16),
+            (2, 5, 0x2668, 1 << 31, false, -16),
+            (3, 6, 0x2670, 1 << 13, true, -16),
+            (2, 5, 0x3088, 0xbad0_0001, false, -5),
+        ] {
+            let mut m = Model::isolated(maxq_arena(13 << 20));
+            m.private_ring = true;
+            let plan = compute_plan(m.layout, MAIN);
+            for step in [
+                Step::Reserve,
+                Step::InitializeInternal,
+                Step::PrepareEngines,
+                Step::StageConsumers,
+                Step::Publish,
+            ] {
+                m.prepare(step, &plan).unwrap();
+            }
+            let ClaimSource::Isolated(local) = &m.claim else {
+                panic!()
+            };
+            let port = Port {
+                owner: Binding {
+                    id: plan.binding().id,
+                    cache: local.cache.owner(),
+                    pci: m.mock.pci(),
+                    class: Class::PascalB,
+                },
+                ce,
+                runlist: list,
+                pbdma: ce,
+                chid: 3,
+                tsg: 4,
+            };
+            m.mock.with(|io| {
+                set_topology(io);
+                io.plain_regs.extend([
+                    (0x800018, 0),
+                    (0x80001c, 0),
+                    (0x2638, 0),
+                    // Captured inactive lanes can have stale IDs.
+                    (0x3088, 0x112f_0080),
+                    (0x308c, 0x0080_0800),
+                    (0x2668, 0),
+                    (0x2670, 0),
+                    (0x22ac, 0),
+                    (0x22b4, 0),
+                ]);
+            });
+            let mut provider = LateStatus {
+                port,
+                mock: &m.mock,
+                register: reg,
+                word,
+                after_unbind,
+            };
+            let mark = m.engine.vram_cursor;
+            let base = 0x210000;
+            let result = Scheduler::with_private(
+                &RefCell::new(&mut m.engine),
+                &plan,
+                mark,
+                port,
+                &mut provider,
+                |s| {
+                    let r = s.observe(None)?;
+                    s.install(r, base)?;
+                    s.stop(r, base)
+                },
+            );
+            assert_eq!(result, Err(rc), "register {reg:#x}, word {word:#x}");
+            let instance = mark - 7 * Bar1::PAGE;
+            assert_eq!(m.engine.vram_cursor, instance);
+            assert!(m.engine.tracked_channels.as_slice().contains(&port.chid));
+            m.mock.with(|io| {
+                assert!(io.read_seq.values().all(|q| q.is_empty()));
+                assert_eq!(io.ccsr_unbinds.contains(&0x800018), after_unbind);
+                assert_eq!(io.read64(instance + 8), base | 2);
+                assert_eq!(io.read64(instance + 0x200), (instance + 4096) | 0xc00);
+            });
+        }
     }
 
     struct During<'a, 'b, 'c>(Model<'a, 'b, 'c>, bool);

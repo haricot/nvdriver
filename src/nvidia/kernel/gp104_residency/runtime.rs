@@ -127,6 +127,7 @@ pub(crate) struct Runtime<'a, 'b> {
     secure: Option<Reservation>,
     extension: Option<&'a mut extension::Probe>,
     hold_gr: bool,
+    pfifo: bool,
     // Set only by a successful bind on this exclusively borrowed scheduler.
     bound_control: Option<Owner>,
 }
@@ -158,6 +159,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             secure: None,
             extension: None,
             hold_gr: false,
+            pfifo: false,
             bound_control: None,
         }
     }
@@ -548,20 +550,32 @@ impl<'a, 'b> Runtime<'a, 'b> {
         guard: &mut LockedGpuRegisters,
         engine: &mut LiveEngine,
     ) -> Result<(), i32> {
+        if self.pfifo {
+            return self.finish_private_gr(guard, engine);
+        }
         if self.hold_gr {
             self.gr_boundary(guard, engine, GrBoundary::Retire)?;
         }
         Ok(())
     }
 
-    // Terminal alternative to finish_gr. Rooted for offline kernel
-    // qualification only. No mode or client can select it on a live GPU.
+    // A failed readiness publication must unwind through the ordinary
+    // resident GR exit, without ever touching the private PFIFO slot.
+    pub(crate) fn cancel_private_channel(&mut self) {
+        self.pfifo = false;
+    }
+
+    // Only the first cold owner can select this terminal operation.
+    // No continuation or DMA permission is returned to the caller.
     #[inline(never)]
     pub(crate) fn finish_private_gr(
         &mut self,
         guard: &mut LockedGpuRegisters,
         engine: &mut LiveEngine,
     ) -> Result<(), i32> {
+        if !core::mem::take(&mut self.pfifo) || !self.hold_gr {
+            return Err(-116);
+        }
         self.gr_boundary(guard, engine, GrBoundary::Channel)
     }
 
@@ -579,7 +593,8 @@ impl<'a, 'b> Runtime<'a, 'b> {
             if let Some(lease) = self.pin.as_ref() {
                 let code = match point {
                     GrBoundary::Bind => 0x62e,
-                    GrBoundary::Channel | GrBoundary::Retire => 0x62f,
+                    GrBoundary::Channel => 0x63f,
+                    GrBoundary::Retire => 0x62f,
                 };
                 crate::adapter_start::gp104_rm_note(lease, code, rc as u32);
             }
@@ -692,7 +707,8 @@ impl<'a, 'b> Runtime<'a, 'b> {
             .private_buffers(held, claim, &saved, self.firmware.discovery()?, attrib)
             .map_err(|_| -116)?;
         let words = saved.words();
-        crate::rmapi_engine::gp104_private::cycle(
+        let mut drain = None;
+        let observed = crate::rmapi_engine::gp104_private::cycle(
             engine,
             &buffers,
             held.binding().projection.internal().start,
@@ -717,7 +733,9 @@ impl<'a, 'b> Runtime<'a, 'b> {
                 if point == crate::rmapi_engine::gp104_private::Boundary::Withdrawn {
                     // SAFETY: this is the pinned worker's exclusive PCI
                     // ticket. Both runlist buffers and GR are still owned.
-                    status(unsafe { nv_rs_pci_gp104_runtime_drain(lease.pci_token()) })?;
+                    let rc = unsafe { nv_rs_pci_gp104_runtime_drain(lease.pci_token()) };
+                    status(rc)?;
+                    drain = Some(rc);
                 }
                 current(lease)
             },
@@ -726,6 +744,9 @@ impl<'a, 'b> Runtime<'a, 'b> {
         self.firmware
             .gr_firmware()
             .finish_gr_channel(guard, held, claim, saved)?;
+        for (index, word) in observed.words(drain.ok_or(-116)?).into_iter().enumerate() {
+            crate::adapter_start::gp104_rm_note(lease, 0x630 + index as u16, word);
+        }
         Ok(words)
     }
 
