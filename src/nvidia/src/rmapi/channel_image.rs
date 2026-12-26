@@ -207,6 +207,33 @@ pub fn ramfc_words(
     ]))
 }
 
+/// GP104 _nv028300rm with no acquire timeout, VEID/subdevice zero and mode 2.
+/// The first 512 bytes must already have been cleared. The +0x5a0 dispatch
+/// is _nv028289rm, including for the subsequent GR promotion.
+pub fn gp104_ramfc_slots(
+    va: u64,
+    log_entries: u32,
+    chid: u32,
+    privileged: bool,
+) -> [(u32, u32); 14] {
+    [
+        (0x48, va as u32),
+        (0x4c, ((va >> 32) as u32 & 0xff) | (log_entries << 16)),
+        (0, 0),
+        (0x14, 0),
+        (0x10, 0xface),
+        (0x9c, 0x100),
+        (0x84, 0x2040_0000),
+        (0x94, 0x3000_0001),
+        (0x30, 0x7fff_f902),
+        (0xf8, 0x1000_3080),
+        (0xe8, chid),
+        (0xe4, if privileged { 0x20 } else { 0 }),
+        (0xfc, 0),
+        (0xf4, 0),
+    ]
+}
+
 /// Pre-Volta (`gk104_chan_ramfc_write`, Maxwell `0xb06f` & Pascal `0xc06f`) RAMFC
 /// slot image (origin: PR #1607 `0cb90c44`). Keeps `0xf4` (CONFIG) at `0` — setting
 /// Volta's `0x1000` bit on Pascal arms the PBDMA `PBENTRY` trap and halts every

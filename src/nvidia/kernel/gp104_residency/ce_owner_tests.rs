@@ -34,6 +34,7 @@ pub(crate) enum Break {
     Rerouted,
     Stalled,
     EarlyGet,
+    LateReply,
     Retire,
     Stop,
     StopReadback,
@@ -110,7 +111,7 @@ impl Peer {
         }
         let tag = read(scratch, SOURCE);
         assert_ne!(self.tag, tag);
-        self.tag = tag;
+        let previous = core::mem::replace(&mut self.tag, tag);
         self.submissions = put;
         write(base, 0x88, put);
         assert_eq!(read(scratch, COMPLETION), 0);
@@ -121,6 +122,11 @@ impl Peer {
             for i in (0..u64::from(bytes)).step_by(4) {
                 write(scratch, to - scratch + i, read(scratch, from - scratch + i));
             }
+        }
+        // A fresh completion cannot validate a stale second response.
+        if self.fault == Break::LateReply && put == 2 {
+            assert_eq!(read(scratch, COMPLETION), tag);
+            write(scratch, REPLY, previous);
         }
     }
 
@@ -143,6 +149,11 @@ impl Peer {
 
     pub(crate) fn poll(&mut self) -> Result<(), i32> {
         self.observe(self.base).map(|_| ())
+    }
+
+    pub(crate) fn check_retired_mappings(&self) {
+        assert!(self.base.is_none());
+        assert_eq!(allocations(), self.initial + self.stops * 2);
     }
 
     pub(crate) fn completed(&self, count: u32) {
@@ -287,5 +298,49 @@ pub(crate) fn exercise_queue(active: &mut Active<'_>, pci: *mut c_void) {
         if fault == Retire {
             assert_eq!(peer.drains, 2);
         }
+    }
+}
+
+pub(crate) fn exercise_terminal_failure(active: &mut Active<'_>, pci: *mut c_void) {
+    for (fault, parked, expected) in [
+        (Break::None, Err(-110), -110),
+        (Break::Retire, Ok(()), -16),
+        (Break::Stop, Ok(()), -16),
+        (Break::StopReadback, Ok(()), -116),
+    ] {
+        let initial = allocations();
+        let mut peer = Peer::new(active, pci, fault);
+        PascalCe::with_queue(&mut peer, |ce| {
+            scoped(active, ce, &mut false, |gate| {
+                let retired = gate.measure_and_stop().map(|echo| echo.unwrap());
+                let mut outstanding = true;
+                let mut calls = 0;
+                let status = finish_terminal(
+                    gate.active,
+                    gate.scratch.memory,
+                    &mut outstanding,
+                    retired,
+                    || {
+                        calls += 1;
+                        assert_eq!(allocations(), initial + 2);
+                        parked
+                    },
+                );
+                assert_eq!(status, Err(expected));
+                assert_eq!(calls, 1);
+                assert!(outstanding);
+                assert_eq!(allocations(), initial + 2);
+                // SAFETY: the mock is still exclusively held by this test.
+                assert!(matches!(
+                    unsafe { gate.active.lease.take_gp104_dma() },
+                    Err(-16)
+                ));
+                // The fixture retains the queue for explicit test cleanup.
+                // The terminal entry point instead quarantines the loan.
+                gate.close()
+            })
+        })
+        .unwrap();
+        assert_eq!(allocations(), initial);
     }
 }

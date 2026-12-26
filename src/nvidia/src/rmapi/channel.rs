@@ -320,6 +320,11 @@ pub trait Engine {
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
 
+    /// GP104 uses a separate 580.178.04 RAMFC sequence for VEID zero.
+    fn uses_gp104_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// True on pre-Volta architectures (Maxwell `0xb06f` / Pascal `0xc06f`) whose
     /// instance blocks use `gk104_chan_ramfc_write` (`+0xf4 = 0`, `+0x9c = 0x100`,
     /// `+0xac = 0x1f`, `+0xb8 = 0xf800_0000`, `+0xfc = 0x1000_0010`) and have no
@@ -3451,7 +3456,8 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(pre_volta, &parameters, &mut |op| {
+            let gp104 = engine.uses_gp104_ramfc(gpu);
+            result = ramfc(pre_volta, gp104, &parameters, &mut |op| {
                 apply(engine, gpu, instance, op)
             });
         }
@@ -6041,9 +6047,29 @@ struct Physical<'a> {
 #[inline(never)]
 fn ramfc(
     pre_volta: bool,
+    gp104: bool,
     parameters: &RamfcParameters,
     sink: &mut dyn FnMut(Op) -> NvStatus,
 ) -> NvStatus {
+    if gp104
+        && !parameters.acquire_timeout_enabled
+        && parameters.veid == 0
+        && parameters.default_device == 0
+        && parameters.device_mask == 0
+        && parameters.engine_mode_84c == Some(2)
+        && parameters.flag_3f9 == parameters.privileged
+    {
+        if parameters.channel_id >= 4096 || !parameters.gpfifo_entries.is_power_of_two() {
+            return status::INVALID_ARGUMENT;
+        }
+        let words = image::gp104_ramfc_slots(
+            parameters.gpfifo_va,
+            parameters.gpfifo_entries.trailing_zeros(),
+            u32::from(parameters.channel_id),
+            parameters.privileged,
+        );
+        return sink(Op::Write(&words));
+    }
     if pre_volta {
         return image::ramfc_words_pre_volta(parameters, sink);
     }

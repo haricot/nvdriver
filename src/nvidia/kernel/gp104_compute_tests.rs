@@ -28,14 +28,10 @@ use nv_rs_core::{
         pramin,
         vram::Range,
     },
-    rmapi::{
-        channel,
-        gp10x_layout::USER_GRANULE,
-        memory::NoOs,
-        providers::class_db::{records_for_arch, Stage},
-        vaspace::VaSpace,
-    },
+    rmapi::gp10x_layout::USER_GRANULE,
 };
+
+use gp104_private::{rm_ok, Channels, DefaultSpace, CHANNEL, CLIENT, COMPUTE, FIFO_VA, TSG};
 
 include!("../tests/gp104/fecs_fixture.rs");
 include!("../tests/gp104/fifo_fixture.rs");
@@ -44,16 +40,9 @@ mod fixture {
 }
 
 const GPU: u32 = 0x10de_1be0;
-const CLIENT: u32 = 1;
-const TSG: u32 = 2;
-const CHANNEL: u32 = 3;
-const COMPUTE: u32 = 4;
-const FIFO_VA: u64 = 0x2_0040_0000;
 // Values measured together. The simulator supplies its own image and grants.
 const MAIN: u32 = 0xeb100;
 const ATTRIB: u32 = 0x40f800;
-type Channels = channel::Table<crate::rmapi_node::kernel_alloc::KernelAlloc>;
-
 fn maxq_id(generation: u64) -> CaptureId {
     CaptureId {
         gpu_id: GPU,
@@ -399,32 +388,6 @@ impl pramin::Registers for MockPramin {
     }
 }
 
-struct DefaultSpace;
-
-impl channel::Resolver for DefaultSpace {
-    fn space(&self, client: u32, handle: u32) -> Result<channel::SpaceInfo, NvStatus> {
-        if (client, handle) != (CLIENT, 0) {
-            return Err(status::OBJECT_NOT_FOUND);
-        }
-        Ok(channel::SpaceInfo {
-            handle,
-            space: VaSpace::DEVICE_DEFAULT,
-            directory: None,
-        })
-    }
-    fn memory(&self, _: u32, _: u32) -> Option<channel::MemoryInfo> {
-        None
-    }
-}
-
-fn rm_ok(status: NvStatus) -> Result<(), NvStatus> {
-    if status == NvStatus::OK {
-        Ok(())
-    } else {
-        Err(status)
-    }
-}
-
 struct Isolated {
     owner: Owner,
     cache: EngineCache<10>,
@@ -683,28 +646,9 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
             .map_err(|_| status::NO_MEMORY)?;
         let e = &mut self.engine;
         let table = &mut self.channels;
-        let next = Cell::new(0x100u32);
-        let internal = |_, _| {
-            next.set(next.get() + 1);
-            Some(next.get())
-        };
-        let mut group_params = [0; channel::GROUP_PARAMS];
-        le::idx::put_u32(&mut group_params, 12, 1);
-        rm_ok(table.group_alloc(
-            e,
-            &DefaultSpace,
-            &channel::GroupRequest {
-                client: CLIENT,
-                handle: TSG,
-                gpu: plan.binding().id.gpu_id,
-                va_mode: 0,
-                params: &group_params,
-                internal: &internal,
-            },
-        ))?;
+        let handles = gp104_private::Handles::new();
+        let (phys, size) = gp104_private::create_group(e, table, &buffers, &handles)?;
         let group = table.group(CLIENT, TSG).unwrap();
-        assert_eq!(e.vram_cursor, buffers.methods.start);
-        let (phys, size) = e.gr_context_buffer_for_group(group.id, table)?;
         assert_eq!((phys, size), (buffers.group.1.start, u64::from(MAIN)));
         assert_eq!(
             e.gr_context_buffer_for_group(group.id, table)?,
@@ -720,52 +664,11 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
                 );
             }
         });
-        for (va, span) in buffers.globals.into_iter().chain([buffers.group]) {
-            rm_ok(e.map_rm_default_vram(va, span.start, span.end - span.start, 0))?;
-        }
         // Two GPFIFO pages, input/output and the five Pascal packet pages.
         let user = plan.binding().projection.user_region();
         let size_bytes = PAGES.push + Bar1::PAGE - FIFO_VA;
         assert!(user.last >= user.base + size_bytes - 1);
-        rm_ok(e.map_rm_default_vram(FIFO_VA, user.base, size_bytes, 0))?;
-        let mut params = [0; channel::CHANNEL_PARAMS];
-        le::idx::put_u64(&mut params, 8, FIFO_VA);
-        le::idx::put_u32(&mut params, 0x10, pascal::ENTRIES);
-        rm_ok(table.channel_alloc(
-            e,
-            &mut NoOs,
-            &DefaultSpace,
-            &|_| Some(1),
-            &mut channel::ChannelRequest {
-                class: channel::CLASS_CHANNEL_PASCAL,
-                client: CLIENT,
-                handle: CHANNEL,
-                parent: TSG,
-                parent_is_group: true,
-                va_mode: 0,
-                gpu: plan.binding().id.gpu_id,
-                admin: false,
-                allow_sysmem_userd: false,
-                owner: channel::IsolationId(1),
-                userd_owner: channel::UserdFileOwner(1),
-                params: &mut params,
-                internal: &internal,
-            },
-        ))?;
-        rm_ok(table.object_alloc(
-            e,
-            &DefaultSpace,
-            &channel::ObjectRequest {
-                client: CLIENT,
-                handle: COMPUTE,
-                parent: CHANNEL,
-                class: channel::CLASS_COMPUTE_PASCAL_B,
-                params: &[0; 16],
-                class_on: &|class, desc| {
-                    records_for_arch([0x130, 4, 0], Stage::Constructed).any(|p| p == (class, desc))
-                },
-            },
-        ))?;
+        gp104_private::map_channel(e, table, &buffers, user.base, size_bytes, &handles)?;
         let obj = table.object(CLIENT, COMPUTE).unwrap();
         assert_eq!((obj.class, obj.engine), (0xc1c0, 1));
         let ch = table.channel(CLIENT, CHANNEL).unwrap();
@@ -779,13 +682,6 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
                 .unwrap()
                 .1
         );
-        let mut promote = [0; 560];
-        le::idx::put_u32(&mut promote, 16, CHANNEL);
-        le::idx::put_u32(&mut promote, 40, 1);
-        le::idx::put_u64(&mut promote, 48, phys);
-        le::idx::put_u64(&mut promote, 56, buffers.group.0);
-        le::idx::put_u64(&mut promote, 64, size);
-        rm_ok(table.promote_ctx(e, CLIENT, &promote))?;
         if self.stale_group_copy {
             e.pramin_write32_checked(phys + size - 4, 0).unwrap();
         }
@@ -814,12 +710,7 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
         engine: &'a LiveEngine,
         table: &'a Channels,
     ) -> Gp104GrView<'a, crate::rmapi_node::kernel_alloc::KernelAlloc> {
-        Gp104GrView {
-            engine,
-            table,
-            client: CLIENT,
-            channel: CHANNEL,
-        }
+        gp104_private::view(engine, table)
     }
 
     fn gp104_queue<T>(
@@ -1553,3 +1444,5 @@ fn gp104_resident_cession_keeps_gr_bound_through_dma_probe() {
     })
     .unwrap();
 }
+
+include!("gp104_residency/private_gr_tests.rs");

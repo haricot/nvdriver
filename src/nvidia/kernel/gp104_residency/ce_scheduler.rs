@@ -53,9 +53,15 @@ pub(crate) unsafe trait Exclusive {
     fn bound(&mut self, route: Route, userd: u64) -> Result<(), i32>;
     fn idle(&mut self, route: Route, userd: u64) -> Result<(), i32>;
     fn withdrawn(&mut self, route: Route) -> Result<(), i32>;
+    /// One terminal transition on this exact port and PCI generation.
+    /// Cut bus mastering and verify MASTER clear and no pending transactions
+    /// under the same exclusion. This must also contain an aborted attempt,
+    /// even if the queue could not be withdrawn. A PCI drain alone never
+    /// proves CE retirement. No further work or DMA permission on this grant.
+    fn park_dma(&mut self, port: Port) -> Result<(), i32>;
 }
 
-fn checked(st: super::NvStatus) -> Result<(), i32> {
+pub(super) fn checked(st: super::NvStatus) -> Result<(), i32> {
     match st {
         status::OK => Ok(()),
         status::TIMEOUT => Err(-110),
@@ -161,8 +167,22 @@ impl Space {
     }
 }
 
-fn ccsr(r: Route) -> u32 {
-    legacy_fifo::NV_PCCSR_CHANNEL_INST_BASE + r.chid * legacy_fifo::NV_PCCSR_CHANNEL_STRIDE
+pub(super) fn unbind_slot(e: &LiveEngine, chid: u32) -> Result<(), i32> {
+    // _nv027719rm. Never clear another channel's interrupts.
+    if e.read_pri_register(0x2100) != Some(0) {
+        return Err(-5);
+    }
+    e.exec_legacy_mmio_checked(legacy_fifo::ccsr_unbind_mmio(chid))
+        .map_err(|_| -5)?;
+    e.flush_bus_checked().map_err(|_| -5)?;
+    if e.read_pri_register(ccsr(chid)) != Some(0) {
+        return Err(-116);
+    }
+    Ok(())
+}
+
+fn ccsr(chid: u32) -> u32 {
+    legacy_fifo::NV_PCCSR_CHANNEL_INST_BASE + chid * legacy_fifo::NV_PCCSR_CHANNEL_STRIDE
 }
 
 // _nv028300rm with the GP104 OBJFIFO dispatch, exclusively for this
@@ -170,24 +190,16 @@ fn ccsr(r: Route) -> u32 {
 // No timeout, one device (mask 1), runqueue 0, privileged +3f8, +3f9
 // clear. The GP104 +528 target _nv028021rm sets F8, +530 _nv028016rm
 // sets only FC bit 0. No Volta subcontext or method-buffer slots.
-fn ramfc(
-    r: Route,
-    base: u64,
-    mut word: impl FnMut(u64, u32) -> Result<(), i32>,
-) -> Result<(), i32> {
-    let w = legacy_fifo::build_ramfc_init(r.ring_va, ENTRIES.trailing_zeros() as u8, base, 2);
-    word(0x48, w.gp_base_lo)?;
-    word(0x4c, w.gp_base_hi)?;
-    word(0x10, 0xface)?;
-    word(0x9c, 0x100)?;
-    word(0x84, 0x2040_0000)?;
-    word(0x94, 0x3000_0001)?;
-    word(0x30, 0x7fff_f902)?;
-    word(0xf8, 0x1000_3080)?;
-    word(0xe8, r.chid)?;
-    word(0xe4, w.hce_ctrl)?;
-    word(0xfc, 0)?;
-    word(0xf4, 0)
+fn ramfc(r: Route, mut word: impl FnMut(u64, u32) -> Result<(), i32>) -> Result<(), i32> {
+    for (offset, value) in nv_rs_core::rmapi::channel_image::gp104_ramfc_slots(
+        r.ring_va,
+        ENTRIES.trailing_zeros(),
+        r.chid,
+        true,
+    ) {
+        word(u64::from(offset), value)?;
+    }
+    Ok(())
 }
 
 fn directory(r: Route) -> PdbWords {
@@ -215,7 +227,7 @@ fn verify_image(e: &LiveEngine, r: Route, base: u64) -> Result<(), i32> {
             Err(-116)
         }
     };
-    ramfc(r, base, read)?;
+    ramfc(r, read)?;
     let userd = nv_rs_core::fifo::userd_words(base, Aperture::SystemCoherent).map_err(|_| -22)?;
     read(8, userd[0])?;
     read(12, userd[1])?;
@@ -238,7 +250,7 @@ fn prepare_image(e: &LiveEngine, r: Route, base: u64) -> Result<(), i32> {
     write(0x204, dir.hi)?;
     write(0x200, dir.lo)?;
     e.flush_bus_checked().map_err(|_| -5)?;
-    ramfc(r, base, write)?;
+    ramfc(r, write)?;
     e.flush_bus_checked().map_err(|_| -5)?;
     let [lo, hi] =
         nv_rs_core::fifo::userd_words(base, Aperture::SystemCoherent).map_err(|_| -22)?;
@@ -249,40 +261,54 @@ fn prepare_image(e: &LiveEngine, r: Route, base: u64) -> Result<(), i32> {
 }
 
 #[inline(never)]
-fn bind(e: &LiveEngine, r: Route) -> Result<(), i32> {
+pub(super) fn bind_slot(e: &LiveEngine, chid: u32, runlist: u8, instance: u64) -> Result<(), i32> {
     // _nv027684rm, then _nv027689rm via KernelFifo+2d0. On GP104
     // the table resolves to _nv040207rm (0x400).
-    let instance = ccsr_binding(r.instance, Aperture::Video).map_err(|_| -22)?;
-    e.set_legacy_ccsr_runlist_checked(r.chid, u32::from(r.runlist))
+    let instance = ccsr_binding(instance, Aperture::Video).map_err(|_| -22)?;
+    e.set_legacy_ccsr_runlist_checked(chid, u32::from(runlist))
         .map_err(|_| -5)?;
-    let reg = legacy_fifo::ccsr_status_reg(r.chid);
+    let reg = legacy_fifo::ccsr_status_reg(chid);
     let status = || e.read_pri_register(reg).ok_or(-5);
-    if (status()? >> 16) & 15 != u32::from(r.runlist) || e.read_pri_register(ccsr(r)) != Some(0) {
+    if (status()? >> 16) & 15 != u32::from(runlist) || e.read_pri_register(ccsr(chid)) != Some(0) {
         return Err(-116);
     }
-    e.write_pascal_register(u64::from(ccsr(r)), instance)?;
-    if e.read_pri_register(ccsr(r)) != Some(instance) {
+    e.write_pascal_register(u64::from(ccsr(chid)), instance)?;
+    if e.read_pri_register(ccsr(chid)) != Some(instance) {
         return Err(-116);
     }
     e.write_pascal_register(
         u64::from(reg),
         nv_rs_core::fifo::ccsr_enable_command(status()?, true),
     )?;
-    status().map(|_| ())
+    // _nv027689rm asks _nv027717rm for any of the three recovery
+    // flags. A private owner cannot run shared FIFO recovery here.
+    let raw = status()?;
+    if (raw >> 16) & 15 != u32::from(runlist)
+        || nv_rs_core::mmu::gv100_channel::channel_status_flags(raw) & 0x1c != 0
+    {
+        return Err(-116);
+    }
+    Ok(())
 }
 
 #[inline(never)]
 fn verify_arm(e: &LiveEngine, r: Route, base: u64) -> Result<(), i32> {
     verify_image(e, r, base)?;
-    verify_ccsr(e, r)
+    verify_slot(e, r.chid, r.runlist, r.instance)
 }
 
-fn verify_ccsr(e: &LiveEngine, r: Route) -> Result<(), i32> {
-    let instance = ccsr_binding(r.instance, Aperture::Video).map_err(|_| -22)?;
+pub(super) fn verify_slot(
+    e: &LiveEngine,
+    chid: u32,
+    runlist: u8,
+    instance: u64,
+) -> Result<(), i32> {
+    let instance = ccsr_binding(instance, Aperture::Video).map_err(|_| -22)?;
     let status = e
-        .read_pri_register(legacy_fifo::ccsr_status_reg(r.chid))
+        .read_pri_register(legacy_fifo::ccsr_status_reg(chid))
         .ok_or(-5)?;
-    if e.read_pri_register(ccsr(r)) != Some(instance) || (status >> 16) & 15 != u32::from(r.runlist)
+    if e.read_pri_register(ccsr(chid)) != Some(instance)
+        || (status >> 16) & 15 != u32::from(runlist)
     {
         return Err(-116);
     }
@@ -294,15 +320,29 @@ fn verify_ccsr(e: &LiveEngine, r: Route) -> Result<(), i32> {
 // _nv027719rm clears INST only. Never infer the _nv028206rm status
 // word from that write or try to clear a lingering selector here.
 #[inline(never)]
-fn verify_vacant(e: &LiveEngine, r: Route) -> Result<(), i32> {
+pub(super) fn verify_vacant_slot(
+    e: &LiveEngine,
+    chid: u32,
+    runlist: u8,
+    pbdma: u8,
+) -> Result<(), i32> {
     let read = |reg| e.read_pri_register(reg).ok_or(-5);
-    let list = u32::from(r.runlist);
+    let list = u32::from(runlist);
     if read(preempt::PREEMPT)? != 0
         || read(legacy_fifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE + 8 * list)? != 0
-        || read(ccsr(r))? != 0
-        || read(legacy_fifo::ccsr_status_reg(r.chid))? != 0
+        || read(ccsr(chid))? != 0
+        || read(legacy_fifo::ccsr_status_reg(chid))? != 0
         || read(preempt::PREEMPT)? != 0
     {
+        return Err(-16);
+    }
+    check_idle_samples(e, runlist, pbdma)
+}
+
+fn check_idle_samples(e: &LiveEngine, runlist: u8, pbdma: u8) -> Result<(), i32> {
+    let read = |reg| e.read_pri_register(reg).ok_or(-5);
+    let list = u32::from(runlist);
+    if read(legacy_fifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE + 8 * list)? != 0 {
         return Err(-16);
     }
     // The pinned Max-Q publication (load_gp104::validate_records) has
@@ -311,12 +351,46 @@ fn verify_vacant(e: &LiveEngine, r: Route) -> Result<(), i32> {
     // These can veto retirement, never replace Exclusive::idle.
     for _ in 0..2 {
         if read(preempt::PREEMPT)? != 0
-            || read(load::PBDMA_STATUS + 4 * u32::from(r.pbdma))? & (1 << 15) != 0
+            || read(load::PBDMA_STATUS + 4 * u32::from(pbdma))? & (1 << 15) != 0
             || read(load::ENGINE_STATUS + 8 * list)? & 0x8000_e000 != 0
             || read(preempt::PREEMPT)? != 0
         {
             return Err(-16);
         }
+    }
+    Ok(())
+}
+
+fn verify_route(e: &mut LiveEngine, ce: u8, runlist: u8, pbdma: u8) -> Result<(), i32> {
+    let rl = usize::from(runlist);
+    if e.read_ptop_copy_runlists().ok_or(-5)?[usize::from(ce)] != Some(runlist)
+        || e.read_pri_register(0x2004).ok_or(-5)? & 0xff != 4
+    {
+        return Err(-116);
+    }
+    let mask = 1u32 << rl;
+    for i in 0..4 {
+        let routes = e.read_pri_register(0x2390 + 4 * i).ok_or(-5)?;
+        if (routes & mask != 0) != (i == u32::from(pbdma)) {
+            return Err(-116);
+        }
+    }
+    Ok(())
+}
+
+// The first owner may inspect both dedicated routes while all seven
+// lists are suspended. These reads neither grant a CE queue nor certify
+// retirement of a queue that was running. No CE slot is selected here.
+#[inline(never)]
+pub(super) fn check_parked_routes(e: &mut LiveEngine) -> Result<(), i32> {
+    for (ce, list, lane) in [(2, 5, 2), (3, 6, 3)] {
+        verify_route(e, ce, list, lane)?;
+        if e.read_pri_register(SCHED_DISABLE_REG as u32) != Some(0x7f)
+            || !e.uvm_rl_entries[usize::from(list)].is_empty()
+        {
+            return Err(-16);
+        }
+        check_idle_samples(e, list, lane)?;
     }
     Ok(())
 }
@@ -334,19 +408,9 @@ fn verify_port(e: &mut LiveEngine, r: Route) -> Result<(), i32> {
     {
         return Err(-116);
     }
+    verify_route(e, r.ce, r.runlist, r.pbdma)?;
     let rl = usize::from(r.runlist);
-    if e.read_ptop_copy_runlists().ok_or(-5)?[usize::from(r.ce)] != Some(r.runlist)
-        || e.read_pri_register(0x2004).ok_or(-5)? & 0xff != 4
-    {
-        return Err(-116);
-    }
     let mask = 1u32 << rl;
-    for i in 0..4 {
-        let routes = e.read_pri_register(0x2390 + 4 * i).ok_or(-5)?;
-        if (routes & mask != 0) != (i == u32::from(r.pbdma)) {
-            return Err(-116);
-        }
-    }
     if e.read_pri_register(SCHED_DISABLE_REG as u32).ok_or(-5)? & mask != 0
         || e.scrub_ce.active
         || e.scrub_ce.pending_sched_restore_mask != 0
@@ -362,28 +426,37 @@ fn verify_port(e: &mut LiveEngine, r: Route) -> Result<(), i32> {
 // A private list never inherits a prefix from UVM or a scrub channel.
 #[inline(never)]
 fn submit(e: &mut LiveEngine, r: Route, base: Option<u64>) -> Result<(), i32> {
+    submit_slot(
+        e,
+        u32::from(r.runlist),
+        base.map(|userd| RunlistChannel {
+            tsg: r.tsg as u16,
+            channel: r.chid as u16,
+            runqueue: 0,
+            instance_address: r.instance,
+            instance_aperture: Aperture::Video,
+            userd_address: userd,
+            userd_aperture: Aperture::SystemCoherent,
+            timeslice_scale: 3,
+            timeslice_timeout: 0x80,
+        }),
+    )
+}
+
+#[inline(never)]
+pub(super) fn submit_slot(
+    e: &mut LiveEngine,
+    rl: u32,
+    member: Option<RunlistChannel>,
+) -> Result<(), i32> {
     let gpu = e.gpu_id;
-    let rl = u32::from(r.runlist);
     checked(e.runlist_wait(gpu, rl))?;
     checked(e.runlist_begin(gpu, rl))?;
     if e.runlist_prefix_entries(gpu, rl) != 0 {
         return Err(-16);
     }
-    if let Some(userd) = base {
-        checked(e.append_single_runlist_channel(
-            gpu,
-            RunlistChannel {
-                tsg: r.tsg as u16,
-                channel: r.chid as u16,
-                runqueue: 0,
-                instance_address: r.instance,
-                instance_aperture: Aperture::Video,
-                userd_address: userd,
-                userd_aperture: Aperture::SystemCoherent,
-                timeslice_scale: 3,
-                timeslice_timeout: 0x80,
-            },
-        ))?;
+    if let Some(member) = member {
+        checked(e.append_single_runlist_channel(gpu, member))?;
     }
     checked(e.runlist_submit(gpu, rl))
 }
@@ -451,7 +524,7 @@ impl<'a, 'e> Scheduler<'a, 'e> {
         {
             return Err(-16);
         }
-        verify_vacant(&e, route)?;
+        verify_vacant_slot(&e, route.chid, route.runlist, route.pbdma)?;
         e.runlist_buffer(u32::from(route.runlist))
             .map_err(|_| -16)?;
         if !e.tracked_tsgs.reserve_one() || !e.tracked_channels.reserve_one() {
@@ -490,7 +563,7 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
         }
         match (&self.phase, base) {
             (Phase::Fresh | Phase::Removed, None) if e.vram_cursor == r.instance + BYTES => {
-                verify_vacant(&e, r)?;
+                verify_vacant_slot(&e, r.chid, r.runlist, r.pbdma)?;
             }
             (Phase::Submitted, Some(addr)) => verify_arm(&e, r, addr)?,
             _ => return Err(-16),
@@ -513,7 +586,7 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
         if e.vram_cursor != r.instance + BYTES {
             return Err(-116);
         }
-        verify_vacant(&e, r)?;
+        verify_vacant_slot(&e, r.chid, r.runlist, r.pbdma)?;
         self.base = Some(base);
         self.phase = Phase::Mapping;
         let space = Space(r.instance);
@@ -525,7 +598,7 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
         verify_port(&mut e, r)?;
         self.phase = Phase::Arming;
         e.tracked_channels.push(r.chid).ok_or(-12)?;
-        bind(&e, r)?;
+        bind_slot(&e, r.chid, r.runlist, r.instance)?;
         self.phase = Phase::Bound;
         self.authority.bound(r, base)?;
         verify_arm(&e, r, base)?;
@@ -576,7 +649,7 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
             // _nv028267rm: stop admission and preempt before withdrawing
             // the list. A failed submit can still have reached PFIFO.
             verify_port(&mut e, r)?;
-            verify_ccsr(&e, r)?;
+            verify_slot(&e, r.chid, r.runlist, r.instance)?;
             if e.tracked_channels.as_slice().last() != Some(&r.chid) {
                 return Err(-116);
             }
@@ -585,16 +658,7 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
                 submit(&mut e, r, None)?;
             }
             self.authority.idle(r, base)?;
-            // _nv027719rm. Never clear another channel's interrupts.
-            if e.read_pri_register(0x2100) != Some(0) {
-                return Err(-5);
-            }
-            e.exec_legacy_mmio_checked(legacy_fifo::ccsr_unbind_mmio(r.chid))
-                .map_err(|_| -5)?;
-            e.flush_bus_checked().map_err(|_| -5)?;
-            if e.read_pri_register(ccsr(r)) != Some(0) {
-                return Err(-116);
-            }
+            unbind_slot(&e, r.chid)?;
             self.authority.withdrawn(r)?;
         }
         if self.authority.current()? != self.port {
@@ -602,7 +666,7 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
         }
         // Stay Withdrawing with tables, queue pin and allocator cursor
         // retained if any part of the empty profile cannot be observed.
-        verify_vacant(&e, r)?;
+        verify_vacant_slot(&e, r.chid, r.runlist, r.pbdma)?;
         Space(r.instance).clear(&mut e)?;
         if prior != Phase::Mapping {
             if let Some(rl) = e.tsg_runlist_of(r.tsg) {

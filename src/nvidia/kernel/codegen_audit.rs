@@ -701,6 +701,14 @@ mod gp104_transfer {
         &mut cession::Client<'_>,
     ) -> Result<(), i32> = cession::nv_rs_gp104_cede;
 
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_PRIVATE_GR: fn(
+        &mut crate::gp104_residency::compute::runtime::Runtime<'static, 'static>,
+        &mut LockedGpuRegisters,
+        &mut crate::rmapi_engine::LiveEngine,
+    ) -> Result<(), i32> =
+        crate::gp104_residency::compute::runtime::Runtime::finish_private_gr;
+
     type GrClient = fn(&mut active_gr::Active<'_>) -> Result<(), i32>;
     type View<'a> =
         crate::rmapi_engine::Gp104GrView<'a, crate::rmapi_node::kernel_alloc::KernelAlloc>;
@@ -712,6 +720,14 @@ mod gp104_transfer {
         GrClient,
     ) -> Result<(), i32> =
         active_gr::with_active::<crate::rmapi_node::kernel_alloc::KernelAlloc, ()>;
+
+    #[unsafe(no_mangle)]
+    pub static NV_RS_AUDIT_GP104_TERMINAL: fn(
+        &mut probe::RetainedGpu<'_, '_>,
+        &nv_rs_core::gpu::gp10x_activation::Plan,
+        coherence::Target<'_>,
+        &mut dyn crate::rmapi_engine::gp104_ce::Exclusive,
+    ) -> Result<(), i32> = coherence::nv_rs_gp104_measure_terminal;
 
     #[unsafe(no_mangle)]
     pub static NV_RS_AUDIT_GP104_COHERENCE: fn(

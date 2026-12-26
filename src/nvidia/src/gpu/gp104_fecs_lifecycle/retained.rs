@@ -15,6 +15,7 @@ use crate::gpu::{
     gp10x_secure_transport::{residency::Claim, Sec2Preparation, VerifiedWpr},
     legacy_hal::chip::ChipId,
 };
+pub use live::SavedGr;
 
 use crate::mmu::gp10x_reservations::CaptureId;
 
@@ -75,6 +76,7 @@ enum Phase {
     Reset,
     Live,
     Resident,
+    Saved,
     Retired,
     Stopped,
     Unloaded,
@@ -222,7 +224,10 @@ impl Firmware {
     }
 
     pub fn discovery(&self) -> Result<&Discovery, i32> {
-        if !matches!(self.phase, Phase::Live | Phase::Resident | Phase::Retired) {
+        if !matches!(
+            self.phase,
+            Phase::Live | Phase::Resident | Phase::Saved | Phase::Retired
+        ) {
             return Err(-116);
         }
         self.discovery.as_ref().ok_or(-116)

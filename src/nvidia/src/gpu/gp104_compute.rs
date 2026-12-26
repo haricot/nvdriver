@@ -387,6 +387,49 @@ struct ResidentGr {
     tables: Range,
 }
 
+impl Buffers {
+    /// Private control has no launch queue. Verify the copied image, its
+    /// four bindings and an empty two-page Pascal GPFIFO in the internal heap.
+    /// The caller checks the exact allocation order under the live lock.
+    #[inline(never)]
+    pub fn verify_private(&self, io: &impl GrReadback, ring: u64) -> bool {
+        let Some(link) = io.gr_link() else {
+            return false;
+        };
+        let page = Bar1::PAGE;
+        if link.copy != self.group.1.start
+            || link.main != self.globals[0].1.end
+            || link.bytes == 0
+            || link.bytes > self.group.1.end.saturating_sub(link.copy)
+            || !link.bytes.is_multiple_of(4)
+            || link.entries != crate::compute::pascal::ENTRIES
+            || ring.checked_add(2 * page) != Some(link.copy)
+            || link.root.checked_add(page) != Some(ring)
+            || link.instance >= link.root
+            || ![ring, link.instance, link.gpfifo]
+                .iter()
+                .all(|p| p.is_multiple_of(page))
+        {
+            return false;
+        }
+        let gr = ResidentGr {
+            buffers: *self,
+            link,
+            tables: Range {
+                start: link.instance + page,
+                end: ring,
+            },
+        };
+        gr.verify_group_copy(io)
+            && gr.check_resident_gr(io)
+            && gr.page_matches(io, link.gpfifo, ring)
+            && link
+                .gpfifo
+                .checked_add(page)
+                .is_some_and(|p| gr.page_matches(io, p, ring + page))
+    }
+}
+
 impl ResidentGr {
     /// Validate the promoted copy once before scheduling. A context save
     /// can subsequently change it, so do not equate it with static MAIN
@@ -423,17 +466,15 @@ impl ResidentGr {
             },
             false,
         );
-        // _nv027693rm encodes the virtual WFI pointer. _nv028292rm
-        // enables the GR target in RAMFC after promotion.
+        // _nv027693rm encodes the virtual WFI pointer. GP104 selects
+        // _nv028289rm and leaves the zeroed TARGET untouched.
         let va = self.buffers.group.0;
         if io.gr_link() != Some(link)
             || io.gr_word(link.instance + 0x200) != Some(base.lo)
             || io.gr_word(link.instance + 0x204) != Some(base.hi)
             || io.gr_word(link.instance + 0x210) != Some(va as u32 | 4)
             || io.gr_word(link.instance + 0x214) != Some((va >> 32) as u32)
-            || !io
-                .gr_word(link.instance + 0xac)
-                .is_some_and(|v| !is_pri_fault_word(v) && v & 0x10000 != 0)
+            || io.gr_word(link.instance + 0xac) != Some(0)
         {
             return false;
         }
@@ -478,6 +519,18 @@ struct Fifo {
 }
 
 impl Fifo {
+    fn matches(
+        &self,
+        owner: engine_cache::Owner,
+        actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+    ) -> bool {
+        owner == self.owner
+            && actual
+                .iter()
+                .enumerate()
+                .all(|(i, pair)| *pair == self.addresses(i))
+    }
+
     fn addresses(&self, index: usize) -> [u64; RUNLIST_BUFFERS] {
         self.spans
             .get(index)
@@ -494,6 +547,42 @@ pub struct DeviceState {
 }
 
 impl DeviceState {
+    /// Borrow the cold owner's original allocations. No second reservation,
+    /// alternate engine publication, or proof reconstructed from telemetry.
+    pub fn private_buffers(
+        &self,
+        held: &Layout,
+        claim: &residency::Claim,
+        saved: &gr::retained::SavedGr<'_>,
+        fecs: &super::gp10x_fecs::Discovery,
+        attrib: u32,
+    ) -> Result<Buffers, Error> {
+        if self.current.is_some()
+            || !saved.matches(held, claim)
+            || fecs.id() != saved.id()
+            || self.fifo.as_ref().is_none_or(|f| {
+                f.gr.is_some()
+                    || f.lost.get()
+                    || f.retiring
+                    || f.main_bytes != fecs.allocations().main_context_word()
+            })
+        {
+            return Err(Error::Binding);
+        }
+        held.control_buffers(fecs, attrib)
+            .ok_or(Error::AllocationMismatch)
+    }
+
+    pub fn private_lists_match(
+        &self,
+        cache: engine_cache::Owner,
+        actual: &[[u64; RUNLIST_BUFFERS]; RUNLIST_COUNT],
+    ) -> bool {
+        self.fifo
+            .as_ref()
+            .is_some_and(|fifo| fifo.matches(cache, actual))
+    }
+
     /// Control-only first open uses the secure loader's existing claim.
     /// Never acquire a second claim on its GPU or enable a launch queue.
     pub fn bind_control(
@@ -682,12 +771,7 @@ impl<S: BorrowMut<residency::Residency>, D: BorrowMut<DeviceState>> Owner<S, D> 
         else {
             return false;
         };
-        grants.covers(held.binding.id)
-            && cache.owner() == fifo.owner
-            && actual
-                .iter()
-                .enumerate()
-                .all(|(i, pair)| *pair == fifo.addresses(i))
+        grants.covers(held.binding.id) && fifo.matches(cache.owner(), actual)
     }
 
     /// Pin the four mappings of the first promoted TSG under the same

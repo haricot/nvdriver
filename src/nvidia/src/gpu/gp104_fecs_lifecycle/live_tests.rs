@@ -101,6 +101,7 @@ struct LiveIo {
     sim: FecsSim,
     zeros: u64,
     ignore_selector: bool,
+    drift_on_tables_clear: bool,
 }
 
 impl RegisterIo for LiveIo {
@@ -126,6 +127,9 @@ impl RegisterIo for LiveIo {
                 "{addr:#x}"
             );
             if value == 0 {
+                if self.drift_on_tables_clear && addr == GROUP - 4 {
+                    self.sim.vram.insert(MAIN + 0x1000, 0x1234);
+                }
                 self.zeros += 1;
                 self.sim.writes += 1;
                 self.sim.vram.remove(&addr);
@@ -185,6 +189,7 @@ impl Trial {
             sim,
             zeros: 0,
             ignore_selector: false,
+            drift_on_tables_clear: false,
         };
         fw.start(&mut io, &claim, verified, layout.binding(), rows)
             .unwrap();
@@ -288,6 +293,172 @@ fn live_gr_spans_the_client_and_retires_before_the_firmware() {
             .unwrap();
     assert_eq!(t.io.sim.pmu_runs, 1);
     assert!(t.slot.occupied().is_some());
+}
+
+#[test]
+fn live_gr_hands_off_the_final_image_without_sharing_the_old_root() {
+    let mut t = Trial::start();
+    t.bind().unwrap();
+    let before = t.io.zeros;
+    t.io.sim.bar0_window = 0x8400_0042;
+    t.io.sim.golden_behavior = GoldenBehavior::SaveChangesMain;
+    // Attribute, page pool, bundle, last dword of the MAIN allocation.
+    let globals = [ATTRIB, MAIN - 0x23000, MAIN - 0x3000, END - 4];
+    for addr in globals {
+        t.io.sim.vram.insert(addr, 0xa5a5_5a5a);
+    }
+    let saved =
+        t.fw.prepare_gr_channel(&mut t.io, &t.layout, &t.claim)
+            .unwrap();
+    assert_eq!(saved.id(), t.fw.discovery().unwrap().id());
+    assert!(saved.matches(&t.layout, &t.claim));
+    let [bound, nonzero, checksum, retired, zero] = saved.words();
+    assert_eq!((bound, retired, zero), (CURRENT, CURRENT & 0x7fff_ffff, 0));
+    assert_eq!(retired, t.io.sim.gr_cur_ctx);
+    assert_eq!(t.io.sim.bar0_window, 0x8400_0042);
+    assert_eq!(4 * (t.io.zeros - before), GROUP - INSTANCE);
+    assert!(t.io.sim.vram.range(INSTANCE..GROUP).next().is_none());
+    for addr in globals {
+        assert_eq!(t.io.sim.vram.get(&addr), Some(&0xa5a5_5a5a));
+    }
+    assert_eq!(t.io.sim.vram.get(&(MAIN + 0x1000)), Some(&0x1234));
+    assert_eq!(
+        golden_readback_ctx(&mut t.io, MAIN, 0xeb100, |_, _| {}),
+        Ok((nonzero, checksum))
+    );
+    assert_ne!(checksum, 0xff6c_5912);
+    t.methods(&[3, 9, 3, 1]);
+    let writes = t.io.sim.writes;
+    assert!(t
+        .fw
+        .prepare_gr_channel(&mut t.io, &t.layout, &t.claim)
+        .is_err());
+    assert_eq!(t.fw.retire_gr(&mut t.io, &t.layout, &t.claim), Err(-116));
+    assert_eq!(t.fw.stop(&mut t.io), Err(-116));
+    assert_eq!(t.io.sim.writes, writes);
+
+    // The channel owner is responsible for those pages now. Never clear
+    // them a second time or invalidate the old PDB on final image release.
+    t.io.sim.vram.insert(INSTANCE, 0x1234);
+    t.io.sim.golden_tlb_timeout = true;
+    t.io.sim.bar0_window = 0x42;
+    t.fw.finish_gr_channel(&mut t.io, &t.layout, &t.claim, saved)
+        .unwrap();
+    assert_eq!(t.io.sim.bar0_window, 0x42);
+    assert_eq!(t.io.sim.vram.get(&INSTANCE), Some(&0x1234));
+    assert!(t.io.sim.vram.range(ATTRIB..END).next().is_none());
+    assert_eq!(4 * (t.io.zeros - before), GROUP - INSTANCE + END - ATTRIB);
+    t.methods(&[3, 9, 3, 1]);
+    t.fw.stop(&mut t.io).unwrap();
+}
+
+#[test]
+fn live_gr_channel_fails_closed_before_lending_the_tables() {
+    for case in [
+        "power", "switched", "busy", "dirty", "tlb", "drift", "restore",
+    ] {
+        let mut t = Trial::start();
+        t.bind().unwrap();
+        let zeros = t.io.zeros;
+        match case {
+            "power" => t.io.sim.pmc &= !GR_RESET_BIT,
+            "switched" => t.io.sim.golden_behavior = GoldenBehavior::SwitchedAtSave,
+            "busy" => t.io.sim.gr_status_stuck = true,
+            "dirty" => t.io.sim.dirty_read = Some(GROUP - 4),
+            "tlb" => t.io.sim.golden_tlb_timeout = true,
+            "drift" => t.io.drift_on_tables_clear = true,
+            "restore" => t.io.sim.stick_win_restore = true,
+            _ => unreachable!(),
+        }
+        assert!(
+            t.fw.prepare_gr_channel(&mut t.io, &t.layout, &t.claim)
+                .is_err(),
+            "{case}"
+        );
+        if case == "power" {
+            t.methods(&[3]);
+        }
+        if matches!(case, "power" | "switched" | "busy") {
+            assert_eq!(t.io.zeros, zeros);
+            assert!(t.io.sim.vram.contains_key(&(INSTANCE + 0x200)));
+        }
+        assert!(t.io.sim.vram.contains_key(&(MAIN + 0x1c)));
+        t.interrupted();
+    }
+}
+
+#[test]
+fn live_gr_abandoned_channel_keeps_the_image_and_blocks_shutdown() {
+    let mut t = Trial::start();
+    t.bind().unwrap();
+    {
+        let _saved =
+            t.fw.prepare_gr_channel(&mut t.io, &t.layout, &t.claim)
+                .unwrap();
+        // Channel construction failed without a verified retirement.
+    }
+    let writes = t.io.sim.writes;
+    assert_eq!(t.retire(), Err(-116));
+    assert_eq!(t.bind(), Err(-116));
+    assert!(t
+        .fw
+        .prepare_gr_channel(&mut t.io, &t.layout, &t.claim)
+        .is_err());
+    t.no_shutdown();
+    assert!(t.io.sim.vram.contains_key(&(MAIN + 0x1c)));
+    assert_eq!(t.io.sim.writes, writes);
+}
+
+#[test]
+fn live_gr_channel_requires_the_original_claim_and_retired_hardware() {
+    let (stale, heap) = arena(2, 13 << 20);
+    let mut slot = Residency::new();
+    let other = slot.reserve(heap).unwrap();
+    for case in [
+        "claim",
+        "generation",
+        "bound",
+        "busy",
+        "power",
+        "dirty",
+        "restore",
+    ] {
+        let mut t = Trial::start();
+        t.bind().unwrap();
+        let saved =
+            t.fw.prepare_gr_channel(&mut t.io, &t.layout, &t.claim)
+                .unwrap();
+        let zeros = t.io.zeros;
+        let writes = t.io.sim.writes;
+        let mut layout = &t.layout;
+        let mut claim = &t.claim;
+        match case {
+            "claim" => {
+                assert!(layout.matches_claim(&other));
+                claim = &other;
+            }
+            "generation" => layout = &stale,
+            "bound" => t.io.sim.gr_cur_ctx = CURRENT ^ 1,
+            "busy" => t.io.sim.gr_status_stuck = true,
+            "power" => t.io.sim.pmc &= !GR_RESET_BIT,
+            "dirty" => t.io.sim.dirty_read = Some(END - 4),
+            "restore" => t.io.sim.stick_win_restore = true,
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            t.fw.finish_gr_channel(&mut t.io, layout, claim, saved),
+            Err(-116),
+            "{case}"
+        );
+        if matches!(case, "claim" | "generation") {
+            assert_eq!(t.io.sim.writes, writes);
+        }
+        if !matches!(case, "dirty" | "restore") {
+            assert_eq!(t.io.zeros, zeros);
+            assert!(t.io.sim.vram.contains_key(&(MAIN + 0x1c)));
+        }
+        t.interrupted();
+    }
 }
 
 // Exercise the full Linux rows where available, keeping the negative

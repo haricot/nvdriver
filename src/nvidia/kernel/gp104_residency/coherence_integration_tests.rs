@@ -45,6 +45,17 @@ fn gp104_resident_ce_joins_queue_before_returning_prepared_dma() {
     });
 }
 
+#[test]
+fn gp104_resident_terminal_keeps_the_loan_if_either_drain_is_missing() {
+    active_gr_tests::registered(|m, _| {
+        active_gr_tests::with_active(m, |active| {
+            transfer::coherence::tests::producer::exercise_terminal_failure(active, m.mock.pci());
+            Ok(())
+        })
+        .unwrap();
+    });
+}
+
 // The provider models only the exclusive PCI/CCSR admission and independent
 // CE execution/idle observations. The driver owns the page tables, runlist
 // buffers, submissions, preemption, unbind and retirement.
@@ -54,7 +65,7 @@ mod scheduled {
     use activation::Backend;
     use transfer::coherence::{
         ce_owner::{Route, Scheduled},
-        nv_rs_gp104_before_copy,
+        nv_rs_gp104_before_copy, nv_rs_gp104_measure_terminal,
         tests::producer::{Break, Peer},
         Target,
     };
@@ -79,6 +90,8 @@ mod scheduled {
         Preempt,
         Unreadable,
         Submit,
+        LateReply,
+        RouteChanged,
     }
 
     struct Board<'a> {
@@ -86,13 +99,22 @@ mod scheduled {
         peer: Peer,
         base: Option<u64>,
         fault: Fault,
+        terminal: bool,
+        parked: bool,
+        observations: usize,
     }
 
     // SAFETY: all addresses belong to the isolated PCI/DMA fixture.
     unsafe impl Exclusive for Board<'_> {
         fn current(&mut self) -> Result<Port, i32> {
+            assert!(!self.parked, "DMA permission checked after terminal drain");
             self.peer.poll()?;
-            Ok(self.peer.port())
+            self.observations += 1;
+            let mut port = self.peer.port();
+            if self.observations == 2 && self.fault == Fault::RouteChanged {
+                port.tsg += 1;
+            }
+            Ok(port)
         }
         fn bound(&mut self, r: Route, userd: u64) -> Result<(), i32> {
             let instance = r.instance;
@@ -187,17 +209,32 @@ mod scheduled {
                 assert!(samples.is_empty());
                 samples.extend([0; 2]);
                 if self.fault == Fault::None {
-                    samples.extend([0; 2]);
+                    if !self.terminal {
+                        samples.extend([0; 2]);
+                    }
                     assert_eq!(m.runlist_writes.last(), Some(&(0x2274, 5 << 20)));
                 }
             });
             self.peer.stop(r, base)
         }
+        fn park_dma(&mut self, port: Port) -> Result<(), i32> {
+            assert!(self.terminal && !self.parked);
+            assert!(port == self.peer.port());
+            assert!(self.base.is_none());
+            self.peer.check_retired_mappings();
+            self.parked = true;
+            Ok(())
+        }
     }
 
-    fn run(m: &mut Model<'_, '_, '_>, plan: &Plan, fault: Fault) {
-        let peer = active_gr_tests::with_active(m, |a| Ok(Peer::new(a, m.mock.pci(), Break::None)))
-            .unwrap();
+    fn run(m: &mut Model<'_, '_, '_>, plan: &Plan, fault: Fault, terminal: bool) {
+        let failure = if fault == Fault::LateReply {
+            Break::LateReply
+        } else {
+            Break::None
+        };
+        let peer =
+            active_gr_tests::with_active(m, |a| Ok(Peer::new(a, m.mock.pci(), failure))).unwrap();
         let ClaimSource::Registered { held, .. } = &mut m.claim else {
             panic!()
         };
@@ -245,6 +282,9 @@ mod scheduled {
             peer,
             base: None,
             fault,
+            terminal,
+            parked: false,
+            observations: 0,
         };
         let mut copies = 0;
         if fault == Fault::Cursor {
@@ -256,15 +296,23 @@ mod scheduled {
             client: CLIENT,
             channel: CHANNEL,
         };
-        let result = nv_rs_gp104_before_copy(held.get_mut(), plan, target, &mut board, &mut || {
-            copies += 1;
-            m.mock.with(|io| {
-                assert!((start..mark)
-                    .step_by(4)
-                    .all(|a| io.vram.get(&a).copied().unwrap_or(0) == 0));
-            });
-            Ok(())
-        });
+        let result = if terminal {
+            nv_rs_gp104_measure_terminal(held.get_mut(), plan, target, &mut board)
+        } else {
+            nv_rs_gp104_before_copy(held.get_mut(), plan, target, &mut board, &mut || {
+                copies += 1;
+                m.mock.with(|io| {
+                    assert!((start..mark).step_by(4).all(|a| io
+                        .vram
+                        .get(&a)
+                        .copied()
+                        .unwrap_or(0)
+                        == 0));
+                });
+                Ok(())
+            })
+        };
+        assert_eq!(board.parked, terminal);
         let expected = match fault {
             Fault::None => Ok(()),
             Fault::Busy
@@ -274,11 +322,11 @@ mod scheduled {
             | Fault::Engine
             | Fault::Transition
             | Fault::Preempt => Err(-16),
-            Fault::Submit | Fault::Unreadable => Err(-5),
+            Fault::Submit | Fault::Unreadable | Fault::LateReply => Err(-5),
             _ => Err(-116),
         };
         assert_eq!(result, expected, "{fault:?}");
-        assert_eq!(copies, u32::from(fault == Fault::None));
+        assert_eq!(copies, u32::from(!terminal && fault == Fault::None));
         if fault == Fault::Cursor {
             assert_eq!(m.engine.vram_cursor, mark + 4096);
             m.engine.vram_cursor = mark;
@@ -298,8 +346,11 @@ mod scheduled {
                 | Fault::Transition
                 | Fault::Preempt
                 | Fault::Unreadable
+                | Fault::RouteChanged
         ) {
-            board.peer.completed(copies * 2);
+            board
+                .peer
+                .completed(u32::from(matches!(fault, Fault::None | Fault::LateReply)) * 2);
         }
         m.mock.with(|io| {
             assert!(io.read_seq.values().all(|q| q.is_empty()));
@@ -308,7 +359,7 @@ mod scheduled {
                 assert_eq!(writes.len(), 4);
                 assert_eq!(writes[1], (0x2274, 0x0050_0002));
                 assert_eq!(writes[3], (0x2274, 0x0050_0000));
-            } else if fault == Fault::None {
+            } else if matches!(fault, Fault::None | Fault::LateReply) {
                 let idx = usize::from(m.engine.runlist_flip[5]);
                 let a = m.engine.runlist_bufs[5][idx];
                 let b = m.engine.runlist_bufs[5][1 - idx];
@@ -329,7 +380,7 @@ mod scheduled {
         });
     }
 
-    struct During<'a, 'b, 'c>(Model<'a, 'b, 'c>);
+    struct During<'a, 'b, 'c>(Model<'a, 'b, 'c>, bool);
     impl Backend for During<'_, '_, '_> {
         fn binding(&self) -> Option<Binding> {
             self.0.binding()
@@ -356,9 +407,11 @@ mod scheduled {
                     Fault::Volta,
                     Fault::Ccsr,
                     Fault::Submit,
+                    Fault::LateReply,
+                    Fault::RouteChanged,
                     Fault::None,
                 ] {
-                    run(&mut self.0, plan, fault);
+                    run(&mut self.0, plan, fault, self.1);
                 }
                 active_gr_tests::unload(&self.0);
             }
@@ -369,15 +422,24 @@ mod scheduled {
         }
     }
 
-    #[test]
-    fn gp104_resident_ce_uses_private_tables_and_submits_then_withdraws_pascal_list() {
+    fn exercise(terminal: bool) {
         transfer::with_test_cession(|held, layout, pci| {
             let m = Model::registered(held, layout, pci);
-            let mut tx = Transaction::new(compute_plan(layout, MAIN), During(m));
+            let mut tx = Transaction::new(compute_plan(layout, MAIN), During(m, terminal));
             tx.activate().unwrap();
             tx.retire().unwrap();
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn gp104_resident_ce_uses_private_tables_and_submits_then_withdraws_pascal_list() {
+        exercise(false);
+    }
+
+    #[test]
+    fn gp104_resident_terminal_drains_pci_only_after_withdrawal_with_pages_held() {
+        exercise(true);
     }
 }

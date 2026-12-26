@@ -2034,12 +2034,9 @@ impl LiveEngine {
     fn read_ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
         let words = (0..64).map(|index| {
             let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
-            let mut word = 0;
-            if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut word) } == 0 {
-                word
-            } else {
-                u32::MAX
-            }
+            // Keep PTOP on the same checked PCI path as the route masks.
+            // The decoder rejects a missing word or a PRI fault.
+            self.pci_read32_checked(u64::from(offset)).unwrap_or(u32::MAX)
         });
         legacy_fifo::pascal_copy_runlists(words)
     }
@@ -10120,6 +10117,10 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn uses_gp104_ramfc(&self, _gpu: u32) -> bool {
+        self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104)
+    }
+
     fn uses_pre_volta_ramfc(&self, _gpu: u32) -> bool {
         self.arch_mode.is_legacy_8b_runlist()
     }
@@ -11116,10 +11117,32 @@ impl Engine for LiveEngine {
             if entry.buffer_id == 0 && entry.gpu_virt_addr != 0 {
                 // Commit NV_RAMIN_ENGINE_WFI_PTR_LO/HI (0x210/0x214): `_nv027693rm`
                 // writes `(va & !0xfff) | 4` (VIRTUAL=4, VID_MEM=0) and `(va >> 32) & 0xff`,
-                // and `_nv028292rm` sets RAMFC +0xac bit 16 (matching `_nv019334rm`).
+                // GP104 OBJFIFO +0x5a0 selects _nv028289rm (no TARGET write).
+                // Other profiles retain their _nv028292rm sequence.
                 let va = entry.gpu_virt_addr;
                 let lo = ((va as u32) & !0xfff) | 0x4;
                 let hi = ((va >> 32) as u32) & 0xff;
+                if self.uses_gp104_ramfc(_gpu) {
+                    // _nv019334rm: the second pair is selected by
+                    // OBJFIFO+0x7c0=1 even when both pointers coincide.
+                    for _ in 0..2 {
+                        if let Err(rc) = self
+                            .pramin_write32_checked(instance.address + 0x210, lo)
+                            .and_then(|_| self.pramin_write32_checked(instance.address + 0x214, hi))
+                        {
+                            return rc;
+                        }
+                    }
+                    if let Err(rc) = self.flush_bus_checked() {
+                        return rc;
+                    }
+                    if self.pramin_read32_checked(instance.address + 0x210) != Some(lo)
+                        || self.pramin_read32_checked(instance.address + 0x214) != Some(hi)
+                    {
+                        return status::INVALID_STATE;
+                    }
+                    continue;
+                }
                 self.pramin_write32(instance.address + 0x210, lo);
                 self.pramin_write32(instance.address + 0x214, hi);
                 let ramfc_ac = self.pramin_read32(instance.address + 0xac);
@@ -13160,6 +13183,11 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu)?.engine_runlist(gpu, engine)
     }
 
+    fn uses_gp104_ramfc(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|e| e.uses_gp104_ramfc(gpu))
+    }
+
     fn uses_pre_volta_ramfc(&self, gpu: u32) -> bool {
         self.by_gpu(gpu)
             .is_some_and(|e| e.uses_pre_volta_ramfc(gpu))
@@ -14177,6 +14205,10 @@ impl Engine for LiveEnginePool {
 fn default_space_sysmem_pte(phys: u64, read_only: bool, volatile: bool) -> u64 {
     nv_rs_core::mmu::v2_map::encode_v2_pte(phys, 2, 0, read_only, volatile)
 }
+
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[path = "gp104_residency/private_gr.rs"]
+pub(crate) mod gp104_private;
 
 #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
 #[path = "gp104_residency/ce_scheduler.rs"]

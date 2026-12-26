@@ -315,6 +315,7 @@ static struct pci_dev *rebar_vga_default;
 static bool rebar_video_primary;
 static u16 rebar_pci_cmd;
 static bool rebar_cmd_read_fail;
+static int (*rebar_devsta_read)(struct pci_dev *, u16 *);
 static unsigned int rebar_cmd_write_fail_at; /* 1-based PCI_COMMAND write that fails; 0 = none */
 static unsigned int rebar_cmd_writes,rebar_releases,rebar_release_mask,rebar_resize_calls,rebar_assign_calls;
 static int rebar_resize_history[8];
@@ -467,6 +468,10 @@ static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
 #endif
     assert(where == PCI_EXP_DEVSTA);
     *value = p->device_status;
+#ifdef NV_RS_PCI_TEST_REBAR
+    if (rebar_devsta_read)
+        return rebar_devsta_read(p, value);
+#endif
     return p->device_status_read_error;
 }
 #ifdef NV_RS_PCI_TEST_RELAXED_ORDERING

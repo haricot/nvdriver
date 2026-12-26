@@ -1748,9 +1748,19 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
                 unsigned int poll;
                 int rc;
                 for (poll = 0; poll < 500; poll++) {
-                    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &devsta) != 0)
-                        break;
-                    if (!(devsta & PCI_EXP_DEVSTA_TRPND))
+                    rc = pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &devsta);
+#ifdef NV_RS_GP104_PCI
+                    /* A parked GP104 ticket cannot have new traffic. Keep
+                     * draining, but a clean last read cannot undo a lost
+                     * sample or an unexpected transaction on this ticket. */
+                    if (p->gp104_ticket && p->gp104_compute == COMPUTE_HELD) {
+                        if (rc || devsta == U16_MAX)
+                            error = -EIO;
+                        else if (!error && (devsta & PCI_EXP_DEVSTA_TRPND))
+                            error = -EBUSY;
+                    }
+#endif
+                    if (rc || !(devsta & PCI_EXP_DEVSTA_TRPND))
                         break;
                     udelay(100);
                 }
@@ -2199,6 +2209,20 @@ static int gp104_screen_current(struct nv_rs_pci *p)
  * bounds the one internal mapping independently of the GPU page tables. */
 #define GP104_USERD_VA (2ULL << 20)
 #define GP104_USERD_BYTES (4096ULL * 512)
+#define GP104_USERD_ECHO_COUNT 2
+
+/* SD-33/34. KernelGpu lends its single preparation context in place.
+ * The C lease must survive even while the Rust owner holds that loan. */
+static bool gp104_dma_prepared(struct nv_rs_pci *p)
+{
+    return p->dma_users == 1 && p->dma_bits == 32;
+}
+
+static bool gp104_userd_complete(struct nv_rs_pci *p)
+{
+    return p->gp104_userd_mapped_once && !p->bar1 && !p->bar1_length &&
+           !p->gp104_userd_sampled && p->gp104_userd_echoes == GP104_USERD_ECHO_COUNT;
+}
 
 /* Under access, or while the lease is unpublished. The very first
  * suspended generation invalidates this one-shot probe permanently. */
@@ -2251,6 +2275,9 @@ static int gp104_compute_owned(struct nv_rs_pci *p, bool parked)
         return -EIO;
     if (parked && !gp104_dma_parked(sample))
         return -EBUSY;
+    if (parked && (!gp104_dma_prepared(p) ||
+                   (p->gp104_runtime_published && !gp104_userd_complete(p))))
+        return -ESTALE;
     return 0;
 }
 
@@ -2395,14 +2422,17 @@ int nv_rs_pci_gp104_runtime_handoff(struct nv_rs_pci *p)
     return gp104_runtime_prepare(p, true);
 }
 
-static int gp104_compute_lock_cfg(struct nv_rs_pci *p)
+static int gp104_compute_lock_cfg(struct nv_rs_pci *p, bool begin)
 {
     int error;
 
     if (!p->gp104_runtime && p->gp104_compute == COMPUTE_READY &&
         p->gp104_task != (void *)current)
         return -EACCES;
-    if (p->gp104_compute != COMPUTE_READY || !pci_cfg_access_trylock(p->pdev))
+    /* Pre-registration BAR0 reads precede DMA preparation. Neither
+     * transfer nor runtime may begin without that registration. */
+    if (p->gp104_compute != COMPUTE_READY || (begin && !gp104_dma_prepared(p)) ||
+        !pci_cfg_access_trylock(p->pdev))
         return -EBUSY;
     error = gp104_compute_owned(p, false);
     if (error) {
@@ -2422,11 +2452,7 @@ static int gp104_begin(struct nv_rs_pci *p, u64 *token, struct nv_rs_gp104_scree
     if (!p || !p->gp104_ticket || p->gp104_runtime != !!s)
         return -ENODEV;
     mutex_lock(&p->access);
-    if (s && (p->dma_users != 1 || p->dma_bits != 32)) {
-        error = -EBUSY;
-        goto out;
-    }
-    error = gp104_compute_lock_cfg(p);
+    error = gp104_compute_lock_cfg(p, true);
     if (error)
         goto out;
     if (s)
@@ -2499,8 +2525,8 @@ static int gp104_compute_boundary_locked(struct nv_rs_pci *p)
 {
     int error = gp104_compute_access_locked(p);
 
-    if (!error && p->gp104_runtime &&
-        (!gp104_config_bars_current(p->pdev) || !gp104_runtime_display_current(p))) {
+    if (!error && (!gp104_config_bars_current(p->pdev) ||
+                   (p->gp104_runtime && !gp104_runtime_display_current(p)))) {
         gp104_compute_finish_locked(p, false);
         error = -ESTALE;
     }
@@ -2528,7 +2554,7 @@ static int gp104_compute_call(struct nv_rs_pci *p, u64 token, enum gp104_compute
             gp104_compute_finish_locked(p, false);
     } else {
         error = gp104_compute_boundary_locked(p);
-        if (!error && op == GP104_RETIRE && p->bar1)
+        if (!error && op != GP104_CHECK && p->bar1)
             error = -EBUSY;
         if (!error && op != GP104_CHECK) {
             /* The owner never permits MASTER. Verify it and TRPND before
@@ -2537,7 +2563,7 @@ static int gp104_compute_call(struct nv_rs_pci *p, u64 token, enum gp104_compute
             if (error)
                 gp104_compute_finish_locked(p, false);
             else
-                error = gp104_compute_access_locked(p);
+                error = gp104_compute_boundary_locked(p);
         }
         if (!error && op == GP104_RETIRE)
             gp104_compute_finish_locked(p, true);
@@ -2808,7 +2834,7 @@ static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool wr
 #ifdef NV_RS_GP104_PCI
     if (p->gp104_ticket) {
         if (!write && p->gp104_compute == COMPUTE_READY) {
-            error = gp104_compute_lock_cfg(p);
+            error = gp104_compute_lock_cfg(p, false);
             unlock_cfg = !error;
         } else {
             error = gp104_compute_access_locked(p);
@@ -2976,7 +3002,6 @@ void nv_rs_pci_bar1_unmap(struct nv_rs_pci *p)
 #ifdef NV_RS_GP104_PCI
 /* SD-34. Only the two bind_pascal_userd_bar1 samples, in order, within
  * the single private 2 MiB mapping. The generic write API stays closed. */
-#define GP104_USERD_ECHO_COUNT 2
 static bool gp104_userd_sample_matches(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return p->gp104_userd_echoes < GP104_USERD_ECHO_COUNT &&
@@ -3368,9 +3393,7 @@ int nv_rs_pci_publish_runtime_ready(struct nv_rs_pci *p, void (*fn)(void *), voi
 
         mutex_lock(&p->access);
         error = p->gp104_ticket ? gp104_compute_boundary_locked(p) : -ESTALE;
-        if (!error && (p->gp104_runtime_published || p->bar1 ||
-                       !p->gp104_userd_mapped_once ||
-                       p->gp104_userd_echoes != GP104_USERD_ECHO_COUNT))
+        if (!error && (p->gp104_runtime_published || !gp104_userd_complete(p)))
             error = -ESTALE;
         if (!error) {
             p->gp104_runtime_published = true;

@@ -9,6 +9,7 @@ pub(super) mod initial;
 #[derive(Clone, Copy)]
 enum GrBoundary {
     Bind,
+    Channel,
     Retire,
 }
 
@@ -126,6 +127,8 @@ pub(crate) struct Runtime<'a, 'b> {
     secure: Option<Reservation>,
     extension: Option<&'a mut extension::Probe>,
     hold_gr: bool,
+    // Set only by a successful bind on this exclusively borrowed scheduler.
+    bound_control: Option<Owner>,
 }
 
 impl<'a, 'b> Runtime<'a, 'b> {
@@ -155,6 +158,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             secure: None,
             extension: None,
             hold_gr: false,
+            bound_control: None,
         }
     }
 
@@ -517,6 +521,9 @@ impl<'a, 'b> Runtime<'a, 'b> {
             .published(self.token.ok_or(-116)?)
             .map_err(|_| -116)?;
         let (actual, channels) = engine.gp104_memory().map_err(|_| -5)?;
+        if self.bound_control.is_some() {
+            return Err(-116);
+        }
         let state = s.compute.write(Default::default());
         state
             .bind_control(
@@ -531,6 +538,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
         self.generation()?;
         if self.hold_gr {
             self.gr_boundary(guard, engine, GrBoundary::Bind)?;
+            self.bound_control = self.token;
         }
         Ok(())
     }
@@ -544,6 +552,17 @@ impl<'a, 'b> Runtime<'a, 'b> {
             self.gr_boundary(guard, engine, GrBoundary::Retire)?;
         }
         Ok(())
+    }
+
+    // Terminal alternative to finish_gr. Rooted for offline kernel
+    // qualification only. No mode or client can select it on a live GPU.
+    #[inline(never)]
+    pub(crate) fn finish_private_gr(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        engine: &mut LiveEngine,
+    ) -> Result<(), i32> {
+        self.gr_boundary(guard, engine, GrBoundary::Channel)
     }
 
     // Only the first owner can opt into this experiment. Keep all seven
@@ -560,7 +579,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             if let Some(lease) = self.pin.as_ref() {
                 let code = match point {
                     GrBoundary::Bind => 0x62e,
-                    GrBoundary::Retire => 0x62f,
+                    GrBoundary::Channel | GrBoundary::Retire => 0x62f,
                 };
                 crate::adapter_start::gp104_rm_note(lease, code, rc as u32);
             }
@@ -599,7 +618,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             || engine.vram_cursor
                 != match point {
                     GrBoundary::Bind => initial.remaining().end,
-                    GrBoundary::Retire => floor,
+                    GrBoundary::Channel | GrBoundary::Retire => floor,
                 }
         {
             return Err(-116);
@@ -618,6 +637,10 @@ impl<'a, 'b> Runtime<'a, 'b> {
                 }
                 (0x620, 4)
             }
+            GrBoundary::Channel => {
+                words = self.private_channel(guard, engine)?;
+                (0x624, 5)
+            }
             GrBoundary::Retire => {
                 words = self.firmware.gr_firmware().retire_gr(guard, held, claim)?;
                 (0x624, 5)
@@ -632,11 +655,77 @@ impl<'a, 'b> Runtime<'a, 'b> {
             lease,
             match point {
                 GrBoundary::Bind => 0x629,
-                GrBoundary::Retire => 0x62a,
+                GrBoundary::Channel | GrBoundary::Retire => 0x62a,
             },
             pmc,
         );
         Ok(())
+    }
+
+    #[inline(never)]
+    fn private_channel(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        engine: &mut LiveEngine,
+    ) -> Result<[u32; 5], i32> {
+        let lease = self.pin.as_ref().ok_or(-116)?;
+        self.check_stop(lease)?;
+        let token = self.bound_control.take().ok_or(-116)?;
+        if self.token != Some(token) {
+            return Err(-116);
+        }
+        let held = self.layout.as_ref().ok_or(-116)?;
+        let secure = self.secure.as_ref().ok_or(-116)?;
+        let claim = secure.claim.as_ref().ok_or(-116)?;
+        let parked = self.parked.as_ref().ok_or(-116)?;
+        let s = &mut *self.loan.scheduler;
+        let cache = s.cache.published(token).map_err(|_| -116)?;
+        // SAFETY: bind_engine writes compute before issuing bound_control.
+        // This runtime holds the only mutable scheduler loan throughout.
+        let state = unsafe { s.compute.assume_init_ref() };
+        let attrib = self.firmware.live_attrib_bytes().ok_or(-116)?;
+        let saved = self
+            .firmware
+            .gr_firmware()
+            .prepare_gr_channel(guard, held, claim)?;
+        let buffers = state
+            .private_buffers(held, claim, &saved, self.firmware.discovery()?, attrib)
+            .map_err(|_| -116)?;
+        let words = saved.words();
+        crate::rmapi_engine::gp104_private::cycle(
+            engine,
+            &buffers,
+            held.binding().projection.internal().start,
+            |e, point| {
+                current(lease)?;
+                if !lease.matches_pci(e.pci)
+                    || !state.private_lists_match(cache.owner(), &e.runlist_bufs)
+                {
+                    return Err(-116);
+                }
+                parked.verify_live_gr(
+                    &mut Access {
+                        lease,
+                        io: guard.gp104_residency_io().1,
+                        ticket: None,
+                    },
+                    &cache,
+                    &mut s.scratch,
+                    &s.topology,
+                )?;
+                if point == crate::rmapi_engine::gp104_private::Boundary::Withdrawn {
+                    // SAFETY: this is the pinned worker's exclusive PCI
+                    // ticket. Both runlist buffers and GR are still owned.
+                    status(unsafe { nv_rs_pci_gp104_runtime_drain(lease.pci_token()) })?;
+                }
+                current(lease)
+            },
+        )?;
+        self.generation()?;
+        self.firmware
+            .gr_firmware()
+            .finish_gr_channel(guard, held, claim, saved)?;
+        Ok(words)
     }
 
     // The pre-ACR WPR and PMU snapshot is comparable only after unload.

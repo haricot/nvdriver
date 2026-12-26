@@ -5,6 +5,57 @@
 use super::*;
 use crate::{gpu::gp104_compute::Layout, rmapi::gp10x_layout::USER_GRANULE};
 
+/// One verified FECS image and its globals, borrowed from the original
+/// secure claim. The temporary instance and its page tables are gone.
+/// This is not a scheduler grant. Dropping it leaves shutdown blocked.
+#[must_use]
+pub struct SavedGr<'claim> {
+    claim: &'claim Claim,
+    id: CaptureId,
+    words: [u32; 5],
+}
+
+impl SavedGr<'_> {
+    pub fn id(&self) -> CaptureId {
+        self.id
+    }
+
+    pub fn matches(&self, held: &Layout, claim: &Claim) -> bool {
+        core::ptr::eq(self.claim, claim)
+            && self.id == held.binding().id
+            && held.matches_claim(claim)
+    }
+
+    /// Bound instance, final MAIN nonzero word count and checksum, retired
+    /// instance, and the zero readback of the temporary tables only.
+    pub fn words(&self) -> [u32; 5] {
+        self.words
+    }
+}
+
+enum Scrub {
+    All,
+    Tables,
+    Image,
+}
+
+fn channel_powered(io: &mut impl AcrIo) -> bool {
+    rd(io, gr_golden::PMC_ENABLE) == Ok(PMC_OFF | SEC2_RESET_BIT | GR_RESET_BIT)
+}
+
+impl Scrub {
+    fn retired(&self, io: &mut impl AcrIo) -> bool {
+        // SD-34: both sides of the channel lifetime must still have GR
+        // powered and idle, in addition to the invalid current instance.
+        if !matches!(self, Self::All)
+            && (!channel_powered(io) || !matches!(rd(io, GR_STATUS), Ok(status) if status & 1 == 0))
+        {
+            return false;
+        }
+        gr_is_retired(io)
+    }
+}
+
 // _nv039556rm selects VID in 64 KiB units. The lock excludes other
 // selectors. Confirm each change before the first aperture access, then
 // return the exact original selector even on failure. MAIN is opaque data.
@@ -146,9 +197,81 @@ impl Firmware {
         let geometry = self.resident_layout(held, claim);
         let l = geometry.as_ref().map_err(|&rc| rc)?;
         self.enter(Phase::Resident)?;
-        let result = scoped(io, |io| l.retire(io, self.report.fecs_context_bytes))?;
+        let result = scoped(io, |io| {
+            let words = l.save_and_unload(io, self.report.fecs_context_bytes)?;
+            l.clear_retired(io, Scrub::All)?;
+            Ok(words)
+        })?;
         self.phase = Phase::Retired;
         Ok(result)
+    }
+
+    /// With the lists parked, save and retire the temporary FECS instance
+    /// before its pages can be reused by the private channel. Hold the same
+    /// exclusion, power and allocator generation until finish_gr_channel.
+    #[inline(never)]
+    pub fn prepare_gr_channel<'claim>(
+        &mut self,
+        io: &mut impl AcrIo,
+        held: &Layout,
+        claim: &'claim Claim,
+    ) -> Result<SavedGr<'claim>, i32> {
+        let geometry = self.resident_layout(held, claim);
+        self.enter(Phase::Resident)?;
+        let l = geometry.as_ref().map_err(|&rc| rc)?;
+        let bytes = self.report.fecs_context_bytes;
+        if !channel_powered(io) {
+            return Err(-116);
+        }
+        let words = scoped(io, |io| {
+            let mut words = l.save_and_unload(io, bytes)?;
+            // The ordinary save (01) may legitimately update MAIN after
+            // method 09. Validate the final image *before* dropping the
+            // mappings, then read it back again through physical PRAMIN.
+            let Ok(GoldenObservation::Saved { nonzero, checksum }) =
+                l.sample_main(io, bytes, false)
+            else {
+                return Err(-116);
+            };
+            l.clear_retired(io, Scrub::Tables)?;
+            if golden_readback_ctx(io, l.ctx_phys, bytes, |_, _| {}).ok()
+                != Some((nonzero, checksum))
+                || !Scrub::Tables.retired(io)
+            {
+                return Err(-116);
+            }
+            words[1] = nonzero;
+            words[2] = checksum;
+            Ok(words)
+        })?;
+        self.phase = Phase::Saved;
+        Ok(SavedGr {
+            claim,
+            id: held.binding().id,
+            words,
+        })
+    }
+
+    /// The caller has withdrawn the channel, retired its root, and verified
+    /// the parked FIFO under the same powered guard. Never invalidate the
+    /// old FECS root here. Its address may have been reused by the channel.
+    #[inline(never)]
+    pub fn finish_gr_channel(
+        &mut self,
+        io: &mut impl AcrIo,
+        held: &Layout,
+        claim: &Claim,
+        saved: SavedGr<'_>,
+    ) -> Result<(), i32> {
+        let geometry = self.resident_layout(held, claim);
+        self.enter(Phase::Saved)?;
+        let l = geometry.as_ref().map_err(|&rc| rc)?;
+        if !saved.matches(held, claim) {
+            return Err(-116);
+        }
+        scoped(io, |io| l.clear_retired(io, Scrub::Image))?;
+        self.phase = Phase::Retired;
+        Ok(())
     }
 }
 
@@ -225,7 +348,7 @@ impl GoldenScratchLayout {
     }
 
     #[inline(never)]
-    fn retire(&self, io: &mut impl AcrIo, bytes: u32) -> Result<[u32; 5], i32> {
+    fn save_and_unload(&self, io: &mut impl AcrIo, bytes: u32) -> Result<[u32; 5], i32> {
         self.bound(io)?;
         self.verify_instance(io)?;
         let mut gr = self.guarded(io);
@@ -261,13 +384,12 @@ impl GoldenScratchLayout {
             return Err(-116);
         }
         self.verify_instance(io)?;
-        self.clear_retired(io)?;
         Ok([current, nonzero, checksum, retired, 0])
     }
 
     #[inline(never)]
-    fn clear_retired(&self, io: &mut impl AcrIo) -> Result<(), i32> {
-        if !gr_is_retired(io) {
+    fn clear_retired(&self, io: &mut impl AcrIo, part: Scrub) -> Result<(), i32> {
+        if !part.retired(io) {
             return Err(-116);
         }
         // Exactly two contiguous spans. Leave the gap for group/method
@@ -277,13 +399,22 @@ impl GoldenScratchLayout {
             (self.inst_phys, end),
             (self.attrib_phys, self.ctx_phys + self.ctx_alloc),
         ];
+        let spans = match part {
+            Scrub::All => &spans[..],
+            Scrub::Tables => &spans[..1],
+            Scrub::Image => &spans[1..],
+        };
         let mut pr = PraminCursor::new(io);
-        for (start, end) in spans {
+        for &(start, end) in spans {
             pr.zero_range(start, end - start).map_err(|_| -5)?;
         }
-        flush_fb_and_invalidate_tlb_root(io, self.pde3).map_err(|_| -5)?;
+        match part {
+            Scrub::Image => flush_fb_only(io),
+            Scrub::All | Scrub::Tables => flush_fb_and_invalidate_tlb_root(io, self.pde3),
+        }
+        .map_err(|_| -5)?;
         let mut pr = PraminCursor::new(io);
-        for (mut start, end) in spans {
+        for &(mut start, end) in spans {
             while start < end {
                 if pr.read32(start) != Ok(0) {
                     return Err(-116);
@@ -291,7 +422,7 @@ impl GoldenScratchLayout {
                 start += 4;
             }
         }
-        if !gr_is_retired(io) {
+        if !part.retired(io) {
             return Err(-116);
         }
         Ok(())
