@@ -225,6 +225,18 @@ fn gp104_maxq_resident_startup_stays_in_the_original_boot_heap() {
     let resident = maxq_arena(13 << 20);
     let boot = compute_plan(control, MAIN);
     let live = compute_plan(resident, MAIN);
+    let (fecs, _) = fixture::discovery(resident.binding(), MAIN);
+    let group = resident.resident_buffers(&live, ATTRIB).unwrap().group.1;
+    assert_eq!(group.start, 0x1_fe22_c000);
+    assert_eq!(
+        resident.projected_group_start(&fecs, ATTRIB),
+        Some(group.start)
+    );
+    assert_eq!(resident.projected_group_start(&fecs, 0), None);
+    assert_eq!(resident.projected_group_start(&fecs, 0x52_7400), None);
+    assert_eq!(control.projected_group_start(&fecs, ATTRIB), None);
+    let (foreign, _) = fixture::discovery(control.binding(), MAIN);
+    assert_eq!(resident.projected_group_start(&foreign, ATTRIB), None);
     let a = boot.allocations();
     let b = live.allocations();
     assert_eq!(resident.userd(), control.userd());

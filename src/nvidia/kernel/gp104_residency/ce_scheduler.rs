@@ -19,7 +19,7 @@ use nv_rs_core::{
     gpu::gp10x_activation::Plan,
     mmu::v2_map::{encode_v2_pte, PAGE_4K as PAGE},
     rmapi::{channel::PageDir, channel_image::PdbWords},
-    uvm::interface_dispatch::UVM_HW_PDE0_WINDOW_BASE as VA,
+    uvm::interface_dispatch::{UvmPageDirectoryRoot, UVM_HW_PDE0_WINDOW_BASE as VA},
 };
 
 // One private RAMIN page, PDE3/2/1, two pages for PDE0 and one
@@ -69,8 +69,13 @@ fn checked(st: super::NvStatus) -> Result<(), i32> {
 #[derive(Clone, Copy)]
 struct Space(u64);
 impl Space {
-    fn root(self) -> u64 {
-        self.0 + PAGE
+    // RAMIN and every private table come from the same VRAM grant.
+    // Carry the aperture to both consumers (see upstream #2764).
+    fn root(self) -> UvmPageDirectoryRoot {
+        UvmPageDirectoryRoot {
+            phys: self.0 + PAGE,
+            vidmem: true,
+        }
     }
 
     // _nv040762rm, _nv040768rm, _nv040766rm and _nv040781rm.
@@ -93,7 +98,7 @@ impl Space {
         let pte = |offset| encode_v2_pte(base + offset, 2, 0, false, true);
         // VA is the aligned start of the UVM PDE0 window. Both entries
         // live under one small-page PDE. USERD is never mapped here.
-        let top = self.root();
+        let top = self.root().phys;
         [
             (top, single(top + PAGE)),
             (top + PAGE, single(top + 2 * PAGE)),
@@ -137,7 +142,7 @@ impl Space {
 
     fn flush(self, e: &mut LiveEngine) -> Result<(), i32> {
         e.flush_bus_checked().map_err(|_| -5)?;
-        e.flush_tlb_checked(self.root()).map_err(|_| -5)
+        e.flush_tlb_for_root_checked(self.root()).map_err(|_| -5)
     }
 
     #[inline(never)]
@@ -186,11 +191,12 @@ fn ramfc(
 }
 
 fn directory(r: Route) -> PdbWords {
+    let root = Space(r.instance).root();
     PdbWords::new(
         &PageDir {
-            address: Space(r.instance).root(),
+            address: root.phys,
             entries: 0,
-            sysmem: false,
+            sysmem: !root.vidmem,
         },
         false,
     )
@@ -581,5 +587,20 @@ unsafe impl Scheduled for Scheduler<'_, '_> {
         self.base = None;
         self.phase = Phase::Removed;
         Ok(())
+    }
+}
+
+#[test]
+fn gp104_extension_ce_private_root_carries_vidmem_even_above_512_mib() {
+    // _nv040941rm uses bit 1 of the low word for system memory.
+    for instance in [0x1_fe21_7000, 0x3000_0000] {
+        let space = Space(instance);
+        let root = space.root();
+        assert_eq!(root.phys, space.entries(0)[0].0);
+        let ops = LiveEngine::pascal_tlb_invalidate_ops(root);
+        assert!(
+            matches!(ops[0], super::MmioOp::Write32 { reg: 0x100cb8, val }
+            if val == (((instance + PAGE) >> 12) as u32) << 4)
+        );
     }
 }

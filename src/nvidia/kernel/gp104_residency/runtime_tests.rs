@@ -41,6 +41,10 @@ unsafe impl FirmwareOwner for NoLaunch {
     ) -> Result<(), i32> {
         panic!("no graphics launch in this test")
     }
+    fn live_attrib_bytes(&self) -> Option<u32> {
+        None
+    }
+
     fn discovery(&self) -> Result<&Discovery, i32> {
         Err(-95)
     }

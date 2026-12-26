@@ -1900,6 +1900,23 @@ def rm_client():
         sys.path.pop(0)
 
 
+RM_RUNTIME_MODES = ("gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension")
+RM_RECORDS = {mode: mode.removeprefix("gp104-") + ".json" for mode in ("gp104-rm-attach", *RM_RUNTIME_MODES)}
+
+
+def rm_record(read, mode):
+    """Reject mixed clients and duplicate JSON keys, including profile and worker identity."""
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate RM client field")
+        return fields
+
+    if any(read(name) for other, name in RM_RECORDS.items() if other != mode):
+        raise ValueError("mixed RM clients")
+    return json.loads(read(RM_RECORDS[mode]), object_pairs_hook=unique)
+
+
 def rm_verdict(read, messages, events):
     """Require one BAR0-backed GPU open and a completed user client cycle."""
     result = dict(RM_PCI_ATTACH="FAIL", RM_RUNTIME_ACTIVATION="NON_ATTEINT",
@@ -1915,7 +1932,7 @@ def rm_verdict(read, messages, events):
             or any(read(name) for name in ("detached", "claims", "console", "lsfm"))):
         return result, False
     try:
-        data = json.loads(read("rm-attach.json"))
+        data = rm_record(read, "gp104-rm-attach")
         rm_client().validate(data)
     except ValueError:
         return result, False
@@ -2147,9 +2164,31 @@ def rm_scrub_wpr(notes, result, *, quarantine=False, live=False):
     return True
 
 
-def rm_quarantined_stop(tail, context, result, *, wpr_return):
+def rm_return_changes(words, rc, *, protection_only=False):
+    """Decode one complete report_changes sequence, or reject it as a whole."""
+    if words and (len(words) % 2 or rc != -116):
+        return None
+    detail = {}
+    previous = -1
+    for i in range(0, len(words), 2):
+        before = re.fullmatch(r"bringup note 4c5202([0-9a-f]{2}) ([0-9a-f]{8})", words[i])
+        after = re.fullmatch(r"bringup note 4c5203([0-9a-f]{2}) ([0-9a-f]{8})", words[i + 1])
+        if not before or not after or before[1] != after[1] or before[2] == after[2]:
+            return None
+        index = int(before[1], 16)
+        if protection_only and index < len(RM_SAMPLE_WORDS):
+            return None
+        # The second comparison only runs if the first one matched.
+        if not previous < index < len(RM_RESTORE_WORDS) or 0 <= previous < len(RM_SAMPLE_WORDS) <= index:
+            return None
+        detail["RM_ECART_" + RM_RESTORE_WORDS[index]] = f"{before[2]} {after[2]}"
+        previous = index
+    return detail
+
+
+def rm_quarantined_stop(tail, context, result, *, wpr_return, extension_passed=None):
     """Preserve verified kernel milestones even when the last close fails."""
-    if len(tail) < 2 or (wpr_return and len(tail) == 2):
+    if len(tail) < 2 or ((wpr_return or extension_passed is not None) and len(tail) == 2):
         return
     failed = re.fullmatch(re.escape(f"nvidia_rs {BDF}: nvidia_rs: ") +
                           r"runtime worker teardown failed \((-[1-9][0-9]{0,3})\); GPU session quarantined",
@@ -2165,11 +2204,19 @@ def rm_quarantined_stop(tail, context, result, *, wpr_return):
         if not stage or _signed_i32(int(stage[2], 16)) != int(failed[1]):
             return
         step = int(stage[1], 16)
-        # The WPR return pair is emitted only after the parked check (7).
-        if not 0 < step < len(RM_RESTORE_STEPS) or (wpr_return and step <= 7):
+        if not 0 < step < len(RM_RESTORE_STEPS):
+            return
+        words = tail[:-3]
+        # The second PRAMIN pass is still in the parked stage, but follows
+        # any WPR realignment. A later stage requires both success words.
+        if extension_passed is not None and extension_passed != (step > 7):
+            return
+        if "RM_EXTENSION_RC" in result:
+            if step != 7 or words or int(failed[1]) != result["RM_EXTENSION_RC"]:
+                return
+        elif wpr_return and step <= 7:
             return
         detail["RM_RESTITUTION_ETAPE"] = RM_RESTORE_STEPS[step]
-        words = tail[:-3]
         # A refused PMU receipt can carry the two final reset observations.
         # They precede the parked-list comparison and have no baseline here.
         if step == 6 and words:
@@ -2195,22 +2242,12 @@ def rm_quarantined_stop(tail, context, result, *, wpr_return):
                     return
                 detail.update(RM_WPR_ECHO_DECHARGEMENT=unload[1], RM_WPR_ECHO_SUSPENSION=parked[1])
                 words = words[:-2]
-        if words and (len(words) % 2 or step not in (7, 10) or failed[1] != "-116"):
+        if words and step not in (7, 10):
             return
-        previous = -1
-        for i in range(0, len(words), 2):
-            before = re.fullmatch(r"bringup note 4c5202([0-9a-f]{2}) ([0-9a-f]{8})", words[i])
-            after = re.fullmatch(r"bringup note 4c5203([0-9a-f]{2}) ([0-9a-f]{8})", words[i + 1])
-            if not before or not after or before[1] != after[1] or before[2] == after[2]:
-                return
-            index = int(before[1], 16)
-            if "RM_WPR_ECHO_SUSPENSION" in detail and index < len(RM_SAMPLE_WORDS):
-                return
-            # The second comparison only runs if the first one matched.
-            if not previous < index < len(RM_RESTORE_WORDS) or 0 <= previous < len(RM_SAMPLE_WORDS) <= index:
-                return
-            detail["RM_ECART_" + RM_RESTORE_WORDS[index]] = f"{before[2]} {after[2]}"
-            previous = index
+        changes = rm_return_changes(words, int(failed[1]), protection_only="RM_WPR_ECHO_SUSPENSION" in detail)
+        if changes is None:
+            return
+        detail.update(changes)
 
     result.update(RM_PUBLICATION="CONFIRMEE", RM_DESACTIVATION="CONFIRMEE", RM_RUNTIME_STOP="ECHEC",
                   RM_RESTITUTION="NON_CONFIRMEE", RM_QUARANTAINE="OUI", RM_KERNEL_RC=failed[1],
@@ -2239,7 +2276,25 @@ def rm_reserve_window(notes, base, result):
     return True
 
 
-def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False):
+def rm_extension_error(rows, key, phase, result):
+    """Return the number of failure notes consumed before the independent stop checks."""
+    markers = [i for i, row in enumerate(rows) if row.startswith("bringup note 4c52061")]
+    if len(markers) != 1:
+        return 0
+    index = markers[0]
+    error = re.fullmatch(rf"bringup note 4c52{key:04x} ([0-9a-f]{{8}})", rows[index])
+    if not error or not -4095 <= (rc := _signed_i32(int(error[1], 16))) < 0:
+        return 0
+    # probe_extension ends in verify_quiescent without a PMU echo. It may
+    # report changed fields before the errno, never an unload echo conflict.
+    changes = rm_return_changes(rows[:index], rc)
+    if changes is None:
+        return 0
+    result.update(RM_EXTENSION_PRAMIN="ECHEC", RM_EXTENSION_ETAPE=phase, RM_EXTENSION_RC=rc, **changes)
+    return index + 1
+
+
+def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_extension=False):
     """Cross-check the pinned module's messages, worker and completed client.
 
     Only the new 4c52 steps belong to the initial RM path. The earlier
@@ -2254,6 +2309,8 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False):
         # This profile has no legacy archives without post-scrub witnesses.
         live = True
         result["RM_RESERVATION_13MIO"] = "NON_CONFIRMEE"
+    if test_extension:
+        result.update(RM_EXTENSION_PRAMIN="NON_CONFIRME", RM_EXTENSION_RESTAURATION="NON_CONFIRMEE")
 
     def step(n, value=0):
         return f"bringup note 4c52{n:04x} {value:08x}"
@@ -2305,6 +2362,11 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False):
                     window.append((int(note[1], 16), int(note[2], 16)))
                 else:
                     bad_window = True
+        elif (test_extension and sequence and msg.startswith("bringup note ")
+              and (sequence[-1] in (step(3), wpr_pair[1])
+                   or sequence[-1].startswith(("bringup note 4c52061", "bringup note 4c470315 ")))):
+            # An unrelated device note must not split the PRAMIN or GR observations.
+            return result, False
 
     if not (has_wpr or bad_window) and sequence == [*start, "gp104 rm first open rc=-95"]:
         rm_scrub_refusal(window, result)
@@ -2312,8 +2374,6 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False):
     # if all cursor and VPR notes were lost.
     refusal = sequence == [*start, "gp104 rm first open rc=-116"]
     if (live or has_wpr) and (bad_window or not rm_scrub_wpr(window, result, quarantine=refusal, live=live)):
-        return result, False
-    if context is None or not valid_fecs_size(context):
         return result, False
 
     def sample(n, value):
@@ -2333,11 +2393,36 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False):
     if reserve_compute and not rm_reserve_window(window, base, result):
         return result, False
     pages = [step(0x601, base >> 12), step(0x602, end >> 12)] if reserve_compute else []
+    prefix = [*start, step(2), *addresses(0x320, shadow, end, protected, code), *pages, step(3)]
+    if sequence[:len(prefix)] != prefix:
+        return result, False
+    sequence = sequence[len(prefix):]
+    projection = []
+    after = []
+    if test_extension:
+        # Skip the first 64 KiB granule and all 8 MiB of the boot reservation.
+        # Each pass samples one 64-byte line per remaining granule.
+        first, limit = base + (1 << 16), end - (8 << 20)
+        granules = (limit - first) >> 16
+        tested = granules * 64
+        before = [step(0x610, first >> 12), step(0x611, limit >> 12),
+                  step(0x612, granules), step(0x613, tested)]
+        if sequence[:len(before)] != before:
+            rm_extension_error(sequence, 0x61e, "AVANT_ACR", result)
+            return result, False
+        sequence = sequence[len(before):]
+        after = [step(0x614, granules), step(0x615, tested)]
+        # GX501VIK only. Match the current FECS word, the observed topology
+        # and the group bound from the descending resident allocation plan.
+        # These are sizing observations, never a promoted GR channel.
+        if context != 0xeb100:
+            return result, False
+        projection = [step(0x616, 0x40f800), step(0x617, 0x1fe22c)]
+    if context is None or not valid_fecs_size(context):
+        return result, False
     expected = [
-        *start, step(2),
-        *addresses(0x320, shadow, end, protected, code), *pages, step(3),
         sample(0x328, 0), sample(0x310, 0), *addresses(0x312, protected, code - 1),
-        step(4, context), sample(0x7a, 1), sample(0x7b, 0),
+        *projection, step(4, context), sample(0x7a, 1), sample(0x7b, 0),
         sample(0x72, 0x73c10001), sample(0x72, 0x73c10002),
         sample(0x73, 0x8c3efffe), sample(0x73, 0x8c3efffd), sample(0x75, 0x10000200),
         step(5), step(6),
@@ -2354,24 +2439,38 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False):
             return result, False
         wpr_return.update(RM_WPR_ECHO_DECHARGEMENT="00fffe02", RM_WPR_POSITION_RESTITUEE_FIN=0)
         tail = tail[2:]
-    if tail != [step(7), RM_STOP]:
+    if tail != [*after, step(7), RM_STOP]:
         if result.get("RM_VPR_REVALIDATION") == "CONFIRMEE":
-            rm_quarantined_stop(tail, context, result, wpr_return=wpr_return)
+            passed = None
+            if test_extension:
+                passed = tail[:len(after)] == after
+                if passed:
+                    tail = tail[len(after):]
+                else:
+                    consumed = rm_extension_error(tail, 0x61f, "APRES_RM", result)
+                    tail = tail[consumed:]
+            rm_quarantined_stop(tail, context, result, wpr_return=wpr_return, extension_passed=passed)
         return result, False
     markers = {"identity": "verified", "rm-closed": "verified", "rm-apertures": "runtime",
                "claims": "0 1 3", "detached": BDF, "fb.aperture": f"3 {0xc1000000} {0xc17e8fff}"}
-    client, other = ("rm-reserve.json", "rm-runtime.json") if reserve_compute else ("rm-runtime.json", "rm-reserve.json")
     if (any(read(key) != val for key, val in markers.items())
-            or any(read(name) for name in ("lsfm", "console", "rm-attach.json", other))):
+            or any(read(name) for name in ("lsfm", "console"))):
         return result, False
     try:
-        data = json.loads(read(client))
-        rm_client().validate_runtime(data, reserve_compute=reserve_compute)
+        client = rm_client()
+        mode, _ = client.selected_profile(True, reserve_compute, test_extension)
+        data = rm_record(read, mode)
+        client.validate_runtime(data, reserve_compute=reserve_compute, test_extension=test_extension)
     except ValueError:
         return result, False
     if reserve_compute:
         result.update(RM_RESERVATION_13MIO="PASS", RM_RESERVATION_DEBUT=f"{base:#x}",
                       RM_RESERVATION_FIN_EXCLUE=f"{end:#x}")
+    if test_extension:
+        result.update(RM_EXTENSION_PRAMIN="PASS", RM_EXTENSION_GRANULES=f"{granules}/{granules}",
+                      RM_EXTENSION_OCTETS_PAR_MOTIF=tested, RM_EXTENSION_MOTIFS="2/2",
+                      RM_EXTENSION_RESTAURATION="PASS", RM_GR_ATTRIB_OCTETS="0x40f800",
+                      RM_GR_GROUPE_PROJETE="0x1fe22c000", RM_GR_RESIDENCE="NON_ETABLIE")
     result.update(RM_RUNTIME_ACTIVATION="PASS", RM_GPU_ID=f"0x{data['gpu_id']:08x}",
                   RM_WORKER_PID=data["workers"][1][0]["pid"], RM_CLIENT_IN_USE="0 1 0",
                   RM_CLIENT_CLOSE="PASS", RM_RUNTIME_STOP="PASS", DISPLAY_HANDOFF="PASS",
@@ -2389,12 +2488,15 @@ def verdict(directory, mode, *, live=False):
 
     result = dict.fromkeys(FIELDS, "NON_ATTEINT")
     lines = read("kernel.log").splitlines()
-    if mode in ("gp104-rm-runtime", "gp104-rm-reserve"):
-        return rm_runtime_verdict(read, lines, live=live, reserve_compute=mode == "gp104-rm-reserve")
+    if mode in RM_RUNTIME_MODES:
+        return rm_runtime_verdict(read, lines, live=live, reserve_compute=mode != "gp104-rm-runtime",
+                                  test_extension=mode == "gp104-rm-extension")
     messages = [m[1] for line in lines if (m := PREFIX.search(line))]
     events = [m for m in messages if m.startswith(("gp104 ", "bringup note 4c47"))]
     if mode == "gp104-rm-attach":
         return rm_verdict(read, messages, events)
+    if any(m.startswith("bringup note 4c52061") for m in messages):
+        return result, False
     probe = [m for m in events if m.startswith("gp104 ")]
     notes = [(int(m[1], 16), int(m[2], 16)) for msg in events if (m := NOTE.fullmatch(msg))]
     ordered = events[:len(probe)] == probe and len(events) == len(probe) + len(notes)

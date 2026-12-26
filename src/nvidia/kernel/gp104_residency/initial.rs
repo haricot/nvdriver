@@ -324,6 +324,8 @@ pub(super) struct Slot {
     inventory: MaybeUninit<Inventory<'static>>,
     firmware: MaybeUninit<firmware::MaxqFirmware>,
     owner: MaybeUninit<Deposit>,
+    test_extension: bool,
+    extension: extension::Probe,
 }
 
 impl Slot {
@@ -404,6 +406,9 @@ impl Slot {
         // failures leave it in place with all other device resources.
         owner.pin = Some(unsafe { self.early_pin.assume_init_read() });
         owner.pci = self.pci;
+        if self.test_extension {
+            owner.extension = Some(&mut self.extension);
+        }
         owner.stage()?;
         crate::adapter_start::gp104_rm_note(lease, 2, 0);
         Ok(owner)
@@ -437,7 +442,7 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
     }
     let arena = match reserve_compute {
         0 => InitialArena::Control,
-        1 => InitialArena::ReserveCompute,
+        1 | 3 => InitialArena::ReserveCompute,
         _ => return -22,
     };
     if ISSUED.swap(true, Ordering::AcqRel) {
@@ -445,12 +450,13 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
     }
     // SAFETY: unique module-lifetime writer. All-zero is valid for the
     // raw pointer, empty region tables, uninitialized slots, u32 samples
-    // and fifo::Storage. Construct the ledger in place before borrowing.
+    // and fifo::Storage, false flag and byte-only probe. Construct the ledger in place before borrowing.
     let slot = unsafe {
         let p = (&raw mut SLOT).cast::<Slot>();
         (&raw mut (*p).ledger).write(probe::Ledger::new());
         &mut *p
     };
+    slot.test_extension = reserve_compute == 3;
     // SAFETY: verified, pinned firmware. Do not retain pointers into the
     // probe's Linux firmware handles or emit an out-of-line kernel copy.
     for (dst, src) in [
@@ -532,6 +538,25 @@ pub(in super::super) fn exercise_initial(
     }
     assert!(layout.binding().projection.preflight(0xeb100).is_ok());
     owner.reserve(lease)?;
+    {
+        // SAFETY: host fixture only, outside the register lock.
+        let mut guard = unsafe { lease.lock_register_io()? };
+        let slot = guard.gp104_residency_io().0;
+        let claim = owner.secure.as_ref().unwrap().claim.as_ref().unwrap();
+        let held = owner.layout.as_ref().unwrap();
+        assert!(slot.extension_range(claim, held, true).is_err());
+        let range = slot.extension_range(claim, held, false);
+        match arena {
+            InitialArena::Control => assert!(range.is_err()),
+            InitialArena::ReserveCompute => assert_eq!(
+                range.unwrap(),
+                Range {
+                    start: arena.span().start + USER_GRANULE,
+                    end: InitialArena::Control.span().start,
+                }
+            ),
+        }
+    }
     assert!(owner
         .loan
         .inventory

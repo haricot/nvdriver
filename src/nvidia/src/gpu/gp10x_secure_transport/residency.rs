@@ -184,6 +184,37 @@ impl Residency {
             .ok_or(Error::Foreign)
     }
 
+    /// SD-34. Only the internal extension of this exact installed claim.
+    /// The caller must additionally hold the PCI and parked FIFO guards.
+    pub fn extension_range(
+        &mut self,
+        claim: &Claim,
+        layout: &crate::gpu::gp104_compute::Layout,
+        after_unload: bool,
+    ) -> Result<Range, Error> {
+        use crate::gpu::{
+            gp104_acr_lifecycle::MaxqAcrReservation, gp104_vram_check::GP104_STAGE_BASE,
+        };
+        let phase = if after_unload {
+            Phase::UnloadStaged
+        } else {
+            Phase::Reserved
+        };
+        if self.active(claim)?.phase != phase || self.window.recovery_required() {
+            return Err(Error::Sequence);
+        }
+        if self.last_generation != layout.binding().id.generation.get() {
+            return Err(Error::StaleCapture);
+        }
+        if !layout.maxq_transfer() || !layout.matches_claim(claim) {
+            return Err(Error::Geometry);
+        }
+        Ok(Range {
+            start: claim.graphics().internal().start,
+            end: GP104_STAGE_BASE - MaxqAcrReservation::BOOT_BYTES,
+        })
+    }
+
     /// The caller verifies engine quiescence before reusing the shared code VA.
     pub fn stage<G>(
         &mut self,

@@ -2,7 +2,7 @@
 
 The x86-64 envelopes are those of tools/check_rmapi_binary.py (580.178.04).
 The attached device and IN_USE lifetime are checked against the replacement's
-GpuTable and Node. In both runtime trials, first open also waits for
+GpuTable and Node. In each runtime trial, first open also waits for
 the parked control worker. The caller must separately check its kernel
 stop message because close(2) cannot report the result of the final fput.
 """
@@ -36,7 +36,7 @@ gp104_protection_diagnostic gp104_pmu_observe gp104_dma_observe
 gp104_scan_observe gp104_surface_observe gp104_schedule_window
 gp104_nvdec_observe gp104_nvdec_capacity gp104_nvdec_qualify gp104_nvdec_scrub
 gp104_vram_check gp104_acr_check gp104_fecs_check gp104_golden_check
-gp104_residency_check gp104_rm_reserve_compute""".split()
+gp104_residency_check gp104_rm_reserve_compute gp104_rm_test_extension""".split()
 PARAMETERS = dict.fromkeys(OFF, "N")
 PARAMETERS.update(gp104_rm_attach_check="Y", pci_target=BDF, bringup="0",
                   driver_version=VERSION, strict_version_check="Y", gsp_abi="580",
@@ -45,6 +45,7 @@ RUNTIME_PARAMETERS = dict(PARAMETERS, gp104_rm_attach_check="N", gp104_rm_runtim
                           gp104_rm_initial="Y", runtime_engines="Y",
                           gp104_display_handoff="Y", gp104_nvdec_scrub="Y")
 RESERVE_PARAMETERS = dict(RUNTIME_PARAMETERS, gp104_rm_reserve_compute="Y")
+EXTENSION_PARAMETERS = dict(RESERVE_PARAMETERS, gp104_rm_test_extension="Y")
 PF_KTHREAD = 0x00200000  # include/linux/sched.h
 
 
@@ -65,10 +66,13 @@ def valid_client(handle):
     return type(handle) is int and handle >> 20 == 0xc1d and handle != 0xc1d0f000
 
 
-def selected_profile(runtime, reserve_compute):
+def selected_profile(runtime, reserve_compute, test_extension=False):
     """The caller selects a profile independently of the observed module or JSON."""
-    require(type(runtime) is bool and type(reserve_compute) is bool
-            and (runtime or not reserve_compute), "invalid profile")
+    require(type(runtime) is bool and type(reserve_compute) is bool and type(test_extension) is bool
+            and (runtime or not reserve_compute) and (reserve_compute or not test_extension),
+            "invalid profile")
+    if test_extension:
+        return "gp104-rm-extension", EXTENSION_PARAMETERS
     if reserve_compute:
         return "gp104-rm-reserve", RESERVE_PARAMETERS
     if runtime:
@@ -76,9 +80,9 @@ def selected_profile(runtime, reserve_compute):
     return "gp104-rm-attach", PARAMETERS
 
 
-def profile(runtime=False, reserve_compute=False):
+def profile(runtime=False, reserve_compute=False, test_extension=False):
     """Check cached PCI identity, apertures and active Laboratory configuration."""
-    _, parameters = selected_profile(runtime, reserve_compute)
+    _, parameters = selected_profile(runtime, reserve_compute, test_extension)
     require(os.geteuid() == 0 and not int(Path("/proc/sys/kernel/tainted").read_text()) & 128,
             "root and healthy kernel required")
     args = Path("/proc/cmdline").read_text().split()
@@ -251,9 +255,9 @@ def validate(data):
         require(json.dumps(data[key]) == json.dumps(value), key)
 
 
-def validate_runtime(data, reserve_compute=False):
+def validate_runtime(data, reserve_compute=False, test_extension=False):
     """Validate the client's worker observations and all original control replies."""
-    expected, _ = selected_profile(True, reserve_compute)
+    expected, _ = selected_profile(True, reserve_compute, test_extension)
     require(type(data) is dict and type(data.get("schema")) is int and data["schema"] == 2
             and data.get("profile") == expected, "runtime profile")
     record = data.copy()
@@ -268,7 +272,7 @@ def validate_runtime(data, reserve_compute=False):
     validate(record)
 
 
-def measure(runtime=False, reserve_compute=False):
+def measure(runtime=False, reserve_compute=False, test_extension=False):
     def stage(label):
         if runtime:
             print(f"GP104_RM_STAGE={label}", file=sys.stderr, flush=True)
@@ -279,9 +283,9 @@ def measure(runtime=False, reserve_compute=False):
         data["workers"].append(workers)
         return identity
 
-    name, _ = selected_profile(runtime, reserve_compute)
+    name, _ = selected_profile(runtime, reserve_compute, test_extension)
     stage("profile")
-    initial = profile(runtime, reserve_compute)
+    initial = profile(runtime, reserve_compute, test_extension)
     irq, revision, bar0 = initial
     require(0 <= irq <= 0xffff and 0 <= revision < 255, "PCI metadata")
     if runtime:
@@ -317,7 +321,7 @@ def measure(runtime=False, reserve_compute=False):
 
         probed()
         attached(0)
-        require(profile(runtime, reserve_compute) == initial, "changed before attach")
+        require(profile(runtime, reserve_compute, test_extension) == initial, "changed before attach")
         if runtime:
             data.update(schema=2, profile=name, workers=[])
             sample(False)
@@ -354,9 +358,9 @@ def measure(runtime=False, reserve_compute=False):
         attached(0)
         probed()
         data["freed"].append(free(fd, client, 0, client))
-    require(profile(runtime, reserve_compute) == initial, "changed after detach")
+    require(profile(runtime, reserve_compute, test_extension) == initial, "changed after detach")
     if runtime:
-        validate_runtime(data, reserve_compute)
+        validate_runtime(data, reserve_compute, test_extension)
     else:
         validate(data)
     stage("complete")
@@ -364,8 +368,9 @@ def measure(runtime=False, reserve_compute=False):
 
 
 def main(args):
-    require(args in ([], ["--runtime"], ["--runtime", "--reserve-compute"]), "unexpected arguments")
-    data = measure(runtime=bool(args), reserve_compute=len(args) == 2)
+    options = ["--runtime", "--reserve-compute", "--test-extension"]
+    require(args == options[:len(args)], "unexpected arguments")
+    data = measure(runtime=bool(args), reserve_compute=len(args) >= 2, test_extension=len(args) == 3)
     print(json.dumps(data, sort_keys=True))
 
 

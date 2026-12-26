@@ -117,10 +117,10 @@ class RuntimeReport(unittest.TestCase):
                       "fb.aperture": "3 3238002688 3246297087",
                       "rm-runtime.json": json.dumps(self.data)}
 
-    def verdict(self, lines, *, live=False, reserve_compute=False, **override):
+    def verdict(self, lines, *, live=False, reserve_compute=False, test_extension=False, **override):
         files = {**self.files, **override}
         return report.rm_runtime_verdict(lambda k: files.get(k, ""), lines, live=live,
-                                         reserve_compute=reserve_compute)
+                                         reserve_compute=reserve_compute, test_extension=test_extension)
 
     def reserve_log(self):
         boot = transcript()
@@ -129,6 +129,210 @@ class RuntimeReport(unittest.TestCase):
         return [*boot[:7], *scrub_window(witnesses=True, pmc_echo=0x08000000),
                 *boot[7:begin], *pair, *boot[begin:-2],
                 restore_note(0x500, 0x00fffe02), restore_note(0x501, 0), *boot[-2:]]
+
+    def extension_log(self):
+        lines = self.reserve_log()
+        start = lines.index(restore_note(3, 0)) + 1
+        lines[start:start] = [restore_note(0x610, 0x001fe210), restore_note(0x611, 0x001fe700),
+                              restore_note(0x612, 0x4f), restore_note(0x613, 0x13c0)]
+        gr = lines.index(restore_note(4, 0xeb100))
+        lines[gr:gr] = [restore_note(0x616, 0x40f800), restore_note(0x617, 0x1fe22c)]
+        lines[-2:-2] = [restore_note(0x614, 0x4f), restore_note(0x615, 0x13c0)]
+        return lines
+
+    def extension_verdict(self, lines, **override):
+        files = {"rm-runtime.json": "", "rm-extension.json": json.dumps(dict(self.data, profile="gp104-rm-extension"))}
+        result, ok = self.verdict(lines, reserve_compute=True, test_extension=True, **{**files, **override})
+        self.assertEqual(result["COHERENCE_CUDA"], "NON_MESUREE")
+        if not ok:
+            self.assertNotEqual(result["RM_EXTENSION_PRAMIN"], "PASS")
+            self.assertNotEqual(result["RM_EXTENSION_RESTAURATION"], "PASS")
+            self.assertEqual(result["RM_RESERVATION_13MIO"], "NON_CONFIRMEE")
+            self.assertEqual(result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
+            for name in ("RM_EXTENSION_GRANULES", "RM_EXTENSION_OCTETS_PAR_MOTIF",
+                         "RM_EXTENSION_MOTIFS", "LISTES_RESTITUEES"):
+                self.assertNotIn(name, result)
+        return result, ok
+
+    def test_extension_requires_its_own_record_and_the_full_reservation(self):
+        lines = self.extension_log()
+        mode = "gp104-rm-extension"
+        for name, value in self.files.items():
+            if name != "rm-runtime.json":
+                (self.path / name).write_text(value)
+        (self.path / "kernel.log").write_text("\n".join(lines))
+        record = self.path / "rm-extension.json"
+        self.assertFalse(report.verdict(self.path, mode)[1])
+        record.write_text(json.dumps(dict(self.data, profile=mode)))
+        result, ok = report.verdict(self.path, mode, live=True)
+        self.assertTrue(ok)
+        self.assertEqual(result["RM_GR_ATTRIB_OCTETS"], "0x40f800")
+        self.assertEqual(result["RM_GR_GROUPE_PROJETE"], "0x1fe22c000")
+        self.assertEqual(result["RM_GR_RESIDENCE"], "NON_ETABLIE")
+        self.assertFalse(self.extension_verdict(
+            [restore_note(4, 0xeb200) if r == restore_note(4, 0xeb100) else r for r in lines])[1])
+        self.assertEqual({k: v for k, v in result.items() if k.startswith("RM_EXTENSION_")}, {
+            "RM_EXTENSION_PRAMIN": "PASS", "RM_EXTENSION_GRANULES": "79/79",
+            "RM_EXTENSION_OCTETS_PAR_MOTIF": 5056, "RM_EXTENSION_MOTIFS": "2/2",
+            "RM_EXTENSION_RESTAURATION": "PASS"})
+        for key in ("RM_RESERVATION_13MIO", "RM_RUNTIME_ACTIVATION", "RM_RUNTIME_STOP", "RM_CLIENT_CLOSE"):
+            self.assertEqual(result[key], "PASS")
+        self.assertEqual(result["LISTES_RESTITUEES"], "7/7")
+        self.assertEqual(result["RM_SCRUB_LISTES_RESTITUEES"], "7/7")
+        self.assertEqual(result["COHERENCE_CUDA"], "NON_MESUREE")
+        for other in ("attach", "runtime", "reserve"):
+            with self.subTest(other=other):
+                self.assertFalse(report.verdict(self.path, "gp104-rm-" + other)[1])
+                self.assertFalse(self.extension_verdict(lines, **{f"rm-{other}.json": "{}"})[1])
+                wrong = json.dumps(dict(self.data, profile="gp104-rm-" + other))
+                self.assertFalse(self.extension_verdict(lines, **{"rm-extension.json": wrong})[1])
+        duplicate = '{"profile":"gp104-rm-runtime",' + record.read_text()[1:]
+        self.assertFalse(self.extension_verdict(lines, **{"rm-extension.json": duplicate})[1])
+        for key in ("rm-extension.json", "rm-closed", "rm-apertures", "identity", "detached", "claims", "fb.aperture"):
+            self.assertFalse(self.extension_verdict(lines, **{key: ""})[1])
+        self.assertFalse(self.extension_verdict(self.reserve_log())[1])
+        self.assertFalse(self.extension_verdict(lines[:7] + lines[lines.index(restore_note(2, 0)):])[1])
+        for line in (restore_note(0x601, 0x1fe200), restore_note(0x602, 0x1fef00), sample(0xd5b, 1),
+                     sample(0xeb4, 1), sample(0xe0f, 0x1e00), sample(0x328, 0), restore_note(7, 0), lines[-1]):
+            self.assertFalse(self.extension_verdict([s for s in lines if s != line])[1])
+
+    def test_extension_requires_both_exact_passes_at_their_respective_boundaries(self):
+        lines = self.extension_log()
+        # A cursor already in position needs no 500/501 correction.
+        self.assertTrue(self.extension_verdict(lines[:-6] + lines[-4:])[1])
+        self.assertFalse(self.extension_verdict(lines[:-6] + lines[-4:-2] + lines[-6:-4] + lines[-2:])[1])
+        for i, line in enumerate(lines):
+            if "4c52061" not in line:
+                continue
+            with self.subTest(line=line):
+                changed = line[:-1] + f"{int(line[-1], 16) ^ 1:x}"
+                for replacement in ([], [line, line], [line + "0"], [changed],
+                                    [sample(0x123, 0), line], [line, sample(0x123, 0)]):
+                    self.assertFalse(self.extension_verdict(lines[:i] + replacement + lines[i + 1:])[1])
+                other = lines[:i] + lines[i + 1:]
+                for j in range(len(other) + 1):
+                    if j != i:
+                        self.assertFalse(self.extension_verdict(other[:j] + [line] + other[j:])[1])
+        self.assertFalse(self.extension_verdict(lines[:-2] + teardown_failure()[-2:])[1])
+
+    def test_extension_pass_errors_never_award_restoration_or_imply_quarantine(self):
+        lines = self.extension_log()
+        start = lines.index(restore_note(3, 0)) + 1
+        prefix = lines[:start]
+        refusal = PREFIX + "gp104 rm first open rc=-5"
+        result, ok = self.extension_verdict(prefix + [restore_note(0x61e, -5), refusal])
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_EXTENSION_PRAMIN"], "ECHEC")
+        self.assertEqual(result["RM_EXTENSION_ETAPE"], "AVANT_ACR")
+        self.assertEqual(result["RM_EXTENSION_RC"], -5)
+        self.assertEqual(result["RM_KERNEL_RC"], "-5")
+        self.assertNotIn("RM_QUARANTAINE", result)
+
+        failure = restore_note(0x61f, -116)
+        close = teardown_failure()[-2:]
+        for parked in (lines[:-6], lines[:-4]):
+            result, ok = self.extension_verdict(parked + [failure, restore_note(0x107, -116), *close])
+            self.assertFalse(ok)
+            self.assertEqual(result["RM_EXTENSION_PRAMIN"], "ECHEC")
+            self.assertEqual(result["RM_EXTENSION_ETAPE"], "APRES_RM")
+            self.assertEqual(result["RM_EXTENSION_RC"], -116)
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            self.assertEqual(result["RM_RESTITUTION_ETAPE"], "LISTES_SUSPENDUES")
+            for tail in ([], [restore_note(0x107, -5), *close], [restore_note(0x108, -116), *close],
+                         [restore_note(0x107, -5), *teardown_failure(-5)[-2:]], lines[-2:]):
+                result, ok = self.extension_verdict(parked + [failure] + tail)
+                self.assertFalse(ok)
+                self.assertNotIn("RM_QUARANTAINE", result)
+        for key, preceding in ((0x61e, prefix), (0x61f, lines[:-4])):
+            for invalid in (0, 5, -4096):
+                result, ok = self.extension_verdict(preceding + [restore_note(key, invalid)])
+                self.assertFalse(ok)
+                self.assertNotIn("RM_EXTENSION_RC", result)
+            duplicate = restore_note(key, -5)
+            for invalid in ([duplicate, duplicate], [restore_note(key ^ 1, -5)], [duplicate + "0"]):
+                result, ok = self.extension_verdict(preceding + invalid)
+                self.assertFalse(ok)
+                self.assertNotIn("RM_EXTENSION_RC", result)
+
+        # A later drain failure is independently diagnosable only after both passes.
+        drain = [restore_note(0x108, -116), *close]
+        result, ok = self.extension_verdict(lines[:-2] + drain)
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+        self.assertEqual(result["RM_RESTITUTION_ETAPE"], "DRAIN_PCI")
+        self.assertNotIn("RM_EXTENSION_RC", result)
+        self.assertNotIn("RM_QUARANTAINE", self.extension_verdict(lines[:-4] + drain)[0])
+
+    def test_extension_final_parked_comparisons_precede_the_pass_errno(self):
+        lines = self.extension_log()
+        start = lines.index(restore_note(3, 0)) + 1
+        refusal = PREFIX + "gp104 rm first open rc=-116"
+        stop = [restore_note(0x107, -116), *teardown_failure()[-2:]]
+        for changes, expected in (
+                ([restore_note(0x203, 0x20), restore_note(0x303, 0x10),
+                  restore_note(0x204, 0), restore_note(0x304, 1)],
+                 {"RM_ECART_PMU_CPUCTL": "00000020 00000010", "RM_ECART_PMU_DMACTL": "00000000 00000001"}),
+                ([restore_note(0x20c, 0), restore_note(0x30c, 2)],
+                 {"RM_ECART_WPR_POSITION": "00000000 00000002"})):
+            for prefix, error, phase, trailer in (
+                    (lines[:start], 0x61e, "AVANT_ACR", [refusal]),
+                    (lines[:-6], 0x61f, "APRES_RM", stop),
+                    (lines[:-4], 0x61f, "APRES_RM", stop)):
+                with self.subTest(error=error, length=len(prefix), expected=expected):
+                    result, ok = self.extension_verdict([*prefix, *changes, restore_note(error, -116), *trailer])
+                    self.assertFalse(ok)
+                    self.assertEqual(result["RM_EXTENSION_ETAPE"], phase)
+                    self.assertEqual(result["RM_EXTENSION_RC"], -116)
+                    self.assertEqual(result["RM_KERNEL_RC"], "-116")
+                    self.assertEqual({k: v for k, v in result.items() if k.startswith("RM_ECART_")}, expected)
+                    if error == 0x61f:
+                        self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+                        self.assertEqual(result["RM_RESTITUTION_ETAPE"], "LISTES_SUSPENDUES")
+                    else:
+                        self.assertNotIn("RM_QUARANTAINE", result)
+
+    def test_extension_refuses_inconsistent_comparisons_and_unload_echoes(self):
+        lines = self.extension_log()
+        start = lines.index(restore_note(3, 0)) + 1
+        baseline = [restore_note(0x203, 0x20), restore_note(0x303, 0x10)]
+        protection = [restore_note(0x20c, 0), restore_note(0x30c, 2)]
+        echoes = [restore_note(0x502, 0x08000000), restore_note(0x503, 0x00fffe02)]
+        for changed in (baseline[:1], baseline[::-1], baseline * 2, baseline + protection,
+                        protection + baseline, [baseline[0], protection[1]], echoes, protection + echoes):
+            for prefix, error, trailer in (
+                    (lines[:start], 0x61e, [PREFIX + "gp104 rm first open rc=-116"]),
+                    (lines[:-6], 0x61f, [restore_note(0x107, -116), *teardown_failure()[-2:]])):
+                with self.subTest(changed=changed, error=error):
+                    result, ok = self.extension_verdict([*prefix, *changed, restore_note(error, -116), *trailer])
+                    self.assertFalse(ok)
+                    self.assertNotIn("RM_EXTENSION_RC", result)
+                    self.assertNotIn("RM_QUARANTAINE", result)
+                    self.assertFalse(any(k.startswith("RM_ECART_") for k in result))
+        # A failed read cannot establish either a comparison or an echo mismatch.
+        for impossible in (baseline, protection, echoes):
+            result, ok = self.extension_verdict([*lines[:-6], *impossible, restore_note(0x61f, -5),
+                                                 restore_note(0x107, -5), *teardown_failure(-5)[-2:]])
+            self.assertFalse(ok)
+            self.assertNotIn("RM_EXTENSION_RC", result)
+            self.assertNotIn("RM_QUARANTAINE", result)
+        # Echo conflict belongs to the earlier PMU check, before pass B starts.
+        result, ok = self.extension_verdict([*lines[:-6], *protection, *echoes,
+                                             restore_note(0x107, -116), *teardown_failure()[-2:]])
+        self.assertFalse(ok)
+        self.assertEqual(result["RM_WPR_ECHO_SUSPENSION"], "00fffe02")
+        self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+        self.assertNotIn("RM_EXTENSION_RC", result)
+
+    def test_extension_evidence_cannot_be_replayed_as_a_legacy_profile(self):
+        for reserve, lines in ((False, transcript()), (True, self.reserve_log())):
+            files = ({"rm-runtime.json": "", "rm-reserve.json": json.dumps(dict(self.data, profile="gp104-rm-reserve"))}
+                     if reserve else {})
+            self.assertTrue(self.verdict(lines, reserve_compute=reserve, **files)[1])
+            self.assertFalse(self.verdict(lines, reserve_compute=reserve, **files, **{"rm-extension.json": "{}"})[1])
+            for key in (*range(0x610, 0x618), 0x61e, 0x61f):
+                with self.subTest(reserve=reserve, key=key):
+                    extra = restore_note(key, -5 if key >= 0x61e else 0)
+                    self.assertFalse(self.verdict(lines + [extra], reserve_compute=reserve, **files)[1])
 
     def test_only_the_explicit_reserve_profile_accepts_both_physical_pages(self):
         lines = self.reserve_log()

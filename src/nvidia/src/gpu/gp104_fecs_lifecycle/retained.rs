@@ -85,6 +85,7 @@ pub struct Firmware {
     queues: Option<Queues>,
     report: FecsTrialReport,
     discovery: Option<Discovery>,
+    attrib_bytes: Option<u32>,
 }
 
 impl Firmware {
@@ -97,6 +98,7 @@ impl Firmware {
             queues: None,
             report: FecsTrialReport::empty(),
             discovery: None,
+            attrib_bytes: None,
         }
     }
 
@@ -191,7 +193,10 @@ impl Firmware {
         let report = &mut self.report;
         validate_nonctx(nonctx).map_err(FecsStageError::errno)?;
         enable_gr(io, report).map_err(FecsStageError::errno)?;
-        init_gr_nonctx(io, nonctx, report).map_err(FecsStageError::errno)?;
+        let topo = init_gr_nonctx(io, nonctx, report).map_err(FecsStageError::errno)?;
+        // Reuse the topology already read by nonctx. No additional MMIO,
+        // scratch allocation, or fallback to a previous Golden trial.
+        self.attrib_bytes = topo.pascal_topology().ok().map(|(_, _, bytes)| bytes);
         self.queues = Some(sec2_ls_and_bootstrap(io, report).map_err(FecsStageError::errno)?);
         let arena = projection.internal();
         start_fecs_and_discover(io, arena.end - arena.start, report)
@@ -200,6 +205,11 @@ impl Firmware {
             .map_err(|_| -22)?;
         self.phase = Phase::Live;
         Ok(())
+    }
+
+    pub fn live_attrib_bytes(&self) -> Option<u32> {
+        self.discovery().ok()?;
+        self.attrib_bytes
     }
 
     pub fn discovery(&self) -> Result<&Discovery, i32> {

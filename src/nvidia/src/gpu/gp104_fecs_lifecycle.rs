@@ -3070,6 +3070,7 @@ mod tests {
                 continue;
             }
             result.unwrap();
+            assert_eq!(owner.live_attrib_bytes(), Some(0x52_7400));
             let d = owner.discovery().unwrap();
             assert_eq!(d.id(), binding.id);
             assert_eq!(d.allocations().projection(), projection);
@@ -3081,6 +3082,7 @@ mod tests {
             assert_eq!(sim.pmu_runs, 0);
             owner.stop(&mut sim).unwrap();
             assert!(sim.sec2_ls_unload_seen && owner.discovery().is_err());
+            assert_eq!(owner.live_attrib_bytes(), None);
             assert_eq!(sim.pmc, PMC_OFF);
             if case == 6 {
                 sim.wpr_sel = 2;

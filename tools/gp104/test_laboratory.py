@@ -56,48 +56,88 @@ class Laboratory(unittest.TestCase):
     def write(self, name, text):
         (self.directory / name).write_text(text)
 
+    def test_rm_commands_reject_mixed_profiles(self):
+        source = Path(__file__).with_name("laboratory.sh").read_text()
+        start = source.index('case "$mode" in')
+        # Simulate the unprivileged selector only. Never invoke Laboratory.
+        check = """
+            mode=$1
+            start_user() { echo "selected $mode"; }
+            fail() { echo "$*"; exit 17; }
+        """ + source[start:source.index("phase=$mode", start)].replace("EUID", "1000")
+        for mode in ("gp104-rm-attach", "gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension"):
+            for extra in ([], ["gp104-rm-reserve"], ["gp104-rm-extension"], ["--test-extension"]):
+                result = subprocess.run(["bash", "-euc", check, "mock", mode, *extra],
+                                        cwd=self.directory, text=True, capture_output=True, timeout=4)
+                self.assertEqual(result.returncode, 17 if extra else 0, (mode, extra, result.stdout, result.stderr))
+                self.assertEqual(f"selected {mode}" in result.stdout, not extra)
+
     def test_worker_consumes_only_this_reservation_consent(self):
         source = Path(__file__).with_name("laboratory.sh").read_text()
         start = source.index('verified_live || fail "Missing isolated control"')
+        attempts = source[source.index('for prior in "$dir"/*.attempt'):source.index('if [[ $phase == control ]]')]
         # Isolate the worker checks from the service, live probe and journal.
         check = """
             mode=$1 dir=. run=run head=head digest=digest
             fail() { echo "$*"; exit 17; }
             verified_live() { return 0; }
             sync() { :; }
-        """ + source[start:source.index('out=$(mktemp', start)]
+        """ + attempts + source[start:source.index('out=$(mktemp', start)]
 
         def verify(profile, expected):
             result = subprocess.run(["bash", "-euc", check, "mock", "gp104-rm-" + profile],
                                     cwd=self.directory, text=True, capture_output=True, timeout=4)
             self.assertEqual(result.returncode, expected, (profile, result.stdout, result.stderr))
 
-        record = "run head digest\n"
-        marker = self.directory / "rm-reserve.confirmed"
-        runtime = self.directory / "rm-runtime.confirmed"
-        attempt = self.directory / "rm-reserve.attempt"
-        verify("reserve", 17)
-        runtime.write_text(record)
-        verify("reserve", 17)
-        verify("runtime", 0)
-        marker.write_text(record)
-        verify("reserve", 17)
-        verify("runtime", 17)
-        runtime.unlink()
-        verify("runtime", 17)
-        verify("attach", 17)
-        old = marker.rename(self.directory / "previous.confirmed")
-        marker.symlink_to(old)
-        verify("reserve", 17)
-        marker.unlink()
-        for field in ("run", "head", "digest"):
-            marker.write_text(record.replace(field, "old"))
-            verify("reserve", 17)
-        self.assertFalse(attempt.exists())
-        marker.write_text(record)
-        verify("reserve", 0)
-        self.assertTrue(marker.samefile(attempt))
-        verify("reserve", 17)
+        def record(profile):
+            return f"run head digest gp104-rm-{profile}\n"
+
+        profiles = ("runtime", "reserve", "extension")
+        for profile in profiles:
+            marker = self.directory / f"rm-{profile}.confirmed"
+            attempt = marker.with_suffix(".attempt")
+            verify(profile, 17)
+            for other in profiles:
+                if profile == other:
+                    continue
+                # Neither renaming a consent nor presenting two approvals
+                # can authorize a different worker on this boot.
+                marker.write_text(record(other))
+                verify(profile, 17)
+                marker.write_text(record(profile))
+                verify(other, 17)
+                peer = self.directory / f"rm-{other}.confirmed"
+                peer.write_text(record(other))
+                verify(profile, 17)
+                verify(other, 17)
+                peer.unlink()
+            verify("attach", 17)
+            old = marker.rename(self.directory / "previous.confirmed")
+            marker.symlink_to(old)
+            verify(profile, 17)
+            marker.unlink()
+            for field in ("run", "head", "digest"):
+                marker.write_text(record(profile).replace(field, "old"))
+                verify(profile, 17)
+            for bad in ("run head digest\n", record(profile) + "\n"):
+                marker.write_text(bad)
+                verify(profile, 17)
+            self.assertFalse(attempt.exists())
+            marker.write_text(record(profile))
+            verify(profile, 0)
+            if profile in ("reserve", "extension"):
+                self.assertTrue(marker.samefile(attempt))
+                verify(profile, 17)
+                marker.unlink()
+                for other in profiles:
+                    replacement = self.directory / f"rm-{other}.confirmed"
+                    replacement.write_text(record(other))
+                    verify(other, 17)
+                    replacement.unlink()
+                verify("attach", 17)
+                attempt.unlink()
+            else:
+                marker.unlink()
 
     def check_resources(self):
         with contextlib.redirect_stdout(io.StringIO()):

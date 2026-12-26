@@ -12,8 +12,9 @@ class InitialProbe(unittest.TestCase):
     def test_firmware_admission_and_unwind(self):
         source = SOURCE.read_text()
         params = re.findall(r"^static bool gp104_[a-z_]+;$", source, re.M)
-        self.assertIn("static bool gp104_rm_reserve_compute;", params)
-        self.assertIn("module_param(gp104_rm_reserve_compute, bool, 0400);", source)
+        for flag in ("gp104_rm_reserve_compute", "gp104_rm_test_extension"):
+            self.assertIn(f"static bool {flag};", params)
+            self.assertIn(f"module_param({flag}, bool, 0400);", source)
         admit = re.search(r"error = nv_rs_gp104_initial_admit\([^;]+\);", source)
         self.assertIsNotNone(admit)
         code = FIXTURE + "\n".join(params) + "\n" + SELECTED.replace("INITIAL_ADMIT", admit[0])
@@ -91,8 +92,18 @@ static bool nv_rs_gp104_protection_diagnostic(void) { return protection; }
 #define nv_rs_gpu_pm_quarantine_state(x) 0
 #define nv_rs_pci_gp104_handoff_allowed(x) 1
 #define gp104_dispatch(x) (++dispatched, dispatch_error)
+#ifndef NV_RS_PCI_TEST_EDU
+static bool gp104_blocked;
+static void *gp104_pending;
+static int gp104_loan_lock, loan_checks;
+#define mutex_lock(lock) do { assert(!*(lock)); *(lock) = 1; loan_checks++; } while (0)
+#define mutex_unlock(lock) do { assert(*(lock)); *(lock) = 0; } while (0)
+#endif
 static int request_firmware_direct(const struct firmware **out, const char *name, int *dev) {
     (void)dev;
+#ifndef NV_RS_PCI_TEST_EDU
+    assert(!gp104_loan_lock);
+#endif
     int n = requested++;
     assert(n < 3);
     assert(!strcmp(name, ((const char *[]){"nvidia-rs/580.178.04/gp104-nvdec-prod.bin",
@@ -132,9 +143,9 @@ static int gp104_scrubber_image(const struct firmware *fw) {
 
 SELECTED = r"""
 static int nv_rs_gp104_initial_admit(struct pci_dev *p, void *lease, int ls, int scrubber,
-                                     unsigned int reserve_compute) {
+                                     unsigned int initial_mode) {
     assert(p && lease && ls == 2 && scrubber == 3);
-    assert(reserve_compute == (unsigned int)gp104_rm_reserve_compute);
+    assert(initial_mode == (gp104_rm_test_extension ? 3u : gp104_rm_reserve_compute ? 1u : 0u));
     return failure == 7 ? -EIO : 0;
 }
 static int nv_rs_probe_selected(struct pci_dev *p, struct gp104_images *fw) {
@@ -158,54 +169,84 @@ CHECKS = r"""
 
 int main(void) {
     struct pci_dev p = {0};
-    assert(!gp104_rm_reserve_compute);
+    assert(!gp104_rm_reserve_compute && !gp104_rm_test_extension);
 #ifdef NV_RS_PCI_TEST_EDU
     (void)gp104_other_paths;
     (void)dispatch_error;
-    gp104_rm_reserve_compute = true;
-    assert(nv_rs_probe(&p, NULL) == -EINVAL);
-    gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = true;
-    assert(nv_rs_probe(&p, NULL) == -EINVAL);
+    for (unsigned mode = 1; mode < 4; mode++) {
+        gp104_rm_reserve_compute = !!(mode & 1);
+        gp104_rm_test_extension = !!(mode & 2);
+        gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = false;
+        assert(nv_rs_probe(&p, NULL) == -EINVAL);
+        gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = true;
+        assert(nv_rs_probe(&p, NULL) == -EINVAL);
+    }
     assert(!dispatched && !called && !requested && !pins);
 #else
     int n = 0;
-    for (unsigned i = 0; i < 192; i++) {
-        gp104_rm_initial = i < 128;
-        gp104_rm_reserve_compute = i >= 64;
+    for (unsigned i = 0; i < 512; i++) {
+        gp104_rm_initial = !(i & 256);
+        gp104_rm_reserve_compute = !!(i & 64);
+        gp104_rm_test_extension = !!(i & 128);
+        if (!gp104_rm_initial && !gp104_rm_reserve_compute && !gp104_rm_test_extension)
+            continue;  /* Ordinary transfer, attach and lab controls follow. */
         runtime = !!(i & 1);
         gp104_nvdec_scrub = !!(i & 2);
         engines = !!(i & 4);
         gp104_display_handoff = !!(i & 8);
         setup = !!(i & 16);
         gp104_nvdec_qualify = !!(i & 32);
-        dispatched = requested = called = released = stage = 0;
+        loan_checks = dispatched = requested = called = released = stage = 0;
         int rc = nv_rs_probe(&p, NULL);
-        if (i == 15 || i == 79) {
-            assert(!rc && dispatched == 1 && called == 1 && with_images && requested == 3 && released == 14);
+        if (i == 15 || i == (15 | 64) || i == (15 | 64 | 128)) {
+            assert(!rc && called == 1 && with_images && requested == 3 && released == 14);
+            assert(dispatched == !gp104_rm_test_extension && loan_checks == gp104_rm_test_extension);
         } else {
-            assert(rc == -EINVAL && !dispatched && !called && !requested && !released);
+            assert(rc == -EINVAL && !dispatched && !loan_checks && !called && !requested && !released);
         }
-        assert(!pins);
+        assert(!pins && !gp104_loan_lock);
         n++;
     }
     gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = true;
+    gp104_rm_reserve_compute = gp104_rm_test_extension = true;
     setup = gp104_nvdec_qualify = false;
+    bool *conflicts[] = {&gp104_vram_check, &gp104_residency_check, &gp104_golden_check,
+                         &gp104_dma_observe, &gp104_schedule_window, &protection};
+    for (unsigned i = 0; i < sizeof(conflicts) / sizeof(*conflicts); i++) {
+        *conflicts[i] = true;
+        assert(nv_rs_probe(&p, NULL) == -EINVAL && !dispatched && !loan_checks && !called && !requested);
+        *conflicts[i] = false;
+    }
     pci_target = "*";
     assert(nv_rs_probe(&p, NULL) == -EINVAL && !dispatched && !called && !requested);
     pci_target = pci_name(&p);
+    gp104_pending = &p;
+    assert(nv_rs_probe(&p, NULL) == -EBUSY && !dispatched && !called && !requested);
+    gp104_pending = NULL;
+    gp104_blocked = true;
+    assert(nv_rs_probe(&p, NULL) == -EBUSY && !dispatched && !called && !requested);
+    assert(loan_checks == 2 && !gp104_loan_lock);
+    gp104_blocked = false;
+    gp104_rm_test_extension = false;
     dispatch_error = -EBUSY;
     assert(nv_rs_probe(&p, NULL) == -EBUSY && dispatched == 1 && !called && !requested);
     dispatch_error = 0;
-    for (failure = 1; failure <= 7; failure++) {
-        requested = called = released = stage = 0;
-        int rc = nv_rs_probe(&p, NULL);
-        assert(rc < 0 && !pins && called == (failure == 7));
-        assert(released == ((int[]){0, 0, 2, 6, 6, 14, 14, 14})[failure]);
-        n++;
+    for (unsigned mode = 0; mode < 4; mode++) {
+        if (mode == 2) continue;
+        gp104_rm_reserve_compute = !!(mode & 1);
+        gp104_rm_test_extension = !!(mode & 2);
+        for (failure = 1; failure <= 7; failure++) {
+            dispatched = requested = called = released = stage = 0;
+            int rc = nv_rs_probe(&p, NULL);
+            assert(rc < 0 && !pins && called == (failure == 7));
+            assert(dispatched == !gp104_rm_test_extension && !gp104_loan_lock);
+            assert(released == ((int[]){0, 0, 2, 6, 6, 14, 14, 14})[failure]);
+            n++;
+        }
     }
     failure = 0;
     requested = called = released = stage = 0;
-    gp104_rm_reserve_compute = false;
+    gp104_rm_test_extension = gp104_rm_reserve_compute = false;
     gp104_rm_initial = false;
     assert(nv_rs_probe(&p, NULL) == -EINVAL && !called && !requested);
     gp104_nvdec_scrub = false;

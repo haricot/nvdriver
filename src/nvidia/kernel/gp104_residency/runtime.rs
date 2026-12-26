@@ -2,6 +2,8 @@
 //! Max-Q control engine. One non-replayable transfer from the allocator to
 //! the registered PCI lease, then to that lease's powered RM worker.
 //! No rights come from module parameters, a boot trial or measured capacity.
+#[path = "extension.rs"]
+mod extension;
 #[path = "initial.rs"]
 pub(super) mod initial;
 #[path = "posted.rs"]
@@ -62,6 +64,7 @@ pub(crate) unsafe trait FirmwareOwner {
         binding: Binding,
     ) -> Result<(), i32>;
     fn discovery(&self) -> Result<&Discovery, i32>;
+    fn live_attrib_bytes(&self) -> Option<u32>;
     fn unload(
         &mut self,
         guard: &mut LockedGpuRegisters,
@@ -114,6 +117,7 @@ pub(crate) struct Runtime<'a, 'b> {
     pin: Option<GpuLease>,
     parked: Option<handoff::Parked>,
     secure: Option<Reservation>,
+    extension: Option<&'a mut extension::Probe>,
 }
 
 impl<'a, 'b> Runtime<'a, 'b> {
@@ -141,6 +145,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             pin: None,
             parked: None,
             secure: None,
+            extension: None,
         }
     }
 
@@ -422,6 +427,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
         // parked channels, protection words and cursors again before the
         // first PRAMIN store, even with a still valid PCI ticket.
         self.verify_parked(lease, &mut guard)?;
+        self.sample_extension(lease, &mut guard, extension::Pass::BeforeAcr)?;
         let binding = self.layout.as_ref().ok_or(-116)?.binding();
         let secure = self.secure.as_mut().ok_or(-116)?;
         let firmware = &mut *self.firmware;
@@ -434,6 +440,16 @@ impl<'a, 'b> Runtime<'a, 'b> {
         };
         firmware.start_graphics(&mut guard, secure, binding)?;
         let (main, _) = self.verified_runtime_layout(&mut guard)?;
+        if self.extension.is_some() {
+            // Report geometry only. Even a failed projection must leave the
+            // live firmware on its regular stop and restitution path.
+            let bytes = self.firmware.live_attrib_bytes().unwrap_or(0);
+            let group = self.layout.as_ref().and_then(|layout| {
+                layout.projected_group_start(self.firmware.discovery().ok()?, bytes)
+            });
+            crate::adapter_start::gp104_rm_note(lease, 0x616, bytes);
+            crate::adapter_start::gp104_rm_note(lease, 0x617, (group.unwrap_or(0) >> 12) as u32);
+        }
         crate::adapter_start::gp104_rm_note(lease, 4, main);
         Ok(())
     }
@@ -559,6 +575,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             *phase = Retirement::Parked;
             self.verify_parked(lease, &mut guard)?;
         }
+        self.sample_extension(lease, &mut guard, extension::Pass::AfterUnload)?;
         let token = self.token.ok_or(-116)?;
         let secure = self.secure.as_mut().ok_or(-116)?;
         *phase = Retirement::Drain;

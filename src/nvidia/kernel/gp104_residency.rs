@@ -518,6 +518,18 @@ impl Reservation {
         slot.stage(claim, image, tables, &mut Checked(io))
     }
 
+    // Immediately before PRAMIN stores, including after dropping the
+    // operation lock for firmware preparation.
+    fn check_storage(&self, guard: &mut LockedGpuRegisters, claim: &Claim) -> Result<(), i32> {
+        if guard.gp104_posted_capacity()? != claim.graphics().capacity() {
+            return Err(-116);
+        }
+        if self.gpu.device()? == 0x1be0 {
+            check_maxq_engines(guard.gp104_residency_io().1)?;
+        }
+        Ok(())
+    }
+
     /// Stage and run the signed load once under a single operation guard.
     /// No consumer may observe a staged load as a successful first open. After
     /// any attempted write retain this reservation until verified retirement.
@@ -549,12 +561,7 @@ impl Reservation {
         // observation or changed capacity invalidates this claim for launch:
         // do not retry an old grant after a possible loss of continuity.
         self.launch = LaunchState::Attempted;
-        if guard.gp104_posted_capacity()? != claim.graphics().capacity() {
-            return Err(-116);
-        }
-        if self.gpu.device()? == 0x1be0 {
-            check_maxq_engines(guard.gp104_residency_io().1)?;
-        }
+        self.check_storage(guard, claim)?;
         unsafe { self.stage(guard, false) }.map_err(|_| -5)?;
         self.note(guard, 0x4c47_0328, 0);
         unsafe { self.launch_staged_acr(guard, publish_and_reset) }

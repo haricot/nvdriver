@@ -253,7 +253,37 @@ impl Layout {
         if plan.binding() != self.binding {
             return Err(Error::Binding);
         }
-        let initial = plan.allocations();
+        Self::place_buffers(plan.allocations(), attrib_bytes)
+    }
+
+    /// SD-34 sizing only. Use this boot's FECS result and the same descending
+    /// allocations as the promoted path. Returning one bound confers neither
+    /// a reservation nor a Plan, and cannot authorize a channel or DMA.
+    #[inline(never)]
+    pub fn projected_group_start(
+        &self,
+        fecs: &super::gp10x_fecs::Discovery,
+        attrib_bytes: u32,
+    ) -> Option<u64> {
+        if fecs.id() != self.binding.id
+            || !self.maxq_transfer()
+            || !self.fits_maxq_boot(fecs.allocations())
+        {
+            return None;
+        }
+        Some(
+            Self::place_buffers(fecs.allocations(), attrib_bytes)
+                .ok()?
+                .group
+                .1
+                .start,
+        )
+    }
+
+    fn place_buffers(
+        initial: &gp10x_layout::InitialAllocations,
+        attrib_bytes: u32,
+    ) -> Result<Buffers, Error> {
         let bytes = initial.main_context_word();
         if !valid_main_context_bytes(bytes)
             || attrib_bytes == 0
