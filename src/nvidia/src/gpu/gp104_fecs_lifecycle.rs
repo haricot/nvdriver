@@ -1881,6 +1881,12 @@ impl<I: AcrIo> gr_golden::Io for GrGoldenIo<'_, I> {
     }
 }
 
+pub(super) const MAIN_HASH_INIT: u32 = 0x811c_9dc5;
+
+pub(super) fn main_hash_word(hash: u32, word: u32) -> u32 {
+    (hash ^ word).wrapping_mul(0x0100_0193)
+}
+
 #[inline(never)]
 fn golden_readback_ctx(
     io: &mut impl AcrIo,
@@ -1891,7 +1897,7 @@ fn golden_readback_ctx(
     flush_fb_only(io).map_err(|_| GoldenStageError::PraminSetupFailed)?;
     let mut pr = PraminCursor::new(io);
     let mut nonzero = 0u32;
-    let mut hash = 0x811c_9dc5u32;
+    let mut hash = MAIN_HASH_INIT;
     let words = ctx_bytes / 4;
     for i in 0..words {
         let w = pr.read32(ctx_phys + u64::from(i) * 4)?;
@@ -1899,8 +1905,7 @@ fn golden_readback_ctx(
         if w != 0 {
             nonzero += 1;
         }
-        hash ^= w;
-        hash = hash.wrapping_mul(0x0100_0193);
+        hash = main_hash_word(hash, w);
     }
     Ok((nonzero, hash))
 }

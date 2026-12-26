@@ -392,7 +392,7 @@ impl Buffers {
     /// four bindings and an empty two-page Pascal GPFIFO in the internal heap.
     /// The caller checks the exact allocation order under the live lock.
     #[inline(never)]
-    pub fn verify_private(&self, io: &impl GrReadback, ring: u64) -> bool {
+    pub fn verify_private(&self, io: &impl GrReadback, ring: u64, saved: (u32, u32)) -> bool {
         let Some(link) = io.gr_link() else {
             return false;
         };
@@ -420,7 +420,7 @@ impl Buffers {
                 end: ring,
             },
         };
-        gr.verify_group_copy(io)
+        gr.group_copy_signature(io) == Some(saved)
             && gr.check_resident_gr(io)
             && gr.page_matches(io, link.gpfifo, ring)
             && link
@@ -434,20 +434,20 @@ impl ResidentGr {
     /// Validate the promoted copy once before scheduling. A context save
     /// can subsequently change it, so do not equate it with static MAIN
     /// on the running channel. Never touch the last page's padding.
-    fn verify_group_copy(&self, io: &impl GrReadback) -> bool {
+    fn group_copy_signature(&self, io: &impl GrReadback) -> Option<(u32, u32)> {
         let mut nonzero = 0;
+        let mut hash = gr::MAIN_HASH_INIT;
         let mut offset = 0;
         while offset < self.link.bytes {
-            let Some(word) = io.gr_word(self.link.main + offset) else {
-                return false;
-            };
+            let word = io.gr_word(self.link.main + offset)?;
             if io.gr_word(self.link.copy + offset) != Some(word) {
-                return false;
+                return None;
             }
             nonzero += u32::from(word != 0);
+            hash = gr::main_hash_word(hash, word);
             offset += 4;
         }
-        nonzero >= gr::GOLDEN_MIN_NONZERO_DWORDS
+        (nonzero >= gr::GOLDEN_MIN_NONZERO_DWORDS).then_some((nonzero, hash))
     }
 
     fn page_matches(&self, io: &(impl GrReadback + ?Sized), va: u64, phys: u64) -> bool {
@@ -821,7 +821,7 @@ impl<S: BorrowMut<residency::Residency>, D: BorrowMut<DeviceState>> Owner<S, D> 
             link,
             tables,
         };
-        if !gr.verify_group_copy(io) || !gr.check_resident_gr(io) {
+        if gr.group_copy_signature(io).is_none() || !gr.check_resident_gr(io) {
             return Err(Error::Context);
         }
         fifo.gr = Some(gr);

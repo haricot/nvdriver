@@ -215,6 +215,7 @@ pub fn gp104_ramfc_slots(
     log_entries: u32,
     chid: u32,
     privileged: bool,
+    flag_3f9: bool,
 ) -> [(u32, u32); 14] {
     [
         (0x48, va as u32),
@@ -230,7 +231,7 @@ pub fn gp104_ramfc_slots(
         (0xe8, chid),
         (0xe4, if privileged { 0x20 } else { 0 }),
         (0xfc, 0),
-        (0xf4, 0),
+        (0xf4, if flag_3f9 { 0x100 } else { 0 }),
     ]
 }
 
@@ -361,4 +362,36 @@ pub fn context_buffer_total(buffers: &[ContextBuffer]) -> u64 {
         });
     }
     total
+}
+
+#[test]
+fn gp104_ramfc_keeps_hce_and_config_flags_independent() {
+    // All four combinations executed through GP104 OBJFIFO (HAL 0x1f).
+    for (privileged, config, hce, f4) in [
+        (false, false, 0, 0),
+        (false, true, 0, 0x100),
+        (true, false, 0x20, 0),
+        (true, true, 0x20, 0x100),
+    ] {
+        let slots = gp104_ramfc_slots(0x2_0040_0000, 10, 3, privileged, config);
+        assert_eq!(
+            slots,
+            [
+                (0x48, 0x400000),
+                (0x4c, 0xa0002),
+                (0, 0),
+                (0x14, 0),
+                (0x10, 0xface),
+                (0x9c, 0x100),
+                (0x84, 0x2040_0000),
+                (0x94, 0x3000_0001),
+                (0x30, 0x7fff_f902),
+                (0xf8, 0x1000_3080),
+                (0xe8, 3),
+                (0xe4, hce),
+                (0xfc, 0),
+                (0xf4, f4),
+            ]
+        );
+    }
 }

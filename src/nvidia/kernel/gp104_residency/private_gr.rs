@@ -237,6 +237,9 @@ fn parked(e: &LiveEngine) -> Result<(), i32> {
         || e.read_pri_register(gr::PMC_ENABLE) != Some(PMC_OFF | SEC2_RESET_BIT | GR_RESET_BIT)
         || e.read_pri_register(gr::GR_STATUS) != Some(0)
         || !e
+            .read_pri_register(gr::GR_ACTIVITY_PENDING)
+            .is_some_and(|v| v & 1 == 0)
+        || !e
             .read_pri_register(gr::GR_CUR_CTX)
             .is_some_and(gr::context_retired)
         || e.read_pri_register(0x2100) != Some(0)
@@ -283,6 +286,7 @@ fn verify_image(
     t: &Channels,
     b: &Buffers,
     ring: u64,
+    saved: (u32, u32),
 ) -> Result<RunlistChannel, i32> {
     let c = t.channel(CLIENT, CHANNEL).ok_or(-116)?;
     let g = t.group(CLIENT, TSG).ok_or(-116)?;
@@ -313,13 +317,14 @@ fn verify_image(
     }
     let instance = c.instance.address;
     let [lo, hi] = fifo::userd_words(c.userd, c.userd_aperture).map_err(|_| -22)?;
-    if !b.verify_private(&view(e, t), ring) {
+    if !b.verify_private(&view(e, t), ring, saved) {
         return Err(-116);
     }
     let slots = nv_rs_core::rmapi::channel_image::gp104_ramfc_slots(
         FIFO_VA,
         pascal::ENTRIES.trailing_zeros(),
         c.id,
+        false,
         false,
     );
     for off in (0..nv_rs_core::rmapi::channel_image::RAMFC_BYTES).step_by(4) {
@@ -450,6 +455,7 @@ pub(crate) fn cycle(
     e: &mut LiveEngine,
     b: &Buffers,
     floor: u64,
+    saved: (u32, u32),
     mut verify: impl FnMut(&LiveEngine, Boundary) -> Result<(), i32>,
 ) -> Result<Observation, i32> {
     let mut t = Channels::new_in();
@@ -489,7 +495,7 @@ pub(crate) fn cycle(
     clear(e, ring, b.group.1.start, None)?;
     map_channel(e, &mut t, b, ring, RING_BYTES, &handles).map_err(|_| -116)?;
     verify(e, Boundary::Prepared)?;
-    let member = verify_image(e, &t, b, ring)?;
+    let member = verify_image(e, &t, b, ring, saved)?;
     let root = e.rm_default_pdb;
     let obs = Observation {
         instance: member.instance_address,
@@ -502,7 +508,7 @@ pub(crate) fn cycle(
     publish_parked(e, member)?;
     slot::check_parked_routes(e)?;
     verify(e, Boundary::Withdrawn)?;
-    verify_image(e, &t, b, ring)?;
+    verify_image(e, &t, b, ring, saved)?;
     if e.rm_default_pdb != root || e.vram_cursor != obs.instance || e.vram_floor != floor {
         return Err(-116);
     }

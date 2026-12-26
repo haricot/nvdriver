@@ -196,6 +196,7 @@ fn ramfc(r: Route, mut word: impl FnMut(u64, u32) -> Result<(), i32>) -> Result<
         ENTRIES.trailing_zeros(),
         r.chid,
         true,
+        false,
     ) {
         word(u64::from(offset), value)?;
     }
@@ -309,6 +310,9 @@ pub(super) fn verify_slot(
         .ok_or(-5)?;
     if e.read_pri_register(ccsr(chid)) != Some(instance)
         || (status >> 16) & 15 != u32::from(runlist)
+        // List 0 stays suspended throughout the private GR cycle. On
+        // dedicated CE lists 3 and 8 may be normal scheduled states.
+        || (runlist == 0 && nv_rs_core::mmu::gv100_channel::channel_status_flags(status) & 0x1c != 0)
     {
         return Err(-116);
     }
@@ -413,6 +417,7 @@ fn verify_port(e: &mut LiveEngine, r: Route) -> Result<(), i32> {
     let mask = 1u32 << rl;
     if e.read_pri_register(SCHED_DISABLE_REG as u32).ok_or(-5)? & mask != 0
         || e.scrub_ce.active
+        || e.scrub_ce.retire_pending
         || e.scrub_ce.pending_sched_restore_mask != 0
         || !e.uvm_rl_entries[rl].is_empty()
     {

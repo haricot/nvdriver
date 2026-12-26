@@ -4,6 +4,7 @@ fn private_fixture() -> (
     Model<'static, 'static, 'static>,
     gp104_compute::Buffers,
     u64,
+    (u32, u32),
 ) {
     use activation::Backend;
     let mut m = Model::isolated(maxq_arena(13 << 20));
@@ -33,6 +34,7 @@ fn private_fixture() -> (
             (0x200, 0x40007121),
             (0x409b00, 0x001fe221),
             (0x400700, 0),
+            (0x40060c, 0),
             (0x2004, 4),
             (0x3088, 0),
             (0x308c, 0),
@@ -48,16 +50,25 @@ fn private_fixture() -> (
             (0x800004, 0),
         ]);
     });
-    (m, b, floor)
+    let saved = m.mock.with(|io| {
+        let start = m.engine.gr_ctx_vram;
+        (start..start + u64::from(MAIN))
+            .step_by(4)
+            .fold((0, 0x811c_9dc5u32), |(n, h), p| {
+                let w = io.vram.get(&p).copied().unwrap_or(0);
+                (n + u32::from(w != 0), (h ^ w).wrapping_mul(0x0100_0193))
+            })
+    });
+    (m, b, floor, saved)
 }
 
 #[test]
 fn gp104_resident_private_cycle() {
-    let (mut m, b, floor) = private_fixture();
+    let (mut m, b, floor, saved) = private_fixture();
     let old = m.engine.vram_cursor;
     let mut calls = 0;
     let mock = &m.mock;
-    let obs = gp104_private::cycle(&mut m.engine, &b, floor, |e, point| {
+    let obs = gp104_private::cycle(&mut m.engine, &b, floor, saved, |e, point| {
         calls += 1;
         if calls == 2 {
             mock.with(|io| {
@@ -147,10 +158,10 @@ fn gp104_resident_private_cycle() {
 #[test]
 fn gp104_resident_private_lost_lease_never_rewinds() {
     for fail_at in 1..=4 {
-        let (mut m, b, floor) = private_fixture();
+        let (mut m, b, floor, saved) = private_fixture();
         let old = m.engine.vram_cursor;
         let mut calls = 0;
-        let result = gp104_private::cycle(&mut m.engine, &b, floor, |_, _| {
+        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| {
             calls += 1;
             if calls == fail_at {
                 Err(-116)
@@ -192,8 +203,8 @@ fn gp104_resident_private_lost_lease_never_rewinds() {
 
 #[test]
 fn gp104_resident_private_refuses_unsafe_scheduler() {
-    for fault in 0..=11 {
-        let (mut m, b, floor) = private_fixture();
+    for fault in 0..=12 {
+        let (mut m, b, floor, saved) = private_fixture();
         let old = m.engine.vram_cursor;
         m.mock.with(|io| match fault {
             0 => io.sched_disabled &= !1,
@@ -207,9 +218,10 @@ fn gp104_resident_private_refuses_unsafe_scheduler() {
             8 => *io.plain_regs.get_mut(&0x2670).unwrap() = 1 << 31,
             9 => *io.plain_regs.get_mut(&0x22ac).unwrap() = 1 << 20,
             10 => *io.plain_regs.get_mut(&0x308c).unwrap() = 1 << 15,
+            11 => *io.plain_regs.get_mut(&0x40060c).unwrap() = 1,
             _ => *io.plain_regs.get_mut(&0x2004).unwrap() = 3,
         });
-        let result = gp104_private::cycle(&mut m.engine, &b, floor, |_, _| Ok(()));
+        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(()));
         assert!(result.is_err(), "fault {fault}");
         if fault < 3 || fault >= 7 {
             assert_eq!(m.engine.vram_cursor, old);
@@ -221,8 +233,8 @@ fn gp104_resident_private_refuses_unsafe_scheduler() {
 
 #[test]
 fn gp104_resident_private_failed_bind_publish_or_preempt_pins_image() {
-    for fault in 0..=4 {
-        let (mut m, b, floor) = private_fixture();
+    for fault in 0..=5 {
+        let (mut m, b, floor, saved) = private_fixture();
         m.mock.with(|io| match fault {
             0 => io.fail_ccsr_write = Some(0x800000),
             1 => io.fail_runlist_write = Some(0x2270),
@@ -230,18 +242,23 @@ fn gp104_resident_private_failed_bind_publish_or_preempt_pins_image() {
             3 => io.fail_tsg_preempt_write = true,
             // Two lane checks, runlist selection, echo, enable, then
             // _nv027717rm decodes a recovery state on the first read.
-            _ => {
+            4 => {
                 io.read_seq
                     .insert(0x800004, [0, 0, 0, 0, 0, 1 << 24].into());
             }
+            // The same recovery flag can first appear after SUBMIT.
+            _ => {
+                io.read_seq
+                    .insert(0x800004, [0, 0, 0, 0, 0, 0, 0, 1 << 24].into());
+            }
         });
-        let result = gp104_private::cycle(&mut m.engine, &b, floor, |_, _| Ok(()));
+        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(()));
         assert!(result.is_err(), "fault {fault}");
         assert!(m.engine.check_gp104_control(m.engine.pci).is_err());
         assert_ne!(m.engine.rm_default_pdb, 0);
         m.mock.with(|io| {
             assert_eq!(io.sched_disabled, 0x7f);
-            assert_eq!(io.runlist_writes.len(), [0, 1, 2, 2, 0][fault]);
+            assert_eq!(io.runlist_writes.len(), [0, 1, 2, 2, 0, 2][fault]);
             assert!(io.ccsr_unbinds.is_empty());
             assert_eq!(io.vram[&(m.engine.vram_cursor + 0x210)], 4);
         });
@@ -251,9 +268,9 @@ fn gp104_resident_private_failed_bind_publish_or_preempt_pins_image() {
 #[test]
 fn gp104_resident_private_late_change_prevents_reuse() {
     for fault in 0..4 {
-        let (mut m, b, floor) = private_fixture();
+        let (mut m, b, floor, saved) = private_fixture();
         let mock = &m.mock;
-        let result = gp104_private::cycle(&mut m.engine, &b, floor, |e, point| {
+        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |e, point| {
             if point == gp104_private::Boundary::Withdrawn {
                 mock.with(|io| {
                     let addr = match fault {
@@ -276,4 +293,55 @@ fn gp104_resident_private_late_change_prevents_reuse() {
             assert_eq!(io.vram[&(m.engine.vram_cursor + 0x210)], 4);
         });
     }
+}
+
+#[test]
+fn gp104_resident_private_main_copy_rejects_stale_or_failed_words() {
+    for fault in 0..3 {
+        let (mut m, b, floor, saved) = private_fixture();
+        let main = m.engine.gr_ctx_vram;
+        let dst = b.group.1.start;
+        m.mock.with(|io| match fault {
+            0 => {
+                // Both images will agree, but FECS saved a different word.
+                *io.vram.entry(main + 0x1000).or_default() ^= 1;
+            }
+            1 => {
+                io.fail_read_phys = Some(main + 0x1000);
+                io.fail_read_remaining = 1;
+            }
+            _ => io.fail_write_phys = Some(dst + 0x1000),
+        });
+        let result = gp104_private::cycle(&mut m.engine, &b, floor, saved, |_, _| Ok(()));
+        assert!(result.is_err(), "fault {fault}");
+        assert_eq!(m.engine.vram_floor, floor);
+        m.mock.with(|io| {
+            assert_eq!(io.sched_disabled, 0x7f);
+            assert!(io.ccsr_writes.is_empty() && io.runlist_writes.is_empty());
+            if fault == 1 {
+                assert_eq!(io.fail_read_remaining, 0);
+            }
+        });
+    }
+}
+
+#[test]
+fn gp104_resident_private_lost_pramin_selector_blocks_store() {
+    let (m, b, _, _) = private_fixture();
+    let dst = b.group.1.start;
+    let src = m.engine.gr_ctx_vram;
+    m.mock.with(|io| {
+        io.win = 0x5a;
+        io.vram.insert(dst, 0x1111);
+        io.vram.insert(src, 0x2222);
+        // Initial selector, good source echo, wrong destination echo.
+        io.read_seq
+            .insert(PRAMIN_WIN_REG, [0x5a, (src >> 16) as u32, 0].into());
+    });
+    assert!(m.engine.pramin_copy(dst, src, 4).is_err());
+    m.mock.with(|io| {
+        assert_eq!(io.vram[&dst], 0x1111);
+        assert_eq!(io.win, 0x5a);
+        assert!(io.read_seq[&PRAMIN_WIN_REG].is_empty());
+    });
 }

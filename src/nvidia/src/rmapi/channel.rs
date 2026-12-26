@@ -6057,7 +6057,6 @@ fn ramfc(
         && parameters.default_device == 0
         && parameters.device_mask == 0
         && parameters.engine_mode_84c == Some(2)
-        && parameters.flag_3f9 == parameters.privileged
     {
         if parameters.channel_id >= 4096 || !parameters.gpfifo_entries.is_power_of_two() {
             return status::INVALID_ARGUMENT;
@@ -6067,6 +6066,7 @@ fn ramfc(
             parameters.gpfifo_entries.trailing_zeros(),
             u32::from(parameters.channel_id),
             parameters.privileged,
+            parameters.flag_3f9,
         );
         return sink(Op::Write(&words));
     }

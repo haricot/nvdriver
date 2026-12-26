@@ -81,6 +81,7 @@ mod scheduled {
         Ccsr,
         Redirect,
         Cursor,
+        ScrubPending,
         Pending,
         Busy,
         Selector,
@@ -277,6 +278,7 @@ mod scheduled {
                 .insert(0x22ac, u32::from(fault == Fault::Pending) << 20);
             io.runlist_writes.len()
         });
+        m.engine.scrub_ce.retire_pending = fault == Fault::ScrubPending;
         let mut board = Board {
             mock: &m.mock,
             peer,
@@ -313,9 +315,15 @@ mod scheduled {
             })
         };
         assert_eq!(board.parked, terminal);
+        assert_eq!(
+            m.engine.scrub_ce.retire_pending,
+            fault == Fault::ScrubPending
+        );
+        m.engine.scrub_ce.retire_pending = false;
         let expected = match fault {
             Fault::None => Ok(()),
             Fault::Busy
+            | Fault::ScrubPending
             | Fault::Pending
             | Fault::Selector
             | Fault::Lane
@@ -337,6 +345,7 @@ mod scheduled {
         if !matches!(
             fault,
             Fault::Cursor
+                | Fault::ScrubPending
                 | Fault::Redirect
                 | Fault::Busy
                 | Fault::Pending
@@ -391,6 +400,7 @@ mod scheduled {
                 active_gr_tests::bind(&self.0);
                 for fault in [
                     Fault::Cursor,
+                    Fault::ScrubPending,
                     Fault::Pending,
                     Fault::Redirect,
                     Fault::Busy,

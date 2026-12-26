@@ -696,6 +696,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             engine,
             &buffers,
             held.binding().projection.internal().start,
+            (words[1], words[2]),
             |e, point| {
                 current(lease)?;
                 if !lease.matches_pci(e.pci)

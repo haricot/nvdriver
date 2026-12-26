@@ -2650,14 +2650,25 @@ impl LiveEngine {
         self.wr32(PRAMIN_WIN_REG, saved);
     }
 
-    fn pramin_write32_checked(&self, phys: u64, value: u32) -> Result<(), NvStatus> {
-        let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
-        if saved == u32::MAX {
+    fn select_pramin_checked(&self, window: u32) -> Result<(), NvStatus> {
+        self.pci_write32_checked(PRAMIN_WIN_REG, window)?;
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104)
+            && self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(window)
+        {
             return Err(status::INVALID_STATE);
         }
-        let write = self.pci_write32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32)
+        Ok(())
+    }
+
+    fn pramin_write32_checked(&self, phys: u64, value: u32) -> Result<(), NvStatus> {
+        let gp104 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104);
+        let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
+        if saved == u32::MAX || (gp104 && is_pri_fault_word(saved)) {
+            return Err(status::INVALID_STATE);
+        }
+        let write = self.select_pramin_checked((phys >> 16) as u32)
             .and_then(|()| self.pci_write32_checked(PRAMIN_BASE + (phys & 0xffff), value));
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        let restore = self.select_pramin_checked(saved);
         write.and(restore)
     }
 
@@ -2694,35 +2705,66 @@ impl LiveEngine {
     /// Copies `bytes` (4-byte aligned) of VRAM from `src` to `dst` via the BAR0 PRAMIN
     /// window in 256-byte chunks to minimize window switches while keeping stack tiny.
     #[inline(never)]
-    fn pramin_copy(&self, dst: u64, src: u64, bytes: u64) {
-        let saved = self.rd32(PRAMIN_WIN_REG);
-        let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
-        let mut off = 0u64;
-        while off < bytes {
-            let chunk = ((bytes - off) / 4).min(64) as usize;
-            let mut cur_win = u32::MAX;
-            for (i, slot) in buf.iter_mut().take(chunk).enumerate() {
-                let addr = src + off + (i as u64) * 4;
-                let win = (addr >> 16) as u32;
-                if win != cur_win {
-                    self.wr32(PRAMIN_WIN_REG, win);
-                    cur_win = win;
-                }
-                slot.write(self.rd32(PRAMIN_BASE + (addr & 0xffff)));
+    fn pramin_copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), NvStatus> {
+        let gp104 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104);
+        let select = |window: u32| {
+            if gp104 {
+                self.select_pramin_checked(window)?;
+            } else {
+                self.wr32(PRAMIN_WIN_REG, window);
             }
-            cur_win = u32::MAX;
-            for (i, slot) in buf.iter().take(chunk).enumerate() {
-                let addr = dst + off + (i as u64) * 4;
-                let win = (addr >> 16) as u32;
-                if win != cur_win {
-                    self.wr32(PRAMIN_WIN_REG, win);
-                    cur_win = win;
+            Ok(())
+        };
+        let saved = if gp104 {
+            self.read_pri_register(PRAMIN_WIN_REG as u32).ok_or(status::INVALID_STATE)?
+        } else {
+            self.rd32(PRAMIN_WIN_REG)
+        };
+        let copied: Result<(), NvStatus> = (|| {
+            let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
+            let mut off = 0u64;
+            while off < bytes {
+                let chunk = ((bytes - off) / 4).min(64) as usize;
+                let mut cur_win = u32::MAX;
+                for (i, slot) in buf.iter_mut().take(chunk).enumerate() {
+                    let addr = src + off + (i as u64) * 4;
+                    let win = (addr >> 16) as u32;
+                    if win != cur_win {
+                        select(win)?;
+                        cur_win = win;
+                    }
+                    let reg = PRAMIN_BASE + (addr & 0xffff);
+                    slot.write(if gp104 { self.pci_read32_checked(reg)? } else { self.rd32(reg) });
                 }
-                self.wr32(PRAMIN_BASE + (addr & 0xffff), unsafe { slot.assume_init() });
+                cur_win = u32::MAX;
+                for (i, slot) in buf.iter().take(chunk).enumerate() {
+                    let addr = dst + off + (i as u64) * 4;
+                    let win = (addr >> 16) as u32;
+                    if win != cur_win {
+                        select(win)?;
+                        cur_win = win;
+                    }
+                    let reg = PRAMIN_BASE + (addr & 0xffff);
+                    // SAFETY: every word in this chunk was initialized before switching.
+                    let value = unsafe { slot.assume_init() };
+                    if gp104 {
+                        self.pci_write32_checked(reg, value)?;
+                    } else {
+                        self.wr32(reg, value);
+                    }
+                }
+                off += (chunk as u64) * 4;
             }
-            off += (chunk as u64) * 4;
+            Ok(())
+        })();
+        select(saved)?;
+        copied?;
+        if gp104 {
+            self.flush_bus_checked()
+        } else {
+            self.flush_bus();
+            Ok(())
         }
-        self.wr32(PRAMIN_WIN_REG, saved);
     }
 
     /// Maps a contiguous VRAM range `[phys_base, phys_base + bytes)` at `va_base`
@@ -7374,8 +7416,7 @@ impl LiveEngine {
             match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
                 ScrubCeOutcome::Done => {}
                 ScrubCeOutcome::Unavailable => {
-                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                    self.flush_bus();
+                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz)?;
                 }
                 ScrubCeOutcome::RetirePending { submitted } => {
                     // Quarantine only a destination that actually received a submitted copy
@@ -7404,8 +7445,7 @@ impl LiveEngine {
         match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
             ScrubCeOutcome::Done => {}
             ScrubCeOutcome::Unavailable => {
-                self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                self.flush_bus();
+                self.pramin_copy(vram, self.gr_ctx_vram, main_sz)?;
             }
             ScrubCeOutcome::RetirePending { submitted } => {
                 if !submitted {
@@ -10513,13 +10553,27 @@ impl Engine for LiveEngine {
         offset: u32,
         bytes: u32,
     ) -> NvStatus {
-        self.pramin_zero(instance.address + u64::from(offset), u64::from(bytes));
+        let address = instance.address + u64::from(offset);
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+            if self.pramin_zero_pascal_checked(address, u64::from(bytes)).is_err() {
+                return status::INVALID_STATE;
+            }
+        } else {
+            self.pramin_zero(address, u64::from(bytes));
+        }
         status::OK
     }
 
     fn instance_write(&mut self, _gpu: u32, instance: Instance, words: &[(u32, u32)]) -> NvStatus {
         for &(offset, val) in words {
-            self.pramin_write32(instance.address + u64::from(offset), val);
+            let address = instance.address + u64::from(offset);
+            if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+                if let Err(rc) = self.pramin_write32_checked(address, val) {
+                    return rc;
+                }
+            } else {
+                self.pramin_write32(address, val);
+            }
         }
         status::OK
     }
