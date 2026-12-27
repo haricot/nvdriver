@@ -148,12 +148,18 @@ impl Command {
         Ok(())
     }
 
-    fn sample(&self, e: &LiveEngine, p: &mut Probe) -> Result<[u32; 3], i32> {
+    fn sample(&self, e: &LiveEngine, p: &mut Probe, start: Option<u64>) -> Result<[u32; 3], i32> {
         p.progress = None;
         // _nv027839rm compares the VRAM USERD GP_GET and GP_PUT pair.
         let get = e.pramin_read32_checked(self.userd + 0x88).ok_or(-5)?;
+        if let (1, Some(t)) = (get, start) {
+            p.userd.pramin(t);
+        }
         let put = e.pramin_read32_checked(self.userd + 0x8c).ok_or(-5)?;
         let signal = e.pramin_read32_checked(self.start + PAGE).ok_or(-5)?;
+        if let (true, Some(t)) = (signal == self.token, start) {
+            p.userd.signal(t);
+        }
         p.progress = Some([get, put, signal, self.token]);
         Ok([get, put, signal])
     }
@@ -199,21 +205,30 @@ impl Command {
         let mask = self.running(e, loaded, p)?;
         p.step = Step::ExecWait;
         let (mut advanced, mut released) = (false, false);
-        for _ in 0..50_000 {
+        for poll in 1..=50_000u32 {
             self.running(e, loaded, p)?;
-            let [get, put, signal] = self.sample(e, p)?;
+            let [get, put, signal] = self.sample(e, p, Some(start))?;
             if put != 1
                 || get > 1
-                || (advanced && get != 1)
+                || ((advanced || p.userd.advanced()) && get != 1)
                 || (signal != 0 && signal != self.token)
                 || (released && signal == 0)
             {
                 return Err(-116);
             }
+            // At most sixteen periodic comparisons plus one for each
+            // first witness. Even on a transition require the regular
+            // triplet and a stable final bracket before retirement.
+            let compare = poll.is_power_of_two()
+                || (!advanced && get == 1)
+                || (!released && signal == self.token);
             advanced = get == 1;
             released = signal == self.token;
             p.fifo.poll(e)?;
             let clean = p.engines.poll(e, false)?;
+            if clean && compare {
+                p.userd.compare(e, self.userd, start, poll, get)?;
+            }
             let elapsed = crate::clock::LinuxClock.monotonic_ns().wrapping_sub(start);
             p.fifo.elapsed(elapsed);
             if !clean {
@@ -242,7 +257,7 @@ impl Command {
         {
             return Err(-116);
         }
-        let initial = self.sample(e, p)?;
+        let initial = self.sample(e, p, None)?;
         if initial != [0; 3] {
             return Err(-116);
         }
@@ -255,7 +270,7 @@ impl Command {
         p.step = Step::ExecPut;
         self.put(e)?;
         e.flush_pascal_bar1()?;
-        let posted = self.sample(e, p)?;
+        let posted = self.sample(e, p, None)?;
         if posted != [0, 1, 0] {
             return Err(-116);
         }
@@ -303,7 +318,7 @@ impl Command {
         p.step = phase;
         let [active, get, signal] = result?;
         p.step = Step::ExecSuspend;
-        if self.sample(e, p)? != [1, 1, self.token] {
+        if self.sample(e, p, None)? != [1, 1, self.token] {
             return Err(-116);
         }
         p.progress = None;
@@ -336,7 +351,7 @@ impl Command {
     ) -> Result<(), i32> {
         p.step = Step::ExecReadback;
         self.mappings(e, table, ring)?;
-        let retired = self.sample(e, p)?;
+        let retired = self.sample(e, p, None)?;
         if retired != [1, 1, self.token] {
             return Err(-116);
         }

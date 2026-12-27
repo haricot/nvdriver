@@ -2311,6 +2311,12 @@ RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n:x}" for n in range(3, 11))
 RM_EXEC_KEYS = range(0x650, 0x65c)
 RM_FIFO_OBSERVATIONS = range(0x670, 0x691)
 RM_ENGINE_KEYS = range(0x691, 0x6a1)
+RM_USERD_KEYS = range(0x6a1, 0x6ab)
+RM_USERD_FIELDS = (
+    "USERD_COMPARAISONS", "USERD_DERNIER_TOUR", "PREMIER_SIGNAL_NS", "PREMIER_GET_PRAMIN_NS",
+    "PREMIER_GET_BAR1_NS", "USERD_DERNIERE_COMPARAISON_NS", "USERD_GET_PRAMIN_AVANT",
+    "USERD_GET_BAR1", "USERD_GET_PRAMIN_APRES", "USERD_TRANSITIONS",
+)
 RM_ENGINE_FIELDS = (
     "PMC_AVANT", "PMC_ACTIF", "PBDMA0_INTR_EN0_AVANT", "PBDMA1_INTR_EN0_AVANT",
     "PBDMA0_INTR0_ACTIF", "PBDMA1_INTR0_ACTIF", "PBDMA0_INTR_EN0_APRES", "PBDMA1_INTR_EN0_APRES",
@@ -2396,8 +2402,40 @@ def rm_engine_observations(values, keys, *, stage, fifo_size):
     return fields
 
 
+def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
+    """One indivisible record following the engine prefix, after the first complete comparison."""
+    if not keys and stage is not None:
+        # Legacy refusals, or a failure before any complete BAR1 sample.
+        return {}
+    if keys != tuple(RM_USERD_KEYS) or fifo_size < 14 or engine_size < 6:
+        return None
+    samples, last, signal, pramin, bar1, elapsed, before, via_bar1, after, transitions = (
+        values[k] for k in keys)
+    # Each power of two, plus the first regular GP_GET and signal. The
+    # last comparison itself consumes an extra slot off that schedule.
+    powers = last.bit_length()
+    minimum = powers + (1 if last & (last - 1) else 0)
+    if (not 1 <= last <= 50_000 or not minimum <= samples <= min(last, powers + 2)
+            or (0x683 in values and last > values[0x683])
+            or elapsed == 0xffffffff or max(before, via_bar1, after) > 1 or transitions > samples):
+        return None
+    if stage is None:
+        # Ordered observations of the same slot. A transition inside the
+        # last bracket or a signal alone cannot qualify a submission.
+        if (last != values[0x683] or max(signal, pramin, bar1) > elapsed or elapsed > values[0x684]
+                or (before, via_bar1, after) != (1, 1, 1)
+                or transitions > 1 or transitions >= samples):
+            return None
+    # The first observations can be later than the last complete comparison
+    # on an error path. Zero ns is valid, only U32_MAX denotes absence.
+    return {"RM_PFIFO_" + name: ("NON_OBSERVE" if values[k] == 0xffffffff else values[k])
+            for k, name in zip(keys, RM_USERD_FIELDS)}
+
+
 def rm_fifo_observations(values, keys, *, stage=None):
     """The engine prefix follows the last complete FIFO group on refusal."""
+    split = keys.index(0x6a1) if 0x6a1 in keys else len(keys)
+    keys, comparisons = keys[:split], keys[split:]
     split = keys.index(0x691) if 0x691 in keys else len(keys)
     keys, engines = keys[:split], keys[split:]
     size = len(keys)
@@ -2456,7 +2494,12 @@ def rm_fifo_observations(values, keys, *, stage=None):
     shared = rm_engine_observations(values, engines, stage=stage, fifo_size=size)
     if shared is None:
         return None
+    comparison = rm_userd_observations(values, comparisons, stage=stage, fifo_size=size,
+                                       engine_size=len(engines))
+    if comparison is None:
+        return None
     fields.update(shared)
+    fields.update(comparison)
     return fields
 
 
@@ -2568,7 +2611,7 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
     before_save = (0x620, 0x621, 0x622, 0x623, 0x629, 5)
     after_save = (0x624, 0x625, 0x626, 0x627, 0x628, 0x62a)
     channel = range(0x630, 0x63f) if pfifo else ()
-    observations = (*RM_FIFO_OBSERVATIONS, *RM_ENGINE_KEYS) if execute else ()
+    observations = (*RM_FIFO_OBSERVATIONS, *RM_ENGINE_KEYS, *RM_USERD_KEYS) if execute else ()
     execution = (*RM_EXEC_KEYS, *observations) if execute else ()
     keys = (*before_save, *channel, *execution, *after_save)
     words = {}
@@ -2609,7 +2652,7 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
             expected = (0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 1, token, 0x7f, token)
             if token & 0x80000001 != 1 or tuple(words[k] for k in RM_EXEC_KEYS) != expected:
                 return None
-        if key == RM_ENGINE_KEYS[-1]:
+        if key == RM_USERD_KEYS[-1]:
             diagnostic = rm_fifo_observations(words, observations)
             if diagnostic is None:
                 return None

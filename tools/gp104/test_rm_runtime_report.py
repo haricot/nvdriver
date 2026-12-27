@@ -123,6 +123,11 @@ def engine_observations():
     return [restore_note(0x691 + j, value) for j, value in enumerate(words)]
 
 
+def userd_observations(samples, last, signal, pramin, bar1, elapsed, before, via_bar1, after, transitions):
+    words = (samples, last, signal, pramin, bar1, elapsed, before, via_bar1, after, transitions)
+    return [restore_note(0x6a1 + j, value) for j, value in enumerate(words)]
+
+
 class RuntimeReport(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory()))
@@ -190,7 +195,11 @@ class RuntimeReport(unittest.TestCase):
         lines = self.pfifo_log(events)
         i = lines.index(restore_note(0x624, 0x801fe221))
         observations = [0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 1, token, 0x7f, token]
-        lines[i:i] = [*fifo_observations(**observed), *engine_observations()]
+        # Synthetic success. Both events are first seen on the last poll.
+        polls, elapsed = observed.get("count", 17), observed.get("elapsed", 10101)
+        samples = len({polls, *(1 << i for i in range(polls.bit_length()))})
+        userd = userd_observations(samples, polls, elapsed, elapsed, elapsed, elapsed, 1, 1, 1, 0)
+        lines[i:i] = [*fifo_observations(**observed), *engine_observations(), *userd]
         lines[i:i] = [restore_note(0x650 + j, value) for j, value in enumerate(observations)]
         return lines
 
@@ -267,7 +276,7 @@ class RuntimeReport(unittest.TestCase):
         start = lines.index(restore_note(0x670, 0xb000000c))
         invalid = {0x670: 0xb400000c, 0x671: 1, 0x672: 0x7e, 0x673: 0x10000201,
                    0x678: 0, 0x67d: 1, 0x682: 3, 0x683: 50001, 0x684: 50000000}
-        for i in range(start, start + 49):
+        for i in range(start, start + 59):
             key = 0x670 + i - start
             row = lines[i]
             with self.subTest(key=hex(key)):
@@ -281,6 +290,34 @@ class RuntimeReport(unittest.TestCase):
         self.assertFalse(self.pfifo_verdict(self.execute_log(count=0), execute=True)[1])
         for count in (0, 21):
             self.assertFalse(self.pfifo_verdict(lines[:start+count] + lines[start+33:], execute=True)[1])
+
+    def test_userd_success_requires_independent_times_and_a_final_stable_comparison(self):
+        lines = self.execute_log()
+        end = lines.index(restore_note(0x624, 0x801fe221))
+
+        def verdict(*words):
+            return self.pfifo_verdict(lines[:end-10] + userd_observations(*words) + lines[end:], execute=True)
+
+        # First signal on a non-periodic poll, then the regular PRAMIN
+        # and BAR1 readings on the final poll.
+        samples = [7, 17, 0, 10000, 10090, 10100, 1, 1, 1, 0]
+        result, ok = verdict(*samples)
+        self.assertTrue(ok)
+        for key, value in zip(("USERD_COMPARAISONS", "USERD_DERNIER_TOUR", "PREMIER_SIGNAL_NS",
+                               "PREMIER_GET_PRAMIN_NS", "PREMIER_GET_BAR1_NS", "USERD_DERNIERE_COMPARAISON_NS",
+                               "USERD_GET_PRAMIN_AVANT", "USERD_GET_BAR1", "USERD_GET_PRAMIN_APRES",
+                               "USERD_TRANSITIONS"), samples):
+            self.assertEqual(result["RM_PFIFO_" + key], value)
+        # One earlier bracket may straddle the transition.
+        self.assertTrue(verdict(6, 17, 10000, 8000, 7000, 10100, 1, 1, 1, 1)[1])
+        self.assertFalse(self.pfifo_verdict(lines[:end-10] + lines[end:], execute=True)[1])
+        for index, wrong in enumerate((5, 16, 10101, 10101, 10101, 10102, 0, 0, 0, 2)):
+            with self.subTest(index=index):
+                self.assertFalse(verdict(*samples[:index], wrong, *samples[index+1:])[1])
+        self.assertFalse(verdict(8, *samples[1:])[1])
+        one = self.execute_log(count=1, elapsed=0)
+        i = one.index(restore_note(0x6aa, 0))
+        self.assertFalse(self.pfifo_verdict(one[:i] + [restore_note(0x6aa, 1)] + one[i+1:], execute=True)[1])
 
     def test_execution_requires_quiet_lanes_and_both_ce_stopped_before_gr_retirement(self):
         lines = self.execute_log()
@@ -309,6 +346,49 @@ class RuntimeReport(unittest.TestCase):
         self.assertFalse(ok)
         self.assertNotIn("PASS", result.values())
         return result
+
+    def test_userd_timeout_distinguishes_an_undated_legacy_signal_from_missing_get(self):
+        token = 0x513da229
+        progress = [restore_note(0x660 + i, value) for i, value in enumerate((0, 1, token, token))]
+        notes = progress + fifo_observations(count=963, elapsed=50007062) + engine_observations()[:8]
+        older = self.fifo_refusal(notes)
+        self.assertEqual(older["RM_PFIFO_SIGNAL_LU"], older["RM_PFIFO_JETON"])
+        self.assertNotIn("RM_PFIFO_PREMIER_SIGNAL_NS", older)
+        sampled = userd_observations(11, 512, 12000, -1, -1, 24000000, 0, 0, 0, 0)
+        result = self.fifo_refusal(notes + sampled)
+        self.assertEqual(result["RM_PFIFO_PREMIER_SIGNAL_NS"], 12000)
+        self.assertEqual(result["RM_PFIFO_PREMIER_GET_PRAMIN_NS"], "NON_OBSERVE")
+        self.assertEqual(result["RM_PFIFO_PREMIER_GET_BAR1_NS"], "NON_OBSERVE")
+        self.assertEqual(result["RM_PFIFO_USERD_DERNIER_TOUR"], 512)
+        self.assertEqual(result["RM_PFIFO_ECHANTILLONS"], 963)
+        self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+        for i, row in enumerate(sampled):
+            with self.subTest(i=i):
+                for replacement in ([], [row, row], [row + "0"]):
+                    malformed = sampled[:i] + replacement + sampled[i+1:]
+                    self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(notes + malformed))
+                if i:
+                    swapped = sampled[:i-1] + [row, sampled[i-1]] + sampled[i+1:]
+                    self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(notes + swapped))
+        for index, wrong in ((0, 9), (0, 13), (1, 964), (5, -1), (6, 2), (7, 2), (8, 2), (9, 12)):
+            malformed = sampled[:index] + [restore_note(0x6a1 + index, wrong)] + sampled[index+1:]
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(notes + malformed))
+
+    def test_userd_failure_preserves_disagreement_and_partial_engine_observations(self):
+        group = userd_observations(1, 1, -1, -1, 0, 25, 0, 1, 0, 0)
+        for size, n in ((14, 6), (33, 6), (33, 8)):
+            notes = fifo_observations()[:size] + engine_observations()[:n]
+            result = self.fifo_refusal(notes + group, rc=-116)
+            self.assertEqual(result["RM_PFIFO_USERD_GET_PRAMIN_AVANT"], 0)
+            self.assertEqual(result["RM_PFIFO_USERD_GET_BAR1"], 1)
+            self.assertEqual(result["RM_PFIFO_USERD_GET_PRAMIN_APRES"], 0)
+            self.assertEqual(result["RM_PFIFO_PREMIER_GET_BAR1_NS"], 0)
+            self.assertEqual(result["RM_PFIFO_PREMIER_SIGNAL_NS"], "NON_OBSERVE")
+            self.assertEqual(result["RM_RESTITUTION"], "NON_CONFIRMEE")
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(notes + group, execute=False))
+        for size, n in ((9, 6), (14, 4), (33, 0)):
+            notes = fifo_observations()[:size] + engine_observations()[:n]
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(notes + group, rc=-116))
 
     def test_fifo_inherited_configuration_refusal_precedes_gp_put(self):
         config = [0xb000000c, 0, 0x7f, 0x10000200]

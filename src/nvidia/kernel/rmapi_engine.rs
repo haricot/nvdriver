@@ -14598,6 +14598,7 @@ mod tests {
         private_schedule: Option<fn(&mut MockPramin, u32)>,
         private_power: Option<fn(&mut MockPramin, u64, u32)>,
         private_put: Option<fn(&mut MockPramin, u64) -> Result<(), i32>>,
+        private_get: Option<fn(&mut MockPramin, u64) -> Result<u32, i32>>,
         ccsr_effect: Option<fn(&mut MockPramin, u64, u32)>,
         runlist_status: u32,
         runlist_status_reads: usize,
@@ -14678,6 +14679,7 @@ mod tests {
                 private_schedule: None,
                 private_power: None,
                 private_put: None,
+                private_get: None,
                 ccsr_effect: None,
                 runlist_status: 0,
                 runlist_status_reads: 0,
@@ -15052,6 +15054,24 @@ mod tests {
                 return None;
             }
             Some(p.pci_read32(offset))
+        })
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    pub(super) fn mock_private_get(pci: *mut c_void, userd: u64) -> Result<u32, i32> {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
+            return Err(-19);
+        }
+        MOCK_PRAMIN.with(|m| {
+            let mut slot = m.borrow_mut();
+            let io = slot.as_mut().ok_or(-19)?;
+            assert_eq!(io.sched_disabled, 0x7e);
+            assert_eq!(io.runlist_status, 2);
+            assert_eq!(io.plain_regs[&0x200], 0x400071e1);
+            if let Some(get) = io.private_get {
+                return get(io, userd);
+            }
+            Ok(io.read64(userd + 0x88) as u32)
         })
     }
 

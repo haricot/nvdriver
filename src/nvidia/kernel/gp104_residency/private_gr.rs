@@ -33,6 +33,8 @@ mod fifo_observation;
 mod pfifo_probe;
 #[path = "shared_engines.rs"]
 mod shared_engines;
+#[path = "userd_observation.rs"]
+mod userd_observation;
 pub(crate) use pfifo_probe::{Probe, Step};
 
 pub(super) const CLIENT: u32 = 1;

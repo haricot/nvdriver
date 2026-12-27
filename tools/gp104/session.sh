@@ -393,12 +393,14 @@ confirm_local() {
             if [[ $mode == gp104-rm-@(pfifo|execute) ]]; then
                 echo "À la fermeture, le pilote tentera de publier puis de retirer un canal GR privé sur la liste 0."
                 if [[ $mode == gp104-rm-execute ]]; then
-                    confirmation="ACTIVER CE0 CE1 POUR PFIFO"
-                    token=MOTEURS_PFIFO
+                    confirmation="COMPARER USERD POUR PFIFO"
+                    token=USERD_PFIFO
                     echo "Sous contrôle PCI exclusif, le pilote tentera d’activer CE0 et CE1 avec GR déjà actif. Aucun transfert CE."
                     echo "Il tentera d’activer brièvement la liste 0 avec un seul paquet hôte pour écrire un sémaphore en VRAM via la GPFIFO."
                     echo "Les six autres listes restent suspendues. Le bus master PCI reste coupé. Aucun échange DMA avec l’hôte."
                     echo "Le pilote lira les interruptions PBDMA sans les acquitter et vérifiera GP_GET et le sémaphore."
+                    echo "Le pilote comparera GP_GET dans USERD par BAR1 et PRAMIN, sans lire les compteurs internes PBDMA."
+                    echo "Il horodatera les premières observations de GP_GET et du jeton dans le délai de 50 ms."
                     echo "La restitution exige le retrait du canal et l’arrêt vérifié de CE0 et CE1. Tout doute impose la quarantaine."
                     echo "Si la suspension échoue, la liste 0 peut rester active et le pilote conservera les ressources en quarantaine."
                 else
@@ -474,7 +476,7 @@ start_user() {
     exec 8>"$state/prepare.lock"
     flock -n 8 || fail "Concurrent preparation or attempt"
     if [[ $mode != check && -s $state/last/launch.log ]] &&
-            grep -Eqx 'CONFIRMATION_(RM(_ACTIF)?|RESERVATION_13MIO|EXTENSION|GR_ACTIF|PFIFO|EXECUTION_PFIFO|MOTEURS_PFIFO)=ACCEPTEE' "$state/last/launch.log"; then
+            grep -Eqx 'CONFIRMATION_(RM(_ACTIF)?|RESERVATION_13MIO|EXTENSION|GR_ACTIF|PFIFO|EXECUTION_PFIFO|MOTEURS_PFIFO|USERD_PFIFO)=ACCEPTEE' "$state/last/launch.log"; then
         fail "Essai RM déjà confirmé. Conserver le rapport sans relancer."
     fi
     if [[ $mode != check && -s $state/last/launch.log ]] &&

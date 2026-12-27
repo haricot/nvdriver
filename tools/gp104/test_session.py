@@ -15,7 +15,7 @@ import gates
 RM_ACTIVE = ("gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension", "gp104-rm-gr", "gp104-rm-pfifo", "gp104-rm-execute")
 RM_FLAGS = ("gp104_rm_reserve_compute", "gp104_rm_test_extension", "gp104_rm_hold_gr",
             "gp104_rm_pfifo", "gp104_rm_execute", "gp104_rm_shared_ce")
-SHARED_CONSENT = "ACTIVER CE0 CE1 POUR PFIFO"
+SHARED_CONSENT = "COMPARER USERD POUR PFIFO"
 
 
 class Session(unittest.TestCase):
@@ -498,13 +498,13 @@ class Session(unittest.TestCase):
                                     "retrait explicite", "corruption de la VRAM", "quarantaine",
                                     "Aucun transfert DMA de calcul", "Aucune soumission CE"):
                         self.assertIn(warning, prompt)
-                    token = {"gp104-rm-pfifo": "PFIFO", "gp104-rm-execute": "MOTEURS_PFIFO"}.get(mode, "GR_ACTIF")
-                    if token == "MOTEURS_PFIFO":
+                    token = {"gp104-rm-pfifo": "PFIFO", "gp104-rm-execute": "USERD_PFIFO"}.get(mode, "GR_ACTIF")
+                    if token == "USERD_PFIFO":
                         for warning in ("activer brièvement la liste 0", "canal GR privé", "sémaphore en VRAM",
                                         "contrôle PCI exclusif", "CE0 et CE1 avec GR déjà actif", "Aucun transfert CE",
                                         "un seul paquet hôte", "interruptions PBDMA sans les acquitter", "GP_GET",
                                         "arrêt vérifié de CE0 et CE1", "six autres listes restent suspendues",
-                                        "bus master PCI reste coupé",
+                                        "bus master PCI reste coupé", "USERD par BAR1 et PRAMIN", "50 ms",
                                         "adresse différente", "Aucun échange DMA avec l’hôte", "liste 0 peut rester active"):
                             self.assertIn(warning, prompt)
                         self.assertNotIn("GPFIFO reste vide", prompt)
@@ -573,7 +573,7 @@ class Session(unittest.TestCase):
         last.mkdir()
         for token in ("NVDEC", "CAPACITE", "QUALIFICATION", "SCRUB", "VRAM", "ACR", "FECS", "GOLDEN",
                       "RM", "RM_ACTIF", "RESERVATION_13MIO", "EXTENSION", "GR_ACTIF", "PFIFO",
-                      "EXECUTION_PFIFO", "MOTEURS_PFIFO"):
+                      "EXECUTION_PFIFO", "MOTEURS_PFIFO", "USERD_PFIFO"):
             (last / "launch.log").write_text(f"CONFIRMATION_{token}=ACCEPTEE\n")
             for mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial",
                          "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check",
@@ -645,14 +645,15 @@ class Session(unittest.TestCase):
                 ("GR_ACTIF", 0, "VERIFIER PFIFO", False), ("PFIFO", 0, "MAINTENIR GR", False),
                 ("PFIFO", 1, "VERIFIER PFIFO", False), ("PFIFO", 0, "", False),
                 ("PFIFO", 0, "OUI RM ACTIF", False), ("PFIFO", 0, "VERIFIER PFIFO", True),
-                ("PFIFO", 0, SHARED_CONSENT, False), ("MOTEURS_PFIFO", 0, "VERIFIER PFIFO", False),
-                ("MOTEURS_PFIFO", 1, SHARED_CONSENT, False), ("MOTEURS_PFIFO", 0, "", False),
-                ("MOTEURS_PFIFO", 0, "EXECUTER PFIFO", False),
-                ("MOTEURS_PFIFO", 0, SHARED_CONSENT, True)):
+                ("PFIFO", 0, SHARED_CONSENT, False), ("USERD_PFIFO", 0, "VERIFIER PFIFO", False),
+                ("USERD_PFIFO", 1, SHARED_CONSENT, False), ("USERD_PFIFO", 0, "", False),
+                ("USERD_PFIFO", 0, "EXECUTER PFIFO", False),
+                ("USERD_PFIFO", 0, "ACTIVER CE0 CE1 POUR PFIFO", False),
+                ("USERD_PFIFO", 0, SHARED_CONSENT, True)):
             mode = {"ECRAN": "scan-observe", "EVO": "surface-observe", "RM_ACTIF": "gp104-rm-runtime",
                     "RESERVATION_13MIO": "gp104-rm-reserve", "EXTENSION": "gp104-rm-extension",
                     "GR_ACTIF": "gp104-rm-gr", "PFIFO": "gp104-rm-pfifo",
-                    "MOTEURS_PFIFO": "gp104-rm-execute"}.get(
+                    "USERD_PFIFO": "gp104-rm-execute"}.get(
                         name, name.lower() + "-observe")
             master, slave = pty.openpty()
             try:
@@ -670,9 +671,9 @@ class Session(unittest.TestCase):
             self.assertEqual("TESTER EXTENSION" in p.stdout, name == "EXTENSION" and not signal_rc)
             self.assertEqual("MAINTENIR GR" in p.stdout, name == "GR_ACTIF" and not signal_rc)
             self.assertEqual("VERIFIER PFIFO" in p.stdout, name == "PFIFO" and not signal_rc)
-            self.assertEqual(SHARED_CONSENT in p.stdout, name == "MOTEURS_PFIFO" and not signal_rc)
-            if name in ("MOTEURS_PFIFO", "EXTENSION") and not signal_rc:
-                visible = SHARED_CONSENT if name == "MOTEURS_PFIFO" else "TESTER EXTENSION"
+            self.assertEqual(SHARED_CONSENT in p.stdout, name == "USERD_PFIFO" and not signal_rc)
+            if name in ("USERD_PFIFO", "EXTENSION") and not signal_rc:
+                visible = SHARED_CONSENT if name == "USERD_PFIFO" else "TESTER EXTENSION"
                 self.assertLess(p.stdout.index("MOCK_SIGNAL=2"), p.stdout.index(visible))
             for profile in RM_ACTIVE:
                 marker = self.root / (profile.removeprefix("gp104-") + ".confirmed")

@@ -266,7 +266,7 @@ struct nv_rs_pci {
     bool gp104_runtime_published;
     bool gp104_execute;
     bool gp104_shared_active;
-    bool gp104_put_confirmed;
+    u64 gp104_put_confirmed; /* Ticket after the one verified GP_PUT. */
     u64 gp104_put_ticket;
     enum { COMPUTE_READY, COMPUTE_HELD, COMPUTE_DONE, COMPUTE_REVOKED } gp104_compute;
     struct task_struct *gp104_task;
@@ -2614,6 +2614,16 @@ int nv_rs_pci_gp104_runtime_current(struct nv_rs_pci *p)
     return gp104_compute_call(p, p ? p->gp104_ticket : 0, GP104_CHECK, true);
 }
 
+static bool gp104_execution_ticket_locked(struct nv_rs_pci *p, bool posted)
+{
+    if (!p->gp104_runtime || !p->gp104_execute || !p->gp104_runtime_published ||
+        !p->gp104_ticket)
+        return false;
+    if (posted)
+        return !p->gp104_put_ticket && p->gp104_put_confirmed == p->gp104_ticket;
+    return !p->gp104_put_confirmed && p->gp104_put_ticket == p->gp104_ticket;
+}
+
 /* Keep the lease non-retirable across the entire CE window, including
  * partial enables, failed PUT and uncertain shutdown. Rust checks the
  * engine tags and the saved controls. Independently require empty list 0,
@@ -2626,9 +2636,7 @@ int nv_rs_pci_gp104_private_engines(struct nv_rs_pci *p, bool start)
         return -EINVAL;
     if (!mutex_trylock(&p->access))
         return -EBUSY;
-    if (!p->gp104_runtime || !p->gp104_execute || !p->gp104_runtime_published ||
-        !p->gp104_ticket || p->gp104_shared_active == start ||
-        (start ? p->gp104_put_ticket != p->gp104_ticket : !p->gp104_put_confirmed))
+    if (p->gp104_shared_active == start || !gp104_execution_ticket_locked(p, !start))
         goto out;
     error = gp104_compute_boundary_locked(p);
     if (error)
@@ -2645,6 +2653,25 @@ out:
     return error;
 }
 
+/* _nv027787rm list 0 status and _nv028277rm scheduler mask. When
+ * sampling, also pin the cold BAR1 USERD base and channel 0 enable
+ * predicate (_nv027717rm, mask 1). Reject a failed all-ones read. */
+static bool gp104_private_window_locked(struct nv_rs_pci *p, bool running)
+{
+    u32 ccsr;
+
+    if (readl(p->bar0 + 0x2284) != 2 ||
+        readl(p->bar0 + 0x2630) != (running ? 0x7e : 0x7f) ||
+        readl(p->bar0 + 0x200) != 0x400071e1)
+        return false;
+    if (!running)
+        return true;
+    if (readl(p->bar0 + 0x2254) != 0x10000200)
+        return false;
+    ccsr = readl(p->bar0 + 0x800004);
+    return ccsr != U32_MAX && (ccsr & 1);
+}
+
 /* Stock divergence SD-34. Only the closing worker can stage the private
  * two-entry list after RM publication. Rust verifies its base, channel,
  * mappings, command and signal. The final adapter veto holds access across
@@ -2652,20 +2679,21 @@ out:
  * mapping in p->bar1 or grant general writes through the USERD echo path.
  *
  * 580.178.04 libcuda 0x460be3 / 0x433f00 / 0x460c31: SFENCE, one dword
- * GP_PUT at +0x8c, SFENCE. The posted-write readback is not completion. */
-int nv_rs_pci_gp104_private_put(struct nv_rs_pci *p)
+ * GP_PUT at +0x8c, SFENCE. The posted-write readback is not completion.
+ * With an output word, only observe the published slot on that ticket. */
+static int gp104_private_userd(struct nv_rs_pci *p, u32 *get)
 {
     const unsigned int page = 4096, put = 0x8c, slot = 512;
     void __iomem *userd;
     unsigned int offset;
+    u32 sample = 0;
     int bar, error = -EACCES;
 
     if (!p)
         return -EINVAL;
     if (!mutex_trylock(&p->access))
         return -EBUSY;
-    if (!p->gp104_runtime || !p->gp104_execute || !p->gp104_runtime_published ||
-        !p->gp104_ticket || p->gp104_put_ticket != p->gp104_ticket)
+    if (!gp104_execution_ticket_locked(p, get != NULL))
         goto out;
     error = gp104_compute_boundary_locked(p);
     if (error)
@@ -2676,10 +2704,11 @@ int nv_rs_pci_gp104_private_put(struct nv_rs_pci *p)
     }
     /* Consume before even trying the mapping. A failed operation cannot
      * be retried on this ticket, including a failed posted-write check. */
-    p->gp104_put_ticket = 0;
+    if (!get)
+        p->gp104_put_ticket = 0;
     bar = nv_rs_pci_bar_index(p->pdev, 1);
     if (pci_resource_len(p->pdev, bar) < GP104_USERD_VA + page ||
-        p->length < 0x2630 + sizeof(u32)) {
+        p->length < (get ? 0x800004 : 0x2630) + sizeof(u32)) {
         error = -ERANGE;
         goto out;
     }
@@ -2691,6 +2720,18 @@ int nv_rs_pci_gp104_private_put(struct nv_rs_pci *p)
     error = gp104_compute_boundary_locked(p);
     if (error)
         goto unmap;
+    if (get) {
+        /* _nv027839rm reads GP_PUT before GP_GET. The latter is a
+         * diagnostic, never permission to retire or to repeat GP_PUT. */
+        if (!gp104_private_window_locked(p, true) || readl(userd + put) != 1) {
+            error = -ESTALE;
+            goto unmap;
+        }
+        sample = readl(userd + 0x88);
+        if (sample > 1 || !gp104_private_window_locked(p, true))
+            error = -ESTALE;
+        goto unmap;
+    }
     /* The complete cold channel 0 USERD must still be blank, including
      * both pointer pairs checked by _nv027839rm. */
     for (offset = 0; offset < slot; offset += sizeof(u32)) {
@@ -2699,9 +2740,7 @@ int nv_rs_pci_gp104_private_put(struct nv_rs_pci *p)
             goto unmap;
         }
     }
-    /* _nv027787rm list 0 status and _nv028277rm scheduler mask. */
-    if (readl(p->bar0 + 0x2284) != 2 || readl(p->bar0 + 0x2630) != 0x7f ||
-        readl(p->bar0 + 0x200) != 0x400071e1) {
+    if (!gp104_private_window_locked(p, false)) {
         error = -ESTALE;
         goto unmap;
     }
@@ -2714,11 +2753,25 @@ unmap:
     pci_iounmap(p->pdev, userd);
     if (!error)
         error = gp104_compute_boundary_locked(p);
-    if (!error)
-        p->gp104_put_confirmed = true;
+    if (!error) {
+        if (get)
+            *get = sample;
+        else
+            p->gp104_put_confirmed = p->gp104_ticket;
+    }
 out:
     mutex_unlock(&p->access);
     return error;
+}
+
+int nv_rs_pci_gp104_private_put(struct nv_rs_pci *p)
+{
+    return gp104_private_userd(p, NULL);
+}
+
+int nv_rs_pci_gp104_private_get(struct nv_rs_pci *p, u32 *get)
+{
+    return get ? gp104_private_userd(p, get) : -EINVAL;
 }
 
 int nv_rs_pci_gp104_runtime_drain(struct nv_rs_pci *p)

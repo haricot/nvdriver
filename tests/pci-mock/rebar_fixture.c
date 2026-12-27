@@ -2,7 +2,7 @@
 #define NV_RS_PCI_HOST_FIXTURE
 #define NV_RS_PCI_TEST_REBAR
 #define NV_RS_PCI_MOCK_FALCON
-#define NV_RS_PCI_MOCK_MMIO_DWORDS (0x200000/4)
+#define NV_RS_PCI_MOCK_MMIO_DWORDS (0x800008/4) /* through CCSR channel 0 */
 #define NV_RS_HAVE_LINUX_APERTURE_H
 #define CONFIG_APERTURE_HELPERS 1
 #ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
@@ -25,10 +25,18 @@ static unsigned int checks;
 #include "../../../kernel-open/nvidia/gp104_rm_attach.h"
 
 static bool lost_put_readback;
+static bool trace_userd, disable_after_get;
+static unsigned int userd_reads;
 static u32 nv_rs_fixture_mmio_read(const u32 *address)
 {
     if (lost_put_readback && address == &mmio[0x8c / 4] && *address == 1)
         return 0;
+    if (trace_userd && address >= mmio && address < mmio + 512 / 4) {
+        CHECK(userd_reads < 2 && address == &mmio[(userd_reads ? 0x88 : 0x8c) / 4]);
+        userd_reads++;
+        if (disable_after_get && userd_reads == 2)
+            mmio[0x800004 / 4] &= ~1U;
+    }
     return *address;
 }
 
@@ -422,9 +430,77 @@ enum put_case {
     PUT_IOMAP, PUT_LOST_READBACK, PUT_PMC, PUT_CASES
 };
 
+static void check_private_get(struct nv_rs_pci *lease)
+{
+    const unsigned int writes = mmio_writes;
+    const int mappings = lease->pdev->mappings;
+    static const struct { unsigned int reg; u32 fault; } faults[] = {
+        {0x2284, 0}, {0x2630, 0x7f}, {0x2630, 0x7c}, {0x200, 0x40007121},
+        {0x2254, 0x10000201}, {0x800004, 2}, {0x800004, U32_MAX},
+        {0x8c, 0}, {0x8c, U32_MAX}, {0x88, 2}, {0x88, U32_MAX},
+    };
+    u32 value = 0xbada55;
+
+    CHECK(nv_rs_pci_gp104_private_get(NULL, &value) == -EINVAL);
+    CHECK(nv_rs_pci_gp104_private_get(lease, NULL) == -EINVAL);
+    CHECK(nv_rs_pci_gp104_private_get(lease, &value) == -ESTALE); /* parked */
+    mmio[0x2630 / 4] = 0x7e;
+    mmio[0x2254 / 4] = 0x10000200;
+    mmio[0x800004 / 4] = 3;
+    current = NULL;
+    CHECK(nv_rs_pci_gp104_private_get(lease, &value) == -EACCES);
+    current = lease->pdev;
+    mock_access_busy = true;
+    CHECK(nv_rs_pci_gp104_private_get(lease, &value) == -EBUSY);
+    mock_access_busy = false;
+    lease->gp104_put_confirmed++;
+    CHECK(nv_rs_pci_gp104_private_get(lease, &value) == -EACCES);
+    lease->gp104_put_confirmed--;
+    fail_at = 4;
+    CHECK(nv_rs_pci_gp104_private_get(lease, &value) == -ENOMEM);
+    fail_at = 0;
+    CHECK(value == 0xbada55);
+    trace_userd = true;
+    for (unsigned int i = 0; i < sizeof faults / sizeof faults[0]; i++) {
+        unsigned int reg = faults[i].reg;
+        u32 prev = mmio[reg / 4];
+
+        mmio[reg / 4] = faults[i].fault;
+        userd_reads = 0;
+        CHECK(nv_rs_pci_gp104_private_get(lease, &value) == -ESTALE);
+        CHECK(userd_reads == (reg == 0x8c ? 1U : reg == 0x88 ? 2U : 0U));
+        CHECK(value == 0xbada55 && lease->pdev->mappings == mappings);
+        mmio[reg / 4] = prev;
+    }
+    disable_after_get = true;
+    userd_reads = 0;
+    CHECK(nv_rs_pci_gp104_private_get(lease, &value) == -ESTALE);
+    CHECK(value == 0xbada55 && userd_reads == 2);
+    disable_after_get = false;
+    mmio[0x800004 / 4] = 3;
+    for (unsigned int get = 0; get <= 1; get++) {
+        last_iomap_bar = -1;
+        userd_reads = 0;
+        mmio[0x88 / 4] = get;
+        CHECK(!nv_rs_pci_gp104_private_get(lease, &value));
+        CHECK(value == get && userd_reads == 2);
+        CHECK(last_iomap_bar == nv_rs_pci_bar_index(lease->pdev, 1));
+        CHECK(!lease->bar1 && !lease->bar1_length && lease->pdev->mappings == mappings);
+        CHECK(lease->gp104_shared_active && lease->pdev->cfg_held);
+        CHECK(nv_rs_pci_gp104_private_put(lease) == -EACCES);
+        CHECK(nv_rs_pci_gp104_runtime_end(lease) == -EBUSY);
+    }
+    trace_userd = false;
+    CHECK(mmio_writes == writes && !lease->gp104_put_ticket);
+    mmio[0x2630 / 4] = 0x7f;
+    mmio[0x800004 / 4] = 0;
+    mmio[0x2254 / 4] = 0;
+}
+
 static void check_private_put(struct nv_rs_pci *lease, unsigned int mode, int scenario)
 {
     unsigned int writes = mmio_writes;
+    u32 sample;
     int mappings = lease->pdev->mappings;
     bool stored = scenario == PUT_SUCCESS || scenario == PUT_LOST_READBACK;
     int rc;
@@ -435,6 +511,7 @@ static void check_private_put(struct nv_rs_pci *lease, unsigned int mode, int sc
     mmio[0x200 / 4] = 0x67891234;
     mmio[0x2284 / 4] = 2;
     mmio[0x2630 / 4] = 0x7f;
+    CHECK(nv_rs_pci_gp104_private_get(lease, &sample) == -EACCES);
     if (mode != 29) {
         CHECK(nv_rs_pci_gp104_private_engines(lease, true) == -EACCES);
         CHECK(!lease->gp104_put_ticket);
@@ -498,6 +575,7 @@ static void check_private_put(struct nv_rs_pci *lease, unsigned int mode, int sc
     CHECK(nv_rs_pci_gp104_runtime_drain(lease) == -EBUSY);
     CHECK(nv_rs_pci_gp104_runtime_end(lease) == -EBUSY);
     if (scenario == PUT_SUCCESS) {
+        check_private_get(lease);
         CHECK(nv_rs_pci_gp104_private_engines(lease, false) == -ESTALE);
         mmio[0x2284 / 4] = 0;
         CHECK(nv_rs_pci_gp104_private_engines(lease, false) == -ESTALE);
@@ -508,6 +586,7 @@ static void check_private_put(struct nv_rs_pci *lease, unsigned int mode, int sc
     } else {
         CHECK(nv_rs_pci_gp104_private_engines(lease, false) == -EACCES);
     }
+    CHECK(nv_rs_pci_gp104_private_get(lease, &sample) == -EACCES);
 }
 #endif
 

@@ -74,6 +74,7 @@ pub(crate) struct Probe {
     pub rm: Option<u32>,
     pub(crate) execute: bool,
     pub(super) engines: super::shared_engines::Window,
+    pub(super) userd: super::userd_observation::Observation,
     pub(super) fifo: super::fifo_observation::Observation,
     pub(crate) execution: Option<[u32; 12]>,
     pub(super) progress: Option<[u32; 4]>,
@@ -87,6 +88,7 @@ impl Probe {
             rm: None,
             execute: false,
             engines: Default::default(),
+            userd: super::userd_observation::Observation::new(),
             fifo: Default::default(),
             execution: None,
             progress: None,
@@ -122,7 +124,8 @@ impl Probe {
 
     pub(crate) fn report_fifo(&self, mut note: impl FnMut(u16, u32)) {
         self.fifo.report(&mut note);
-        self.engines.report(note);
+        self.engines.report(&mut note);
+        self.userd.report(note);
     }
 
     pub(crate) fn report(&self, mut note: impl FnMut(u16, u32)) {

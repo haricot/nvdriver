@@ -348,6 +348,9 @@ fn gp104_resident_private_execute_late_fault_pins_all_pages() {
 fn private_samples(p: &PrivateProbe) -> Vec<u32> {
     let mut samples = Vec::new();
     p.report_fifo(|k, v| {
+        if k >= 0x6a1 {
+            return;
+        }
         if k < 0x691 || samples.len() >= 33 {
             assert_eq!(usize::from(k), 0x670 + samples.len());
         }
@@ -442,7 +445,7 @@ fn gp104_resident_private_execute_timeout_keeps_three_distinct_snapshots() {
         &notes[..4],
         &[(0x643, 48), (0x660, 0), (0x661, 1), (0x662, 0)]
     );
-    assert_eq!(notes.len(), 46);
+    assert_eq!(notes.len(), 56);
     m.mock.with(|io| {
         assert_eq!(io.sched_disabled, 0x7f);
         assert_ne!(io.plain_regs[&0x800000], 0);
@@ -716,6 +719,147 @@ fn gp104_resident_private_execute_incomplete_stop_cannot_release() {
             if step <= 54 {
                 assert!(io.private_put.is_some());
             }
+        });
+    }
+}
+
+fn userd_notes(probe: &PrivateProbe) -> Vec<u32> {
+    let mut notes = Vec::new();
+    probe.report_fifo(|key, value| {
+        if key >= 0x6a1 {
+            assert_eq!(usize::from(key), 0x6a1 + notes.len());
+            notes.push(value);
+        }
+    });
+    notes
+}
+
+#[test]
+fn gp104_resident_private_execute_userd_signal_without_get_stays_parked() {
+    // 4LfXfAwk: the final release was visible but GP_GET never advanced.
+    // The BAR1 values here are synthetic, absent from the archived run.
+    let (mut m, b, floor, saved) = private_fixture();
+    let mut p = PrivateProbe::new();
+    p.execute = true;
+    m.mock.with(|io| {
+        io.private_put = Some(post_private);
+        io.private_schedule = Some(|io, mask| {
+            if mask == 0x7e {
+                io.vram
+                    .insert(PRIVATE_SIGNAL, io.vram[&(PRIVATE_PUSH + 40)]);
+            }
+        });
+    });
+    let err = private_cycle(&mut m.engine, &b, floor, saved, &mut p, |_, point| {
+        assert!(!matches!(
+            point,
+            gp104_private::Boundary::Withdrawn | gp104_private::Boundary::Cleared
+        ));
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!((p.step as u32, err), (48, -110));
+    assert!(p.execution.is_none());
+    let a = userd_notes(&p);
+    let polls = private_samples(&p)[19];
+    assert_eq!(a[0], polls.ilog2() + 1);
+    assert_eq!(a[1], 1 << polls.ilog2());
+    assert!(a[2] <= a[5]);
+    assert_eq!(&a[3..5], &[u32::MAX; 2]);
+    assert_eq!(&a[6..], &[0, 0, 0, 0]);
+    m.mock.with(|io| {
+        assert_eq!(io.sched_disabled, 0x7f);
+        assert_eq!(io.runlist_status, 2);
+        assert_eq!(io.plain_regs[&0x200], 0x400071e1);
+    });
+}
+
+#[test]
+fn gp104_resident_private_execute_userd_crossing_requires_next_triplet() {
+    for late in [false, true] {
+        let (mut m, b, floor, saved) = private_fixture();
+        let mut p = PrivateProbe::new();
+        p.execute = true;
+        m.mock.with(|io| {
+            io.private_put = Some(post_private);
+            io.private_schedule = Some(|io, mask| {
+                if mask == 0x7e {
+                    io.vram
+                        .insert(PRIVATE_SIGNAL, io.vram[&(PRIVATE_PUSH + 40)]);
+                }
+            });
+            io.private_get = Some(if late {
+                |io, addr| {
+                    io.private_get = None;
+                    io.vram.insert(addr + 0x88, 1);
+                    Ok(0)
+                }
+            } else {
+                |io, addr| {
+                    io.private_get = None;
+                    io.vram.insert(addr + 0x88, 1);
+                    Ok(1)
+                }
+            });
+        });
+        private_cycle(&mut m.engine, &b, floor, saved, &mut p, |_, _| Ok(())).unwrap();
+        let a = userd_notes(&p);
+        assert_eq!(&a[..2], &[2, 2]);
+        assert_eq!(private_samples(&p)[19], 2);
+        assert!(a[2] <= a[3] && a[2] <= a[4]);
+        assert!(a[3].max(a[4]) <= a[5] && a[5] < 50_000_000);
+        assert_eq!(&a[6..], &[1, 1, 1, 1]);
+        assert!(p.execution.is_some());
+    }
+}
+
+#[test]
+fn gp104_resident_private_execute_userd_disagreement_or_failure_never_retires() {
+    for fault in 0..4 {
+        let (mut m, b, floor, saved) = private_fixture();
+        let mut p = PrivateProbe::new();
+        p.execute = true;
+        m.mock.with(|io| {
+            io.private_put = Some(post_private);
+            io.private_schedule = Some(if fault == 0 {
+                |_, _| {}
+            } else {
+                execute_private
+            });
+            io.private_get = Some(match fault {
+                0 => |_, _| Ok(1),
+                1 => |_, _| Ok(0),
+                2 => |_, _| Err(-5),
+                _ => |io, addr| {
+                    io.vram.insert(addr + 0x88, 0);
+                    Ok(1)
+                },
+            });
+        });
+        let err = private_cycle(&mut m.engine, &b, floor, saved, &mut p, |_, point| {
+            assert!(!matches!(
+                point,
+                gp104_private::Boundary::Withdrawn | gp104_private::Boundary::Cleared
+            ));
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(
+            (p.step as u32, err),
+            (48, if fault == 2 { -5 } else { -116 })
+        );
+        let a = userd_notes(&p);
+        match fault {
+            0 => assert_eq!(&a[6..], &[0, 1, 0, 0]),
+            1 => assert_eq!(&a[6..], &[1, 0, 1, 0]),
+            2 => assert!(a.is_empty()),
+            _ => assert_eq!(&a[6..], &[1, 1, 0, 0]),
+        }
+        assert!(p.execution.is_none());
+        m.mock.with(|io| {
+            assert_eq!(io.sched_disabled, 0x7f);
+            assert_eq!(io.runlist_status, 2);
+            assert_ne!(io.plain_regs[&0x800000], 0);
         });
     }
 }
