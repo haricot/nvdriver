@@ -31,6 +31,8 @@ mod execute;
 mod fifo_observation;
 #[path = "pfifo_probe.rs"]
 mod pfifo_probe;
+#[path = "shared_engines.rs"]
+mod shared_engines;
 pub(crate) use pfifo_probe::{Probe, Step};
 
 pub(super) const CLIENT: u32 = 1;
@@ -248,10 +250,13 @@ const LIST: u8 = 0;
 /// No scheduling grant. Under this contract the entire FIFO stays parked.
 /// Each BAR0 transaction is also checked by the current PCI task owner.
 fn parked(e: &LiveEngine, probe: &mut Probe) -> Result<(), i32> {
+    let pmc = if probe.engines.active {
+        shared_engines::ACTIVE
+    } else {
+        shared_engines::BASE
+    };
     if !probe.matches(e, SCHED_DISABLE_REG as u32, |v| v == 0x7f)
-        || !probe.matches(e, gr::PMC_ENABLE, |v| {
-            v == (PMC_OFF | SEC2_RESET_BIT | GR_RESET_BIT)
-        })
+        || !probe.matches(e, gr::PMC_ENABLE, |v| v == pmc)
         || !probe.matches(e, gr::GR_STATUS, |v| v == 0)
         || !probe.matches(e, gr::GR_ACTIVITY_PENDING, |v| v & 1 == 0)
         || !probe.matches(e, gr::GR_CUR_CTX, gr::context_retired)
@@ -594,6 +599,15 @@ fn publish_parked(
     for lane in [0, 1] {
         slot::verify_vacant_slot(e, chid, LIST, lane, &mut probe.sample)?;
     }
+    if command.is_some() {
+        shared_engines::Window::start(e, probe)?;
+        probe.step = Step::VacantBefore;
+        parked(e, probe)?;
+        initial.confirm(e, 1)?;
+        for lane in [0, 1] {
+            slot::verify_vacant_slot(e, chid, LIST, lane, &mut probe.sample)?;
+        }
+    }
     e.tracked_channels.push(chid).ok_or(-12)?;
     probe.step = Step::BindCcsr;
     slot::bind_slot(e, chid, LIST, m.instance_address, &mut probe.sample)?;
@@ -651,6 +665,12 @@ fn publish_parked(
     }
     parked(e, probe)?;
     empty.confirm(e, 3)?;
+    if command.is_some() {
+        shared_engines::Window::stop(e, probe)?;
+        probe.step = Step::VacantAfter;
+        parked(e, probe)?;
+        empty.confirm(e, 3)?;
+    }
     Ok(Switched {
         loaded,
         empty,

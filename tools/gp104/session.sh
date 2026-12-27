@@ -80,7 +80,8 @@ rm_probe_arguments() {
         *) fail "Profil RM inconnu" ;;
     esac
     probe_args+=("gp104_rm_reserve_compute=$reserve" "gp104_rm_test_extension=$extension"
-                 "gp104_rm_hold_gr=$hold_gr" "gp104_rm_pfifo=$pfifo" "gp104_rm_execute=$execute")
+                 "gp104_rm_hold_gr=$hold_gr" "gp104_rm_pfifo=$pfifo"
+                 "gp104_rm_execute=$execute" "gp104_rm_shared_ce=$execute")
 }
 
 verify_acr_images() {
@@ -103,7 +104,8 @@ verify_nvdec_images() {
 verify_rm_inputs() {
     local params flag
     params=$(modinfo -F parm "$1") || fail "Module RM illisible"
-    for flag in gp104_rm_attach_check gp104_rm_reserve_compute gp104_rm_test_extension gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute; do
+    for flag in gp104_rm_attach_check gp104_rm_reserve_compute gp104_rm_test_extension \
+                gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute gp104_rm_shared_ce; do
         grep -q "^$flag:" <<<"$params" || fail "Module sans $flag"
     done
     if [[ $mode == gp104-rm-attach ]]; then return 0; fi
@@ -210,7 +212,8 @@ verify_module_parameters() {
     if [[ $active == Y ]]; then diagnostic=N; fi
     for pair in "pci_target:$bdf" bringup:0 runtime_engines:$runtime gp104_display_handoff:$handoff \
         gp104_protection_diagnostic:$diagnostic gp104_cold_topology:N enable_resizable_bar:N live_pci_irq:N \
-        gp104_rm_test_extension:$extension gp104_rm_hold_gr:$hold_gr gp104_rm_pfifo:$pfifo gp104_rm_execute:$execute; do
+        gp104_rm_test_extension:$extension gp104_rm_hold_gr:$hold_gr gp104_rm_pfifo:$pfifo \
+        gp104_rm_execute:$execute gp104_rm_shared_ce:$execute; do
         [[ $(<"$directory/${pair%%:*}") == "${pair#*:}" ]] || fail "Parameter $pair"
     done
     if [[ ${2:-} == pmu-observe ]]; then expected=Y; fi
@@ -390,11 +393,13 @@ confirm_local() {
             if [[ $mode == gp104-rm-@(pfifo|execute) ]]; then
                 echo "À la fermeture, le pilote tentera de publier puis de retirer un canal GR privé sur la liste 0."
                 if [[ $mode == gp104-rm-execute ]]; then
-                    confirmation="EXECUTER PFIFO"
-                    token=EXECUTION_PFIFO
-                    echo "Le pilote tentera d’activer brièvement la liste 0 pour que le GPU écrive un sémaphore en VRAM via la GPFIFO."
+                    confirmation="ACTIVER CE0 CE1 POUR PFIFO"
+                    token=MOTEURS_PFIFO
+                    echo "Sous contrôle PCI exclusif, le pilote tentera d’activer CE0 et CE1 avec GR déjà actif. Aucun transfert CE."
+                    echo "Il tentera d’activer brièvement la liste 0 avec un seul paquet hôte pour écrire un sémaphore en VRAM via la GPFIFO."
                     echo "Les six autres listes restent suspendues. Le bus master PCI reste coupé. Aucun échange DMA avec l’hôte."
-                    echo "Le pilote vérifiera la progression de la file et le sémaphore avant la restitution."
+                    echo "Le pilote lira les interruptions PBDMA sans les acquitter et vérifiera GP_GET et le sémaphore."
+                    echo "La restitution exige le retrait du canal et l’arrêt vérifié de CE0 et CE1. Tout doute impose la quarantaine."
                     echo "Si la suspension échoue, la liste 0 peut rester active et le pilote conservera les ressources en quarantaine."
                 else
                     confirmation="VERIFIER PFIFO"
@@ -469,7 +474,7 @@ start_user() {
     exec 8>"$state/prepare.lock"
     flock -n 8 || fail "Concurrent preparation or attempt"
     if [[ $mode != check && -s $state/last/launch.log ]] &&
-            grep -Eqx 'CONFIRMATION_(RM(_ACTIF)?|RESERVATION_13MIO|EXTENSION|GR_ACTIF|PFIFO|EXECUTION_PFIFO)=ACCEPTEE' "$state/last/launch.log"; then
+            grep -Eqx 'CONFIRMATION_(RM(_ACTIF)?|RESERVATION_13MIO|EXTENSION|GR_ACTIF|PFIFO|EXECUTION_PFIFO|MOTEURS_PFIFO)=ACCEPTEE' "$state/last/launch.log"; then
         fail "Essai RM déjà confirmé. Conserver le rapport sans relancer."
     fi
     if [[ $mode != check && -s $state/last/launch.log ]] &&

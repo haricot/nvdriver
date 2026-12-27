@@ -27,7 +27,8 @@ def profile_switches(reserve, extension, hold, pfifo, execute):
             "gp104_rm_test_extension": "Y" if extension else "N",
             "gp104_rm_hold_gr": "Y" if hold else "N",
             "gp104_rm_pfifo": "Y" if pfifo else "N",
-            "gp104_rm_execute": "Y" if execute else "N"}
+            "gp104_rm_execute": "Y" if execute else "N",
+            "gp104_rm_shared_ce": "Y" if execute else "N"}
 
 
 class RuntimeClient(unittest.TestCase):
@@ -175,11 +176,12 @@ class RuntimeClient(unittest.TestCase):
         self.assertEqual(rm.PARAMETERS["gp104_rm_hold_gr"], "N")
         self.assertEqual(rm.PARAMETERS["gp104_rm_pfifo"], "N")
         self.assertEqual(rm.PARAMETERS["gp104_rm_execute"], "N")
+        self.assertEqual(rm.PARAMETERS["gp104_rm_shared_ce"], "N")
         self.assertEqual(rm.RESERVE_PARAMETERS, dict(rm.RUNTIME_PARAMETERS, gp104_rm_reserve_compute="Y"))
         self.assertEqual(rm.EXTENSION_PARAMETERS, dict(rm.RESERVE_PARAMETERS, gp104_rm_test_extension="Y"))
         self.assertEqual(rm.GR_PARAMETERS, dict(rm.RESERVE_PARAMETERS, gp104_rm_hold_gr="Y"))
         self.assertEqual(rm.PFIFO_PARAMETERS, dict(rm.GR_PARAMETERS, gp104_rm_pfifo="Y"))
-        self.assertEqual(rm.EXECUTE_PARAMETERS, dict(rm.PFIFO_PARAMETERS, gp104_rm_execute="Y"))
+        self.assertEqual(rm.EXECUTE_PARAMETERS, dict(rm.PFIFO_PARAMETERS, gp104_rm_execute="Y", gp104_rm_shared_ce="Y"))
         for name, value in switches.items():
             self.assertNotEqual(rm.PARAMETERS[name], value)
         files, dirs = self.runtime_files()

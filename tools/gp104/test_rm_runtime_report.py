@@ -111,9 +111,16 @@ def fifo_observations(config=(0xb000000c, 0, 0x7f, 0x10000200), count=17, elapse
              0x13000001, 0x3000, 0x8000, 0x8000a000, 2,
              1, 0, 0, 0, 2,
              count, elapsed,
-             0x1000, 0x20, 0x30, 0x4000, 0x50, 0x60,
-             0x7000, 0x80, 0x90, 0xa000, 0xb0, 0xc0]
+             0x1000, 0, 0, 0x4000, 0, 0,
+             0x7000, 0, 0, 0xa000, 0, 0]
     return [restore_note(0x670 + j, value) for j, value in enumerate(words)]
+
+
+def engine_observations():
+    # Synthetic and lane-specific. These masks do not come from a board.
+    words = [0x40007121, 0x400071e1, 0x01000021, 0x80, 0, 0, 0x01000021, 0x80,
+             0x1b021080, 0x08040400, 0x40007121, 0x40007121, 0, 0, 0, 0]
+    return [restore_note(0x691 + j, value) for j, value in enumerate(words)]
 
 
 class RuntimeReport(unittest.TestCase):
@@ -183,7 +190,7 @@ class RuntimeReport(unittest.TestCase):
         lines = self.pfifo_log(events)
         i = lines.index(restore_note(0x624, 0x801fe221))
         observations = [0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 1, token, 0x7f, token]
-        lines[i:i] = fifo_observations(**observed)
+        lines[i:i] = [*fifo_observations(**observed), *engine_observations()]
         lines[i:i] = [restore_note(0x650 + j, value) for j, value in enumerate(observations)]
         return lines
 
@@ -222,7 +229,7 @@ class RuntimeReport(unittest.TestCase):
                 "RM_PFIFO_GP_GET_AVANT": 0, "RM_PFIFO_GP_PUT_AVANT": 0, "RM_PFIFO_SIGNAL_AVANT": "00000000",
                 "RM_PFIFO_JETON": f"{token:08x}", "RM_PFIFO_GP_PUT": 1, "RM_PFIFO_MASQUE_ACTIF": "0x7e",
                 "RM_PFIFO_GP_GET": 1, "RM_PFIFO_SIGNAL": f"{token:08x}", "RM_PFIFO_MASQUE_SUSPENDU": "0x7f",
-                "RM_PFIFO_SIGNAL_APRES_DRAINAGE": f"{token:08x}", "RM_CE": "DESACTIVE_LISTES_VIDES",
+                "RM_PFIFO_SIGNAL_APRES_DRAINAGE": f"{token:08x}", "RM_CE": "ACTIVES_SANS_COPIE_PUIS_ARRETES",
                 "RM_GR_RETRAIT": "PASS", "PCI_DMA_DRAIN": "PASS", "RM_RUNTIME_STOP": "PASS",
             }.items():
                 self.assertEqual(result[key], value)
@@ -240,19 +247,27 @@ class RuntimeReport(unittest.TestCase):
                 "PBDMA0_ACTIF": "00003000", "PBDMA1_ACTIF": "00008000", "GR_ACTIF": "8000a000",
                 "LISTE_AVANT": "00000002", "LISTE_ACTIF": "00000002", "LISTE_APRES": "00000002",
                 "ECHANTILLONS": count, "DUREE_NS": elapsed,
-                "PBDMA0_BASE_AVANT": "00001000", "PBDMA0_INTR0_AVANT": "00000020", "PBDMA0_INTR1_AVANT": "00000030",
-                "PBDMA1_BASE_AVANT": "00004000", "PBDMA1_INTR0_AVANT": "00000050", "PBDMA1_INTR1_AVANT": "00000060",
-                "PBDMA0_BASE_APRES": "00007000", "PBDMA0_INTR0_APRES": "00000080", "PBDMA0_INTR1_APRES": "00000090",
-                "PBDMA1_BASE_APRES": "0000a000", "PBDMA1_INTR0_APRES": "000000b0", "PBDMA1_INTR1_APRES": "000000c0",
+                "PBDMA0_BASE_AVANT": "00001000", "PBDMA1_BASE_AVANT": "00004000",
+                "PBDMA0_BASE_APRES": "00007000", "PBDMA1_BASE_APRES": "0000a000",
+                "PMC_AVANT": "40007121", "PMC_ACTIF": "400071e1", "PMC_ARRET": "40007121",
+                "PMC_CONFIRME": "40007121", "CE0_RETRAIT": "1b021080", "CE1_RETRAIT": "08040400",
             }.items():
                 self.assertEqual(result["RM_PFIFO_" + name], value)
+            for lane, mask in enumerate(("01000021", "00000080")):
+                prefix = f"RM_PFIFO_PBDMA{lane}_"
+                for phase in ("AVANT", "APRES"):
+                    self.assertEqual(result[prefix + "INTR_EN0_" + phase], mask)
+                for kind, phases in (("INTR0", ("ACTIF", "ACTIVEES", "AVANT", "APRES", "FINAL")),
+                                     ("INTR1", ("AVANT", "APRES", "FINAL"))):
+                    for phase in phases:
+                        self.assertEqual(result[f"{prefix}{kind}_{phase}"], "00000000")
 
     def test_execution_requires_all_ordered_fifo_groups_and_bounded_completion(self):
         lines = self.execute_log()
         start = lines.index(restore_note(0x670, 0xb000000c))
         invalid = {0x670: 0xb400000c, 0x671: 1, 0x672: 0x7e, 0x673: 0x10000201,
                    0x678: 0, 0x67d: 1, 0x682: 3, 0x683: 50001, 0x684: 50000000}
-        for i in range(start, start + 33):
+        for i in range(start, start + 49):
             key = 0x670 + i - start
             row = lines[i]
             with self.subTest(key=hex(key)):
@@ -266,6 +281,25 @@ class RuntimeReport(unittest.TestCase):
         self.assertFalse(self.pfifo_verdict(self.execute_log(count=0), execute=True)[1])
         for count in (0, 21):
             self.assertFalse(self.pfifo_verdict(lines[:start+count] + lines[start+33:], execute=True)[1])
+
+    def test_execution_requires_quiet_lanes_and_both_ce_stopped_before_gr_retirement(self):
+        lines = self.execute_log()
+        start = lines.index(restore_note(0x670, 0xb000000c))
+        # A complete older receipt has no shared-engine stop observations.
+        self.assertFalse(self.pfifo_verdict(lines[:start+33] + lines[start+49:], execute=True)[1])
+        interrupts = (0x686, 0x687, 0x689, 0x68a, 0x68c, 0x68d, 0x68f, 0x690,
+                      0x695, 0x696, 0x69d, 0x69e, 0x69f, 0x6a0)
+        cases = dict.fromkeys(interrupts, (1, 1 << 24))
+        cases.update(dict.fromkeys((0x691, 0x692, 0x69b, 0x69c), (1, 0x40, 0x80, 0xc0)))
+        cases.update(dict.fromkeys((0x693, 0x694, 0x697, 0x698), (1 << 24,)))
+        cases.update(dict.fromkeys((0x699, 0x69a), (0x80000000, 0x8000, 0x4000, 0x2000)))
+        for key, bits in cases.items():
+            i = start + key - 0x670
+            for bit in bits:
+                with self.subTest(key=hex(key), bit=hex(bit)):
+                    value = int(lines[i].split()[-1], 16) ^ bit
+                    changed = lines[:i] + [restore_note(key, value)] + lines[i+1:]
+                    self.assertFalse(self.pfifo_verdict(changed, execute=True)[1])
 
     def fifo_refusal(self, notes, *, stage=48, rc=-110, execute=True):
         log = self.gr_log()
@@ -297,6 +331,7 @@ class RuntimeReport(unittest.TestCase):
     def test_fifo_timeout_replays_R32XKXM6_and_rejects_split_snapshots(self):
         samples = [restore_note(0x660 + i, value) for i, value in enumerate((0, 1, 0, 0x7b101f59))]
         observations = fifo_observations(elapsed=0xffffffff)
+        observations[-1] = restore_note(0x690, 0xc0)
         for n in range(34):
             result = self.fifo_refusal(samples + observations[:n])
             if n not in (0, 9, 14, 33):
@@ -338,6 +373,105 @@ class RuntimeReport(unittest.TestCase):
         result = self.fifo_refusal(notes[:14], stage=48, rc=-116)
         self.assertEqual(result["RM_PFIFO_LISTE_ACTIF"], "00000003")
         self.assertNotIn("RM_PFIFO_LISTE_APRES", result)
+
+    def test_pbdma_refusal_keeps_raw_interrupts_and_initial_mask_intersection_distinct(self):
+        samples = [restore_note(0x660 + i, value) for i, value in enumerate((0, 1, 0, 0x5e814755))]
+        fifo = fifo_observations(count=1050, elapsed=50043049)
+        fifo[0x68c - 0x670] = restore_note(0x68c, 0x01000000)
+        # Older timeout archives had no mask or shared-engine evidence.
+        old = self.fifo_refusal(samples + fifo)
+        self.assertEqual(old["RM_PFIFO_PBDMA0_INTR0_APRES"], "01000000")
+        self.assertNotIn("RM_PFIFO_PBDMA0_INTR_EN0_AVANT", old)
+        self.assertNotIn("RM_PFIFO_PBDMA0_INTR0_ACTIVEES", old)
+        engines = engine_observations()[:8]
+        engines[4:6] = [restore_note(0x695, 0x01000008), restore_note(0x696, 0x01000000)]
+        engines[6] = restore_note(0x697, 0)
+        result = self.fifo_refusal(samples + fifo + engines, stage=55, rc=-5)
+        self.assertEqual(result["RM_PFIFO_ETAPE"], "INTERRUPTION_PBDMA")
+        self.assertEqual(result["RM_PFIFO_GP_GET_LU"], 0)
+        self.assertEqual(result["RM_PFIFO_GP_PUT_LU"], 1)
+        self.assertEqual(result["RM_PFIFO_SIGNAL_LU"], "00000000")
+        self.assertEqual(result["RM_PFIFO_PBDMA0_INTR_EN0_APRES"], "00000000")
+        self.assertEqual(result["RM_PFIFO_PBDMA0_INTR0_ACTIF"], "01000008")
+        self.assertEqual(result["RM_PFIFO_PBDMA0_INTR0_ACTIVEES"], "01000000")
+        self.assertEqual(result["RM_PFIFO_PBDMA1_INTR0_ACTIF"], "01000000")
+        self.assertEqual(result["RM_PFIFO_PBDMA1_INTR0_ACTIVEES"], "00000000")
+        self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+        self.assertNotIn("RM_PFIFO_PMC_ARRET", result)
+
+    def test_engine_refusals_only_decode_ordered_prefixes_and_whole_lane_pairs(self):
+        fifo, engines = fifo_observations(), engine_observations()
+        samples = [restore_note(0x660 + i, v) for i, v in enumerate((0, 0, 0, 0x5e814755))]
+        for stage, name, size, n in (
+                (53, "CONTROLE_MOTEURS", 4, 0), (53, "CONTROLE_MOTEURS", 4, 1),
+                (54, "ACTIVATION_MOTEURS", 4, 1), (54, "ACTIVATION_MOTEURS", 4, 2),
+                (55, "INTERRUPTION_PBDMA", 9, 2), (55, "INTERRUPTION_PBDMA", 9, 4),
+                (55, "INTERRUPTION_PBDMA", 9, 6), (55, "INTERRUPTION_PBDMA", 9, 8),
+                (55, "INTERRUPTION_PBDMA", 14, 6), (55, "INTERRUPTION_PBDMA", 33, 6),
+                (55, "INTERRUPTION_PBDMA", 33, 8), (56, "REPOS_MOTEURS", 33, 8),
+                (56, "REPOS_MOTEURS", 33, 10), (57, "ARRET_MOTEURS", 33, 10),
+                (58, "VERIFICATION_ARRET", 33, 10), (58, "VERIFICATION_ARRET", 33, 11),
+                (58, "VERIFICATION_ARRET", 33, 12),
+                (58, "VERIFICATION_ARRET", 33, 14), (58, "VERIFICATION_ARRET", 33, 16)):
+            with self.subTest(stage=stage, n=n):
+                notes = fifo[:size] + engines[:n]
+                result = self.fifo_refusal(notes, stage=stage, rc=-116)
+                self.assertEqual(result["RM_PFIFO_ETAPE"], name)
+                self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+                self.assertEqual(result["RM_RESTITUTION"], "NON_CONFIRMEE")
+                self.assertEqual("RM_PFIFO_PMC_AVANT" in result, n >= 1)
+                self.assertEqual("RM_PFIFO_PBDMA0_INTR0_ACTIF" in result, n >= 6)
+                self.assertEqual("RM_PFIFO_PMC_CONFIRME" in result, n >= 12)
+                self.assertEqual("RM_PFIFO_PBDMA1_INTR1_FINAL" in result, n == 16)
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(notes, stage=stage, execute=False))
+                progress = self.fifo_refusal(samples + notes, stage=stage, rc=-5)
+                self.assertEqual("RM_PFIFO_GP_GET_LU" in progress, stage == 55)
+                if n:
+                    for bad in (notes[:-1] + [notes[-1], notes[-1]], notes[:size] + engines[1:n+1],
+                                notes[:-1] + [restore_note(0x690 + n, 0xffffffff)]):
+                        self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(bad, stage=stage))
+        for stage, size, n in ((53, 9, 1), (53, 4, 2), (54, 4, 3), (55, 4, 4), (55, 14, 5), (55, 33, 7),
+                               (56, 33, 9), (57, 14, 10), (57, 33, 11), (58, 33, 13), (58, 33, 15), (59, 33, 16)):
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(fifo[:size] + engines[:n], stage=stage))
+        busy = engines[:9] + [restore_note(0x69a, 0x80000000)]
+        result = self.fifo_refusal(fifo + busy, stage=56, rc=-16)
+        self.assertEqual(result["RM_PFIFO_CE1_RETRAIT"], "80000000")
+        self.assertNotIn("RM_PFIFO_PMC_ARRET", result)
+        # A late interrupt is still observable in quarantine.
+        engines[-1] = restore_note(0x6a0, 0x20)
+        result = self.fifo_refusal(fifo + engines, stage=58, rc=-5)
+        self.assertEqual(result["RM_PFIFO_PBDMA1_INTR1_FINAL"], "00000020")
+        self.assertNotIn("RM_CE", result)
+
+    def test_existing_refusals_with_shared_engine_observations(self):
+        fifo, engines = fifo_observations(), engine_observations()
+        for stage, size, n in ((17, 4, 2), (23, 4, 2), (46, 4, 2), (46, 9, 2), (46, 9, 4),
+                               (47, 9, 4), (48, 9, 4), (48, 14, 4), (48, 14, 6), (48, 33, 8),
+                               (49, 33, 6), (24, 33, 8), (32, 33, 8), (32, 33, 16), (33, 33, 16),
+                               (42, 33, 16), (50, 33, 16), (51, 33, 16)):
+            with self.subTest(stage=stage, size=size, n=n):
+                result = self.fifo_refusal(fifo[:size] + engines[:n], stage=stage, rc=-116)
+                self.assertEqual(result["RM_PFIFO_PMC_ACTIF"], "400071e1")
+                self.assertEqual("RM_PFIFO_PBDMA1_INTR1_FINAL" in result, n == 16)
+        for stage, size, n in ((7, 4, 2), (16, 4, 2), (23, 4, 4), (48, 9, 8), (31, 33, 16), (50, 33, 8)):
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(fifo[:size] + engines[:n], stage=stage))
+        for stage in (17, 23):
+            notes = [restore_note(0x644, 0x200), restore_note(0x645, 0x40007121)]
+            result = self.fifo_refusal(notes + fifo[:4] + engines[:2], stage=stage, rc=-116)
+            self.assertEqual(result["RM_PFIFO_REGISTRE"], "00000200")
+            self.assertEqual(result["RM_PFIFO_VALEUR"], "40007121")
+        # Compare the initial list again after powering the CEs and
+        # the empty list again after stopping them.
+        log = self.gr_log()
+        prefix = log[:log.index(restore_note(5, 0)) + 1]
+        for stage, phase, label, obs in ((17, 1, "AVANT_PUBLICATION", fifo[:4] + engines[:2]),
+                                         (32, 3, "LISTE_VIDE", fifo + engines)):
+            notes = [restore_note(0x640, phase), restore_note(0x641, 0x1fec20), restore_note(0x642, 2),
+                     restore_note(0x643, stage), *obs, restore_note(0x63f, -116)]
+            result, ok = self.pfifo_verdict([*prefix, *notes, *teardown_failure()[-2:]], execute=True)
+            self.assertFalse(ok)
+            self.assertEqual(result["RM_PFIFO_PHASE_LISTE"], label)
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
 
     def test_execute_profile_cannot_be_substituted_or_mixed(self):
         lines = self.execute_log()

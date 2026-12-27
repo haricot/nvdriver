@@ -119,6 +119,8 @@ int nv_rs_pci_gp104_runtime_handoff(struct nv_rs_pci *pci);
  * and retain the owner. None of these calls supplies VRAM or FIFO rights. */
 int nv_rs_pci_gp104_runtime_begin(struct nv_rs_pci *pci, struct nv_rs_gp104_screen *screen);
 int nv_rs_pci_gp104_runtime_current(struct nv_rs_pci *pci);
+/* Bracket the two shared CEs on the published execution ticket. */
+int nv_rs_pci_gp104_private_engines(struct nv_rs_pci *pci, bool start);
 /* Terminal worker only. Requires validated private mappings, staged
  * descriptor and suspended list 0. No second submission on this lease. */
 int nv_rs_pci_gp104_private_put(struct nv_rs_pci *pci);

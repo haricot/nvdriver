@@ -419,7 +419,7 @@ static void gp104_echo_samples(struct nv_rs_pci *lease)
 
 enum put_case {
     PUT_SUCCESS, PUT_PREVIOUS, PUT_GET, PUT_DIRTY, PUT_LIST, PUT_MASK,
-    PUT_IOMAP, PUT_LOST_READBACK, PUT_CASES
+    PUT_IOMAP, PUT_LOST_READBACK, PUT_PMC, PUT_CASES
 };
 
 static void check_private_put(struct nv_rs_pci *lease, unsigned int mode, int scenario)
@@ -436,6 +436,7 @@ static void check_private_put(struct nv_rs_pci *lease, unsigned int mode, int sc
     mmio[0x2284 / 4] = 2;
     mmio[0x2630 / 4] = 0x7f;
     if (mode != 29) {
+        CHECK(nv_rs_pci_gp104_private_engines(lease, true) == -EACCES);
         CHECK(!lease->gp104_put_ticket);
         CHECK(nv_rs_pci_gp104_private_put(lease) == -EACCES);
         CHECK(mmio_writes == writes && lease->pdev->mappings == mappings);
@@ -452,7 +453,22 @@ static void check_private_put(struct nv_rs_pci *lease, unsigned int mode, int sc
     CHECK(nv_rs_pci_gp104_private_put(lease) == -EACCES);
     lease->gp104_put_ticket--;
     CHECK(!lease->bar1 && !lease->bar1_length && mmio_writes == writes);
+    CHECK(nv_rs_pci_gp104_private_put(lease) == -EACCES);
+    CHECK(nv_rs_pci_gp104_private_engines(lease, true) == -ESTALE);
+    mmio[0x2284 / 4] = 0;
+    CHECK(nv_rs_pci_gp104_private_engines(lease, true) == -ESTALE);
+    mmio[0x200 / 4] = 0x40007121;
+    current = NULL;
+    CHECK(nv_rs_pci_gp104_private_engines(lease, true) == -EACCES);
+    current = lease->pdev;
+    CHECK(!nv_rs_pci_gp104_private_engines(lease, true));
+    CHECK(nv_rs_pci_gp104_private_engines(lease, true) == -EACCES);
+    CHECK(nv_rs_pci_gp104_private_engines(lease, false) == -EACCES);
+    CHECK(nv_rs_pci_gp104_runtime_end(lease) == -EBUSY);
+    mmio[0x2284 / 4] = 2;
+    mmio[0x200 / 4] = 0x400071e1;
     switch (scenario) {
+    case PUT_PMC: mmio[0x200 / 4] = 0x40007161; break;
     case PUT_PREVIOUS: mmio[0x8c / 4] = 1; break;
     case PUT_GET: mmio[0x88 / 4] = 1; break;
     case PUT_DIRTY: mmio[0x1fc / 4] = 1; break;
@@ -471,13 +487,27 @@ static void check_private_put(struct nv_rs_pci *lease, unsigned int mode, int sc
     CHECK(last_iomap_bar == nv_rs_pci_bar_index(lease->pdev, 1));
     CHECK(!lease->gp104_put_ticket && !lease->bar1 && !lease->bar1_length);
     CHECK(lease->pdev->mappings == mappings && lease->pdev->cfg_held);
-    CHECK(mmio_writes == writes + stored && mmio[0x200 / 4] == 0x67891234);
+    CHECK(mmio_writes == writes + stored &&
+          mmio[0x200 / 4] == (scenario == PUT_PMC ? 0x40007161 : 0x400071e1));
     CHECK(mmio[0x8c / 4] == (stored || scenario == PUT_PREVIOUS));
     CHECK(nv_rs_pci_gp104_private_put(lease) == -EACCES);
     CHECK(nv_rs_pci_bar1_write32(lease, 0x8c, 1) == -EACCES);
     CHECK(nv_rs_pci_bar1_map(lease, 0x200000, 0x200000) == -EACCES);
     CHECK(mmio_writes == writes + stored && lease->pdev->mappings == mappings);
     CHECK(!(rebar_pci_cmd & PCI_COMMAND_MASTER));
+    CHECK(nv_rs_pci_gp104_runtime_drain(lease) == -EBUSY);
+    CHECK(nv_rs_pci_gp104_runtime_end(lease) == -EBUSY);
+    if (scenario == PUT_SUCCESS) {
+        CHECK(nv_rs_pci_gp104_private_engines(lease, false) == -ESTALE);
+        mmio[0x2284 / 4] = 0;
+        CHECK(nv_rs_pci_gp104_private_engines(lease, false) == -ESTALE);
+        mmio[0x200 / 4] = 0x40007121;
+        CHECK(!nv_rs_pci_gp104_private_engines(lease, false));
+        CHECK(nv_rs_pci_gp104_private_engines(lease, true) == -EACCES);
+        CHECK(nv_rs_pci_gp104_private_engines(lease, false) == -EACCES);
+    } else {
+        CHECK(nv_rs_pci_gp104_private_engines(lease, false) == -EACCES);
+    }
 }
 #endif
 
@@ -604,12 +634,21 @@ static void check_gp104_runtime(struct pci_dev *p)
                 CHECK(nv_rs_pci_publish_runtime_ready(lease, gp104_record_ready, &published) < 0);
                 CHECK(published == 1);
                 check_private_put(lease, mode, trial - parked_count);
-                CHECK(!nv_rs_pci_gp104_runtime_current(lease));
-                CHECK(!nv_rs_pci_gp104_runtime_drain(lease));
-                CHECK(!nv_rs_pci_gp104_runtime_current(lease));
-                CHECK(!nv_rs_pci_gp104_runtime_drain(lease));
-                CHECK(!nv_rs_pci_gp104_runtime_end(lease));
-                CHECK(!p->cfg_held && !fixture_pci_module_refs && acquired == 10);
+                if (lease->gp104_shared_active) {
+                    CHECK(mode == 29 && trial > parked_count);
+                    nv_rs_pci_gp104_compute_revoke(lease);
+                    CHECK(nv_rs_pci_gp104_runtime_end(lease) == -ESTALE);
+                    /* Test-only destruction of quarantined pins. */
+                    nv_rs_pci_put(lease);
+                    module_put(THIS_MODULE);
+                } else {
+                    CHECK(!nv_rs_pci_gp104_runtime_current(lease));
+                    CHECK(!nv_rs_pci_gp104_runtime_drain(lease));
+                    CHECK(!nv_rs_pci_gp104_runtime_current(lease));
+                    CHECK(!nv_rs_pci_gp104_runtime_drain(lease));
+                    CHECK(!nv_rs_pci_gp104_runtime_end(lease));
+                    CHECK(!p->cfg_held && !fixture_pci_module_refs && acquired == 10);
+                }
             } else {
                 CHECK(!nv_rs_pci_bar1_map(lease, 0x200000, 0x200000));
                 gp104_echo_samples(lease);

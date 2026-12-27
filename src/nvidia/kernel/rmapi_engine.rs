@@ -14596,6 +14596,7 @@ mod tests {
         // Optional hardware model. A failed submit never reaches the consumer.
         pfifo_effect: Option<fn(&mut MockPramin, u64, u32)>,
         private_schedule: Option<fn(&mut MockPramin, u32)>,
+        private_power: Option<fn(&mut MockPramin, u64, u32)>,
         private_put: Option<fn(&mut MockPramin, u64) -> Result<(), i32>>,
         ccsr_effect: Option<fn(&mut MockPramin, u64, u32)>,
         runlist_status: u32,
@@ -14675,6 +14676,7 @@ mod tests {
                 fail_runlist_write: None,
                 pfifo_effect: None,
                 private_schedule: None,
+                private_power: None,
                 private_put: None,
                 ccsr_effect: None,
                 runlist_status: 0,
@@ -14870,6 +14872,15 @@ mod tests {
                     return Err(status::INVALID_STATE);
                 }
                 self.win = val;
+                return Ok(());
+            }
+            if matches!(offset, 0x200 | 0x104414 | 0x104494)
+                && self.private_schedule.is_some()
+            {
+                self.plain_regs.insert(offset, val);
+                if let Some(effect) = self.private_power {
+                    effect(self, offset, val);
+                }
                 return Ok(());
             }
             if offset == 0x200 && self.clear_runlist_preempt_on_ce_reset {

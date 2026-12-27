@@ -8,6 +8,9 @@ const PRIVATE_SIGNAL: u64 = PRIVATE_PUSH + 4096;
 fn post_private(io: &mut MockPramin, userd: u64) -> Result<(), i32> {
     assert_eq!(io.sched_disabled, 0x7f);
     assert_eq!(io.runlist_status, 2);
+    assert_eq!(io.plain_regs[&0x200], 0x400071e1);
+    assert_eq!(io.plain_regs[&0x104414] & 1, 0);
+    assert_eq!(io.plain_regs[&0x104494] & 1, 0);
     assert_eq!(userd, PRIVATE_USERD);
     assert_eq!(io.read64(userd + 0x88), 0);
     assert_eq!(io.read64(PRIVATE_SIGNAL), 0);
@@ -20,6 +23,7 @@ fn execute_private(io: &mut MockPramin, mask: u32) {
         return;
     }
     assert_eq!(mask, 0x7e);
+    assert_eq!(io.plain_regs[&0x200], 0x400071e1);
     assert_eq!(io.runlist_status, 2);
     assert_eq!(io.read64(PRIVATE_USERD + 0x88), 1 << 32);
     let list = u64::from(io.plain_regs[&0x2280]) << 12;
@@ -68,6 +72,12 @@ fn gp104_resident_private_execute_and_drain() {
     let mut probe = PrivateProbe::new();
     probe.execute = true;
     m.mock.with(|io| {
+        io.plain_regs.extend([
+            (0x104414, 0xb),
+            (0x104494, 0xf),
+            (0x4010c, 0x1000000),
+            (0x4210c, 0x123),
+        ]);
         io.private_put = Some(post_private);
         io.private_schedule = Some(execute_private);
     });
@@ -77,6 +87,44 @@ fn gp104_resident_private_execute_and_drain() {
             m.mock.with(|io| {
                 assert_eq!(io.sched_disabled, 0x7f);
                 assert_eq!(io.runlist_status, 0);
+                assert_eq!(io.plain_regs[&0x200], 0x40007121);
+                assert_eq!(io.plain_regs[&0x104414], 0xb);
+                assert_eq!(io.plain_regs[&0x104494], 0xf);
+                let writes: Vec<_> = io
+                    .reg_writes
+                    .iter()
+                    .copied()
+                    .filter(|(r, _)| {
+                        matches!(
+                            r,
+                            0x200
+                                | 0x104414
+                                | 0x104494
+                                | 0x2630
+                                | 0x40108
+                                | 0x4010c
+                                | 0x40148
+                                | 0x42108
+                                | 0x4210c
+                                | 0x42148
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    writes,
+                    [
+                        (0x200, 0x40007161),
+                        (0x104414, 0xa),
+                        (0x200, 0x400071e1),
+                        (0x104494, 0xe),
+                        (0x2630, 0x7e),
+                        (0x2630, 0x7f),
+                        (0x104494, 0xf),
+                        (0x200, 0x40007161),
+                        (0x104414, 0xb),
+                        (0x200, 0x40007121),
+                    ]
+                );
                 assert_eq!(io.plain_regs[&0x800000], 0);
                 assert_ne!(io.read64(PRIVATE_SIGNAL), 0);
                 assert_eq!(io.read64(PRIVATE_USERD + 0x88), 0x1_0000_0001);
@@ -93,7 +141,14 @@ fn gp104_resident_private_execute_and_drain() {
     );
     assert!(drained);
     let samples = private_samples(&probe);
-    assert_eq!(samples.len(), 33);
+    assert_eq!(samples.len(), 49);
+    assert_eq!(
+        &samples[33..],
+        &[
+            0x40007121, 0x400071e1, 0x1000000, 0x123, 0, 0, 0x1000000, 0x123, 0, 0, 0x40007121,
+            0x40007121, 0, 0, 0, 0
+        ]
+    );
     assert_eq!(samples[19], 1);
     assert!(samples[20] < 50_000_000);
     let proof = probe.execution.unwrap();
@@ -293,7 +348,9 @@ fn gp104_resident_private_execute_late_fault_pins_all_pages() {
 fn private_samples(p: &PrivateProbe) -> Vec<u32> {
     let mut samples = Vec::new();
     p.report_fifo(|k, v| {
-        assert_eq!(usize::from(k), 0x670 + samples.len());
+        if k < 0x691 || samples.len() >= 33 {
+            assert_eq!(usize::from(k), 0x670 + samples.len());
+        }
         samples.push(v);
     });
     samples
@@ -341,7 +398,7 @@ fn gp104_resident_private_execute_timeout_keeps_three_distinct_snapshots() {
     p.execute = true;
     m.mock.with(|io| {
         io.private_put = Some(post_private);
-        io.plain_regs.insert(0x40108, 0x20);
+
         io.private_schedule = Some(|io, mask| {
             let active = mask == 0x7e;
             io.plain_regs.extend([
@@ -365,7 +422,7 @@ fn gp104_resident_private_execute_timeout_keeps_three_distinct_snapshots() {
     assert_eq!((p.step as u32, err), (48, -110));
     assert!(p.execution.is_none());
     let samples = private_samples(&p);
-    assert_eq!(samples.len(), 33);
+    assert_eq!(samples.len(), 41);
     assert_eq!(&samples[..4], &[0xb000000c, 0, 0x7f, 0x10000200]);
     assert_eq!(&samples[4..9], &[0x11000001, 0, 0, 0, 2]);
     assert_eq!(
@@ -376,8 +433,8 @@ fn gp104_resident_private_execute_timeout_keeps_three_distinct_snapshots() {
     assert!((1..=50_000).contains(&samples[19]));
     assert!(samples[19] == 50_000 || samples[20] >= 50_000_000);
     assert_eq!(
-        &samples[21..],
-        &[0, 0x20, 0, 0, 0, 0, 0x400000, 0x20, 0, 0, 0, 0x100]
+        &samples[21..33],
+        &[0, 0, 0, 0, 0, 0, 0x400000, 0, 0, 0, 0, 0x100]
     );
     let mut notes = Vec::new();
     p.report(|k, v| notes.push((k, v)));
@@ -385,7 +442,7 @@ fn gp104_resident_private_execute_timeout_keeps_three_distinct_snapshots() {
         &notes[..4],
         &[(0x643, 48), (0x660, 0), (0x661, 1), (0x662, 0)]
     );
-    assert_eq!(notes.len(), 38);
+    assert_eq!(notes.len(), 46);
     m.mock.with(|io| {
         assert_eq!(io.sched_disabled, 0x7f);
         assert_ne!(io.plain_regs[&0x800000], 0);
@@ -396,7 +453,7 @@ fn gp104_resident_private_execute_timeout_keeps_three_distinct_snapshots() {
 
 #[test]
 fn gp104_resident_private_execute_failed_sample_never_allows_release() {
-    for (fault, step, count) in [(0, 46, 4), (1, 48, 9), (2, 49, 14), (3, 48, 14)] {
+    for (fault, step, count) in [(0, 53, 5), (1, 48, 13), (2, 49, 20), (3, 48, 20)] {
         let (mut m, b, floor, saved) = private_fixture();
         let mut p = PrivateProbe::new();
         p.execute = true;
@@ -436,7 +493,229 @@ fn gp104_resident_private_execute_failed_sample_never_allows_release() {
         m.mock.with(|io| {
             assert_eq!(io.sched_disabled, 0x7f);
             assert_eq!(io.private_put.is_some(), fault == 0);
-            assert_ne!(io.plain_regs[&0x800000], 0);
+            assert_eq!(
+                io.plain_regs.get(&0x800000).copied().unwrap_or(0) == 0,
+                fault == 0
+            );
+        });
+    }
+}
+
+#[test]
+fn gp104_resident_private_execute_raw_irq_is_terminal_even_if_masked() {
+    for case in 0..6 {
+        let (mut m, b, floor, saved) = private_fixture();
+        let mut p = PrivateProbe::new();
+        p.execute = true;
+        m.mock.with(|io| {
+            io.private_put = Some(post_private);
+            io.private_schedule = Some(match case {
+                5 => |io, mask| {
+                    if mask == 0x7e {
+                        io.plain_regs.extend([(0x2100, 1), (0x40108, 0x01000000)]);
+                    }
+                },
+                // b5GC5mjE. CCSR live, PBDMA0 current, GP_GET stalled.
+                0 => |io, mask| {
+                    if mask == 0x7e {
+                        io.plain_regs.extend([
+                            (0x800004, 0x15000003),
+                            (0x3080, 0x10003000),
+                            (0x40048, 0x400000),
+                            (0x40108, 0x01000000),
+                        ]);
+                    }
+                },
+                1 => |io, mask| {
+                    execute_private(io, mask);
+                    io.plain_regs
+                        .insert(0x40108, if mask == 0x7e { 0x01000000 } else { 0 });
+                },
+                2 => |io, mask| {
+                    execute_private(io, mask);
+                    if mask == 0x7f {
+                        io.plain_regs.insert(0x42108, 1);
+                    }
+                },
+                3 => |io, mask| {
+                    execute_private(io, mask);
+                    if mask == 0x7f {
+                        io.plain_regs.insert(0x4210c, 0x01000000);
+                    }
+                },
+                _ => |io, mask| {
+                    execute_private(io, mask);
+                    if mask == 0x7f {
+                        io.plain_regs.insert(0x40148, 1);
+                    }
+                },
+            });
+        });
+        let err = private_cycle(&mut m.engine, &b, floor, saved, &mut p, |_, point| {
+            assert!(!matches!(
+                point,
+                gp104_private::Boundary::Withdrawn | gp104_private::Boundary::Cleared
+            ));
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!((p.step as u32, err), (55, -116), "case {case}");
+        assert!(p.execution.is_none());
+        let samples = private_samples(&p);
+        if case == 5 {
+            assert_eq!(samples.len(), 17);
+            assert_eq!(samples[13], 0x01000000);
+            m.mock.with(|io| assert_eq!(io.sched_disabled, 0x7f));
+            continue;
+        }
+        assert_eq!(samples.len(), 41);
+        assert_eq!(samples[37], if case <= 1 { 0x01000000 } else { 0 });
+        if case == 0 {
+            assert_eq!(samples[28], 0x01000000);
+            let mut notes = Vec::new();
+            p.report(|k, v| notes.push((k, v)));
+            assert_eq!(
+                &notes[..4],
+                &[(0x643, 55), (0x660, 0), (0x661, 1), (0x662, 0)]
+            );
+        }
+        m.mock.with(|io| {
+            assert_eq!(io.sched_disabled, 0x7f);
+            assert_eq!(io.runlist_status, 2);
+            assert_eq!(io.plain_regs[&0x200], 0x400071e1);
+            assert_ne!(io.read64(PRIVATE_PUSH), 0);
+        });
+    }
+}
+
+#[test]
+fn gp104_resident_private_execute_incomplete_stop_cannot_release() {
+    for (case, step, rc) in [
+        (0, 53, -16),
+        (1, 54, -116),
+        (2, 56, -16),
+        (3, 56, -16),
+        (4, 57, -116),
+        (5, 57, -116),
+        (6, 58, -116),
+        (7, 58, -16),
+        (8, 53, -116),
+        (9, 54, -116),
+        (10, 57, -16),
+    ] {
+        let (mut m, b, floor, saved) = private_fixture();
+        let mut p = PrivateProbe::new();
+        p.execute = true;
+        m.mock.with(|io| {
+            io.private_put = Some(post_private);
+            io.private_schedule = Some(execute_private);
+            match case {
+                9 => {
+                    io.private_power = Some(|io, reg, val| {
+                        if reg == 0x200 && val == 0x400071e1 {
+                            io.plain_regs.insert(0x104414, 1);
+                        }
+                    })
+                }
+                10 => {
+                    io.private_power = Some(|io, reg, val| {
+                        if reg == 0x200 && val == 0x40007161 && io.private_put.is_none() {
+                            io.plain_regs.insert(0x2678, 0x2000);
+                        }
+                    })
+                }
+                0 => {
+                    io.plain_regs.insert(0x2678, 0x2000);
+                }
+                1 => {
+                    io.private_power = Some(|io, reg, _| {
+                        if reg == 0x104494 {
+                            io.plain_regs.insert(reg, 1);
+                        }
+                    })
+                }
+                2 => {
+                    io.private_schedule = Some(|io, mask| {
+                        execute_private(io, mask);
+                        if mask == 0x7f {
+                            io.plain_regs.insert(0x2678, 0x80000000);
+                        }
+                    })
+                }
+                3 => {
+                    io.private_schedule = Some(|io, mask| {
+                        execute_private(io, mask);
+                        if mask == 0x7f {
+                            io.plain_regs.insert(0x2680, 0x2000);
+                        }
+                    })
+                }
+                4 => {
+                    io.private_schedule = Some(|io, mask| {
+                        execute_private(io, mask);
+                        if mask == 0x7f {
+                            io.plain_regs.insert(0x104494, 2);
+                        }
+                    })
+                }
+                5 => {
+                    io.private_power = Some(|io, reg, val| {
+                        if reg == 0x200 && val == 0x40007121 {
+                            io.plain_regs.insert(reg, 0x40007161);
+                        }
+                    })
+                }
+                6 => {
+                    io.private_power = Some(|io, reg, val| {
+                        if reg == 0x200 && val == 0x40007121 {
+                            io.plain_regs.insert(0x40108, 0x01000000);
+                        }
+                    })
+                }
+                7 => {
+                    io.private_power = Some(|io, reg, val| {
+                        if reg == 0x200 && val == 0x40007121 {
+                            io.plain_regs.insert(0x2680, 0x80000000);
+                        }
+                    })
+                }
+                _ => {
+                    io.plain_regs.insert(0x40108, 0x01000000);
+                }
+            }
+        });
+        let err = private_cycle(&mut m.engine, &b, floor, saved, &mut p, |_, point| {
+            assert!(!matches!(
+                point,
+                gp104_private::Boundary::Withdrawn | gp104_private::Boundary::Cleared
+            ));
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!((p.step as u32, err), (step, rc), "case {case}");
+        if case == 2 || case == 3 {
+            assert_eq!(
+                &private_samples(&p)[41..],
+                if case == 2 {
+                    &[0x80000000, 0]
+                } else {
+                    &[0, 0x2000]
+                }
+            );
+        }
+        if case == 6 {
+            assert_eq!(private_samples(&p)[45], 0x01000000);
+        }
+        assert_eq!(m.engine.vram_cursor, PRIVATE_PUSH);
+        m.mock.with(|io| {
+            assert_eq!(io.sched_disabled, 0x7f);
+            assert_ne!(io.read64(PRIVATE_PUSH), 0);
+            if case == 10 {
+                assert_eq!(io.plain_regs[&0x200], 0x40007161);
+            }
+            if step <= 54 {
+                assert!(io.private_put.is_some());
+            }
         });
     }
 }

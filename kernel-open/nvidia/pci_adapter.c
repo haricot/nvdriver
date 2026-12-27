@@ -265,6 +265,8 @@ struct nv_rs_pci {
     unsigned int gp104_userd_echoes;
     bool gp104_runtime_published;
     bool gp104_execute;
+    bool gp104_shared_active;
+    bool gp104_put_confirmed;
     u64 gp104_put_ticket;
     enum { COMPUTE_READY, COMPUTE_HELD, COMPUTE_DONE, COMPUTE_REVOKED } gp104_compute;
     struct task_struct *gp104_task;
@@ -2565,7 +2567,7 @@ static int gp104_compute_call(struct nv_rs_pci *p, u64 token, enum gp104_compute
             gp104_compute_finish_locked(p, false);
     } else {
         error = gp104_compute_boundary_locked(p);
-        if (!error && op != GP104_CHECK && p->bar1)
+        if (!error && op != GP104_CHECK && (p->bar1 || p->gp104_shared_active))
             error = -EBUSY;
         if (!error && op != GP104_CHECK) {
             /* The owner never permits MASTER. Verify it and TRPND before
@@ -2612,6 +2614,37 @@ int nv_rs_pci_gp104_runtime_current(struct nv_rs_pci *p)
     return gp104_compute_call(p, p ? p->gp104_ticket : 0, GP104_CHECK, true);
 }
 
+/* Keep the lease non-retirable across the entire CE window, including
+ * partial enables, failed PUT and uncertain shutdown. Rust checks the
+ * engine tags and the saved controls. Independently require empty list 0,
+ * all lists suspended and only the already-owned GR/SEC2 baseline here. */
+int nv_rs_pci_gp104_private_engines(struct nv_rs_pci *p, bool start)
+{
+    int error = -EACCES;
+
+    if (!p)
+        return -EINVAL;
+    if (!mutex_trylock(&p->access))
+        return -EBUSY;
+    if (!p->gp104_runtime || !p->gp104_execute || !p->gp104_runtime_published ||
+        !p->gp104_ticket || p->gp104_shared_active == start ||
+        (start ? p->gp104_put_ticket != p->gp104_ticket : !p->gp104_put_confirmed))
+        goto out;
+    error = gp104_compute_boundary_locked(p);
+    if (error)
+        goto out;
+    if (p->bar1 || p->length < 0x2630 + sizeof(u32) ||
+        readl(p->bar0 + 0x2630) != 0x7f || readl(p->bar0 + 0x2284) ||
+        readl(p->bar0 + 0x200) != 0x40007121) {
+        error = -ESTALE;
+        goto out;
+    }
+    p->gp104_shared_active = start;
+out:
+    mutex_unlock(&p->access);
+    return error;
+}
+
 /* Stock divergence SD-34. Only the closing worker can stage the private
  * two-entry list after RM publication. Rust verifies its base, channel,
  * mappings, command and signal. The final adapter veto holds access across
@@ -2637,6 +2670,10 @@ int nv_rs_pci_gp104_private_put(struct nv_rs_pci *p)
     error = gp104_compute_boundary_locked(p);
     if (error)
         goto out;
+    if (!p->gp104_shared_active) {
+        error = -EACCES;
+        goto out;
+    }
     /* Consume before even trying the mapping. A failed operation cannot
      * be retried on this ticket, including a failed posted-write check. */
     p->gp104_put_ticket = 0;
@@ -2663,7 +2700,8 @@ int nv_rs_pci_gp104_private_put(struct nv_rs_pci *p)
         }
     }
     /* _nv027787rm list 0 status and _nv028277rm scheduler mask. */
-    if (readl(p->bar0 + 0x2284) != 2 || readl(p->bar0 + 0x2630) != 0x7f) {
+    if (readl(p->bar0 + 0x2284) != 2 || readl(p->bar0 + 0x2630) != 0x7f ||
+        readl(p->bar0 + 0x200) != 0x400071e1) {
         error = -ESTALE;
         goto unmap;
     }
@@ -2676,6 +2714,8 @@ unmap:
     pci_iounmap(p->pdev, userd);
     if (!error)
         error = gp104_compute_boundary_locked(p);
+    if (!error)
+        p->gp104_put_confirmed = true;
 out:
     mutex_unlock(&p->access);
     return error;

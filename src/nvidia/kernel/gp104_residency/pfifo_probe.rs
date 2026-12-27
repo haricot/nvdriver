@@ -60,6 +60,12 @@ pub(crate) enum Step {
     ExecReadback = 50,
     ExecErase = 51,
     ExecConfig = 52,
+    EngineCheck = 53,
+    EngineEnable = 54,
+    EngineInterrupt = 55,
+    EngineIdle = 56,
+    EngineStop = 57,
+    EngineStopped = 58,
 }
 
 pub(crate) struct Probe {
@@ -67,6 +73,7 @@ pub(crate) struct Probe {
     pub sample: Option<(u32, u32)>,
     pub rm: Option<u32>,
     pub(crate) execute: bool,
+    pub(super) engines: super::shared_engines::Window,
     pub(super) fifo: super::fifo_observation::Observation,
     pub(crate) execution: Option<[u32; 12]>,
     pub(super) progress: Option<[u32; 4]>,
@@ -79,6 +86,7 @@ impl Probe {
             sample: None,
             rm: None,
             execute: false,
+            engines: Default::default(),
             fifo: Default::default(),
             execution: None,
             progress: None,
@@ -112,8 +120,9 @@ impl Probe {
         slot::checked(status).inspect_err(|_| self.rm = Some(status.0))
     }
 
-    pub(crate) fn report_fifo(&self, note: impl FnMut(u16, u32)) {
-        self.fifo.report(note);
+    pub(crate) fn report_fifo(&self, mut note: impl FnMut(u16, u32)) {
+        self.fifo.report(&mut note);
+        self.engines.report(note);
     }
 
     pub(crate) fn report(&self, mut note: impl FnMut(u16, u32)) {

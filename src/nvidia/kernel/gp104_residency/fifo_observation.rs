@@ -92,6 +92,15 @@ impl Observation {
         Ok(())
     }
 
+    pub(super) fn clean(&self, after: bool) -> bool {
+        let lanes = if after {
+            self.dma_after
+        } else {
+            self.dma_before
+        };
+        matches!(lanes, Some([_, 0, 0, _, 0, 0]))
+    }
+
     pub(super) fn elapsed(&mut self, ns: u64) {
         self.elapsed_ns = ns.min(u64::from(u32::MAX)) as u32;
     }

@@ -174,15 +174,21 @@ impl Command {
         super::super::tests::mock_private_put(e.pci, self.userd)
     }
 
-    fn running(&self, e: &LiveEngine, loaded: List) -> Result<u32, i32> {
+    fn running(&self, e: &LiveEngine, loaded: List, p: &mut Probe) -> Result<u32, i32> {
         let mask = e.read_pri_register(SCHED_DISABLE_REG as u32).ok_or(-5)?;
         if mask != RUNNING
             || List::read(e)? != loaded
-            || e.read_pri_register(0x2100) != Some(0)
             || e.read_pri_register(super::EVENTS) != Some(0)
-            || e.read_pri_register(super::gr::PMC_ENABLE)
-                != Some(super::PMC_OFF | super::SEC2_RESET_BIT | super::GR_RESET_BIT)
+            || e.read_pri_register(super::gr::PMC_ENABLE) != Some(super::shared_engines::ACTIVE)
         {
+            return Err(-116);
+        }
+        if e.read_pri_register(0x2100).ok_or(-5)? != 0 {
+            // An unmasked PBDMA interrupt can precede the first poll.
+            // Retain its source without acknowledging the summary.
+            if !p.engines.poll(e, true)? {
+                p.step = Step::EngineInterrupt;
+            }
             return Err(-116);
         }
         Ok(mask)
@@ -190,11 +196,11 @@ impl Command {
     #[inline(never)]
     fn wait(&self, e: &LiveEngine, loaded: List, p: &mut Probe) -> Result<[u32; 3], i32> {
         let start = crate::clock::LinuxClock.monotonic_ns();
-        let mask = self.running(e, loaded)?;
+        let mask = self.running(e, loaded, p)?;
         p.step = Step::ExecWait;
         let (mut advanced, mut released) = (false, false);
         for _ in 0..50_000 {
-            self.running(e, loaded)?;
+            self.running(e, loaded, p)?;
             let [get, put, signal] = self.sample(e, p)?;
             if put != 1
                 || get > 1
@@ -207,13 +213,18 @@ impl Command {
             advanced = get == 1;
             released = signal == self.token;
             p.fifo.poll(e)?;
+            let clean = p.engines.poll(e, false)?;
             let elapsed = crate::clock::LinuxClock.monotonic_ns().wrapping_sub(start);
             p.fifo.elapsed(elapsed);
+            if !clean {
+                p.step = Step::EngineInterrupt;
+                return Err(-116);
+            }
             if elapsed >= 50_000_000 {
                 break;
             }
             if advanced && released {
-                self.running(e, loaded)?;
+                self.running(e, loaded, p)?;
                 return Ok([mask, get, signal]);
             }
             core::hint::spin_loop();
@@ -236,6 +247,12 @@ impl Command {
             return Err(-116);
         }
         p.fifo.before(e)?;
+        p.step = Step::EngineInterrupt;
+        p.engines.before(e)?;
+        if !p.fifo.clean(false) {
+            return Err(-116);
+        }
+        p.step = Step::ExecPut;
         self.put(e)?;
         e.flush_pascal_bar1()?;
         let posted = self.sample(e, p)?;
@@ -244,10 +261,14 @@ impl Command {
         }
         p.step = Step::ExecEnable;
         let disabled = e.read_pri_register(SCHED_DISABLE_REG as u32).ok_or(-5)?;
-        if disabled != PARKED || List::read(e)? != loaded || e.read_pri_register(0x2100) != Some(0)
+        if disabled != PARKED
+            || List::read(e)? != loaded
+            || e.read_pri_register(0x2100) != Some(0)
+            || e.read_pri_register(super::gr::PMC_ENABLE) != Some(super::shared_engines::ACTIVE)
         {
             return Err(-116);
         }
+        p.engines.live(e)?;
         // _nv028277rm. Only list zero can run. From the first attempted
         // enable, no exit (including a posted-write failure) can skip the
         // re-park attempt. An uncertain result pins the entire generation.
@@ -265,11 +286,19 @@ impl Command {
         // Never add further reads after a transport or consistency fault.
         if result.is_ok() {
             p.fifo.after(e)?;
-        } else if phase == Step::ExecWait && result == Err(-110) {
-            // A missing post-suspend group must not overwrite the
-            // original timeout. Both paths retain the entire generation.
+            p.step = Step::EngineInterrupt;
+            p.engines.after(e)?;
+            if !p.fifo.clean(true) {
+                return Err(-116);
+            }
+        } else if phase == Step::EngineInterrupt || (phase == Step::ExecWait && result == Err(-110))
+        {
+            // Preserve the first failure if a post-suspend read fails.
+            // Neither case permits preemption, reset or release.
             p.step = phase;
-            p.fifo.after(e).map_err(|_| -110)?;
+            if p.fifo.after(e).is_ok() {
+                let _ = p.engines.after(e);
+            }
         }
         p.step = phase;
         let [active, get, signal] = result?;

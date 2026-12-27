@@ -278,7 +278,7 @@ class RmAttach(unittest.TestCase):
                 mock.patch.object(Path, "read_text", read):
             for name, wrong in (("gp104_rm_attach_check", "N"), ("gp104_rm_reserve_compute", "Y"),
                                 ("gp104_rm_test_extension", "Y"), ("gp104_rm_hold_gr", "Y"), ("gp104_rm_pfifo", "Y"),
-                                ("gp104_rm_execute", "Y")):
+                                ("gp104_rm_execute", "Y"), ("gp104_rm_shared_ce", "Y")):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                     rm.measure()
 
