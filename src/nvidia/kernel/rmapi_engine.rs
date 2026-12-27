@@ -1622,6 +1622,8 @@ pub struct LiveEngine {
     pub raw_method_bufs: KernelVec<(u32, [u64; RUNQUEUES])>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
     gp104_vpr: Option<gp104_vpr::State>,
+    // Scoped to the exclusive closing worker's single, never-exported RM table.
+    gp104_private_execute: bool,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -1905,6 +1907,7 @@ impl LiveEngine {
             raw_method_bufs: KernelVec::new(),
             pascal_userd_bar1: None,
             gp104_vpr: None,
+            gp104_private_execute: false,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_cursor_init: 0x7_fd00_0000,
@@ -8033,7 +8036,8 @@ impl LiveEngine {
 
     /// Issues an architecture-exact GPU MMU TLB invalidate + FB flush:
     /// - Maxwell (`GM107`–`GM206`): `_nv040940rm` + `_nv040663rm` (`0x100cb8` only, never `0x100cec`).
-    /// - Pascal (`GP100`–`GP108`): `_nv040941rm` + `_nv040663rm` (`0x100cb8` + `0x100cec`).
+    /// - Pascal: the private GP104 execution path skips PDB selection for ALL_PDB
+    ///   (`_nv040663rm`). Other Pascal owners retain both legacy selector writes.
     /// - Volta (`GV100`): existing exact GV100 sequence (unchanged).
     /// Invalidates the hardware MMU TLB for `pdb_phys`, propagating any PCI read/write,
     /// bus-flush, or hardware acknowledgement timeout error.
@@ -8082,14 +8086,28 @@ impl LiveEngine {
                 self.flush_bus_checked()?;
                 return Ok(());
             }
-            EngineArchMode::Pascal(_) => {
+            EngineArchMode::Pascal(chip) => {
                 let ops = Self::pascal_tlb_invalidate_ops(pdb);
+                // _nv040663rm tests bit 1 before calling +0x170 (_nv040941rm).
+                // Keep the command, both FIFO waits and the post-invalidate barrier.
+                // Limit the change to this worker's private video root, including
+                // rollback and the final invalidation after the owner's drain.
+                let global = matches!(ops[2], MmioOp::Write32 {
+                    reg: mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE, val
+                } if val & 2 != 0);
+                let private = global
+                    && chip == ChipId::Gp104
+                    && self.gp104_private_execute
+                    && pdb.vidmem
+                    && self.is_default_pdb(pdb.phys);
                 self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_space)?;
-                for op in &ops[..3] {
+                for op in if private { &ops[2..3] } else { &ops[..3] } {
                     self.exec_legacy_mmio_checked(*op)?;
                 }
                 self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_done)?;
-                self.flush_bus_checked()?;
+                // _nv040843rm -> _nv039553rm -> _nv018613rm waits for
+                // both low bits after ACK. Preserve SYS_MEMBAR in our trigger.
+                self.flush_bus_mask_checked(if private { 3 } else { 1 })?;
                 return Ok(());
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}

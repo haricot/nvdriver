@@ -1025,3 +1025,4 @@ fn gp104_resident_private_execute_bar1_pending_or_regression_pins_claim() {
 }
 
 include!("visibility_tests.rs");
+include!("private_tlb_tests.rs");

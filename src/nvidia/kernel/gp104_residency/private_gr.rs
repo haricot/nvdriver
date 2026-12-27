@@ -740,8 +740,16 @@ pub(crate) fn cycle(
 ) -> Result<Observation, i32> {
     // Keep ownership and drop of the complete RM table in their own
     // stack frame. Only this call can borrow it and no handle escapes.
+    if e.gp104_private_execute {
+        return Err(-116);
+    }
     let mut table = Channels::new_in();
-    with_table(e, &mut table, b, floor, saved, probe, &mut verify)
+    // The exclusive engine borrow covers every mapping and its rollback.
+    // The suspended-list profile and all later clients keep their own policy.
+    e.gp104_private_execute = probe.execute;
+    let result = with_table(e, &mut table, b, floor, saved, probe, &mut verify);
+    e.gp104_private_execute = false;
+    result
 }
 
 #[inline(never)]
