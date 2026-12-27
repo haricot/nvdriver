@@ -3117,7 +3117,8 @@ mod tests {
         let engine = include_str!("../../kernel/rmapi_engine.rs");
         let arm = engine
             .split_once("EngineArchMode::Maxwell(_) => {\n                let ops = mmu_v1::encode_tlb_invalidate_mmio")
-            .and_then(|(_, rest)| rest.split_once("EngineArchMode::Pascal(_) => {"))
+            // The adjacent Pascal arm may bind the chip for a family-specific path.
+            .and_then(|(_, rest)| rest.split_once("\n            EngineArchMode::Pascal("))
             .map(|(arm, _)| arm)
             .expect("Maxwell arm of flush_tlb_checked");
         let space = arm
