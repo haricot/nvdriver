@@ -44,9 +44,11 @@ class Fixture:
                           {0x1b0: "_nv027839rm", 0x390: "_nv027717rm"})
         self.kfifo = table(("_nv005912rm",), {0x1e0: "_nv040359rm"})
         self.bus = table(("_nv005902rm", "_nv005903rm"),
-                         {0x3e0: "_nv039556rm", 0x3e8: "_nv039394rm"})
+                         {0x398: "_nv039552rm", 0x3e0: "_nv039556rm", 0x3e8: "_nv039394rm"})
+        self.obus = table(("_nv005953rm",), {0x268: "_nv018613rm"})
         self.mmu = table(("_nv005914rm", "_nv005915rm", "_nv005794rm"),
-                         {0x160: "_nv040639rm", 0x168: "_nv040663rm", 0x170: "_nv040941rm"})
+                         {0x160: "_nv040639rm", 0x168: "_nv040663rm", 0x170: "_nv040941rm",
+                          0x178: "_nv040946rm", 0x180: "_nv040949rm"})
         self.ms = table(("_nv005936rm",), {0xb10: "_nv044754rm", 0xe78: "_nv045418rm"})
         e.wq(self.gpu + 0x22d0, self.kfifo)
         e.wq(self.gpu + 0x22d8, self.fifo)
@@ -206,6 +208,91 @@ def tlb_cases(f):
     return rows
 
 
+def tlb_parent_cases(f):
+    """Execute the non-delegated _nv040843rm path. The command is an output.
+
+    The caller's arguments are fixtures. No production call site or effect on
+    translations is inferred. This parent returns void, including on timeout.
+    """
+    e = f.e
+    require(e.d(f.gpu + 0xc9c) == 0 and e.q(e.address_of("_nv000672rm")) == 0,
+            "expected local submission on GPU 0")
+    e.wq(f.gpu + 0x1f78, f.obus)
+    e.wq(f.gpu + 0x1f80, f.bus)
+
+    # Keep both the parent and the full post-acknowledgement flush path.
+    # Supply the OS memset, single-GPU iteration services and timer reset.
+    def zero(args):
+        require(args[1:3] == [0, 0x30], "invalidate parameter initialization")
+        e.write(args[0], bytes(0x30))
+        return args[0]
+
+    e.install("os_mem_set", zero)
+    e.install("_nv031390rm", lambda _: 0)
+    e.install("_nv031395rm", lambda _: 1)
+    e.install("_nv031478rm", lambda _: 0)
+    e.install("_nv059492rm", lambda _: 0)
+    # Targeted controls use the original aperture and per-GPU getters
+    # (_nv043705rm +0x70 and _nv043717rm +0x90). Supply the physical address.
+    desc = e.allocate(0x100)
+    e.wd(desc + 0x70, 2)
+    e.wd(desc + 0x90, 1)
+    e.install("_nv031448rm", lambda _: 0)
+
+    def address(args):
+        require(args[:3] == [desc, 1, 0], "unexpected PDB lookup")
+        return root
+
+    e.install("_nv043721rm", address)
+    e.trace_calls()
+    e.cpu.ctl_flush_tb()  # trace leaves previously run by tlb_cases too
+    bar, gr = USERD - 6 * 4096, 0x1fe229000
+    ctrl, flush = 0x100c80, 0x70000
+    tracked = ("_nv040843rm", "_nv040639rm", "_nv040946rm", "_nv040949rm", "_nv040663rm",
+               "_nv040941rm", "_nv039553rm", "_nv039552rm", "_nv018613rm")
+    rows = []
+    for label, root, flags, arg5, command, expiry in (
+        ("all", 0, 0, 1, 0x80000083, None),
+        ("all-hub", 0, 1, 1, 0x80000087, None),
+        ("all-no-ack", 0, 0, 0, 0x80000003, None),
+        ("all-hub-no-ack", 0, 1, 0, 0x80000007, None),
+        ("all-skip-178", 0, 0x100, 1, 0x80000003, None),
+        ("target", gr, 0, 1, 0x80000081, None),
+        ("target-hub", bar, 1, 1, 0x80000085, None),
+        ("target-hub-no-ack", bar, 1, 0, 0x80000005, None),
+        ("no-space", 0, 0, 1, None, "space"),
+        ("still-busy", 0, 0, 1, 0x80000083, "empty"),
+    ):
+        expected = [("R", ctrl, 0x8000 if expiry == "space" else 0x10000)]
+        path = ["_nv040843rm", "_nv040639rm"]
+        if command is not None:
+            if command & 0x80:
+                path.append("_nv040946rm")
+            path.extend(["_nv040949rm", "_nv040663rm"])
+            if root:
+                path.append("_nv040941rm")
+                expected.extend([("W", 0x100cb8, root >> 8), ("W", 0x100cec, 0)])
+            expected.extend([("W", 0x100cbc, command), ("R", ctrl, 0)])
+            if not expiry:
+                expected.append(("R", ctrl, 0x8000))
+                if command & 0x80:
+                    path.extend(["_nv039553rm", "_nv039552rm", "_nv018613rm"])
+                    expected.extend([("W", flush, 1), ("R", flush, 2), ("R", flush, 0)])
+        f.begin([(reg, value) for op, reg, value in expected if op == "R"], 0x65 if expiry else 0)
+        e.calls.clear()
+        e.call("_nv040843rm", f.gpu, f.mmu, desc if root else 0, flags, arg5, 0, stack=(0,))
+        events = f.finish(expected)
+        if expiry:
+            require(e.calls.count("_nv059505rm") == 1, (label, "missing timer expiry"))
+        calls = [name for name in e.calls if name in tracked]
+        require(calls == path, (label, calls, path))
+        observed = next((hex(word) for op, reg, word in events if op == "W" and reg == 0x100cbc), None)
+        rows.append(dict(case=label, root=hex(root) if root else None, flags=hex(flags), param_5=arg5,
+                         timer_expiry=expiry, command=observed,
+                         dispatch=calls, events=events))
+    return rows
+
+
 def ltc_cases(f):
     """Run the original dispatch and loops with eight synthetic LTC interfaces.
 
@@ -265,7 +352,8 @@ def ltc_cases(f):
 def main():
     f = Fixture()
     print(json.dumps(dict(object_sha256=DIGEST, evidence="E", gpu_access=False,
-                          pending=pending_cases(f), tlb=tlb_cases(f), ltc=ltc_cases(f)), indent=2))
+                          pending=pending_cases(f), tlb=tlb_cases(f), ltc=ltc_cases(f),
+                          tlb_parent=tlb_parent_cases(f)), indent=2))
 
 
 if __name__ == "__main__":
