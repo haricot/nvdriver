@@ -414,6 +414,20 @@ class RuntimeReport(unittest.TestCase):
         wrong_pair = [restore_note(0x6ab, 4), restore_note(0x6ac, 4)]
         self.assertFalse(self.pfifo_verdict(lines[:start+10] + wrong_pair + lines[start+12:], execute=True)[1])
 
+    def test_l2_poll_two_requires_signal_before_first_bar1_even_with_later_gaps(self):
+        # Polls 1, 2 and 4 see 0/1/0. Poll 5 sees the first PRAMIN 1.
+        # A first signal on poll 2 can authorize L2 only on poll 4.
+        for poll, signal, expected in ((2, 102927, True), (2, 102928, False),
+                                       (2, 114506, False), (4, 114506, True)):
+            with self.subTest(poll=poll, signal=signal):
+                lines = self.execute_log(count=5, elapsed=420000)
+                start = lines.index(restore_note(0x6a1, 4))
+                lines[start:start+21] = [
+                    *userd_observations(4, 5, signal, 320000, 102927, 410000, 1, 1, 1, 0),
+                    *bar1_observations(0x402030, 0x402030, 3, 114505, 410000, 0, 0x200, 0x200),
+                    *l2_observations(poll, 7, 8)]
+                self.assertEqual(self.pfifo_verdict(lines, execute=True)[1], expected)
+
     def test_l2_refusals_preserve_the_failed_operation_and_quarantine(self):
         token = 0x0d5fd3bb
         progress = [restore_note(0x660 + i, value) for i, value in enumerate((0, 1, token, token))]

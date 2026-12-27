@@ -2469,14 +2469,17 @@ def rm_l2_observations(values, stage):
     if phase >= len(RM_L2_STEPS) or bool(poll) != bool(phase) or ltc != (8 if phase >= 4 else 0):
         return None
     if phase:
-        samples, last, signal, pramin, _, elapsed, before, via_bar1, after, _ = (
+        samples, last, signal, pramin, bar1, elapsed, before, via_bar1, after, _ = (
             values[k] for k in RM_USERD_KEYS)
-        get, put, gaps, first, converged, pending, _, _ = (values[k] for k in RM_BAR1_KEYS)
+        get, put, gaps, _, converged, pending, _, _ = (values[k] for k in RM_BAR1_KEYS)
         # Both triggering brackets had the final pair and the signal.
         # Neither first advance nor first signal can trigger the second
         # bracket, so it must have been one of the periodic comparisons.
+        # At poll 2 both comparisons must have triggered L2, even if
+        # more gaps follow. With only two gaps the same ordering holds.
+        # The signal is sampled before BAR1 on the first triggering poll.
         if (not 2 <= poll <= last or poll & (poll - 1) or gaps < 2 or signal > elapsed
-                or (gaps == 2 and signal > first) or pending > samples - 2):
+                or ((poll == 2 or gaps == 2) and signal > bar1) or pending > samples - 2):
             return None
         # A failed operation can also surface at re-suspension. Neither a
         # timeout there nor completion at the trigger poll proves convergence.
