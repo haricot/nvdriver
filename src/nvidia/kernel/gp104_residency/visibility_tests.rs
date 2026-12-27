@@ -22,6 +22,11 @@ const CLEAN_INVALIDATE: [(u64, u32); 2] = [(0x17e2a4, 0x70010301), (0x17e2a0, 0x
 
 #[test]
 fn gp104_resident_private_execute_l2_convergence_requires_new_sample_and_drain() {
+    // Host scheduling delays must not consume the simulated command's deadline.
+    crate::clock::with_monotonic_step(1_000, verify_l2_convergence);
+}
+
+fn verify_l2_convergence() {
     let (mut m, b, floor, saved) = private_fixture();
     let mut p = PrivateProbe::new();
     p.execute = true;
@@ -85,7 +90,12 @@ fn gp104_resident_private_execute_l2_convergence_requires_new_sample_and_drain()
     });
 }
 
-fn refuse_visibility(inject: impl FnOnce(&mut MockPramin), phase: u32, rc: i32, writes: usize) {
+fn refuse_visibility(
+    inject: impl FnOnce(&mut MockPramin),
+    phase: u32,
+    rc: i32,
+    writes: usize,
+) -> PrivateProbe {
     let (mut m, b, floor, saved) = private_fixture();
     let mut p = PrivateProbe::new();
     p.execute = true;
@@ -120,6 +130,26 @@ fn refuse_visibility(inject: impl FnOnce(&mut MockPramin), phase: u32, rc: i32, 
         assert_ne!(io.plain_regs[&0x800000], 0);
         assert_eq!(io.plain_regs[&0x200], 0x400071e1);
     });
+    p
+}
+
+#[test]
+fn gp104_resident_private_execute_l2_deadline_during_clean_prevents_invalidation() {
+    const STEP_NS: u32 = 100_000;
+    let p = crate::clock::with_monotonic_step(u64::from(STEP_NS), || {
+        refuse_visibility(
+            |io| {
+                // LTC0 would clear well before the 10,000-read bound, but
+                // the shared 50 ms budget expires during these busy reads.
+                io.read_seq.insert(0x1402a4, [1; 600].into());
+            },
+            4,
+            -110,
+            1,
+        )
+    });
+    // wait() detects the limit at 50 ms. The next clock read timestamps the refusal.
+    assert_eq!(&private_samples(&p)[19..21], &[2, 50_000_000 + STEP_NS]);
 }
 
 #[test]
