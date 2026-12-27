@@ -192,3 +192,128 @@ fn gp104_resident_private_execute_quad_post_l2_transition_refuses() {
     assert_eq!(&a[18..23], &[2, 7, 8, 1, 5]);
     assert_eq!(a[35], 0);
 }
+
+// Model a resident channel whose backing page still contains the posted
+// GP_PUT and three zero words. The semaphore lives on a separate page.
+fn split_userd_backing(io: &mut MockPramin, mask: u32) {
+    delayed_userd(io, mask);
+    if mask == 0x7e {
+        io.write64(PRIVATE_USERD + 0x40, 0);
+    }
+}
+
+#[test]
+fn gp104_resident_private_execute_quad_three_stale_words_pin_the_channel() {
+    let a = refused_quad(
+        |io| {
+            io.private_schedule = Some(split_userd_backing);
+            io.private_get = Some(|_, _| Ok(1));
+            io.private_bar1_pair = Some([PRIVATE_END; 2]);
+            io.private_suspended = Some(|_, _| Ok([1, PRIVATE_END, PRIVATE_END]));
+        },
+        48,
+        -110,
+        1,
+    );
+    assert_ne!(a[2], u32::MAX);
+    assert_eq!(a[3], u32::MAX);
+    assert_eq!(&a[18..23], &[2, 7, 8, 0xd, 0]);
+    assert_eq!(a[35], 1);
+    let bracket = [0, 1, 0, 0, 1, 1, PRIVATE_END, PRIVATE_END, 0, 1, 0, 0];
+    assert_eq!(&a[23..35], &bracket);
+    assert_eq!(&a[36..], &bracket);
+}
+
+#[test]
+fn gp104_resident_private_execute_quad_equal_short_pointers_are_incomplete() {
+    // The ordinary FIFO pending predicate would clear both pairs.
+    // Even unanimous reads and a fresh token cannot move the packet end.
+    let short = PRIVATE_END - 4;
+    let a = refused_quad(
+        |io| {
+            io.private_schedule = Some(|io, mask| {
+                execute_private(io, mask);
+                if mask == 0x7e {
+                    for off in [0x40, 0x44] {
+                        io.vram.insert(PRIVATE_USERD + off, PRIVATE_END - 4);
+                    }
+                }
+            });
+        },
+        48,
+        -110,
+        1,
+    );
+    assert_ne!(a[2], u32::MAX);
+    assert_eq!(&a[18..23], &[0; 5]);
+    assert_eq!(a[35], 1);
+    for row in a[23..35].chunks_exact(4).chain(a[36..].chunks_exact(4)) {
+        assert_eq!(row, &[1, 1, short, short]);
+    }
+}
+
+#[test]
+fn gp104_resident_private_execute_quad_convergence_requires_fresh_signal_at_park() {
+    // Synthetic continuation. The third bracket crosses from stale to
+    // current. Only the next stable bracket can complete the active wait.
+    for lose_signal in [false, true] {
+        let (mut m, b, floor, saved) = private_fixture();
+        let mut p = PrivateProbe::new();
+        p.execute = true;
+        m.mock.with(|io| {
+            io.private_put = Some(post_private);
+            io.private_schedule = Some(if lose_signal {
+                |io, mask| {
+                    split_userd_backing(io, mask);
+                    if mask == 0x7f {
+                        assert_ne!(io.read64(PRIVATE_SIGNAL), 0);
+                        io.vram.insert(PRIVATE_SIGNAL, 0);
+                    }
+                }
+            } else {
+                split_userd_backing
+            });
+            io.private_bar1_pair = Some([PRIVATE_END; 2]);
+            io.private_get = Some(|io, addr| {
+                if io.private_get_reads == 3 {
+                    assert_eq!(l2_writes(io), CLEAN_INVALIDATE);
+                    io.vram.insert(addr + 0x88, 1);
+                    io.write64(addr + 0x40, PRIVATE_POINTERS);
+                }
+                Ok(1)
+            });
+        });
+        let mut withdrawn = false;
+        let result = crate::clock::with_monotonic_step(1_000, || {
+            private_cycle(&mut m.engine, &b, floor, saved, &mut p, |_, point| {
+                if point == gp104_private::Boundary::Withdrawn {
+                    assert!(!lose_signal);
+                    withdrawn = true;
+                }
+                Ok(())
+            })
+        });
+        let a = userd_notes(&p);
+        assert_eq!(&a[..2], &[4, 5]);
+        assert_eq!(&a[18..23], &[2, 7, 8, 0xd, 0xd]);
+        assert_eq!(
+            (withdrawn, p.execution.is_some()),
+            (!lose_signal, !lose_signal)
+        );
+        if lose_signal {
+            assert_eq!((p.step as u32, result.unwrap_err()), (49, -116));
+            assert_eq!(a[35], 0);
+            m.mock.with(|io| {
+                assert_eq!((io.sched_disabled, io.runlist_status), (0x7f, 2));
+                assert_ne!(io.plain_regs[&0x800000], 0);
+                assert_ne!(io.vram[&(PRIVATE_PUSH + 40)], 0);
+            });
+        } else {
+            result.unwrap();
+            assert_eq!(a[35], 1);
+            let proof = p.execution.unwrap();
+            assert_ne!(proof[5], 0);
+            assert_eq!((proof[9], proof[11]), (proof[5], proof[5]));
+        }
+    }
+}
