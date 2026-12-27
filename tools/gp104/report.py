@@ -2307,13 +2307,15 @@ def rm_extension_error(rows, key, phase, result):
 # report a transition on list 0, even when the final state is empty.
 RM_PFIFO_LOADED = (0x1fec20, 2)
 RM_PFIFO_EMPTY = (0x1fec10, 0)
-RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n:x}" for n in range(3, 12))
+RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n:x}" for n in range(3, 14))
 RM_EXEC_KEYS = range(0x650, 0x65c)
 RM_FIFO_OBSERVATIONS = range(0x670, 0x691)
 RM_ENGINE_KEYS = range(0x691, 0x6a1)
 RM_USERD_KEYS = range(0x6a1, 0x6ab)
 RM_BAR1_KEYS = range(0x6ab, 0x6b3)
 RM_L2_KEYS = range(0x6b3, 0x6b6)
+RM_VIEW_KEYS = range(0x6b6, 0x6d1)
+RM_USERD_END = (1, 1, 0x00402030, 0x00402030)
 RM_L2_STEPS = ("NON_TENTEE", "VERIFICATION_TRADUCTION", "BARRIERE", "TOPOLOGIE",
                "NETTOYAGE", "INVALIDATION", "RELECTURE_TRADUCTION", "TERMINEE")
 RM_USERD_FIELDS = (
@@ -2413,8 +2415,9 @@ def rm_bar1_observations(values, stage):
         values[k] for k in RM_USERD_KEYS)
     get, put, gaps, first, converged, pending, first_window, window = (values[k] for k in RM_BAR1_KEYS)
     bracket = before, via_bar1, after
-    # _nv027839rm reads ordinary Get and Put only after GP_PUT == GP_GET.
-    # They are USERD data. Only the saved 0x1700 words are PRI registers.
+    # This pair follows _nv027839rm and is valid only on GP_PUT == GP_GET.
+    # The independent four-word views can also include data while pending.
+    # Only the saved 0x1700 words are PRI registers.
     if any((pointer == unseen) != (via_bar1 == 0) for pointer in (get, put)):
         return None
     if (_pri_bad(window) or pending > samples or (get != put and not pending)
@@ -2496,6 +2499,73 @@ def rm_l2_observations(values, stage):
     return dict(RM_PFIFO_L2_TOUR=poll, RM_PFIFO_L2_ETAPE=RM_L2_STEPS[phase], RM_PFIFO_L2_LTC=ltc)
 
 
+def rm_view_masks(views):
+    """Bit order is GP_GET, GP_PUT, Get, Put. Each PRAMIN pair brackets BAR1."""
+    gaps = transitions = 0
+    for bit, (before, bar1, after) in enumerate(zip(*views)):
+        if before != after:
+            transitions |= 1 << bit
+        elif before != bar1:
+            gaps |= 1 << bit
+    return gaps, transitions
+
+
+def rm_userd_views(values, stage, fifo_size, engine_size):
+    """Keep the post-suspension observation separate from every in-budget witness."""
+    gaps, transitions, *words = (values[k] for k in RM_VIEW_KEYS)
+    active = tuple(tuple(words[i:i+4]) for i in (0, 4, 8))
+    state = words[12]
+    suspended = tuple(tuple(words[i:i+4]) for i in (13, 17, 21))
+    if state not in (0, 1, 2) or (state != 1 and any(words[13:])):
+        return None
+    if state and (fifo_size != len(RM_FIFO_OBSERVATIONS) or engine_size < 8 or stage == 55
+                  or any(values[k] for k in (0x68c, 0x68d, 0x68f, 0x690, 0x695, 0x696))
+                  or any(values[0x693 + lane] != values[0x697 + lane] for lane in (0, 1))):
+        return None
+    if stage == 48 and state and (
+            _signed_i32(values[0x63f]) != -110 or values[0x6b4] not in (0, 7)
+            or (values[0x683] != 50_000 and values[0x684] < 50_000_000)):
+        return None
+    # A timeout can still be followed by a diagnostic read. If suspension
+    # itself fails, a read was only possible after in-budget agreement.
+    if stage == 49 and state and active != (RM_USERD_END,) * 3:
+        return None
+    # Every later stage needs both brackets at the exact packet end.
+    if stage is None or 24 <= stage <= 42 or stage in (50, 51, 56, 57, 58):
+        if state != 1 or active != (RM_USERD_END,) * 3 or suspended != active:
+            return None
+    if (tuple(view[0] for view in active) != tuple(values[k] for k in (0x6a7, 0x6a8, 0x6a9))
+            or (active[1][0] and active[1][2:] != (values[0x6ab], values[0x6ac]))):
+        return None
+    last_gaps, last_transitions = rm_view_masks(active)
+    # The masks accumulate only completed active brackets. GP_PUT must
+    # stay at one. A terminal regression can add a reverse GP_GET gap or
+    # transition without incrementing the older forward-only counters.
+    samples = values[0x6a1]
+    if ((gaps | transitions) & ~0xd
+            or last_gaps & ~gaps or last_transitions & ~transitions
+            or bool(gaps & 1) != bool(values[0x6ad] or last_gaps & 1)
+            or bool(transitions & 1) != bool(values[0x6aa] or active[0][0] > active[2][0])
+            or (samples == 1 and (gaps, transitions) != (last_gaps, last_transitions))
+            or (samples == 2 and (gaps & transitions) & ~(last_gaps | last_transitions))):
+        return None
+    fields = dict(RM_PFIFO_USERD_ECARTS_CUMULES=f"{gaps:x}",
+                  RM_PFIFO_USERD_TRANSITIONS_CUMULEES=f"{transitions:x}",
+                  RM_PFIFO_USERD_SUSPENSION=("NON_TENTEE", "TERMINEE", "LECTURE_REFUSEE")[state])
+    for phase, views in (("ACTIF", active), ("SUSPENDU", suspended)):
+        if phase == "SUSPENDU" and state != 1:
+            break
+        prefix = f"RM_PFIFO_USERD_{phase}_"
+        for name, view in zip(("PRAMIN_AVANT", "BAR1", "PRAMIN_APRES"), views):
+            if view[0] > 1 or view[1] != 1 or 0xffffffff in view[2:]:
+                return None
+            fields[prefix + name] = " ".join(f"{word:08x}" for word in view)
+        stable, changing = rm_view_masks(views)
+        fields[prefix + "ECARTS"] = f"{stable:x}"
+        fields[prefix + "TRANSITIONS"] = f"{changing:x}"
+    return fields
+
+
 def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
     """One indivisible record following the engine prefix, after the first complete comparison."""
     if not keys and stage is not None:
@@ -2503,8 +2573,9 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
         return {}
     legacy = stage is not None and keys == tuple(RM_USERD_KEYS)
     pair = (*RM_USERD_KEYS, *RM_BAR1_KEYS)
-    has_l2 = keys == (*pair, *RM_L2_KEYS)
-    if (not (has_l2 or legacy or (stage is not None and keys == pair))
+    with_l2 = (*pair, *RM_L2_KEYS)
+    has_views = keys == (*with_l2, *RM_VIEW_KEYS)
+    if (not (has_views or legacy or (stage is not None and keys in (pair, with_l2)))
             or fifo_size < 14 or engine_size < 6):
         return None
     samples, last, signal, pramin, bar1, elapsed, before, via_bar1, after, transitions = (
@@ -2533,8 +2604,13 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
         if detail is None:
             return None
         fields.update(detail)
-    if has_l2:
+    if keys == with_l2 or has_views:
         detail = rm_l2_observations(values, stage)
+        if detail is None:
+            return None
+        fields.update(detail)
+    if has_views:
+        detail = rm_userd_views(values, stage, fifo_size, engine_size)
         if detail is None:
             return None
         fields.update(detail)
@@ -2727,7 +2803,7 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
     after_save = (0x624, 0x625, 0x626, 0x627, 0x628, 0x62a)
     channel = range(0x630, 0x63f) if pfifo else ()
     observations = (*RM_FIFO_OBSERVATIONS, *RM_ENGINE_KEYS, *RM_USERD_KEYS,
-                    *RM_BAR1_KEYS, *RM_L2_KEYS) if execute else ()
+                    *RM_BAR1_KEYS, *RM_L2_KEYS, *RM_VIEW_KEYS) if execute else ()
     execution = (*RM_EXEC_KEYS, *observations) if execute else ()
     keys = (*before_save, *channel, *execution, *after_save)
     words = {}
@@ -2768,7 +2844,7 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
             expected = (0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 1, token, 0x7f, token)
             if token & 0x80000001 != 1 or tuple(words[k] for k in RM_EXEC_KEYS) != expected:
                 return None
-        if key == RM_L2_KEYS[-1]:
+        if key == RM_VIEW_KEYS[-1]:
             diagnostic = rm_fifo_observations(words, observations)
             if diagnostic is None:
                 return None

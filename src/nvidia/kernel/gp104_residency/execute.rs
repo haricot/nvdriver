@@ -13,7 +13,7 @@ use nv_rs_core::{
 };
 
 const PUSH: u64 = FIFO_VA + RING_BYTES;
-const END_LOW: u32 = (PUSH + 48) as u32;
+pub(super) const END_LOW: u32 = (PUSH + 48) as u32;
 const SIGNAL: u64 = PUSH + PAGE;
 const PARKED: u32 = 0x7f;
 const RUNNING: u32 = PARKED & !1;
@@ -238,7 +238,8 @@ impl Command {
             let clean = p.engines.poll(e, false)?;
             // Only a fresh, complete sample can release the wait. In
             // particular, a pending Get/Put pair cannot pass between polls.
-            let complete = clean && compare && p.userd.compare(e, self.userd, start, poll, get)?;
+            let complete =
+                clean && compare && p.userd.compare(e, self.userd, start, poll, [get, put])?;
             let elapsed = crate::clock::LinuxClock.monotonic_ns().wrapping_sub(start);
             p.fifo.elapsed(elapsed);
             if !clean {
@@ -248,7 +249,12 @@ impl Command {
             if elapsed >= super::visibility::LIMIT_NS {
                 break;
             }
-            if compare && p.userd.l2.attempted() && !p.userd.at_end(END_LOW) {
+            // After L2 the leading BAR1 pair must stay at the packet end.
+            // If GP_GET now agrees, require the entire bracket on that poll.
+            if compare
+                && p.userd.l2.attempted()
+                && (!p.userd.at_end(END_LOW) || (advanced && p.userd.advanced() && !complete))
+            {
                 return Err(-116);
             }
             if compare
@@ -277,7 +283,28 @@ impl Command {
             }
             core::hint::spin_loop();
         }
+        // A transport or L2 timeout can also return -110. Only a
+        // normally exhausted poll loop allows one final diagnostic.
+        p.userd.wait_expired = true;
         Err(-110)
+    }
+
+    #[inline(never)]
+    fn suspended(&self, e: &LiveEngine, loaded: List, p: &mut Probe) -> Result<(), i32> {
+        if !p.execute
+            || !p.engines.active
+            || !p.fifo.clean(true)
+            || List::read(e)? != loaded
+            || e.read_pri_register(super::EVENTS) != Some(0)
+            || e.read_pri_register(0x2100) != Some(0)
+            || e.read_pri_register(super::gr::PMC_ENABLE) != Some(super::shared_engines::ACTIVE)
+            || e.live_pascal_userd().ok_or(-116)?.data != self.userd
+        {
+            return Err(-116);
+        }
+        // The CE idle and stop proof belongs after preemption and unbind.
+        // The PCI sampler guards the parked mask and CCSR around BAR1.
+        p.userd.suspended(e, self.userd)
     }
 
     #[inline(never)]
@@ -344,8 +371,14 @@ impl Command {
             // Preserve the first failure if a post-suspend read fails.
             // Neither case permits preemption, reset or release.
             p.step = phase;
-            if p.fifo.after(e).is_ok() {
-                let _ = p.engines.after(e);
+            if p.fifo.after(e).is_ok()
+                && p.engines.after(e).is_ok()
+                && phase == Step::ExecWait
+                && p.userd.wait_expired
+            {
+                // A late match or any diagnostic fault leaves the original
+                // timeout intact. result? below still prevents preemption.
+                let _ = self.suspended(e, loaded, p);
             }
         }
         p.step = phase;
@@ -354,6 +387,7 @@ impl Command {
         if self.sample(e, p, None)? != [1, 1, self.token] {
             return Err(-116);
         }
+        self.suspended(e, loaded, p)?;
         p.progress = None;
         p.execution = Some([
             (self.start >> 12) as u32,

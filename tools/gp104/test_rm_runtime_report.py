@@ -128,13 +128,26 @@ def userd_observations(samples, last, signal, pramin, bar1, elapsed, before, via
     return [restore_note(0x6a1 + j, value) for j, value in enumerate(words)]
 
 
-def bar1_observations(get=0, put=0, gaps=0, first=-1, converged=-1, pending=0, first_window=-1, window=0):
+def bar1_observations(get=0x402030, put=0x402030, gaps=0, first=-1, converged=-1, pending=0,
+                      first_window=-1, window=0):
     words = (get, put, gaps, first, converged, pending, first_window, window)
     return [restore_note(0x6ab + j, value) for j, value in enumerate(words)]
 
 
 def l2_observations(poll=0, phase=0, ltc=0):
     return [restore_note(0x6b3 + j, value) for j, value in enumerate((poll, phase, ltc))]
+
+
+END_WORDS = (1, 1, 0x00402030, 0x00402030)
+END_VIEWS = (END_WORDS,) * 3
+
+
+def userd_views(*, gaps=0, transitions=0, active=END_VIEWS, state=1, suspended=None):
+    if suspended is None:
+        suspended = END_VIEWS if state == 1 else ((0, 0, 0, 0),) * 3
+    words = [gaps, transitions, *active[0], *active[1], *active[2],
+             state, *suspended[0], *suspended[1], *suspended[2]]
+    return [restore_note(0x6b6 + j, value) for j, value in enumerate(words)]
 
 
 class RuntimeReport(unittest.TestCase):
@@ -209,7 +222,7 @@ class RuntimeReport(unittest.TestCase):
         samples = len({polls, *(1 << i for i in range(polls.bit_length()))})
         userd = userd_observations(samples, polls, elapsed, elapsed, elapsed, elapsed, 1, 1, 1, 0)
         lines[i:i] = [*fifo_observations(**observed), *engine_observations(), *userd,
-                      *bar1_observations(), *l2_observations()]
+                      *bar1_observations(), *l2_observations(), *userd_views()]
         lines[i:i] = [restore_note(0x650 + j, value) for j, value in enumerate(observations)]
         return lines
 
@@ -303,10 +316,12 @@ class RuntimeReport(unittest.TestCase):
 
     def test_userd_success_requires_independent_times_and_a_final_stable_comparison(self):
         lines = self.execute_log()
-        end = lines.index(restore_note(0x6ab, 0))
+        end = lines.index(restore_note(0x6ab, 0x402030))
 
         def verdict(*words):
-            return self.pfifo_verdict(lines[:end-10] + userd_observations(*words) + lines[end:], execute=True)
+            ext = userd_views(transitions=int(bool(words[-1])))
+            return self.pfifo_verdict(lines[:end-10] + userd_observations(*words) + lines[end:end+11]
+                                      + ext + lines[end+38:], execute=True)
 
         # First signal on a non-periodic poll, then the regular PRAMIN
         # and BAR1 readings on the final poll.
@@ -331,7 +346,7 @@ class RuntimeReport(unittest.TestCase):
 
     def test_bar1_pair_required_on_success_with_or_without_a_transient_gap(self):
         lines = self.execute_log()
-        start = lines.index(restore_note(0x6ab, 0))
+        start = lines.index(restore_note(0x6ab, 0x402030))
         end = start + 8
         result, ok = self.pfifo_verdict(lines, execute=True)
         self.assertTrue(ok)
@@ -340,10 +355,9 @@ class RuntimeReport(unittest.TestCase):
         self.assertEqual(result["RM_PFIFO_PRAMIN_FENETRE_PREMIER_ECART"], "NON_OBSERVE")
         self.assertEqual(result["RM_PFIFO_PRAMIN_FENETRE_DERNIERE"], "00000000")
         self.assertFalse(self.pfifo_verdict(lines[:start] + lines[end:], execute=True)[1])
-        # A 0xbad prefix indicates a failed PRI register read only. The
-        # two ordinary words come from USERD memory instead.
+        # A matching pair at an unrelated address cannot grant success.
         pair = bar1_observations(0xbad00000, 0xbad00000)
-        self.assertTrue(self.pfifo_verdict(lines[:start] + pair + lines[end:], execute=True)[1])
+        self.assertFalse(self.pfifo_verdict(lines[:start] + pair + lines[end:], execute=True)[1])
         for i in range(start, end):
             row = lines[i]
             with self.subTest(key=hex(0x6ab + i - start)):
@@ -357,14 +371,15 @@ class RuntimeReport(unittest.TestCase):
         # A first 010, then another 010, then stable 111. Get and Put
         # initially differ but agree before retirement and the PCI drain.
         prefix = lines[:start-10] + userd_observations(6, 17, 10010, 5000, 100, 10100, 1, 1, 1, 0)
-        words = [4, 4, 2, 101, 5100, 3, 0xa0000000, 0x1fec4]
+        words = [0x402030, 0x402030, 2, 101, 5100, 3, 0xa0000000, 0x1fec4]
 
         def verdict(values):
-            return self.pfifo_verdict(prefix + bar1_observations(*values) + lines[end:], execute=True)
+            return self.pfifo_verdict(prefix + bar1_observations(*values) + l2_observations()
+                                      + userd_views(gaps=1) + lines[end+30:], execute=True)
 
         result, ok = verdict(words)
         self.assertTrue(ok)
-        for name, value in dict(BAR1_GET="00000004", BAR1_PUT="00000004", USERD_ECARTS_010=2,
+        for name, value in dict(BAR1_GET="00402030", BAR1_PUT="00402030", USERD_ECARTS_010=2,
                                 USERD_PREMIER_ECART_NS=101, USERD_CONVERGENCE_NS=5100,
                                 BAR1_ATTENTES_GET_PUT=3, PRAMIN_FENETRE_PREMIER_ECART="a0000000",
                                 PRAMIN_FENETRE_DERNIERE="0001fec4", USERD_DIVERGENCE="TRANSITOIRE").items():
@@ -390,10 +405,10 @@ class RuntimeReport(unittest.TestCase):
         start = lines.index(restore_note(0x6a1, 3))
         # Two complete 0/1/0 comparisons with matching signal and final
         # pointers. A new, non-periodic comparison sees the first PRAMIN 1.
-        lines[start:start+21] = [
+        lines[start:start+48] = [
             *userd_observations(3, 3, 60238, 320000, 102927, 410000, 1, 1, 1, 0),
             *bar1_observations(0x402030, 0x402030, 2, 114505, 410000, 0, 0x200, 0x200),
-            *l2_observations(2, 7, 8)]
+            *l2_observations(2, 7, 8), *userd_views(gaps=1)]
         result, ok = self.pfifo_verdict(lines, execute=True)
         self.assertTrue(ok)
         self.assertEqual(result["RM_PFIFO_L2_ETAPE"], "TERMINEE")
@@ -422,10 +437,10 @@ class RuntimeReport(unittest.TestCase):
             with self.subTest(poll=poll, signal=signal):
                 lines = self.execute_log(count=5, elapsed=420000)
                 start = lines.index(restore_note(0x6a1, 4))
-                lines[start:start+21] = [
+                lines[start:start+48] = [
                     *userd_observations(4, 5, signal, 320000, 102927, 410000, 1, 1, 1, 0),
                     *bar1_observations(0x402030, 0x402030, 3, 114505, 410000, 0, 0x200, 0x200),
-                    *l2_observations(poll, 7, 8)]
+                    *l2_observations(poll, 7, 8), *userd_views(gaps=1)]
                 self.assertEqual(self.pfifo_verdict(lines, execute=True)[1], expected)
 
     def test_l2_refusals_preserve_the_failed_operation_and_quarantine(self):
@@ -551,6 +566,147 @@ class RuntimeReport(unittest.TestCase):
         self.assertFalse(ok)
         self.assertNotIn("PASS", result.values())
         return result
+
+    def test_userd_views_required_in_order_and_at_exact_packet_end(self):
+        lines = self.execute_log()
+        start = lines.index(restore_note(0x6b6, 0))
+        end = start + 27
+        result, ok = self.pfifo_verdict(lines, execute=True)
+        self.assertTrue(ok)
+        self.assertEqual(result["RM_PFIFO_USERD_SUSPENSION"], "TERMINEE")
+        for phase in ("ACTIF", "SUSPENDU"):
+            for aperture in ("PRAMIN_AVANT", "BAR1", "PRAMIN_APRES"):
+                self.assertEqual(result[f"RM_PFIFO_USERD_{phase}_{aperture}"],
+                                 "00000001 00000001 00402030 00402030")
+            for key in ("ECARTS", "TRANSITIONS"):
+                self.assertEqual(result[f"RM_PFIFO_USERD_{phase}_{key}"], "0")
+        # A phase-33 success record cannot stand in for the new evidence.
+        self.assertFalse(self.pfifo_verdict(lines[:start] + lines[end:], execute=True)[1])
+        for i in range(start, end):
+            key = 0x6b6 + i - start
+            row = lines[i]
+            value = int(row.split()[-1], 16)
+            for replacement in ([], [row + "0"], [row, row], [restore_note(key, value ^ 1)],
+                                [row, sample(0x123, 0)]):
+                with self.subTest(key=hex(key), replacement=replacement):
+                    self.assertFalse(self.pfifo_verdict(lines[:i] + replacement + lines[i+1:], execute=True)[1])
+            self.assertFalse(self.pfifo_verdict(lines[:i] + [lines[i+1], row] + lines[i+2:], execute=True)[1])
+        # Equal pairs on both paths at an earlier address are insufficient.
+        earlier = ((1, 1, 0x40202c, 0x40202c),) * 3
+        i = lines.index(restore_note(0x6ab, 0x402030))
+        stale = bar1_observations(0x40202c, 0x40202c) + l2_observations()
+        stale += userd_views(active=earlier, suspended=earlier)
+        self.assertFalse(self.pfifo_verdict(lines[:i] + stale + lines[end:], execute=True)[1])
+
+    def test_userd_masks_cover_distinct_active_comparisons(self):
+        for count, gaps, transitions, expected in (
+                (1, 4, 0, False), (2, 4, 8, True), (2, 4, 4, False),
+                (4, 4, 4, True), (4, 2, 0, False), (4, 0, 0x10, False)):
+            lines = self.execute_log(count=count)
+            i = lines.index(restore_note(0x6b6, 0))
+            lines[i:i+27] = userd_views(gaps=gaps, transitions=transitions)
+            with self.subTest(count=count, gaps=gaps, transitions=transitions):
+                result, ok = self.pfifo_verdict(lines, execute=True)
+                self.assertEqual(ok, expected)
+                if ok:
+                    self.assertEqual(result["RM_PFIFO_USERD_ECARTS_CUMULES"], f"{gaps:x}")
+                    self.assertEqual(result["RM_PFIFO_USERD_TRANSITIONS_CUMULEES"], f"{transitions:x}")
+                    self.assertEqual(result["RM_PFIFO_USERD_ACTIF_ECARTS"], "0")
+                    self.assertEqual(result["RM_PFIFO_USERD_ACTIF_TRANSITIONS"], "0")
+
+    def test_userd_timeout_never_promotes_a_post_suspension_read(self):
+        # The older timeout measured only GP_GET through both apertures.
+        # All additional ordinary pointer and suspension views are synthetic.
+        token = 0x4b31fdad
+        prefix = [restore_note(0x660 + i, value) for i, value in enumerate((0, 1, token, token))]
+        prefix += fifo_observations(count=949, elapsed=50_025_246) + engine_observations()[:8]
+        prefix += userd_observations(10, 512, 59915, -1, 102002, 27_482_079, 0, 1, 0, 0)
+        prefix += bar1_observations(0x402030, 0x402030, 10, 113512, -1, 0, 0x200, 0x200)
+        prefix += l2_observations(2, 7, 8)
+        old = self.fifo_refusal(prefix)
+        self.assertEqual(old["RM_PFIFO_L2_ETAPE"], "TERMINEE")
+        self.assertNotIn("RM_PFIFO_USERD_SUSPENSION", old)
+        lag = (0, 1, 0x402030, 0x402030)
+        active = (lag, END_WORDS, lag)
+        for state, label in enumerate(("NON_TENTEE", "TERMINEE", "LECTURE_REFUSEE")):
+            result = self.fifo_refusal(prefix + userd_views(gaps=1, active=active, state=state))
+            self.assertEqual(result["RM_PFIFO_USERD_SUSPENSION"], label)
+            self.assertEqual(result["RM_PFIFO_USERD_ACTIF_ECARTS"], "1")
+            self.assertEqual(result["RM_PFIFO_USERD_ACTIF_TRANSITIONS"], "0")
+            self.assertEqual(result["RM_PFIFO_PREMIER_GET_PRAMIN_NS"], "NON_OBSERVE")
+            self.assertEqual(result["RM_PFIFO_USERD_DIVERGENCE"], "PERSISTANTE_AUX_SONDAGES")
+            self.assertEqual(result["RM_PFIFO_RC"], -110)
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            self.assertEqual(result["RM_RESTITUTION"], "NON_CONFIRMEE")
+            if state == 1:
+                self.assertEqual(result["RM_PFIFO_USERD_SUSPENDU_ECARTS"], "0")
+            else:
+                self.assertFalse(any(k.startswith("RM_PFIFO_USERD_SUSPENDU_") for k in result))
+        group = userd_views(gaps=1, active=active)
+        for i, row in enumerate(group):
+            for replacement in ([], [row, row]):
+                invalid = prefix + group[:i] + replacement + group[i+1:]
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(invalid))
+        for key, bad in ((0x6b6, 0), (0x6b7, 1), (0x6b8, 1), (0x6b9, 0), (0x6be, 0),
+                         (0x6c4, 0), (0x6c4, 2), (0x6c4, 3), (0x6c5, 2), (0x6ca, 0), (0x6d0, -1)):
+            i = key - 0x6b6
+            invalid = prefix + group[:i] + [restore_note(key, bad)] + group[i+1:]
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(invalid))
+        for stage, rc in ((48, -5), (49, -116), (55, -5)):
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + group, stage=stage, rc=rc))
+
+    def test_userd_compare_pending_bar1_and_separate_stable_from_changing_words(self):
+        prefix = fifo_observations(count=1, elapsed=50_000_000) + engine_observations()[:8]
+        prefix += userd_observations(1, 1, 10, -1, -1, 100, 0, 0, 0, 0)
+        prefix += bar1_observations(-1, -1) + l2_observations()
+        # While GP_GET is pending, the original predicate skips ordinary
+        # pointers. The diagnostic can observe them without granting success.
+        # A 0xbad prefix on a USERD word is not a PRI read failure.
+        active = ((0, 1, 0, 0), (0, 1, 0xbad00000, 4), (0, 1, 0, 4))
+        suspended = ((0, 1, 0, 0), END_WORDS, (1, 1, 0x402030, 0))
+        group = userd_views(gaps=4, transitions=8, active=active, suspended=suspended)
+        result = self.fifo_refusal(prefix + group)
+        self.assertEqual(result["RM_PFIFO_BAR1_GET"], "NON_OBSERVE")
+        self.assertEqual(result["RM_PFIFO_USERD_ACTIF_BAR1"], "00000000 00000001 bad00000 00000004")
+        self.assertEqual(result["RM_PFIFO_USERD_ACTIF_ECARTS"], "4")
+        self.assertEqual(result["RM_PFIFO_USERD_ACTIF_TRANSITIONS"], "8")
+        self.assertEqual(result["RM_PFIFO_USERD_SUSPENDU_ECARTS"], "8")
+        self.assertEqual(result["RM_PFIFO_USERD_SUSPENDU_TRANSITIONS"], "5")
+        for masks in ((0, 8), (4, 0), (8, 4), (0xc, 8), (4, 0xc)):
+            wrong = userd_views(gaps=masks[0], transitions=masks[1], active=active)
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + wrong))
+
+    def test_userd_suspension_veto_retains_the_original_in_budget_comparison(self):
+        prefix = fifo_observations(count=1, elapsed=100) + engine_observations()[:8]
+        prefix += userd_observations(1, 1, 10, 5, 15, 75, 1, 1, 1, 0)
+        prefix += bar1_observations() + l2_observations()
+        lag = (1, 1, 0, 0x402030)
+        for group in (userd_views(state=2), userd_views(suspended=(lag, END_WORDS, lag))):
+            result = self.fifo_refusal(prefix + group, stage=49, rc=-116)
+            self.assertEqual(result["RM_PFIFO_ETAPE"], "EXEC_SUSPENSION")
+            self.assertEqual(result["RM_PFIFO_USERD_ACTIF_ECARTS"], "0")
+            self.assertEqual(result["RM_PFIFO_USERD_DERNIERE_COMPARAISON_NS"], 75)
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + group, stage=24, rc=-116))
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + group))
+
+    def test_userd_converged_gp_get_after_l2_with_split_ordinary_pointer_stays_quarantined(self):
+        token = 0x4b31fdad
+        prefix = [restore_note(0x660 + i, value) for i, value in enumerate((1, 1, token, token))]
+        prefix += fifo_observations()[:14] + engine_observations()[:6]
+        prefix += userd_observations(3, 3, 59915, 320000, 102002, 410000, 1, 1, 1, 0)
+        prefix += bar1_observations(0x402030, 0x402030, 2, 113512, 410000, 0, 0x200, 0x200)
+        prefix += l2_observations(2, 7, 8)
+        lag = (1, 1, 0, 0x402030)
+        views = userd_views(gaps=5, active=(lag, END_WORDS, lag), state=0)
+        result = self.fifo_refusal(prefix + views, rc=-116)
+        self.assertEqual(result["RM_PFIFO_L2_ETAPE"], "TERMINEE")
+        self.assertEqual(result["RM_PFIFO_USERD_DIVERGENCE"], "TRANSITOIRE")
+        self.assertEqual(result["RM_PFIFO_USERD_CONVERGENCE_NS"], 410000)
+        self.assertEqual(result["RM_PFIFO_USERD_ACTIF_ECARTS"], "4")
+        self.assertEqual(result["RM_PFIFO_USERD_ECARTS_CUMULES"], "5")
+        self.assertEqual(result["RM_PFIFO_USERD_SUSPENSION"], "NON_TENTEE")
+        self.assertEqual(result["RM_QUARANTAINE"], "OUI")
 
     def test_userd_timeout_distinguishes_an_undated_legacy_signal_from_missing_get(self):
         token = 0x513da229

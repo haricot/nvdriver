@@ -83,7 +83,7 @@ fn verify_l2_convergence() {
     assert!(p.execution.is_some());
     assert_eq!(&a[..2], &[4, 5]);
     assert_eq!(&a[6..10], &[1, 1, 1, 1]);
-    assert_eq!(&a[18..], &[2, 7, 8]);
+    assert_eq!(&a[18..21], &[2, 7, 8]);
     m.mock.with(|io| {
         assert_eq!(l2_writes(io), CLEAN_INVALIDATE);
         assert_eq!(io.read64(PRIVATE_SIGNAL), 0);
@@ -117,7 +117,7 @@ fn refuse_visibility(
     assert_eq!((err, p.step as u32), (rc, 48), "{a:?}");
     assert!(p.execution.is_none());
     assert_eq!(
-        &a[18..],
+        &a[18..21],
         &[
             if phase == 0 { 0 } else { 2 },
             phase,

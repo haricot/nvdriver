@@ -2653,18 +2653,20 @@ out:
     return error;
 }
 
-/* _nv027787rm list 0 status and _nv028277rm scheduler mask. When
- * sampling, also pin the cold BAR1 USERD base and channel 0 enable
+enum gp104_userd_op { GP104_USERD_POST, GP104_USERD_ACTIVE, GP104_USERD_SUSPENDED };
+
+/* _nv027787rm list 0 status and _nv028277rm scheduler mask. Both
+ * read paths also pin the cold BAR1 USERD base and channel 0 enable
  * predicate (_nv027717rm, mask 1). Reject PCI and PRI error reads. */
-static bool gp104_private_window_locked(struct nv_rs_pci *p, bool running)
+static bool gp104_private_window_locked(struct nv_rs_pci *p, enum gp104_userd_op op)
 {
     u32 ccsr;
 
     if (readl(p->bar0 + 0x2284) != 2 ||
-        readl(p->bar0 + 0x2630) != (running ? 0x7e : 0x7f) ||
+        readl(p->bar0 + 0x2630) != (op == GP104_USERD_ACTIVE ? 0x7e : 0x7f) ||
         readl(p->bar0 + 0x200) != 0x400071e1)
         return false;
-    if (!running)
+    if (op == GP104_USERD_POST)
         return true;
     if (readl(p->bar0 + 0x2254) != 0x10000200)
         return false;
@@ -2681,7 +2683,7 @@ static bool gp104_private_window_locked(struct nv_rs_pci *p, bool running)
  * 580.178.04 libcuda 0x460be3 / 0x433f00 / 0x460c31: SFENCE, one dword
  * GP_PUT at +0x8c, SFENCE. The posted-write readback is not completion.
  * With an output buffer, only observe the published slot on that ticket. */
-static int gp104_private_userd(struct nv_rs_pci *p, u32 sample[3])
+static int gp104_private_userd(struct nv_rs_pci *p, u32 sample[3], enum gp104_userd_op op)
 {
     const unsigned int page = 4096, gp_put = 0x8c, slot = 512;
     void __iomem *userd;
@@ -2689,7 +2691,7 @@ static int gp104_private_userd(struct nv_rs_pci *p, u32 sample[3])
     u32 gp_get = 0, get = 0, put = 0;
     int bar, error = -EACCES;
 
-    if (!p)
+    if (!p || (sample == NULL) != (op == GP104_USERD_POST))
         return -EINVAL;
     if (!mutex_trylock(&p->access))
         return -EBUSY;
@@ -2721,23 +2723,26 @@ static int gp104_private_userd(struct nv_rs_pci *p, u32 sample[3])
     if (error)
         goto unmap;
     if (sample) {
-        /* _nv027839rm reads GP_PUT then GP_GET. Only on equality
-         * does it compare Get with Put. Pass unequal pointers to the
-         * wait loop as pending work. USERD holds data, not PRI words. */
-        if (!gp104_private_window_locked(p, true) || readl(userd + gp_put) != 1) {
+        /* _nv027839rm reads GP_PUT then GP_GET and only compares Get
+         * with Put on equality. SD-34 also records those two data words
+         * while GP_GET is still zero, solely to compare against PRAMIN.
+         * Neither that pair nor a later suspended sample grants release. */
+        if (!gp104_private_window_locked(p, op) || readl(userd + gp_put) != 1) {
             error = -ESTALE;
             goto unmap;
         }
         gp_get = readl(userd + 0x88);
-        if (gp_get == 1) {
-            get = readl(userd + 0x44);
-            if (get == U32_MAX) {
-                error = -ESTALE;
-                goto unmap;
-            }
-            put = readl(userd + 0x40);
+        if (gp_get > 1) {
+            error = -ESTALE;
+            goto unmap;
         }
-        if (gp_get > 1 || put == U32_MAX || !gp104_private_window_locked(p, true))
+        get = readl(userd + 0x44);
+        if (get == U32_MAX) {
+            error = -ESTALE;
+            goto unmap;
+        }
+        put = readl(userd + 0x40);
+        if (put == U32_MAX || !gp104_private_window_locked(p, op))
             error = -ESTALE;
         goto unmap;
     }
@@ -2749,7 +2754,7 @@ static int gp104_private_userd(struct nv_rs_pci *p, u32 sample[3])
             goto unmap;
         }
     }
-    if (!gp104_private_window_locked(p, false)) {
+    if (!gp104_private_window_locked(p, op)) {
         error = -ESTALE;
         goto unmap;
     }
@@ -2778,12 +2783,17 @@ out:
 
 int nv_rs_pci_gp104_private_put(struct nv_rs_pci *p)
 {
-    return gp104_private_userd(p, NULL);
+    return gp104_private_userd(p, NULL, GP104_USERD_POST);
 }
 
 int nv_rs_pci_gp104_private_progress(struct nv_rs_pci *p, u32 sample[3])
 {
-    return sample ? gp104_private_userd(p, sample) : -EINVAL;
+    return gp104_private_userd(p, sample, GP104_USERD_ACTIVE);
+}
+
+int nv_rs_pci_gp104_private_suspended(struct nv_rs_pci *p, u32 sample[3])
+{
+    return gp104_private_userd(p, sample, GP104_USERD_SUSPENDED);
 }
 
 int nv_rs_pci_gp104_runtime_drain(struct nv_rs_pci *p)

@@ -26,7 +26,8 @@ static unsigned int checks;
 
 static bool lost_put_readback;
 static bool trace_userd;
-static unsigned int userd_reads, disable_after_read;
+static unsigned int userd_reads;
+static u32 *change_after_userd, changed_value;
 static u32 nv_rs_fixture_mmio_read(const u32 *address)
 {
     if (lost_put_readback && address == &mmio[0x8c / 4] && *address == 1)
@@ -36,8 +37,8 @@ static u32 nv_rs_fixture_mmio_read(const u32 *address)
 
         CHECK(userd_reads < 4 && address == &mmio[order[userd_reads] / 4]);
         userd_reads++;
-        if (disable_after_read == userd_reads)
-            mmio[0x800004 / 4] &= ~1U;
+        if (userd_reads == 4 && change_after_userd)
+            *change_after_userd = changed_value;
     }
     return *address;
 }
@@ -432,65 +433,69 @@ enum put_case {
     PUT_IOMAP, PUT_LOST_READBACK, PUT_PMC, PUT_CASES
 };
 
-static void check_private_progress(struct nv_rs_pci *lease)
+static void check_private_progress(struct nv_rs_pci *lease,
+                                   int (*read_sample)(struct nv_rs_pci *, u32 *), u32 mask)
 {
     const unsigned int writes = mmio_writes;
     const int mappings = lease->pdev->mappings;
-    static const struct { unsigned int reg; u32 fault; unsigned int reads; } faults[] = {
-        {0x2284, 0, 0}, {0x2630, 0x7f, 0}, {0x2630, 0x7c, 0}, {0x200, 0x40007121, 0},
+    const struct { unsigned int reg; u32 fault; unsigned int reads; } faults[] = {
+        {0x2284, 0, 0}, {0x2630, mask ^ 1U, 0}, {0x2630, 0x7c, 0}, {0x200, 0x40007121, 0},
         {0x2254, 0x10000201, 0}, {0x800004, 2, 0}, {0x800004, U32_MAX, 0},
         {0x800004, 0xbad00001, 0}, {0x8c, 0, 1}, {0x8c, U32_MAX, 1},
         {0x88, 2, 2}, {0x88, U32_MAX, 2}, {0x44, U32_MAX, 3}, {0x40, U32_MAX, 4},
     };
     static const struct { u32 gp_get, get, put; } samples[] = {
-        {0, U32_MAX, U32_MAX}, /* no Get/Put read before GP_GET catches GP_PUT */
+        {0, 0, 0}, {0, 0x40202c, 0x402030}, {0, 0x402030, 0x402030},
+        {1, 0x402030, 0x402030},
         {1, 0, 0}, {1, 4, 0}, {1, 0, 4}, {1, 4, 4}, {1, 0xbad00000, 0xbad00000},
     };
     const u32 unchanged[] = {0xbada55, 0x1234, 0x5678};
     u32 sample[3];
 
     memcpy(sample, unchanged, sizeof sample);
-    CHECK(nv_rs_pci_gp104_private_progress(NULL, sample) == -EINVAL);
-    CHECK(nv_rs_pci_gp104_private_progress(lease, NULL) == -EINVAL);
-    CHECK(nv_rs_pci_gp104_private_progress(lease, sample) == -ESTALE); /* parked */
-    mmio[0x2630 / 4] = 0x7e;
+    CHECK(read_sample(NULL, sample) == -EINVAL);
+    CHECK(read_sample(lease, NULL) == -EINVAL);
+    mmio[0x2630 / 4] = mask;
     mmio[0x2254 / 4] = 0x10000200;
     mmio[0x800004 / 4] = 3;
     current = NULL;
-    CHECK(nv_rs_pci_gp104_private_progress(lease, sample) == -EACCES);
+    CHECK(read_sample(lease, sample) == -EACCES);
     current = lease->pdev;
     mock_access_busy = true;
-    CHECK(nv_rs_pci_gp104_private_progress(lease, sample) == -EBUSY);
+    CHECK(read_sample(lease, sample) == -EBUSY);
     mock_access_busy = false;
     lease->gp104_put_confirmed++;
-    CHECK(nv_rs_pci_gp104_private_progress(lease, sample) == -EACCES);
+    CHECK(read_sample(lease, sample) == -EACCES);
     lease->gp104_put_confirmed--;
     fail_at = 4;
-    CHECK(nv_rs_pci_gp104_private_progress(lease, sample) == -ENOMEM);
+    CHECK(read_sample(lease, sample) == -ENOMEM);
     fail_at = 0;
     CHECK(!memcmp(sample, unchanged, sizeof sample));
     trace_userd = true;
-    mmio[0x88 / 4] = 1;
-    for (unsigned int i = 0; i < sizeof faults / sizeof faults[0]; i++) {
-        unsigned int reg = faults[i].reg;
-        u32 prev = mmio[reg / 4];
-
-        mmio[reg / 4] = faults[i].fault;
-        userd_reads = 0;
-        CHECK(nv_rs_pci_gp104_private_progress(lease, sample) == -ESTALE);
-        CHECK(userd_reads == faults[i].reads);
-        CHECK(!memcmp(sample, unchanged, sizeof sample) && lease->pdev->mappings == mappings);
-        mmio[reg / 4] = prev;
-    }
     for (unsigned int gp_get = 0; gp_get <= 1; gp_get++) {
         mmio[0x88 / 4] = gp_get;
-        disable_after_read = gp_get ? 4 : 2;
-        userd_reads = 0;
-        CHECK(nv_rs_pci_gp104_private_progress(lease, sample) == -ESTALE);
-        CHECK(!memcmp(sample, unchanged, sizeof sample) && userd_reads == disable_after_read);
-        mmio[0x800004 / 4] = 3;
+        for (unsigned int i = 0; i < sizeof faults / sizeof faults[0]; i++) {
+            u32 *reg = &mmio[faults[i].reg / 4], prev = *reg;
+
+            *reg = faults[i].fault;
+            userd_reads = 0;
+            CHECK(read_sample(lease, sample) == -ESTALE);
+            CHECK(userd_reads == faults[i].reads);
+            CHECK(!memcmp(sample, unchanged, sizeof sample) && lease->pdev->mappings == mappings);
+            *reg = prev;
+            if (faults[i].reads)
+                continue;
+            /* Every BAR0 guard must also veto a change during the read. */
+            change_after_userd = reg;
+            changed_value = faults[i].fault;
+            userd_reads = 0;
+            CHECK(read_sample(lease, sample) == -ESTALE);
+            CHECK(userd_reads == 4 && *reg == changed_value);
+            CHECK(!memcmp(sample, unchanged, sizeof sample) && lease->pdev->mappings == mappings);
+            change_after_userd = NULL;
+            *reg = prev;
+        }
     }
-    disable_after_read = 0;
     for (unsigned int i = 0; i < sizeof samples / sizeof samples[0]; i++) {
         u32 gp_get = samples[i].gp_get;
 
@@ -499,14 +504,15 @@ static void check_private_progress(struct nv_rs_pci *lease)
         mmio[0x88 / 4] = gp_get;
         mmio[0x44 / 4] = samples[i].get;
         mmio[0x40 / 4] = samples[i].put;
-        CHECK(!nv_rs_pci_gp104_private_progress(lease, sample));
-        CHECK(sample[0] == gp_get && userd_reads == (gp_get ? 4U : 2U));
-        CHECK(sample[1] == (gp_get ? samples[i].get : 0));
-        CHECK(sample[2] == (gp_get ? samples[i].put : 0));
+        CHECK(!read_sample(lease, sample));
+        CHECK(sample[0] == gp_get && userd_reads == 4);
+        CHECK(sample[1] == samples[i].get && sample[2] == samples[i].put);
+        CHECK(mmio[0x8c / 4] == 1 && mmio[0x2630 / 4] == mask);
         CHECK(last_iomap_bar == nv_rs_pci_bar_index(lease->pdev, 1));
         CHECK(!lease->bar1 && !lease->bar1_length && lease->pdev->mappings == mappings);
         CHECK(lease->gp104_shared_active && lease->pdev->cfg_held);
         CHECK(nv_rs_pci_gp104_private_put(lease) == -EACCES);
+        CHECK(nv_rs_pci_gp104_runtime_drain(lease) == -EBUSY);
         CHECK(nv_rs_pci_gp104_runtime_end(lease) == -EBUSY);
     }
     trace_userd = false;
@@ -532,6 +538,7 @@ static void check_private_put(struct nv_rs_pci *lease, unsigned int mode, int sc
     mmio[0x2284 / 4] = 2;
     mmio[0x2630 / 4] = 0x7f;
     CHECK(nv_rs_pci_gp104_private_progress(lease, sample) == -EACCES);
+    CHECK(nv_rs_pci_gp104_private_suspended(lease, sample) == -EACCES);
     if (mode != 29) {
         CHECK(nv_rs_pci_gp104_private_engines(lease, true) == -EACCES);
         CHECK(!lease->gp104_put_ticket);
@@ -595,7 +602,8 @@ static void check_private_put(struct nv_rs_pci *lease, unsigned int mode, int sc
     CHECK(nv_rs_pci_gp104_runtime_drain(lease) == -EBUSY);
     CHECK(nv_rs_pci_gp104_runtime_end(lease) == -EBUSY);
     if (scenario == PUT_SUCCESS) {
-        check_private_progress(lease);
+        check_private_progress(lease, nv_rs_pci_gp104_private_progress, 0x7e);
+        check_private_progress(lease, nv_rs_pci_gp104_private_suspended, 0x7f);
         CHECK(nv_rs_pci_gp104_private_engines(lease, false) == -ESTALE);
         mmio[0x2284 / 4] = 0;
         CHECK(nv_rs_pci_gp104_private_engines(lease, false) == -ESTALE);
@@ -607,6 +615,7 @@ static void check_private_put(struct nv_rs_pci *lease, unsigned int mode, int sc
         CHECK(nv_rs_pci_gp104_private_engines(lease, false) == -EACCES);
     }
     CHECK(nv_rs_pci_gp104_private_progress(lease, sample) == -EACCES);
+    CHECK(nv_rs_pci_gp104_private_suspended(lease, sample) == -EACCES);
 }
 #endif
 

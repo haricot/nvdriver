@@ -3,6 +3,8 @@
 // completion counter. A parked submission never calls the consumer.
 const PRIVATE_USERD: u64 = 0x1_fec4_0000;
 const PRIVATE_PUSH: u64 = 0x1_fe21_a000;
+const PRIVATE_END: u32 = 0x0040_2030;
+const PRIVATE_POINTERS: u64 = 0x00402030_00402030;
 const PRIVATE_SIGNAL: u64 = PRIVATE_PUSH + 4096;
 
 fn post_private(io: &mut MockPramin, userd: u64) -> Result<(), i32> {
@@ -62,6 +64,7 @@ fn execute_private(io: &mut MockPramin, mask: u32) {
     assert_eq!(signal, PRIVATE_SIGNAL);
     assert_eq!(io.read64(signal), 0);
     io.vram.insert(signal, token);
+    io.write64(PRIVATE_USERD + 0x40, PRIVATE_POINTERS);
     io.vram.insert(PRIVATE_USERD + 0x88, 1);
 }
 
@@ -151,6 +154,15 @@ fn gp104_resident_private_execute_and_drain() {
     );
     assert_eq!(samples[19], 1);
     assert!(samples[20] < 50_000_000);
+    let words = userd_notes(&probe);
+    assert_eq!(&words[21..23], &[0, 0]);
+    assert_eq!(words[35], 1);
+    for chunk in words[23..35]
+        .chunks_exact(4)
+        .chain(words[36..].chunks_exact(4))
+    {
+        assert_eq!(chunk, &[1, 1, PRIVATE_END, PRIVATE_END]);
+    }
     let proof = probe.execution.unwrap();
     let token = proof[5];
     assert_ne!(token, 0);
@@ -445,7 +457,7 @@ fn gp104_resident_private_execute_timeout_keeps_three_distinct_snapshots() {
         &notes[..4],
         &[(0x643, 48), (0x660, 0), (0x661, 1), (0x662, 0)]
     );
-    assert_eq!(notes.len(), 67);
+    assert_eq!(notes.len(), 94);
     assert_eq!(
         &userd_notes(&p)[10..16],
         &[u32::MAX, u32::MAX, 0, u32::MAX, u32::MAX, 0]
@@ -788,6 +800,7 @@ fn gp104_resident_private_execute_userd_crossing_requires_next_triplet() {
             io.private_put = Some(post_private);
             io.private_schedule = Some(|io, mask| {
                 if mask == 0x7e {
+                    io.write64(PRIVATE_USERD + 0x40, PRIVATE_POINTERS);
                     io.vram
                         .insert(PRIVATE_SIGNAL, io.vram[&(PRIVATE_PUSH + 40)]);
                 }
@@ -907,8 +920,10 @@ fn gp104_resident_private_execute_visibility_then_ordinary_pair_then_drain() {
                     io.vram.insert(addr + 0x40, 4);
                 }
                 5 => {
-                    io.vram.insert(addr + 0x40, 0);
+                    io.vram.insert(addr + 0x40, PRIVATE_END);
                 }
+                // Restoring Put inside the previous bracket is a transition.
+                6 => assert_eq!(io.read64(addr + 0x40), PRIVATE_POINTERS),
                 _ => panic!("unexpected comparison"),
             }
             Ok(1)
@@ -935,10 +950,10 @@ fn gp104_resident_private_execute_visibility_then_ordinary_pair_then_drain() {
     .unwrap();
     let a = userd_notes(&p);
     assert!(drained && p.execution.is_some());
-    assert_eq!(&a[..2], &[5, 8]);
-    assert_eq!(&a[6..13], &[1, 1, 1, 1, 0, 0, 1]);
+    assert_eq!(&a[..2], &[6, 16]);
+    assert_eq!(&a[6..13], &[1, 1, 1, 1, PRIVATE_END, PRIVATE_END, 1]);
     assert!(a[2] <= a[4] && a[4] <= a[13] && a[13] <= a[3] && a[3] <= a[14] && a[14] <= a[5]);
-    assert_eq!(&a[15..], &[2, 0xa000_0000, 0xa000_0000, 0, 0, 0]);
+    assert_eq!(&a[15..21], &[2, 0xa000_0000, 0xa000_0000, 0, 0, 0]);
 }
 
 #[test]
@@ -977,6 +992,8 @@ fn gp104_resident_private_execute_bar1_pending_or_regression_pins_claim() {
                 io.private_schedule = Some(|io, mask| {
                     execute_private(io, mask);
                     if mask == 0x7e {
+                        // This fixture deliberately omits the end-of-packet pair.
+                        io.write64(PRIVATE_USERD + 0x40, 0);
                         io.vram.insert(PRIVATE_USERD + 0x88, 0);
                     }
                 });
@@ -1003,7 +1020,7 @@ fn gp104_resident_private_execute_bar1_pending_or_regression_pins_claim() {
         let a = userd_notes(&p);
         match case {
             0 => {
-                assert_eq!(&a[10..13], &[4, 0, 0]);
+                assert_eq!(&a[10..13], &[4, PRIVATE_END, 0]);
                 assert_eq!(a[15], a[0]);
             }
             1 | 2 => assert!(a.is_empty()),
@@ -1026,3 +1043,5 @@ fn gp104_resident_private_execute_bar1_pending_or_regression_pins_claim() {
 
 include!("visibility_tests.rs");
 include!("private_tlb_tests.rs");
+
+include!("userd_quad_tests.rs");

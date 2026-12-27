@@ -10,7 +10,44 @@ fn elapsed(start: u64) -> u32 {
     now.wrapping_sub(start).min(u64::from(UNSEEN - 1)) as u32
 }
 
+// Hardware reads are ordered, not atomic. Bit positions and report order
+// are GP_GET, GP_PUT, Get, Put. A changing PRAMIN word cannot establish
+// a stable split, even if BAR1 differs from one of its two values.
+type Words = [u32; 4];
+
+#[derive(Default)]
+struct Bracket {
+    before: Words,
+    bar1: Words,
+    after: Words,
+}
+
+impl Bracket {
+    fn complete(&self) -> bool {
+        let end = super::execute::END_LOW;
+        self.bar1 == [1, 1, end, end] && self.before == self.bar1 && self.after == self.bar1
+    }
+
+    fn report(&self, base: u16, note: &mut impl FnMut(u16, u32)) {
+        for (i, &word) in self
+            .before
+            .iter()
+            .chain(&self.bar1)
+            .chain(&self.after)
+            .enumerate()
+        {
+            note(base + i as u16, word);
+        }
+    }
+}
+
 pub(super) struct Observation {
+    active: Bracket,
+    suspended: Bracket,
+    differences: u8,
+    changes: u8,
+    suspend_state: u8,
+    pub(super) wait_expired: bool,
     pub(super) l2: super::visibility::Diagnostic,
     count: u32,
     last_poll: u32,
@@ -32,6 +69,12 @@ pub(super) struct Observation {
 impl Observation {
     pub(super) fn new() -> Self {
         Self {
+            active: Bracket::default(),
+            suspended: Bracket::default(),
+            differences: 0,
+            changes: 0,
+            suspend_state: 0,
+            wait_expired: false,
             l2: Default::default(),
             count: 0,
             last_poll: 0,
@@ -66,9 +109,13 @@ impl Observation {
     }
 
     #[cfg(not(test))]
-    fn bar1(e: &LiveEngine, _userd: u64) -> Result<[u32; 3], i32> {
+    fn bar1(e: &LiveEngine, _userd: u64, suspended: bool) -> Result<[u32; 3], i32> {
         unsafe extern "C" {
             fn nv_rs_pci_gp104_private_progress(
+                pci: *mut core::ffi::c_void,
+                sample: *mut u32,
+            ) -> i32;
+            fn nv_rs_pci_gp104_private_suspended(
                 pci: *mut core::ffi::c_void,
                 sample: *mut u32,
             ) -> i32;
@@ -77,20 +124,82 @@ impl Observation {
         // SAFETY: the owner pins the adapter through resuspension. The C
         // side checks the active ticket and returns three words by value
         // through this buffer without retaining its pointer.
-        match unsafe { nv_rs_pci_gp104_private_progress(e.pci, sample.as_mut_ptr()) } {
+        let rc = unsafe {
+            if suspended {
+                nv_rs_pci_gp104_private_suspended(e.pci, sample.as_mut_ptr())
+            } else {
+                nv_rs_pci_gp104_private_progress(e.pci, sample.as_mut_ptr())
+            }
+        };
+        match rc {
             0 => Ok(sample),
             rc => Err(rc),
         }
     }
 
     #[cfg(test)]
-    fn bar1(e: &LiveEngine, userd: u64) -> Result<[u32; 3], i32> {
-        super::super::tests::mock_private_progress(e.pci, userd)
+    fn bar1(e: &LiveEngine, userd: u64, suspended: bool) -> Result<[u32; 3], i32> {
+        super::super::tests::mock_private_progress(e.pci, userd, suspended)
     }
 
-    // _nv027839rm on the enabled slot reads +8c, +88, then +44, +40
-    // only if the GP pair matches. The PCI adapter requires GP_PUT=1.
-    // Our additional PRAMIN bracket is independent of that predicate.
+    fn pointers(e: &LiveEngine, userd: u64, gp_get: u32, gp_put: u32) -> Result<Words, i32> {
+        if gp_get > 1 || gp_put != 1 {
+            return Err(-116);
+        }
+        let read = |offset| {
+            let word = e.pramin_read32_checked(userd + offset).ok_or(-5)?;
+            if word == UNSEEN {
+                Err(-116)
+            } else {
+                Ok(word)
+            }
+        };
+        Ok([gp_get, gp_put, read(0x44)?, read(0x40)?])
+    }
+
+    fn pramin_words(e: &LiveEngine, userd: u64) -> Result<(Words, u32), i32> {
+        let (gp_get, saved) = e.pramin_read32_with_window(userd + 0x88).ok_or(-5)?;
+        if gp_get > 1 {
+            return Err(-116);
+        }
+        let gp_put = e.pramin_read32_checked(userd + 0x8c).ok_or(-5)?;
+        Ok((Self::pointers(e, userd, gp_get, gp_put)?, saved))
+    }
+
+    // _nv027839rm checks +8c, +88 then +44, +40 if the GP pair
+    // matches. SD-34 also records the pointers on a pending channel.
+    // The adapter only returns a sample after reading GP_PUT == 1.
+    fn bar_words(e: &LiveEngine, userd: u64, suspended: bool) -> Result<Words, i32> {
+        let [gp_get, get, put] = Self::bar1(e, userd, suspended)?;
+        if gp_get > 1 || get == UNSEEN || put == UNSEEN {
+            return Err(-116);
+        }
+        Ok([gp_get, 1, get, put])
+    }
+
+    // One fresh observation after re-suspension, before preemption. It
+    // can veto retirement, never change the active evidence or its clock.
+    #[inline(never)]
+    pub(super) fn suspended(&mut self, e: &LiveEngine, userd: u64) -> Result<(), i32> {
+        if self.count == 0 || self.suspend_state != 0 {
+            return Err(-116);
+        }
+        self.suspend_state = 2;
+        let (before, _) = Self::pramin_words(e, userd)?;
+        let bar1 = Self::bar_words(e, userd, true)?;
+        let (after, _) = Self::pramin_words(e, userd)?;
+        self.suspended = Bracket {
+            before,
+            bar1,
+            after,
+        };
+        self.suspend_state = 1;
+        if !self.suspended.complete() {
+            return Err(-116);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     pub(super) fn compare(
         &mut self,
@@ -98,23 +207,33 @@ impl Observation {
         userd: u64,
         start: u64,
         poll: u32,
-        before: u32,
+        gp: [u32; 2],
     ) -> Result<bool, i32> {
-        let [bar1, get, put] = Self::bar1(e, userd)?;
-        if bar1 > 1 || get == UNSEEN || put == UNSEEN {
-            return Err(-116);
-        }
+        // Reuse both PRAMIN words just sampled by Command::sample.
+        let first = Self::pointers(e, userd, gp[0], gp[1])?;
+        let middle = Self::bar_words(e, userd, false)?;
+        let [bar1, _, get, put] = middle;
         if bar1 == 1 && self.bar1_ns == UNSEEN {
             self.bar1_ns = elapsed(start);
         }
-        let (after, saved) = e.pramin_read32_with_window(userd + 0x88).ok_or(-5)?;
-        if after > 1 {
-            return Err(-116);
-        }
+        let (last, saved) = Self::pramin_words(e, userd)?;
+        let (before, after) = (first[0], last[0]);
         let now = elapsed(start);
         if after == 1 && self.pramin_ns == UNSEEN {
             self.pramin_ns = now;
         }
+        for i in 0..4 {
+            if first[i] != last[i] {
+                self.changes |= 1 << i;
+            } else if first[i] != middle[i] {
+                self.differences |= 1 << i;
+            }
+        }
+        self.active = Bracket {
+            before: first,
+            bar1: middle,
+            after: last,
+        };
         let previous_bar1 = self.last[1];
         self.count += 1;
         self.last_poll = poll;
@@ -145,7 +264,7 @@ impl Observation {
         if self.leads != 0 && self.convergence_ns == UNSEEN {
             self.convergence_ns = now;
         }
-        Ok(get == put)
+        Ok(self.active.complete())
     }
 
     pub(super) fn at_end(&self, end: u32) -> bool {
@@ -194,5 +313,10 @@ impl Observation {
         {
             note(0x6a1 + i as u16, word);
         }
+        note(0x6b6, self.differences.into());
+        note(0x6b7, self.changes.into());
+        self.active.report(0x6b8, &mut note);
+        note(0x6c4, self.suspend_state.into());
+        self.suspended.report(0x6c5, &mut note);
     }
 }

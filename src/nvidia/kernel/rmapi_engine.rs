@@ -14624,6 +14624,9 @@ mod tests {
         private_power: Option<fn(&mut MockPramin, u64, u32)>,
         private_put: Option<fn(&mut MockPramin, u64) -> Result<(), i32>>,
         private_get_reads: u32,
+        private_bar1_pair: Option<[u32; 2]>,
+        private_suspended_reads: u32,
+        private_suspended: Option<fn(&mut MockPramin, u64) -> Result<[u32; 3], i32>>,
         private_get: Option<fn(&mut MockPramin, u64) -> Result<u32, i32>>,
         ccsr_effect: Option<fn(&mut MockPramin, u64, u32)>,
         runlist_status: u32,
@@ -14706,6 +14709,9 @@ mod tests {
                 private_power: None,
                 private_put: None,
                 private_get_reads: 0,
+                private_bar1_pair: None,
+                private_suspended_reads: 0,
+                private_suspended: None,
                 private_get: None,
                 ccsr_effect: None,
                 runlist_status: 0,
@@ -15085,23 +15091,33 @@ mod tests {
     }
 
     #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
-    pub(super) fn mock_private_progress(pci: *mut c_void, userd: u64) -> Result<[u32; 3], i32> {
+    pub(super) fn mock_private_progress(pci: *mut c_void, userd: u64, suspended: bool) -> Result<[u32; 3], i32> {
         if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
             return Err(-19);
         }
         MOCK_PRAMIN.with(|m| {
             let mut slot = m.borrow_mut();
             let io = slot.as_mut().ok_or(-19)?;
-            assert_eq!(io.sched_disabled, 0x7e);
+            assert_eq!(io.sched_disabled, if suspended { 0x7f } else { 0x7e });
             assert_eq!(io.runlist_status, 2);
             assert_eq!(io.plain_regs[&0x200], 0x400071e1);
-            io.private_get_reads += 1;
-            let gp_get = match io.private_get {
-                Some(get) => get(io, userd)?,
-                None => io.read64(userd + 0x88) as u32,
+            assert_eq!(io.read64(userd + 0x88) >> 32, 1);
+            let gp_get = if suspended {
+                io.private_suspended_reads += 1;
+                if let Some(sample) = io.private_suspended {
+                    return sample(io, userd);
+                }
+                io.read64(userd + 0x88) as u32
+            } else {
+                io.private_get_reads += 1;
+                match io.private_get {
+                    Some(get) => get(io, userd)?,
+                    None => io.read64(userd + 0x88) as u32,
+                }
             };
-            let pair = if gp_get == 1 { io.read64(userd + 0x40) } else { 0 };
-            Ok([gp_get, (pair >> 32) as u32, pair as u32])
+            let pair = io.read64(userd + 0x40);
+            let [get, put] = io.private_bar1_pair.unwrap_or([(pair >> 32) as u32, pair as u32]);
+            Ok([gp_get, get, put])
         })
     }
 
