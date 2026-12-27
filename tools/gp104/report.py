@@ -2313,6 +2313,9 @@ RM_FIFO_OBSERVATIONS = range(0x670, 0x691)
 RM_ENGINE_KEYS = range(0x691, 0x6a1)
 RM_USERD_KEYS = range(0x6a1, 0x6ab)
 RM_BAR1_KEYS = range(0x6ab, 0x6b3)
+RM_L2_KEYS = range(0x6b3, 0x6b6)
+RM_L2_STEPS = ("NON_TENTEE", "VERIFICATION_TRADUCTION", "BARRIERE", "TOPOLOGIE",
+               "NETTOYAGE", "INVALIDATION", "RELECTURE_TRADUCTION", "TERMINEE")
 RM_USERD_FIELDS = (
     "USERD_COMPARAISONS", "USERD_DERNIER_TOUR", "PREMIER_SIGNAL_NS", "PREMIER_GET_PRAMIN_NS",
     "PREMIER_GET_BAR1_NS", "USERD_DERNIERE_COMPARAISON_NS", "USERD_GET_PRAMIN_AVANT",
@@ -2442,6 +2445,7 @@ def rm_bar1_observations(values, stage):
     elif converged != unseen:
         state = "TRANSITOIRE"
     elif (stage == 48 and _signed_i32(values[0x63f]) == -110 and gaps >= 2
+          and values.get(0x6b4, 0) in (0, 7)
           and bracket == (0, 1, 0) and pramin == unseen
           and values.get(0x660) == 0 and values.get(0x661) == 1
           and (values.get(0x683) == 50_000 or values.get(0x684, 0) >= 50_000_000)):
@@ -2459,13 +2463,46 @@ def rm_bar1_observations(values, stage):
                 RM_PFIFO_PRAMIN_FENETRE_DERNIERE=word(window), RM_PFIFO_USERD_DIVERGENCE=state)
 
 
+def rm_l2_observations(values, stage):
+    """A completed L2 operation still needs a fresh, independent USERD comparison."""
+    poll, phase, ltc = (values[k] for k in RM_L2_KEYS)
+    if phase >= len(RM_L2_STEPS) or bool(poll) != bool(phase) or ltc != (8 if phase >= 4 else 0):
+        return None
+    if phase:
+        samples, last, signal, pramin, _, elapsed, before, via_bar1, after, _ = (
+            values[k] for k in RM_USERD_KEYS)
+        get, put, gaps, first, converged, pending, _, _ = (values[k] for k in RM_BAR1_KEYS)
+        # Both triggering brackets had the final pair and the signal.
+        # Neither first advance nor first signal can trigger the second
+        # bracket, so it must have been one of the periodic comparisons.
+        if (not 2 <= poll <= last or poll & (poll - 1) or gaps < 2 or signal > elapsed
+                or (gaps == 2 and signal > first) or pending > samples - 2):
+            return None
+        # A failed operation can also surface at re-suspension. Neither a
+        # timeout there nor completion at the trigger poll proves convergence.
+        if phase < 7 and (stage not in (48, 49, 55) or last != poll):
+            return None
+        # Preserve evidence of a pointer regression on a later refusal.
+        if (stage is None or last == poll) and (get != 0x00402030 or put != get):
+            return None
+        if last == poll and (stage is None or (before, via_bar1, after) != (0, 1, 0)
+                             or (phase < 7 and pramin != 0xffffffff)):
+            return None
+        if stage is None and (signal > pramin or converged != elapsed or pending > samples - 3):
+            return None
+    return dict(RM_PFIFO_L2_TOUR=poll, RM_PFIFO_L2_ETAPE=RM_L2_STEPS[phase], RM_PFIFO_L2_LTC=ltc)
+
+
 def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
     """One indivisible record following the engine prefix, after the first complete comparison."""
     if not keys and stage is not None:
         # Legacy refusals, or a failure before any complete BAR1 sample.
         return {}
     legacy = stage is not None and keys == tuple(RM_USERD_KEYS)
-    if (not legacy and keys != (*RM_USERD_KEYS, *RM_BAR1_KEYS)) or fifo_size < 14 or engine_size < 6:
+    pair = (*RM_USERD_KEYS, *RM_BAR1_KEYS)
+    has_l2 = keys == (*pair, *RM_L2_KEYS)
+    if (not (has_l2 or legacy or (stage is not None and keys == pair))
+            or fifo_size < 14 or engine_size < 6):
         return None
     samples, last, signal, pramin, bar1, elapsed, before, via_bar1, after, transitions = (
         values[k] for k in RM_USERD_KEYS)
@@ -2490,6 +2527,11 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
               for k, name in zip(RM_USERD_KEYS, RM_USERD_FIELDS)}
     if not legacy:
         detail = rm_bar1_observations(values, stage)
+        if detail is None:
+            return None
+        fields.update(detail)
+    if has_l2:
+        detail = rm_l2_observations(values, stage)
         if detail is None:
             return None
         fields.update(detail)
@@ -2618,6 +2660,12 @@ def rm_pfifo_error(rows, result, *, late, before, pmc, context, execute):
         if detail is None:
             return
         extra = extra[:start]
+        # Inside the synchronization no new sample can replace the one
+        # that authorized it. A later fault after completion may have done so.
+        if 1 <= values.get(0x6b4, 0) < 7 and (
+                extra != (0x643, 0x660, 0x661, 0x662, 0x663)
+                or (values[0x660], values[0x661], values[0x662]) != (0, 1, values[0x663])):
+            return
     if stage == 52 and (extra != (0x643,) or rc != (-116 if detail else -5)):
         return
     if stage is not None and stage >= 53 and not detail:
@@ -2675,7 +2723,8 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
     before_save = (0x620, 0x621, 0x622, 0x623, 0x629, 5)
     after_save = (0x624, 0x625, 0x626, 0x627, 0x628, 0x62a)
     channel = range(0x630, 0x63f) if pfifo else ()
-    observations = (*RM_FIFO_OBSERVATIONS, *RM_ENGINE_KEYS, *RM_USERD_KEYS, *RM_BAR1_KEYS) if execute else ()
+    observations = (*RM_FIFO_OBSERVATIONS, *RM_ENGINE_KEYS, *RM_USERD_KEYS,
+                    *RM_BAR1_KEYS, *RM_L2_KEYS) if execute else ()
     execution = (*RM_EXEC_KEYS, *observations) if execute else ()
     keys = (*before_save, *channel, *execution, *after_save)
     words = {}
@@ -2716,7 +2765,7 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
             expected = (0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 1, token, 0x7f, token)
             if token & 0x80000001 != 1 or tuple(words[k] for k in RM_EXEC_KEYS) != expected:
                 return None
-        if key == RM_BAR1_KEYS[-1]:
+        if key == RM_L2_KEYS[-1]:
             diagnostic = rm_fifo_observations(words, observations)
             if diagnostic is None:
                 return None

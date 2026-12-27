@@ -81,7 +81,7 @@ rm_probe_arguments() {
     esac
     probe_args+=("gp104_rm_reserve_compute=$reserve" "gp104_rm_test_extension=$extension"
                  "gp104_rm_hold_gr=$hold_gr" "gp104_rm_pfifo=$pfifo"
-                 "gp104_rm_execute=$execute" "gp104_rm_shared_ce=$execute")
+                 "gp104_rm_execute=$execute" "gp104_rm_shared_ce=$execute" "gp104_rm_userd_l2=$execute")
 }
 
 verify_acr_images() {
@@ -105,7 +105,7 @@ verify_rm_inputs() {
     local params flag
     params=$(modinfo -F parm "$1") || fail "Module RM illisible"
     for flag in gp104_rm_attach_check gp104_rm_reserve_compute gp104_rm_test_extension \
-                gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute gp104_rm_shared_ce; do
+                gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute gp104_rm_shared_ce gp104_rm_userd_l2; do
         grep -q "^$flag:" <<<"$params" || fail "Module sans $flag"
     done
     if [[ $mode == gp104-rm-attach ]]; then return 0; fi
@@ -213,7 +213,7 @@ verify_module_parameters() {
     for pair in "pci_target:$bdf" bringup:0 runtime_engines:$runtime gp104_display_handoff:$handoff \
         gp104_protection_diagnostic:$diagnostic gp104_cold_topology:N enable_resizable_bar:N live_pci_irq:N \
         gp104_rm_test_extension:$extension gp104_rm_hold_gr:$hold_gr gp104_rm_pfifo:$pfifo \
-        gp104_rm_execute:$execute gp104_rm_shared_ce:$execute; do
+        gp104_rm_execute:$execute gp104_rm_shared_ce:$execute gp104_rm_userd_l2:$execute; do
         [[ $(<"$directory/${pair%%:*}") == "${pair#*:}" ]] || fail "Parameter $pair"
     done
     if [[ ${2:-} == pmu-observe ]]; then expected=Y; fi
@@ -393,15 +393,17 @@ confirm_local() {
             if [[ $mode == gp104-rm-@(pfifo|execute) ]]; then
                 echo "À la fermeture, le pilote tentera de publier puis de retirer un canal GR privé sur la liste 0."
                 if [[ $mode == gp104-rm-execute ]]; then
-                    confirmation="VERIFIER BAR1 POUR PFIFO"
-                    token=BAR1_PFIFO
+                    confirmation="VERIFIER VISIBILITE PFIFO"
+                    token=VISIBILITE_PFIFO
                     echo "Sous contrôle PCI exclusif, le pilote tentera d’activer CE0 et CE1 avec GR déjà actif. Aucun transfert CE."
                     echo "Il tentera d’activer brièvement la liste 0 avec un seul paquet hôte pour écrire un sémaphore en VRAM via la GPFIFO."
                     echo "Les six autres listes restent suspendues. Le bus master PCI reste coupé. Aucun échange DMA avec l’hôte."
                     echo "Le pilote lira les interruptions PBDMA sans les acquitter et vérifiera GP_GET et le sémaphore."
                     echo "Le pilote comparera GP_GET dans USERD par BAR1 et PRAMIN, sans lire les compteurs internes PBDMA."
                     echo "Sur BAR1, il comparera GP_PUT et GP_GET puis Get et Put si les deux premiers sont égaux."
-                    echo "Si BAR1 avance avant PRAMIN, il attendra leur accord dans la même limite de 50 ms."
+                    echo "Si BAR1 avance avant PRAMIN, le pilote exigera le jeton exact du sémaphore et des relectures BAR1 confirmant la fin du paquet."
+                    echo "Sous contrôle PCI exclusif, cet écart autorise alors une seule tentative de nettoyage et d’invalidation du cache L2 de toute la carte."
+                    echo "Cette opération peut corrompre la VRAM ou geler la machine. L’accord reste obligatoire dans la même limite de 50 ms."
                     echo "Sans accord, sans jeton exact ou si GP_GET recule, le pilote refusera le retrait."
                     echo "La restitution exige le retrait du canal et l’arrêt vérifié de CE0 et CE1. Tout doute impose la quarantaine."
                     echo "Si la suspension échoue, la liste 0 peut rester active et le pilote conservera les ressources en quarantaine."
@@ -478,7 +480,7 @@ start_user() {
     exec 8>"$state/prepare.lock"
     flock -n 8 || fail "Concurrent preparation or attempt"
     if [[ $mode != check && -s $state/last/launch.log ]] &&
-            grep -Eqx 'CONFIRMATION_(RM(_ACTIF)?|RESERVATION_13MIO|EXTENSION|GR_ACTIF|PFIFO|EXECUTION_PFIFO|MOTEURS_PFIFO|USERD_PFIFO|BAR1_PFIFO)=ACCEPTEE' "$state/last/launch.log"; then
+            grep -Eqx 'CONFIRMATION_(RM(_ACTIF)?|RESERVATION_13MIO|EXTENSION|GR_ACTIF|PFIFO|EXECUTION_PFIFO|MOTEURS_PFIFO|USERD_PFIFO|BAR1_PFIFO|VISIBILITE_PFIFO)=ACCEPTEE' "$state/last/launch.log"; then
         fail "Essai RM déjà confirmé. Conserver le rapport sans relancer."
     fi
     if [[ $mode != check && -s $state/last/launch.log ]] &&

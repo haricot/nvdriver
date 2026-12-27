@@ -35,6 +35,8 @@ mod pfifo_probe;
 mod shared_engines;
 #[path = "userd_observation.rs"]
 mod userd_observation;
+#[path = "visibility.rs"]
+mod visibility;
 pub(crate) use pfifo_probe::{Probe, Step};
 
 pub(super) const CLIENT: u32 = 1;

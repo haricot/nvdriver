@@ -11,6 +11,7 @@ fn elapsed(start: u64) -> u32 {
 }
 
 pub(super) struct Observation {
+    pub(super) l2: super::visibility::Diagnostic,
     count: u32,
     last_poll: u32,
     signal_ns: u32,
@@ -31,6 +32,7 @@ pub(super) struct Observation {
 impl Observation {
     pub(super) fn new() -> Self {
         Self {
+            l2: Default::default(),
             count: 0,
             last_poll: 0,
             signal_ns: UNSEEN,
@@ -146,6 +148,14 @@ impl Observation {
         Ok(get == put)
     }
 
+    pub(super) fn at_end(&self, end: u32) -> bool {
+        self.pointers == [end; 2]
+    }
+
+    pub(super) fn leading(&self, end: u32) -> bool {
+        self.last == [0, 1, 0] && self.at_end(end)
+    }
+
     pub(super) fn advanced(&self) -> bool {
         self.last[2] == 1
     }
@@ -155,6 +165,7 @@ impl Observation {
             return;
         }
         let [before, bar1, after] = self.last;
+        let [poll, phase, controllers] = self.l2.words();
         for (i, word) in [
             self.count,
             self.last_poll,
@@ -174,6 +185,9 @@ impl Observation {
             self.pending,
             self.first_window,
             self.last_window,
+            poll,
+            phase,
+            controllers,
         ]
         .into_iter()
         .enumerate()

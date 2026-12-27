@@ -445,7 +445,7 @@ fn gp104_resident_private_execute_timeout_keeps_three_distinct_snapshots() {
         &notes[..4],
         &[(0x643, 48), (0x660, 0), (0x661, 1), (0x662, 0)]
     );
-    assert_eq!(notes.len(), 64);
+    assert_eq!(notes.len(), 67);
     assert_eq!(
         &userd_notes(&p)[10..16],
         &[u32::MAX, u32::MAX, 0, u32::MAX, u32::MAX, 0]
@@ -938,7 +938,7 @@ fn gp104_resident_private_execute_visibility_then_ordinary_pair_then_drain() {
     assert_eq!(&a[..2], &[5, 8]);
     assert_eq!(&a[6..13], &[1, 1, 1, 1, 0, 0, 1]);
     assert!(a[2] <= a[4] && a[4] <= a[13] && a[13] <= a[3] && a[3] <= a[14] && a[14] <= a[5]);
-    assert_eq!(&a[15..], &[2, 0xa000_0000, 0xa000_0000]);
+    assert_eq!(&a[15..], &[2, 0xa000_0000, 0xa000_0000, 0, 0, 0]);
 }
 
 #[test]
@@ -1023,3 +1023,5 @@ fn gp104_resident_private_execute_bar1_pending_or_regression_pins_claim() {
         });
     }
 }
+
+include!("visibility_tests.rs");

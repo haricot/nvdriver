@@ -107,14 +107,19 @@ MODULE_PARM_DESC(gp104_rm_pfifo,
 static bool gp104_rm_execute;
 module_param(gp104_rm_execute, bool, 0400);
 MODULE_PARM_DESC(gp104_rm_execute,
-    "Laboratory only, one private channel 0 host command at RM close with gp104_rm_pfifo and gp104_rm_shared_ce");
+    "Laboratory only, one private channel 0 host command at RM close with gp104_rm_pfifo, gp104_rm_shared_ce and gp104_rm_userd_l2");
 
-/* An earlier execute-only launcher has no consent for the two engines.
- * The pair selects the existing private mode 29, never a copy queue. */
+/* Older launchers do not authorize both the shared engines and global
+ * L2 maintenance. Require all three flags for private mode 29. */
 static bool gp104_rm_shared_ce;
 module_param(gp104_rm_shared_ce, bool, 0400);
 MODULE_PARM_DESC(gp104_rm_shared_ce,
     "Laboratory only, temporarily enable CE0 and CE1 alongside GR for gp104_rm_execute, no copy commands");
+
+static bool gp104_rm_userd_l2;
+module_param(gp104_rm_userd_l2, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_userd_l2,
+    "Laboratory only, allow one GPU-wide L2 clean and invalidate for a USERD visibility mismatch with gp104_rm_execute");
 
 static bool gp104_display_handoff;
 module_param(gp104_display_handoff, bool, 0400);
@@ -962,8 +967,8 @@ static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
 
 static bool gp104_competing_paths(struct pci_dev *pdev)
 {
-    return gp104_rm_shared_ce || gp104_rm_execute || gp104_rm_pfifo || gp104_rm_hold_gr ||
-           gp104_rm_test_extension || gp104_rm_reserve_compute ||
+    return gp104_rm_userd_l2 || gp104_rm_shared_ce || gp104_rm_execute || gp104_rm_pfifo ||
+           gp104_rm_hold_gr || gp104_rm_test_extension || gp104_rm_reserve_compute ||
            nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime() ||
            gp104_other_paths(pdev, false);
 }
@@ -998,6 +1003,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     error = nv_rs_probe_admitted(pdev);
     if (error) return error;
     if (gp104_rm_shared_ce != gp104_rm_execute ||
+        gp104_rm_userd_l2 != gp104_rm_execute ||
         (gp104_rm_execute && !gp104_rm_pfifo) ||
         (gp104_rm_pfifo && !gp104_rm_hold_gr) ||
         (gp104_rm_test_extension && gp104_rm_hold_gr) ||

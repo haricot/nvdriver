@@ -133,6 +133,10 @@ def bar1_observations(get=0, put=0, gaps=0, first=-1, converged=-1, pending=0, f
     return [restore_note(0x6ab + j, value) for j, value in enumerate(words)]
 
 
+def l2_observations(poll=0, phase=0, ltc=0):
+    return [restore_note(0x6b3 + j, value) for j, value in enumerate((poll, phase, ltc))]
+
+
 class RuntimeReport(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory()))
@@ -204,7 +208,8 @@ class RuntimeReport(unittest.TestCase):
         polls, elapsed = observed.get("count", 17), observed.get("elapsed", 10101)
         samples = len({polls, *(1 << i for i in range(polls.bit_length()))})
         userd = userd_observations(samples, polls, elapsed, elapsed, elapsed, elapsed, 1, 1, 1, 0)
-        lines[i:i] = [*fifo_observations(**observed), *engine_observations(), *userd, *bar1_observations()]
+        lines[i:i] = [*fifo_observations(**observed), *engine_observations(), *userd,
+                      *bar1_observations(), *l2_observations()]
         lines[i:i] = [restore_note(0x650 + j, value) for j, value in enumerate(observations)]
         return lines
 
@@ -368,6 +373,96 @@ class RuntimeReport(unittest.TestCase):
                        (4, -1), (5, 6), (6, -1), (6, 0xbad01000), (7, -1)):
             with self.subTest(key=hex(0x6ab + i), value=bad):
                 self.assertFalse(verdict(words[:i] + [bad] + words[i+1:])[1])
+
+    def test_l2_group_is_mandatory_even_without_an_attempt(self):
+        lines = self.execute_log()
+        start = lines.index(restore_note(0x6b3, 0))
+        result, ok = self.pfifo_verdict(lines, execute=True)
+        self.assertTrue(ok)
+        self.assertEqual(result["RM_PFIFO_L2_ETAPE"], "NON_TENTEE")
+        self.assertEqual(result["RM_PFIFO_L2_TOUR"], 0)
+        self.assertEqual(result["RM_PFIFO_L2_LTC"], 0)
+        for invalid in ([], l2_observations(2), l2_observations(0, 0, 8), l2_observations(2, 7, 8)):
+            self.assertFalse(self.pfifo_verdict(lines[:start] + invalid + lines[start+3:], execute=True)[1])
+
+    def test_l2_success_requires_fresh_convergence_and_retirement(self):
+        lines = self.execute_log(count=3, elapsed=420000)
+        start = lines.index(restore_note(0x6a1, 3))
+        # Two complete 0/1/0 comparisons with matching signal and final
+        # pointers. A new, non-periodic comparison sees the first PRAMIN 1.
+        lines[start:start+21] = [
+            *userd_observations(3, 3, 60238, 320000, 102927, 410000, 1, 1, 1, 0),
+            *bar1_observations(0x402030, 0x402030, 2, 114505, 410000, 0, 0x200, 0x200),
+            *l2_observations(2, 7, 8)]
+        result, ok = self.pfifo_verdict(lines, execute=True)
+        self.assertTrue(ok)
+        self.assertEqual(result["RM_PFIFO_L2_ETAPE"], "TERMINEE")
+        self.assertEqual(result["RM_PFIFO_L2_TOUR"], 2)
+        self.assertEqual(result["RM_PFIFO_L2_LTC"], 8)
+        self.assertEqual(result["RM_PFIFO_USERD_DIVERGENCE"], "TRANSITOIRE")
+        self.assertEqual(result["RM_PFIFO_RETRAIT"], "PASS")
+        for key, bad in ((0x6a3, -1), (0x6a3, 114506), (0x6a3, 400000), (0x6a7, 0), (0x6a9, 0),
+                         (0x6ad, 1), (0x6af, 400000), (0x6b0, 1), (0x6b3, 0), (0x6b3, 1),
+                         (0x6b3, 3), (0x6b3, 4), (0x6b4, 6), (0x6b4, 8), (0x6b5, 7)):
+            i = start + key - 0x6a1
+            with self.subTest(key=hex(key), bad=bad):
+                self.assertFalse(self.pfifo_verdict(lines[:i] + [restore_note(key, bad)] + lines[i+1:],
+                                                    execute=True)[1])
+        for i in range(start+18, start+21):
+            for replacement in ([], [lines[i], lines[i]]):
+                self.assertFalse(self.pfifo_verdict(lines[:i] + replacement + lines[i+1:], execute=True)[1])
+        wrong_pair = [restore_note(0x6ab, 4), restore_note(0x6ac, 4)]
+        self.assertFalse(self.pfifo_verdict(lines[:start+10] + wrong_pair + lines[start+12:], execute=True)[1])
+
+    def test_l2_refusals_preserve_the_failed_operation_and_quarantine(self):
+        token = 0x0d5fd3bb
+        progress = [restore_note(0x660 + i, value) for i, value in enumerate((0, 1, token, token))]
+        prefix = progress + fifo_observations()[:14] + engine_observations()[:6]
+        pair = bar1_observations(0x402030, 0x402030, 2, 114505, -1, 0, 0, 0)
+        trigger = userd_observations(2, 2, 60238, -1, 102927, 200000, 0, 1, 0, 0) + pair
+        steps = ("VERIFICATION_TRADUCTION", "BARRIERE", "TOPOLOGIE", "NETTOYAGE",
+                 "INVALIDATION", "RELECTURE_TRADUCTION", "TERMINEE")
+        for phase, name in enumerate(steps, 1):
+            count = 8 if phase >= 4 else 0
+            group = l2_observations(2, phase, count)
+            for stage in (48, 49, 55):
+                result = self.fifo_refusal(prefix + trigger + group, stage=stage, rc=-116)
+                self.assertEqual(result["RM_PFIFO_L2_ETAPE"], name)
+                self.assertEqual(result["RM_PFIFO_L2_LTC"], count)
+                self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            for bad in (group[:-1], group[::-1], group * 2, l2_observations(2, phase, 8 - count)):
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + trigger + bad))
+        # A lost token cannot authorize L2. A later fault may report it
+        # after a complete operation, even before the next comparison.
+        lost = prefix[:2] + [restore_note(0x662, 0)] + prefix[3:] + trigger
+        self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(lost + l2_observations(2, 5, 8)))
+        result = self.fifo_refusal(lost + l2_observations(2, 7, 8), rc=-116)
+        self.assertEqual(result["RM_PFIFO_SIGNAL_LU"], "00000000")
+        # A later change of pointers must remain diagnosable on refusal.
+        changed = userd_observations(3, 4, 60238, -1, 102927, 400000, 0, 1, 0, 0)
+        changed += bar1_observations(4, 8, 3, 114505, -1, 1, 0, 0)
+        self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + changed + l2_observations(2, 6, 8)))
+        result = self.fifo_refusal(prefix + changed + l2_observations(2, 7, 8), rc=-116)
+        self.assertEqual(result["RM_PFIFO_BAR1_GET"], "00000004")
+        self.assertEqual(result["RM_PFIFO_BAR1_PUT"], "00000008")
+
+    def test_l2_completed_without_convergence_never_releases_the_channel(self):
+        # V8OOFnm9 ended with ten 0/1/0 comparisons and no L2 receipt.
+        token = 0x0d5fd3bb
+        progress = [restore_note(0x660 + i, value) for i, value in enumerate((0, 1, token, token))]
+        prefix = progress + fifo_observations(count=955, elapsed=50_021_600) + engine_observations()[:8]
+        repeated = userd_observations(10, 512, 60238, -1, 102927, 27_051_672, 0, 1, 0, 0)
+        repeated += bar1_observations(0x402030, 0x402030, 10, 114505, -1, 0, 0x200, 0x200)
+        old = self.fifo_refusal(prefix + repeated)
+        self.assertNotIn("RM_PFIFO_L2_ETAPE", old)
+        self.assertEqual(old["RM_PFIFO_USERD_DIVERGENCE"], "PERSISTANTE_AUX_SONDAGES")
+        # Synthetic alternatives distinguish a later timeout from an
+        # interruption inside L2 itself at the last comparison.
+        for group, expected in ((l2_observations(2, 7, 8), "PERSISTANTE_AUX_SONDAGES"),
+                                (l2_observations(512, 5, 8), "INDETERMINEE")):
+            result = self.fifo_refusal(prefix + repeated + group)
+            self.assertEqual(result["RM_PFIFO_USERD_DIVERGENCE"], expected)
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
 
     def test_bar1_persistence_requires_repeated_samples_and_a_bounded_timeout(self):
         token = 0x76b6207b

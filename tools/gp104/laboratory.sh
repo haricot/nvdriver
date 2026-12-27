@@ -77,6 +77,7 @@ if [[ $mode == prepare ]]; then
         modinfo -F parm "$ko" | grep '^gp104_rm_pfifo:'
         modinfo -F parm "$ko" | grep '^gp104_rm_execute:'
         modinfo -F parm "$ko" | grep '^gp104_rm_shared_ce:'
+        modinfo -F parm "$ko" | grep '^gp104_rm_userd_l2:'
         modinfo -F parm "$ko" | grep '^gp104_pmu_observe:'
         modinfo -F parm "$ko" | grep '^gp104_dma_observe:'
         modinfo -F parm "$ko" | grep '^gp104_scan_observe:'
@@ -315,7 +316,8 @@ elif [[ $mode == @(dma-observe|scan-observe|surface-observe|mire-observe|window-
     fi
 fi
 if [[ $mode != gp104-rm-@(attach|runtime|reserve|extension|gr|pfifo|execute) ]]; then
-    probe_args+=(gp104_rm_test_extension=0 gp104_rm_hold_gr=0 gp104_rm_pfifo=0 gp104_rm_execute=0 gp104_rm_shared_ce=0)
+    probe_args+=(gp104_rm_test_extension=0 gp104_rm_hold_gr=0 gp104_rm_pfifo=0
+                 gp104_rm_execute=0 gp104_rm_shared_ce=0 gp104_rm_userd_l2=0)
 fi
 objcopy --dump-section .note.gnu.build-id="$out/build-id" "$ko" "$out/elf-copy"
 [[ -s $out/build-id ]] || fail "No ELF build ID"

@@ -13,6 +13,7 @@ use nv_rs_core::{
 };
 
 const PUSH: u64 = FIFO_VA + RING_BYTES;
+const END_LOW: u32 = (PUSH + 48) as u32;
 const SIGNAL: u64 = PUSH + PAGE;
 const PARKED: u32 = 0x7f;
 const RUNNING: u32 = PARKED & !1;
@@ -180,7 +181,13 @@ impl Command {
         super::super::tests::mock_private_put(e.pci, self.userd)
     }
 
-    fn running(&self, e: &LiveEngine, loaded: List, p: &mut Probe) -> Result<u32, i32> {
+    fn running(
+        &self,
+        e: &LiveEngine,
+        loaded: List,
+        engines: &mut super::shared_engines::Window,
+        step: &mut Step,
+    ) -> Result<u32, i32> {
         let mask = e.read_pri_register(SCHED_DISABLE_REG as u32).ok_or(-5)?;
         if mask != RUNNING
             || List::read(e)? != loaded
@@ -192,8 +199,8 @@ impl Command {
         if e.read_pri_register(0x2100).ok_or(-5)? != 0 {
             // An unmasked PBDMA interrupt can precede the first poll.
             // Retain its source without acknowledging the summary.
-            if !p.engines.poll(e, true)? {
-                p.step = Step::EngineInterrupt;
+            if !engines.poll(e, true)? {
+                *step = Step::EngineInterrupt;
             }
             return Err(-116);
         }
@@ -202,11 +209,11 @@ impl Command {
     #[inline(never)]
     fn wait(&self, e: &LiveEngine, loaded: List, p: &mut Probe) -> Result<[u32; 3], i32> {
         let start = crate::clock::LinuxClock.monotonic_ns();
-        let mask = self.running(e, loaded, p)?;
+        let mask = self.running(e, loaded, &mut p.engines, &mut p.step)?;
         p.step = Step::ExecWait;
         let (mut advanced, mut released) = (false, false);
         for poll in 1..=50_000u32 {
-            self.running(e, loaded, p)?;
+            self.running(e, loaded, &mut p.engines, &mut p.step)?;
             let [get, put, signal] = self.sample(e, p, Some(start))?;
             if put != 1
                 || get > 1
@@ -222,6 +229,9 @@ impl Command {
             let compare = poll.is_power_of_two()
                 || (!advanced && get == 1)
                 || (!released && signal == self.token);
+            // Require two complete, successive BAR1 observations of the
+            // exact end of this packet, each with a matching VRAM signal.
+            let previous = released && p.userd.leading(END_LOW);
             advanced = get == 1;
             released = signal == self.token;
             p.fifo.poll(e)?;
@@ -235,11 +245,34 @@ impl Command {
                 p.step = Step::EngineInterrupt;
                 return Err(-116);
             }
-            if elapsed >= 50_000_000 {
+            if elapsed >= super::visibility::LIMIT_NS {
                 break;
             }
+            if compare && p.userd.l2.attempted() && !p.userd.at_end(END_LOW) {
+                return Err(-116);
+            }
+            if compare
+                && previous
+                && released
+                && p.userd.leading(END_LOW)
+                && !p.userd.l2.attempted()
+            {
+                if !p.execute || !p.engines.active {
+                    return Err(-116);
+                }
+                // SD-34. This is diagnostic work inside the original
+                // deadline. Never count the triggering sample as success.
+                let result = p.userd.l2.synchronize(e, self.userd, poll, start, || {
+                    self.running(e, loaded, &mut p.engines, &mut p.step)?;
+                    p.engines.live(e)
+                });
+                p.fifo
+                    .elapsed(crate::clock::LinuxClock.monotonic_ns().wrapping_sub(start));
+                result?;
+                continue;
+            }
             if advanced && released && complete {
-                self.running(e, loaded, p)?;
+                self.running(e, loaded, &mut p.engines, &mut p.step)?;
                 return Ok([mask, get, signal]);
             }
             core::hint::spin_loop();

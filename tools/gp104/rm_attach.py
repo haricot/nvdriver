@@ -37,7 +37,7 @@ gp104_scan_observe gp104_surface_observe gp104_schedule_window
 gp104_nvdec_observe gp104_nvdec_capacity gp104_nvdec_qualify gp104_nvdec_scrub
 gp104_vram_check gp104_acr_check gp104_fecs_check gp104_golden_check
 gp104_residency_check gp104_rm_reserve_compute gp104_rm_test_extension
-gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute gp104_rm_shared_ce""".split()
+gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute gp104_rm_shared_ce gp104_rm_userd_l2""".split()
 PARAMETERS = dict.fromkeys(OFF, "N")
 PARAMETERS.update(gp104_rm_attach_check="Y", pci_target=BDF, bringup="0",
                   driver_version=VERSION, strict_version_check="Y", gsp_abi="580",
@@ -49,7 +49,8 @@ RESERVE_PARAMETERS = dict(RUNTIME_PARAMETERS, gp104_rm_reserve_compute="Y")
 EXTENSION_PARAMETERS = dict(RESERVE_PARAMETERS, gp104_rm_test_extension="Y")
 GR_PARAMETERS = dict(RESERVE_PARAMETERS, gp104_rm_hold_gr="Y")
 PFIFO_PARAMETERS = dict(GR_PARAMETERS, gp104_rm_pfifo="Y")
-EXECUTE_PARAMETERS = dict(PFIFO_PARAMETERS, gp104_rm_execute="Y", gp104_rm_shared_ce="Y")
+EXECUTE_PARAMETERS = dict(PFIFO_PARAMETERS, gp104_rm_execute="Y", gp104_rm_shared_ce="Y",
+                          gp104_rm_userd_l2="Y")
 PF_KTHREAD = 0x00200000  # include/linux/sched.h
 
 
