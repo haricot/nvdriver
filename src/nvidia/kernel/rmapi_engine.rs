@@ -8317,13 +8317,20 @@ impl LiveEngine {
 
     #[inline(never)]
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
+        self.pramin_read32_with_window(phys).map(|(value, _)| value)
+    }
+
+    // Preserve the actual saved selector for the USERD observation. Do not
+    // resample 0x1700 outside the checked select/read/restore transaction.
+    #[inline(never)]
+    fn pramin_read32_with_window(&self, phys: u64) -> Option<(u32, u32)> {
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
         let word = self.write_pascal_register(PRAMIN_WIN_REG, window).ok()
             .filter(|_| self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(window))
             .and_then(|_| self.read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
         self.write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
-        (self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
+        (self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some((word?, saved))
     }
 
     #[inline(never)]
@@ -14598,6 +14605,7 @@ mod tests {
         private_schedule: Option<fn(&mut MockPramin, u32)>,
         private_power: Option<fn(&mut MockPramin, u64, u32)>,
         private_put: Option<fn(&mut MockPramin, u64) -> Result<(), i32>>,
+        private_get_reads: u32,
         private_get: Option<fn(&mut MockPramin, u64) -> Result<u32, i32>>,
         ccsr_effect: Option<fn(&mut MockPramin, u64, u32)>,
         runlist_status: u32,
@@ -14679,6 +14687,7 @@ mod tests {
                 private_schedule: None,
                 private_power: None,
                 private_put: None,
+                private_get_reads: 0,
                 private_get: None,
                 ccsr_effect: None,
                 runlist_status: 0,
@@ -15058,7 +15067,7 @@ mod tests {
     }
 
     #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
-    pub(super) fn mock_private_get(pci: *mut c_void, userd: u64) -> Result<u32, i32> {
+    pub(super) fn mock_private_progress(pci: *mut c_void, userd: u64) -> Result<[u32; 3], i32> {
         if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
             return Err(-19);
         }
@@ -15068,10 +15077,13 @@ mod tests {
             assert_eq!(io.sched_disabled, 0x7e);
             assert_eq!(io.runlist_status, 2);
             assert_eq!(io.plain_regs[&0x200], 0x400071e1);
-            if let Some(get) = io.private_get {
-                return get(io, userd);
-            }
-            Ok(io.read64(userd + 0x88) as u32)
+            io.private_get_reads += 1;
+            let gp_get = match io.private_get {
+                Some(get) => get(io, userd)?,
+                None => io.read64(userd + 0x88) as u32,
+            };
+            let pair = if gp_get == 1 { io.read64(userd + 0x40) } else { 0 };
+            Ok([gp_get, (pair >> 32) as u32, pair as u32])
         })
     }
 

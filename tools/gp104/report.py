@@ -2307,11 +2307,12 @@ def rm_extension_error(rows, key, phase, result):
 # report a transition on list 0, even when the final state is empty.
 RM_PFIFO_LOADED = (0x1fec20, 2)
 RM_PFIFO_EMPTY = (0x1fec10, 0)
-RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n:x}" for n in range(3, 11))
+RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n:x}" for n in range(3, 12))
 RM_EXEC_KEYS = range(0x650, 0x65c)
 RM_FIFO_OBSERVATIONS = range(0x670, 0x691)
 RM_ENGINE_KEYS = range(0x691, 0x6a1)
 RM_USERD_KEYS = range(0x6a1, 0x6ab)
+RM_BAR1_KEYS = range(0x6ab, 0x6b3)
 RM_USERD_FIELDS = (
     "USERD_COMPARAISONS", "USERD_DERNIER_TOUR", "PREMIER_SIGNAL_NS", "PREMIER_GET_PRAMIN_NS",
     "PREMIER_GET_BAR1_NS", "USERD_DERNIERE_COMPARAISON_NS", "USERD_GET_PRAMIN_AVANT",
@@ -2402,15 +2403,72 @@ def rm_engine_observations(values, keys, *, stage, fifo_size):
     return fields
 
 
+def rm_bar1_observations(values, stage):
+    """Validate the second USERD pair and the history of BAR1 leading PRAMIN."""
+    unseen = 0xffffffff
+    samples, _, _, pramin, bar1, elapsed, before, via_bar1, after, transitions = (
+        values[k] for k in RM_USERD_KEYS)
+    get, put, gaps, first, converged, pending, first_window, window = (values[k] for k in RM_BAR1_KEYS)
+    bracket = before, via_bar1, after
+    # _nv027839rm reads ordinary Get and Put only after GP_PUT == GP_GET.
+    # They are USERD data. Only the saved 0x1700 words are PRI registers.
+    if any((pointer == unseen) != (via_bar1 == 0) for pointer in (get, put)):
+        return None
+    if (_pri_bad(window) or pending > samples or (get != put and not pending)
+            or (get == put and pending == samples) or (via_bar1 and bar1 > elapsed)
+            or ((before or after or transitions) and pramin > elapsed)
+            or gaps + transitions > samples or elapsed > values.get(0x684, unseen)):
+        return None
+    if gaps:
+        if (_pri_bad(first_window) or not bar1 <= first <= elapsed
+                or (gaps == 1 and bracket == (0, 1, 0) and (first, first_window) != (elapsed, window))):
+            return None
+        if converged != unseen:
+            if not first <= pramin <= converged <= elapsed or gaps + transitions >= samples:
+                return None
+        elif stage is None or bracket == (1, 1, 1):
+            return None
+    elif (first, converged, first_window) != (unseen,) * 3 or bracket == (0, 1, 0):
+        return None
+    if stage is None and (get != put or (not transitions and not gaps and bar1 < pramin)):
+        return None
+
+    # A single comparison or an interrupted wait cannot establish persistence.
+    # This describes the sampled GP_GET values alone, never engine retirement.
+    if before > via_bar1 or before > after:
+        state = "INDETERMINEE"
+    elif not gaps:
+        state = "AUCUNE_OBSERVEE"
+    elif converged != unseen:
+        state = "TRANSITOIRE"
+    elif (stage == 48 and _signed_i32(values[0x63f]) == -110 and gaps >= 2
+          and bracket == (0, 1, 0) and pramin == unseen
+          and values.get(0x660) == 0 and values.get(0x661) == 1
+          and (values.get(0x683) == 50_000 or values.get(0x684, 0) >= 50_000_000)):
+        state = "PERSISTANTE_AUX_SONDAGES"
+    else:
+        state = "INDETERMINEE"
+
+    def word(raw):
+        return "NON_OBSERVE" if raw == unseen else f"{raw:08x}"
+
+    return dict(RM_PFIFO_BAR1_GET=word(get), RM_PFIFO_BAR1_PUT=word(put), RM_PFIFO_USERD_ECARTS_010=gaps,
+                RM_PFIFO_USERD_PREMIER_ECART_NS="NON_OBSERVE" if first == unseen else first,
+                RM_PFIFO_USERD_CONVERGENCE_NS="NON_OBSERVE" if converged == unseen else converged,
+                RM_PFIFO_BAR1_ATTENTES_GET_PUT=pending, RM_PFIFO_PRAMIN_FENETRE_PREMIER_ECART=word(first_window),
+                RM_PFIFO_PRAMIN_FENETRE_DERNIERE=word(window), RM_PFIFO_USERD_DIVERGENCE=state)
+
+
 def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
     """One indivisible record following the engine prefix, after the first complete comparison."""
     if not keys and stage is not None:
         # Legacy refusals, or a failure before any complete BAR1 sample.
         return {}
-    if keys != tuple(RM_USERD_KEYS) or fifo_size < 14 or engine_size < 6:
+    legacy = stage is not None and keys == tuple(RM_USERD_KEYS)
+    if (not legacy and keys != (*RM_USERD_KEYS, *RM_BAR1_KEYS)) or fifo_size < 14 or engine_size < 6:
         return None
     samples, last, signal, pramin, bar1, elapsed, before, via_bar1, after, transitions = (
-        values[k] for k in keys)
+        values[k] for k in RM_USERD_KEYS)
     # Each power of two, plus the first regular GP_GET and signal. The
     # last comparison itself consumes an extra slot off that schedule.
     powers = last.bit_length()
@@ -2428,8 +2486,14 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
             return None
     # The first observations can be later than the last complete comparison
     # on an error path. Zero ns is valid, only U32_MAX denotes absence.
-    return {"RM_PFIFO_" + name: ("NON_OBSERVE" if values[k] == 0xffffffff else values[k])
-            for k, name in zip(keys, RM_USERD_FIELDS)}
+    fields = {"RM_PFIFO_" + name: ("NON_OBSERVE" if values[k] == 0xffffffff else values[k])
+              for k, name in zip(RM_USERD_KEYS, RM_USERD_FIELDS)}
+    if not legacy:
+        detail = rm_bar1_observations(values, stage)
+        if detail is None:
+            return None
+        fields.update(detail)
+    return fields
 
 
 def rm_fifo_observations(values, keys, *, stage=None):
@@ -2611,7 +2675,7 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
     before_save = (0x620, 0x621, 0x622, 0x623, 0x629, 5)
     after_save = (0x624, 0x625, 0x626, 0x627, 0x628, 0x62a)
     channel = range(0x630, 0x63f) if pfifo else ()
-    observations = (*RM_FIFO_OBSERVATIONS, *RM_ENGINE_KEYS, *RM_USERD_KEYS) if execute else ()
+    observations = (*RM_FIFO_OBSERVATIONS, *RM_ENGINE_KEYS, *RM_USERD_KEYS, *RM_BAR1_KEYS) if execute else ()
     execution = (*RM_EXEC_KEYS, *observations) if execute else ()
     keys = (*before_save, *channel, *execution, *after_save)
     words = {}
@@ -2652,7 +2716,7 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
             expected = (0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 1, token, 0x7f, token)
             if token & 0x80000001 != 1 or tuple(words[k] for k in RM_EXEC_KEYS) != expected:
                 return None
-        if key == RM_USERD_KEYS[-1]:
+        if key == RM_BAR1_KEYS[-1]:
             diagnostic = rm_fifo_observations(words, observations)
             if diagnostic is None:
                 return None

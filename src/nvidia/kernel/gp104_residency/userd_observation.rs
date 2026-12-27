@@ -19,6 +19,13 @@ pub(super) struct Observation {
     last_ns: u32,
     last: [u32; 3],
     transitions: u32,
+    pointers: [u32; 2],
+    leads: u32,
+    first_lead_ns: u32,
+    convergence_ns: u32,
+    pending: u32,
+    first_window: u32,
+    last_window: u32,
 }
 
 impl Observation {
@@ -32,6 +39,13 @@ impl Observation {
             last_ns: 0,
             last: [0; 3],
             transitions: 0,
+            pointers: [UNSEEN; 2],
+            leads: 0,
+            first_lead_ns: UNSEEN,
+            convergence_ns: UNSEEN,
+            pending: 0,
+            first_window: UNSEEN,
+            last_window: UNSEEN,
         }
     }
 
@@ -50,29 +64,31 @@ impl Observation {
     }
 
     #[cfg(not(test))]
-    fn bar1(e: &LiveEngine, _userd: u64) -> Result<u32, i32> {
+    fn bar1(e: &LiveEngine, _userd: u64) -> Result<[u32; 3], i32> {
         unsafe extern "C" {
-            fn nv_rs_pci_gp104_private_get(pci: *mut core::ffi::c_void, get: *mut u32) -> i32;
+            fn nv_rs_pci_gp104_private_progress(
+                pci: *mut core::ffi::c_void,
+                sample: *mut u32,
+            ) -> i32;
         }
-        let mut get = UNSEEN;
+        let mut sample = [UNSEEN; 3];
         // SAFETY: the owner pins the adapter through resuspension. The C
-        // side checks the active ticket and never retains the out-pointer.
-        match unsafe { nv_rs_pci_gp104_private_get(e.pci, &mut get) } {
-            0 if get <= 1 => Ok(get),
-            0 => Err(-116),
+        // side checks the active ticket and returns three words by value
+        // through this buffer without retaining its pointer.
+        match unsafe { nv_rs_pci_gp104_private_progress(e.pci, sample.as_mut_ptr()) } {
+            0 => Ok(sample),
             rc => Err(rc),
         }
     }
 
     #[cfg(test)]
-    fn bar1(e: &LiveEngine, userd: u64) -> Result<u32, i32> {
-        super::super::tests::mock_private_get(e.pci, userd)
+    fn bar1(e: &LiveEngine, userd: u64) -> Result<[u32; 3], i32> {
+        super::super::tests::mock_private_progress(e.pci, userd)
     }
 
-    // 580.178.04 _nv027839rm uses C06F GPGet (+88) and GPPut (+8c)
-    // from a 512-byte slot (_nv040349rm). This additional comparison
-    // uses that same slot through BAR1, bracketed by PRAMIN reads. A
-    // 0 -> 1 transition inside the bracket needs another regular poll.
+    // _nv027839rm on the enabled slot reads +8c, +88, then +44, +40
+    // only if the GP pair matches. The PCI adapter requires GP_PUT=1.
+    // Our additional PRAMIN bracket is independent of that predicate.
     #[inline(never)]
     pub(super) fn compare(
         &mut self,
@@ -81,12 +97,15 @@ impl Observation {
         start: u64,
         poll: u32,
         before: u32,
-    ) -> Result<(), i32> {
-        let bar1 = Self::bar1(e, userd)?;
+    ) -> Result<bool, i32> {
+        let [bar1, get, put] = Self::bar1(e, userd)?;
+        if bar1 > 1 || get == UNSEEN || put == UNSEEN {
+            return Err(-116);
+        }
         if bar1 == 1 && self.bar1_ns == UNSEEN {
             self.bar1_ns = elapsed(start);
         }
-        let after = e.pramin_read32_checked(userd + 0x88).ok_or(-5)?;
+        let (after, saved) = e.pramin_read32_with_window(userd + 0x88).ok_or(-5)?;
         if after > 1 {
             return Err(-116);
         }
@@ -94,15 +113,37 @@ impl Observation {
         if after == 1 && self.pramin_ns == UNSEEN {
             self.pramin_ns = now;
         }
+        let previous_bar1 = self.last[1];
         self.count += 1;
         self.last_poll = poll;
         self.last = [before, bar1, after];
         self.last_ns = now;
         self.transitions += u32::from(before < after);
-        if before > bar1 || bar1 > after {
+        self.last_window = saved;
+        self.pointers = if bar1 == 1 { [get, put] } else { [UNSEEN; 2] };
+        self.pending += u32::from(bar1 == 1 && get != put);
+
+        // A single, non-wrapping descriptor. Reject regression on either
+        // aperture, including a stale BAR1 after a previously observed 1.
+        if before > bar1 || before > after || previous_bar1 > bar1 {
             return Err(-116);
         }
-        Ok(())
+        // e8YE8Lzw: BAR1 may lead a still-zero PRAMIN pair. Keep the
+        // original deadline and require a subsequent full 1/1/1 sample.
+        if self.last == [0, 1, 0] {
+            self.leads += 1;
+            if self.leads == 1 {
+                self.first_lead_ns = now;
+                self.first_window = saved;
+            }
+        }
+        if self.last != [1, 1, 1] {
+            return Ok(false);
+        }
+        if self.leads != 0 && self.convergence_ns == UNSEEN {
+            self.convergence_ns = now;
+        }
+        Ok(get == put)
     }
 
     pub(super) fn advanced(&self) -> bool {
@@ -125,6 +166,14 @@ impl Observation {
             bar1,
             after,
             self.transitions,
+            self.pointers[0],
+            self.pointers[1],
+            self.leads,
+            self.first_lead_ns,
+            self.convergence_ns,
+            self.pending,
+            self.first_window,
+            self.last_window,
         ]
         .into_iter()
         .enumerate()

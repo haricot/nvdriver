@@ -128,6 +128,11 @@ def userd_observations(samples, last, signal, pramin, bar1, elapsed, before, via
     return [restore_note(0x6a1 + j, value) for j, value in enumerate(words)]
 
 
+def bar1_observations(get=0, put=0, gaps=0, first=-1, converged=-1, pending=0, first_window=-1, window=0):
+    words = (get, put, gaps, first, converged, pending, first_window, window)
+    return [restore_note(0x6ab + j, value) for j, value in enumerate(words)]
+
+
 class RuntimeReport(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory()))
@@ -199,7 +204,7 @@ class RuntimeReport(unittest.TestCase):
         polls, elapsed = observed.get("count", 17), observed.get("elapsed", 10101)
         samples = len({polls, *(1 << i for i in range(polls.bit_length()))})
         userd = userd_observations(samples, polls, elapsed, elapsed, elapsed, elapsed, 1, 1, 1, 0)
-        lines[i:i] = [*fifo_observations(**observed), *engine_observations(), *userd]
+        lines[i:i] = [*fifo_observations(**observed), *engine_observations(), *userd, *bar1_observations()]
         lines[i:i] = [restore_note(0x650 + j, value) for j, value in enumerate(observations)]
         return lines
 
@@ -293,7 +298,7 @@ class RuntimeReport(unittest.TestCase):
 
     def test_userd_success_requires_independent_times_and_a_final_stable_comparison(self):
         lines = self.execute_log()
-        end = lines.index(restore_note(0x624, 0x801fe221))
+        end = lines.index(restore_note(0x6ab, 0))
 
         def verdict(*words):
             return self.pfifo_verdict(lines[:end-10] + userd_observations(*words) + lines[end:], execute=True)
@@ -318,6 +323,97 @@ class RuntimeReport(unittest.TestCase):
         one = self.execute_log(count=1, elapsed=0)
         i = one.index(restore_note(0x6aa, 0))
         self.assertFalse(self.pfifo_verdict(one[:i] + [restore_note(0x6aa, 1)] + one[i+1:], execute=True)[1])
+
+    def test_bar1_pair_required_on_success_with_or_without_a_transient_gap(self):
+        lines = self.execute_log()
+        start = lines.index(restore_note(0x6ab, 0))
+        end = start + 8
+        result, ok = self.pfifo_verdict(lines, execute=True)
+        self.assertTrue(ok)
+        self.assertEqual(result["RM_PFIFO_USERD_DIVERGENCE"], "AUCUNE_OBSERVEE")
+        self.assertEqual(result["RM_PFIFO_USERD_PREMIER_ECART_NS"], "NON_OBSERVE")
+        self.assertEqual(result["RM_PFIFO_PRAMIN_FENETRE_PREMIER_ECART"], "NON_OBSERVE")
+        self.assertEqual(result["RM_PFIFO_PRAMIN_FENETRE_DERNIERE"], "00000000")
+        self.assertFalse(self.pfifo_verdict(lines[:start] + lines[end:], execute=True)[1])
+        # A 0xbad prefix indicates a failed PRI register read only. The
+        # two ordinary words come from USERD memory instead.
+        pair = bar1_observations(0xbad00000, 0xbad00000)
+        self.assertTrue(self.pfifo_verdict(lines[:start] + pair + lines[end:], execute=True)[1])
+        for i in range(start, end):
+            row = lines[i]
+            with self.subTest(key=hex(0x6ab + i - start)):
+                for replacement in ([], [row + "0"], [row, row]):
+                    self.assertFalse(self.pfifo_verdict(lines[:i] + replacement + lines[i+1:], execute=True)[1])
+                self.assertFalse(self.pfifo_verdict(lines[:i] + [lines[i+1], row] + lines[i+2:], execute=True)[1])
+        for invalid in (dict(get=4), dict(put=4), dict(get=-1, put=-1), dict(first=0), dict(converged=0),
+                        dict(first_window=0), dict(window=-1), dict(window=0xbadf1234), dict(pending=6)):
+            self.assertFalse(self.pfifo_verdict(lines[:start] + bar1_observations(**invalid) + lines[end:],
+                                                execute=True)[1])
+        # A first 010, then another 010, then stable 111. Get and Put
+        # initially differ but agree before retirement and the PCI drain.
+        prefix = lines[:start-10] + userd_observations(6, 17, 10010, 5000, 100, 10100, 1, 1, 1, 0)
+        words = [4, 4, 2, 101, 5100, 3, 0xa0000000, 0x1fec4]
+
+        def verdict(values):
+            return self.pfifo_verdict(prefix + bar1_observations(*values) + lines[end:], execute=True)
+
+        result, ok = verdict(words)
+        self.assertTrue(ok)
+        for name, value in dict(BAR1_GET="00000004", BAR1_PUT="00000004", USERD_ECARTS_010=2,
+                                USERD_PREMIER_ECART_NS=101, USERD_CONVERGENCE_NS=5100,
+                                BAR1_ATTENTES_GET_PUT=3, PRAMIN_FENETRE_PREMIER_ECART="a0000000",
+                                PRAMIN_FENETRE_DERNIERE="0001fec4", USERD_DIVERGENCE="TRANSITOIRE").items():
+            self.assertEqual(result["RM_PFIFO_" + name], value)
+        for i, bad in ((0, 0), (1, -1), (2, 0), (2, 6), (3, 99), (3, -1), (4, 4999), (4, 10101),
+                       (4, -1), (5, 6), (6, -1), (6, 0xbad01000), (7, -1)):
+            with self.subTest(key=hex(0x6ab + i), value=bad):
+                self.assertFalse(verdict(words[:i] + [bad] + words[i+1:])[1])
+
+    def test_bar1_persistence_requires_repeated_samples_and_a_bounded_timeout(self):
+        token = 0x76b6207b
+        progress = [restore_note(0x660 + i, value) for i, value in enumerate((0, 1, token, token))]
+        partial = progress + fifo_observations()[:14] + engine_observations()[:6]
+        first = userd_observations(1, 1, 59815, -1, 100697, 112211, 0, 1, 0, 0)
+        # The previous archive stops immediately and never sampled Get and Put.
+        old = self.fifo_refusal(partial + first, rc=-116)
+        self.assertEqual(old["RM_PFIFO_PREMIER_GET_BAR1_NS"], 100697)
+        self.assertNotIn("RM_PFIFO_BAR1_GET", old)
+        self.assertNotIn("RM_PFIFO_USERD_DIVERGENCE", old)
+        # Simulated continuations after the same first comparison.
+        single = bar1_observations(gaps=1, first=112211, first_window=0)
+        interrupted = self.fifo_refusal(partial + first + single, rc=-5)
+        self.assertEqual(interrupted["RM_PFIFO_USERD_DIVERGENCE"], "INDETERMINEE")
+        self.assertEqual(interrupted["RM_PFIFO_USERD_CONVERGENCE_NS"], "NON_OBSERVE")
+        for i, row in enumerate(single):
+            for replacement in ([], [row, row], [row + "0"]):
+                bad = single[:i] + replacement + single[i+1:]
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(partial + first + bad))
+        full = progress + fifo_observations(count=963, elapsed=50_007_062) + engine_observations()[:8]
+        repeated = userd_observations(10, 512, 59815, -1, 100697, 24_000_000, 0, 1, 0, 0)
+        trailing = bar1_observations(4, 8, 10, 112211, -1, 10, 0, 0)
+        result = self.fifo_refusal(full + repeated + trailing)
+        self.assertEqual(result["RM_PFIFO_USERD_DIVERGENCE"], "PERSISTANTE_AUX_SONDAGES")
+        self.assertEqual(result["RM_PFIFO_BAR1_ATTENTES_GET_PUT"], 10)
+        self.assertEqual(result["RM_PFIFO_BAR1_GET"], "00000004")
+        self.assertEqual(result["RM_PFIFO_BAR1_PUT"], "00000008")
+        self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+        for early in (self.fifo_refusal(full + repeated + trailing, rc=-5),
+                      self.fifo_refusal(partial + repeated + trailing),
+                      self.fifo_refusal(full + first + single)):
+            self.assertEqual(early["RM_PFIFO_USERD_DIVERGENCE"], "INDETERMINEE")
+
+    def test_bar1_unread_pair_and_pending_ordinary_get_never_grant_retirement(self):
+        prefix = fifo_observations(count=1, elapsed=50_000_000) + engine_observations()[:8]
+        unread = prefix + userd_observations(1, 1, 0, -1, -1, 100, 0, 0, 0, 0)
+        result = self.fifo_refusal(unread + bar1_observations(-1, -1))
+        self.assertEqual(result["RM_PFIFO_BAR1_GET"], "NON_OBSERVE")
+        self.assertEqual(result["RM_PFIFO_BAR1_PUT"], "NON_OBSERVE")
+        self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(unread + bar1_observations()))
+        seen = prefix + userd_observations(1, 1, 0, 0, 0, 100, 1, 1, 1, 0)
+        result = self.fifo_refusal(seen + bar1_observations(0, 4, pending=1))
+        self.assertEqual(result["RM_PFIFO_BAR1_ATTENTES_GET_PUT"], 1)
+        for invalid in (bar1_observations(-1, -1), bar1_observations(4, 0), bar1_observations(pending=1)):
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(seen + invalid))
 
     def test_execution_requires_quiet_lanes_and_both_ce_stopped_before_gr_retirement(self):
         lines = self.execute_log()

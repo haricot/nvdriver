@@ -2655,7 +2655,7 @@ out:
 
 /* _nv027787rm list 0 status and _nv028277rm scheduler mask. When
  * sampling, also pin the cold BAR1 USERD base and channel 0 enable
- * predicate (_nv027717rm, mask 1). Reject a failed all-ones read. */
+ * predicate (_nv027717rm, mask 1). Reject PCI and PRI error reads. */
 static bool gp104_private_window_locked(struct nv_rs_pci *p, bool running)
 {
     u32 ccsr;
@@ -2669,7 +2669,7 @@ static bool gp104_private_window_locked(struct nv_rs_pci *p, bool running)
     if (readl(p->bar0 + 0x2254) != 0x10000200)
         return false;
     ccsr = readl(p->bar0 + 0x800004);
-    return ccsr != U32_MAX && (ccsr & 1);
+    return ccsr != U32_MAX && (ccsr >> 20) != 0xbad && (ccsr & 1);
 }
 
 /* Stock divergence SD-34. Only the closing worker can stage the private
@@ -2680,20 +2680,20 @@ static bool gp104_private_window_locked(struct nv_rs_pci *p, bool running)
  *
  * 580.178.04 libcuda 0x460be3 / 0x433f00 / 0x460c31: SFENCE, one dword
  * GP_PUT at +0x8c, SFENCE. The posted-write readback is not completion.
- * With an output word, only observe the published slot on that ticket. */
-static int gp104_private_userd(struct nv_rs_pci *p, u32 *get)
+ * With an output buffer, only observe the published slot on that ticket. */
+static int gp104_private_userd(struct nv_rs_pci *p, u32 sample[3])
 {
-    const unsigned int page = 4096, put = 0x8c, slot = 512;
+    const unsigned int page = 4096, gp_put = 0x8c, slot = 512;
     void __iomem *userd;
     unsigned int offset;
-    u32 sample = 0;
+    u32 gp_get = 0, get = 0, put = 0;
     int bar, error = -EACCES;
 
     if (!p)
         return -EINVAL;
     if (!mutex_trylock(&p->access))
         return -EBUSY;
-    if (!gp104_execution_ticket_locked(p, get != NULL))
+    if (!gp104_execution_ticket_locked(p, sample != NULL))
         goto out;
     error = gp104_compute_boundary_locked(p);
     if (error)
@@ -2704,11 +2704,11 @@ static int gp104_private_userd(struct nv_rs_pci *p, u32 *get)
     }
     /* Consume before even trying the mapping. A failed operation cannot
      * be retried on this ticket, including a failed posted-write check. */
-    if (!get)
+    if (!sample)
         p->gp104_put_ticket = 0;
     bar = nv_rs_pci_bar_index(p->pdev, 1);
     if (pci_resource_len(p->pdev, bar) < GP104_USERD_VA + page ||
-        p->length < (get ? 0x800004 : 0x2630) + sizeof(u32)) {
+        p->length < (sample ? 0x800004 : 0x2630) + sizeof(u32)) {
         error = -ERANGE;
         goto out;
     }
@@ -2720,15 +2720,24 @@ static int gp104_private_userd(struct nv_rs_pci *p, u32 *get)
     error = gp104_compute_boundary_locked(p);
     if (error)
         goto unmap;
-    if (get) {
-        /* _nv027839rm reads GP_PUT before GP_GET. The latter is a
-         * diagnostic, never permission to retire or to repeat GP_PUT. */
-        if (!gp104_private_window_locked(p, true) || readl(userd + put) != 1) {
+    if (sample) {
+        /* _nv027839rm reads GP_PUT then GP_GET. Only on equality
+         * does it compare Get with Put. Pass unequal pointers to the
+         * wait loop as pending work. USERD holds data, not PRI words. */
+        if (!gp104_private_window_locked(p, true) || readl(userd + gp_put) != 1) {
             error = -ESTALE;
             goto unmap;
         }
-        sample = readl(userd + 0x88);
-        if (sample > 1 || !gp104_private_window_locked(p, true))
+        gp_get = readl(userd + 0x88);
+        if (gp_get == 1) {
+            get = readl(userd + 0x44);
+            if (get == U32_MAX) {
+                error = -ESTALE;
+                goto unmap;
+            }
+            put = readl(userd + 0x40);
+        }
+        if (gp_get > 1 || put == U32_MAX || !gp104_private_window_locked(p, true))
             error = -ESTALE;
         goto unmap;
     }
@@ -2745,19 +2754,22 @@ static int gp104_private_userd(struct nv_rs_pci *p, u32 *get)
         goto unmap;
     }
     nv_rs_pci_context_wc_flush();
-    writel(1, userd + put);
+    writel(1, userd + gp_put);
     nv_rs_pci_context_wc_flush();
-    if (readl(userd + put) != 1)
+    if (readl(userd + gp_put) != 1)
         error = -EIO;
 unmap:
     pci_iounmap(p->pdev, userd);
     if (!error)
         error = gp104_compute_boundary_locked(p);
     if (!error) {
-        if (get)
-            *get = sample;
-        else
+        if (sample) {
+            sample[0] = gp_get;
+            sample[1] = get;
+            sample[2] = put;
+        } else {
             p->gp104_put_confirmed = p->gp104_ticket;
+        }
     }
 out:
     mutex_unlock(&p->access);
@@ -2769,9 +2781,9 @@ int nv_rs_pci_gp104_private_put(struct nv_rs_pci *p)
     return gp104_private_userd(p, NULL);
 }
 
-int nv_rs_pci_gp104_private_get(struct nv_rs_pci *p, u32 *get)
+int nv_rs_pci_gp104_private_progress(struct nv_rs_pci *p, u32 sample[3])
 {
-    return get ? gp104_private_userd(p, get) : -EINVAL;
+    return sample ? gp104_private_userd(p, sample) : -EINVAL;
 }
 
 int nv_rs_pci_gp104_runtime_drain(struct nv_rs_pci *p)

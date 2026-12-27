@@ -124,9 +124,10 @@ int nv_rs_pci_gp104_private_engines(struct nv_rs_pci *pci, bool start);
 /* Terminal worker only. Requires validated private mappings, staged
  * descriptor and suspended list 0. No second submission on this lease. */
 int nv_rs_pci_gp104_private_put(struct nv_rs_pci *pci);
-/* Read channel 0 GP_GET only while its validated private list is running.
- * Leave the output unchanged on error. No completion or retirement grant. */
-int nv_rs_pci_gp104_private_get(struct nv_rs_pci *pci, u32 *get);
+/* Running private channel 0 only. Return GP_GET, Get and Put in order.
+ * The last two words are sampled only if GP_GET == GP_PUT == 1, otherwise
+ * both are zero. No output on error and no permission to retire. */
+int nv_rs_pci_gp104_private_progress(struct nv_rs_pci *pci, u32 sample[3]);
 int nv_rs_pci_gp104_runtime_drain(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_runtime_end(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *pci, u64 bar3,

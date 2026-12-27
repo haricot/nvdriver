@@ -226,9 +226,9 @@ impl Command {
             released = signal == self.token;
             p.fifo.poll(e)?;
             let clean = p.engines.poll(e, false)?;
-            if clean && compare {
-                p.userd.compare(e, self.userd, start, poll, get)?;
-            }
+            // Only a fresh, complete sample can release the wait. In
+            // particular, a pending Get/Put pair cannot pass between polls.
+            let complete = clean && compare && p.userd.compare(e, self.userd, start, poll, get)?;
             let elapsed = crate::clock::LinuxClock.monotonic_ns().wrapping_sub(start);
             p.fifo.elapsed(elapsed);
             if !clean {
@@ -238,7 +238,7 @@ impl Command {
             if elapsed >= 50_000_000 {
                 break;
             }
-            if advanced && released {
+            if advanced && released && complete {
                 self.running(e, loaded, p)?;
                 return Ok([mask, get, signal]);
             }

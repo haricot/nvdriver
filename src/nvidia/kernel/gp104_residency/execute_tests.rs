@@ -445,7 +445,11 @@ fn gp104_resident_private_execute_timeout_keeps_three_distinct_snapshots() {
         &notes[..4],
         &[(0x643, 48), (0x660, 0), (0x661, 1), (0x662, 0)]
     );
-    assert_eq!(notes.len(), 56);
+    assert_eq!(notes.len(), 64);
+    assert_eq!(
+        &userd_notes(&p)[10..16],
+        &[u32::MAX, u32::MAX, 0, u32::MAX, u32::MAX, 0]
+    );
     m.mock.with(|io| {
         assert_eq!(io.sched_disabled, 0x7f);
         assert_ne!(io.plain_regs[&0x800000], 0);
@@ -766,7 +770,7 @@ fn gp104_resident_private_execute_userd_signal_without_get_stays_parked() {
     assert_eq!(a[1], 1 << polls.ilog2());
     assert!(a[2] <= a[5]);
     assert_eq!(&a[3..5], &[u32::MAX; 2]);
-    assert_eq!(&a[6..], &[0, 0, 0, 0]);
+    assert_eq!(&a[6..10], &[0, 0, 0, 0]);
     m.mock.with(|io| {
         assert_eq!(io.sched_disabled, 0x7f);
         assert_eq!(io.runlist_status, 2);
@@ -808,7 +812,7 @@ fn gp104_resident_private_execute_userd_crossing_requires_next_triplet() {
         assert_eq!(private_samples(&p)[19], 2);
         assert!(a[2] <= a[3] && a[2] <= a[4]);
         assert!(a[3].max(a[4]) <= a[5] && a[5] < 50_000_000);
-        assert_eq!(&a[6..], &[1, 1, 1, 1]);
+        assert_eq!(&a[6..10], &[1, 1, 1, 1]);
         assert!(p.execution.is_some());
     }
 }
@@ -846,19 +850,175 @@ fn gp104_resident_private_execute_userd_disagreement_or_failure_never_retires() 
         .unwrap_err();
         assert_eq!(
             (p.step as u32, err),
-            (48, if fault == 2 { -5 } else { -116 })
+            (
+                48,
+                match fault {
+                    0 => -110,
+                    2 => -5,
+                    _ => -116,
+                }
+            )
         );
         let a = userd_notes(&p);
         match fault {
-            0 => assert_eq!(&a[6..], &[0, 1, 0, 0]),
-            1 => assert_eq!(&a[6..], &[1, 0, 1, 0]),
+            0 => {
+                assert_eq!(&a[6..10], &[0, 1, 0, 0]);
+                assert_eq!(a[12], a[0]);
+                assert!(a[12] >= 1 && a[13] <= a[5]);
+                assert_eq!(a[14], u32::MAX);
+            }
+            1 => assert_eq!(&a[6..10], &[1, 0, 1, 0]),
             2 => assert!(a.is_empty()),
-            _ => assert_eq!(&a[6..], &[1, 1, 0, 0]),
+            _ => assert_eq!(&a[6..10], &[1, 1, 0, 0]),
         }
         assert!(p.execution.is_none());
         m.mock.with(|io| {
             assert_eq!(io.sched_disabled, 0x7f);
             assert_eq!(io.runlist_status, 2);
+            assert_ne!(io.plain_regs[&0x800000], 0);
+        });
+    }
+}
+
+#[test]
+fn gp104_resident_private_execute_visibility_then_ordinary_pair_then_drain() {
+    // Replay e8YE8Lzw's first 0/1/0 with its token present. Synthetic
+    // continuation: 0/1/1 at poll 2, both GP pointers at 1 on poll 3
+    // but Get != Put until poll 8. Polls 5..7 must not retire the slot.
+    let (mut m, b, floor, saved) = private_fixture();
+    let mut p = PrivateProbe::new();
+    p.execute = true;
+    m.mock.with(|io| {
+        io.private_put = Some(post_private);
+        io.private_schedule = Some(|io, mask| {
+            execute_private(io, mask);
+            if mask == 0x7e {
+                io.vram.insert(PRIVATE_USERD + 0x88, 0);
+                io.win = 0xa000_0000;
+            }
+        });
+        io.private_get = Some(|io, addr| {
+            match io.private_get_reads {
+                1 => assert_eq!(io.read64(addr + 0x88), 1 << 32),
+                2 => {
+                    io.vram.insert(addr + 0x88, 1);
+                }
+                3 | 4 => {
+                    io.vram.insert(addr + 0x40, 4);
+                }
+                5 => {
+                    io.vram.insert(addr + 0x40, 0);
+                }
+                _ => panic!("unexpected comparison"),
+            }
+            Ok(1)
+        });
+    });
+    let mut drained = false;
+    private_cycle(&mut m.engine, &b, floor, saved, &mut p, |_, point| {
+        if point == gp104_private::Boundary::Withdrawn {
+            m.mock.with(|io| {
+                assert_eq!(io.sched_disabled, 0x7f);
+                assert_eq!(io.runlist_status, 0);
+                assert_eq!(io.plain_regs[&0x800000], 0);
+                assert_eq!(io.plain_regs[&0x200], 0x40007121);
+                assert_eq!(io.win, 0xa000_0000);
+                assert_eq!(
+                    io.read64(PRIVATE_SIGNAL) as u32,
+                    io.vram[&(PRIVATE_PUSH + 40)]
+                );
+            });
+            drained = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let a = userd_notes(&p);
+    assert!(drained && p.execution.is_some());
+    assert_eq!(&a[..2], &[5, 8]);
+    assert_eq!(&a[6..13], &[1, 1, 1, 1, 0, 0, 1]);
+    assert!(a[2] <= a[4] && a[4] <= a[13] && a[13] <= a[3] && a[3] <= a[14] && a[14] <= a[5]);
+    assert_eq!(&a[15..], &[2, 0xa000_0000, 0xa000_0000]);
+}
+
+#[test]
+fn gp104_resident_private_execute_bar1_pending_or_regression_pins_claim() {
+    for case in 0..6 {
+        let (mut m, b, floor, saved) = private_fixture();
+        let mut p = PrivateProbe::new();
+        p.execute = true;
+        m.mock.with(|io| {
+            io.private_put = Some(post_private);
+            io.private_schedule = Some(execute_private);
+            io.private_get = Some(match case {
+                0 => |io, addr| {
+                    io.vram.insert(addr + 0x44, 4);
+                    Ok(1)
+                },
+                1 => |io, addr| {
+                    io.vram.insert(addr + 0x40, u32::MAX);
+                    Ok(1)
+                },
+                2 => |io, addr| {
+                    io.vram.insert(addr + 0x44, u32::MAX);
+                    Ok(1)
+                },
+                3 => |io, _| {
+                    io.private_get = Some(|_, _| Ok(0));
+                    Ok(1)
+                },
+                4 => |_, _| Ok(1),
+                _ => |io, _| {
+                    io.private_get = Some(|_, _| Err(-5));
+                    Ok(1)
+                },
+            });
+            if case >= 3 {
+                io.private_schedule = Some(|io, mask| {
+                    execute_private(io, mask);
+                    if mask == 0x7e {
+                        io.vram.insert(PRIVATE_USERD + 0x88, 0);
+                    }
+                });
+            }
+        });
+        let err = private_cycle(&mut m.engine, &b, floor, saved, &mut p, |_, point| {
+            assert!(!matches!(
+                point,
+                gp104_private::Boundary::Withdrawn | gp104_private::Boundary::Cleared
+            ));
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            match case {
+                0 | 4 => -110,
+                5 => -5,
+                _ => -116,
+            }
+        );
+        assert_eq!(p.step as u32, 48);
+        assert!(p.execution.is_none());
+        let a = userd_notes(&p);
+        match case {
+            0 => {
+                assert_eq!(&a[10..13], &[4, 0, 0]);
+                assert_eq!(a[15], a[0]);
+            }
+            1 | 2 => assert!(a.is_empty()),
+            3 => assert_eq!(&a[6..13], &[0, 0, 0, 0, u32::MAX, u32::MAX, 1]),
+            _ => {
+                assert_eq!(&a[6..10], &[0, 1, 0, 0]);
+                assert_eq!(a[12], a[0]);
+                assert_eq!(a[14], u32::MAX);
+                assert!(a[2] <= a[4] && a[4] <= a[13]);
+            }
+        }
+        m.mock.with(|io| {
+            assert_eq!(io.sched_disabled, 0x7f);
+            assert_eq!(io.runlist_status, 2);
+            assert_eq!(io.plain_regs[&0x200], 0x400071e1);
             assert_ne!(io.plain_regs[&0x800000], 0);
         });
     }
