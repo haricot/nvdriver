@@ -89,7 +89,7 @@ fn lanes(e: &LiveEngine, reg: u32) -> Result<[u32; 2], i32> {
     ])
 }
 
-fn quiet(e: &LiveEngine) -> Result<(), i32> {
+pub(super) fn quiet(e: &LiveEngine) -> Result<(), i32> {
     if lanes(e, 0x40108)? != [0; 2] || lanes(e, 0x40148)? != [0; 2] {
         return Err(-116);
     }

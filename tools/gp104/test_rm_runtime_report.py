@@ -150,6 +150,13 @@ def userd_views(*, gaps=0, transitions=0, active=END_VIEWS, state=1, suspended=N
     return [restore_note(0x6b6 + j, value) for j, value in enumerate(words)]
 
 
+def retirement_observations(token, *, park=4, eligible=1, retired=4, views=END_VIEWS):
+    words = [token, park, token if park >= 2 else 0, token if park == 4 else 0, eligible,
+             retired, token if retired >= 3 else 0]
+    words.extend([word for view in views for word in view] if retired >= 2 else [0] * 12)
+    return [restore_note(0x6d1 + j, value) for j, value in enumerate(words)]
+
+
 class RuntimeReport(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory()))
@@ -222,7 +229,7 @@ class RuntimeReport(unittest.TestCase):
         samples = len({polls, *(1 << i for i in range(polls.bit_length()))})
         userd = userd_observations(samples, polls, elapsed, elapsed, elapsed, elapsed, 1, 1, 1, 0)
         lines[i:i] = [*fifo_observations(**observed), *engine_observations(), *userd,
-                      *bar1_observations(), *l2_observations(), *userd_views()]
+                      *bar1_observations(), *l2_observations(), *userd_views(), *retirement_observations(token)]
         lines[i:i] = [restore_note(0x650 + j, value) for j, value in enumerate(observations)]
         return lines
 
@@ -566,6 +573,146 @@ class RuntimeReport(unittest.TestCase):
         self.assertFalse(ok)
         self.assertNotIn("PASS", result.values())
         return result
+
+    def test_retirement_requires_the_same_token_and_all_three_drained_views(self):
+        token = 0x513da229
+        lines = self.execute_log(token)
+        i = lines.index(restore_note(0x6d1, token))
+        end = i + 19
+        result, ok = self.pfifo_verdict(lines, execute=True)
+        self.assertTrue(ok)
+        self.assertEqual(result["RM_PFIFO_PREEMPTION_AUTORISEE"], "OUI")
+        for field in ("JETON_ATTENDU", "SIGNAL_AVANT_IMAGE", "SIGNAL_APRES_IMAGE", "SIGNAL_RELU_APRES_DRAINAGE"):
+            self.assertEqual(result["RM_PFIFO_" + field], f"{token:08x}")
+        for phase in ("PRAMIN_AVANT", "BAR1", "PRAMIN_APRES"):
+            self.assertEqual(result["RM_PFIFO_USERD_RETIRE_" + phase], "00000001 00000001 00402030 00402030")
+        self.assertEqual(result["RM_PFIFO_RELECTURE_APRES_DRAINAGE"], "VERIFIEE")
+        earlier = ((1, 1, 0x40202c, 0x40202c),) * 3
+        for group in ([], retirement_observations(token ^ 2), retirement_observations(token, views=earlier)):
+            self.assertFalse(self.pfifo_verdict(lines[:i] + group + lines[end:], execute=True)[1])
+        for j in range(i, end):
+            key = 0x6d1 + j - i
+            row = lines[j]
+            value = int(row.split()[-1], 16)
+            for replacement in ([], [row, row], [row + "0"], [restore_note(key, value ^ 1)],
+                                [row, sample(0x123, 0)]):
+                with self.subTest(key=hex(key), replacement=replacement):
+                    self.assertFalse(self.pfifo_verdict(lines[:j] + replacement + lines[j+1:], execute=True)[1])
+            self.assertFalse(self.pfifo_verdict(lines[:j] + [lines[j+1], row] + lines[j+2:], execute=True)[1])
+
+    def test_retirement_timeout_preserves_active_progress_without_promoting_a_late_signal(self):
+        token = 0x513da229
+        prefix = [restore_note(0x660 + i, value) for i, value in enumerate((0, 1, token, token))]
+        prefix += fifo_observations(count=937, elapsed=50_050_000) + engine_observations()[:8]
+        prefix += userd_observations(10, 512, 60000, -1, 125000, 28_000_000, 0, 1, 0, 0)
+        prefix += bar1_observations(0x402030, 0x402030, 10, 170000, -1, 0, 0x200, 0x200)
+        prefix += l2_observations(2, 7, 8)
+        stale = (0, 1, 0, 0)
+        split = (stale, END_WORDS, stale)
+        active = prefix + userd_views(gaps=0xd, active=split, suspended=split)
+        # A previous archive without the new block remains a refusal.
+        old = self.fifo_refusal(active)
+        self.assertEqual(old["RM_PFIFO_RC"], -110)
+        self.assertNotIn("RM_PFIFO_JETON_ATTENDU", old)
+        group = retirement_observations(token, eligible=0, retired=0)
+        for parked in (active, prefix + userd_views(gaps=0xd, active=split)):
+            result = self.fifo_refusal(parked + group)
+            self.assertEqual(result["RM_PFIFO_PREEMPTION_AUTORISEE"], "NON")
+            self.assertEqual(result["RM_PFIFO_SIGNAL_APRES_IMAGE"], result["RM_PFIFO_SIGNAL_LU"])
+            self.assertEqual(result["RM_PFIFO_IMAGE_SUSPENDUE"], "VERIFIEE")
+            self.assertEqual(result["RM_PFIFO_RC"], -110)
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            self.assertEqual(result["RM_RESTITUTION"], "NON_CONFIRMEE")
+            self.assertNotIn("RM_PFIFO_USERD_RETIRE_BAR1", result)
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(parked + group, rc=-116))
+        for bad in (retirement_observations(token, retired=0),
+                    retirement_observations(token, eligible=0, retired=1),
+                    retirement_observations(token ^ 2, eligible=0, retired=0),
+                    retirement_observations(token, park=3, eligible=0, retired=0)):
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(active + bad))
+        for i, row in enumerate(group):
+            for replacement in ([], [row, row]):
+                invalid = active + group[:i] + replacement + group[i+1:]
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(invalid))
+            if i:
+                invalid = active + group[:i-1] + [row, group[i-1]] + group[i+1:]
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(invalid))
+
+    def test_retirement_park_distinguishes_a_missing_read_from_a_zero_signal(self):
+        token = 0x513da229
+        counters = userd_observations(1, 1, 10, 5, 15, 75, 1, 1, 1, 0)
+        counters += bar1_observations() + l2_observations() + userd_views(state=0)
+        prefix = fifo_observations(count=1, elapsed=100) + engine_observations()[:8] + counters
+        partial = fifo_observations()[:14] + engine_observations()[:6] + counters
+        for phase in range(1, 5):
+            group = retirement_observations(token, park=phase, eligible=0, retired=0)
+            if phase == 2:
+                group[2] = restore_note(0x6d3, 0)
+            if phase == 4:
+                group[3] = restore_note(0x6d4, 0)
+            result = self.fifo_refusal(prefix + group, stage=49, rc=-116)
+            self.assertEqual(result["RM_PFIFO_SIGNAL_AVANT_IMAGE"],
+                             ("NON_OBSERVE", "00000000", f"{token:08x}", f"{token:08x}")[phase-1])
+            self.assertEqual(result["RM_PFIFO_SIGNAL_APRES_IMAGE"], "00000000" if phase == 4 else "NON_OBSERVE")
+            self.assertEqual(result["RM_PFIFO_USERD_SUSPENSION"], "NON_TENTEE")
+            self.assertEqual(result["RM_PFIFO_PREEMPTION_AUTORISEE"], "NON")
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(partial + group, stage=49, rc=-116))
+            for j in (2, 3):
+                if (j, phase) in ((2, 2), (3, 4)):
+                    continue
+                bad = group[:j] + [restore_note(0x6d1 + j, token ^ 2)] + group[j+1:]
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + bad, stage=49, rc=-116))
+
+    def test_retirement_refusal_distinguishes_a_drained_measurement_from_verified_readback(self):
+        token = 0x513da229
+        prefix = fifo_observations(count=1, elapsed=100) + engine_observations()
+        prefix += userd_observations(1, 1, 10, 5, 15, 75, 1, 1, 1, 0)
+        prefix += bar1_observations() + l2_observations() + userd_views()
+        lag = (1, 1, 0, 0x402030)
+        views = (lag, END_WORDS, lag)
+        for phase in (1, 2, 3):
+            group = retirement_observations(token, retired=phase, views=views if phase == 2 else (END_WORDS,) * 3)
+            if phase == 3:
+                group[6] = restore_note(0x6d7, token ^ 2)
+            result = self.fifo_refusal(prefix + group, stage=50, rc=-116)
+            self.assertEqual(result["RM_PFIFO_PREEMPTION_AUTORISEE"], "OUI")
+            self.assertNotIn("RM_PFIFO_GP_GET_LU", result)
+            self.assertEqual(result["RM_PFIFO_IMAGE_APRES_DRAINAGE"], "NON_CONFIRMEE")
+            self.assertEqual(result.get("RM_PFIFO_USERD_RETIRE_ECARTS"), (None, "4", "0")[phase-1])
+            self.assertEqual(result["RM_PFIFO_SIGNAL_RELU_APRES_DRAINAGE"],
+                             f"{token ^ 2:08x}" if phase == 3 else "NON_OBSERVE")
+            for stage in (34, 35, 51):
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + group, stage=stage, rc=-116))
+        for stage, required in ((34, 0), (50, 1), (51, 4), (35, 4), (42, 4)):
+            for phase in (0, 1, 4):
+                group = retirement_observations(token, retired=phase)
+                result = self.fifo_refusal(prefix + group, stage=stage, rc=-116)
+                self.assertEqual("RM_PFIFO_RC" in result, phase == required)
+        for i in range(19):
+            group = retirement_observations(token)
+            group[i] = restore_note(0x6d1 + i, int(group[i].split()[-1], 16) ^ 1)
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + group, stage=51, rc=-116))
+        stale = retirement_observations(token, retired=3, views=views)
+        self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + stale, stage=50, rc=-116))
+        for key, old, bad in ((0x69c, 0x40007121, 0x400071e1), (0x6d8, 1, 2),
+                              (0x6dd, 1, 0), (0x6e3, 0x402030, 0xffffffff)):
+            lines = prefix + retirement_observations(token, retired=2, views=views)
+            lines[lines.index(restore_note(key, old))] = restore_note(key, bad)
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(lines, stage=50, rc=-116))
+
+    def test_retirement_keeps_a_failed_post_drain_signal_distinct_from_the_expected_token(self):
+        token = 0x513da229
+        prefix = [restore_note(0x660 + i, value) for i, value in enumerate((1, 1, token ^ 2, token))]
+        prefix += fifo_observations(count=1, elapsed=100) + engine_observations()
+        prefix += userd_observations(1, 1, 10, 5, 15, 75, 1, 1, 1, 0)
+        prefix += bar1_observations() + l2_observations() + userd_views()
+        group = retirement_observations(token, retired=3)
+        group[6] = restore_note(0x6d7, token ^ 2)
+        result = self.fifo_refusal(prefix + group, stage=50, rc=-116)
+        self.assertEqual(result["RM_PFIFO_SIGNAL_LU"], result["RM_PFIFO_SIGNAL_RELU_APRES_DRAINAGE"])
+        self.assertNotEqual(result["RM_PFIFO_SIGNAL_LU"], result["RM_PFIFO_JETON_ATTENDU"])
+        self.assertEqual(result["RM_PFIFO_RELECTURE_APRES_DRAINAGE"], "COMPTEURS_ET_SIGNAL_LUS")
+        self.assertEqual(result["RM_PFIFO_IMAGE_APRES_DRAINAGE"], "NON_CONFIRMEE")
 
     def test_userd_views_required_in_order_and_at_exact_packet_end(self):
         lines = self.execute_log()

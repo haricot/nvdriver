@@ -41,7 +41,45 @@ impl Bracket {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Window {
+    Running,
+    Suspended,
+    Withdrawn,
+}
+
+// Keep the active trace intact, including on an expired wait. Only
+// completed reads advance the two phase counters (notes 6d1..6e3).
+#[derive(Default)]
+pub(super) struct Retirement {
+    pub(super) token: u32,
+    pub(super) parked: u8,
+    pub(super) first: u32,
+    pub(super) second: u32,
+    pub(super) eligible: bool,
+    pub(super) drained: u8,
+    pub(super) signal: u32,
+    withdrawn: Bracket,
+}
+
+impl Retirement {
+    fn report(&self, mut note: impl FnMut(u16, u32)) {
+        if self.parked == 0 {
+            return;
+        }
+        note(0x6d1, self.token);
+        note(0x6d2, self.parked.into());
+        note(0x6d3, self.first);
+        note(0x6d4, self.second);
+        note(0x6d5, self.eligible.into());
+        note(0x6d6, self.drained.into());
+        note(0x6d7, self.signal);
+        self.withdrawn.report(0x6d8, &mut note);
+    }
+}
+
 pub(super) struct Observation {
+    pub(super) retirement: Retirement,
     active: Bracket,
     suspended: Bracket,
     differences: u8,
@@ -69,6 +107,7 @@ pub(super) struct Observation {
 impl Observation {
     pub(super) fn new() -> Self {
         Self {
+            retirement: Retirement::default(),
             active: Bracket::default(),
             suspended: Bracket::default(),
             differences: 0,
@@ -109,9 +148,13 @@ impl Observation {
     }
 
     #[cfg(not(test))]
-    fn bar1(e: &LiveEngine, _userd: u64, suspended: bool) -> Result<[u32; 3], i32> {
+    fn bar1(e: &LiveEngine, _userd: u64, window: Window) -> Result<[u32; 3], i32> {
         unsafe extern "C" {
             fn nv_rs_pci_gp104_private_progress(
+                pci: *mut core::ffi::c_void,
+                sample: *mut u32,
+            ) -> i32;
+            fn nv_rs_pci_gp104_private_withdrawn(
                 pci: *mut core::ffi::c_void,
                 sample: *mut u32,
             ) -> i32;
@@ -121,14 +164,14 @@ impl Observation {
             ) -> i32;
         }
         let mut sample = [UNSEEN; 3];
-        // SAFETY: the owner pins the adapter through resuspension. The C
+        // SAFETY: the owner pins the adapter through withdrawal. The C
         // side checks the active ticket and returns three words by value
         // through this buffer without retaining its pointer.
         let rc = unsafe {
-            if suspended {
-                nv_rs_pci_gp104_private_suspended(e.pci, sample.as_mut_ptr())
-            } else {
-                nv_rs_pci_gp104_private_progress(e.pci, sample.as_mut_ptr())
+            match window {
+                Window::Running => nv_rs_pci_gp104_private_progress(e.pci, sample.as_mut_ptr()),
+                Window::Suspended => nv_rs_pci_gp104_private_suspended(e.pci, sample.as_mut_ptr()),
+                Window::Withdrawn => nv_rs_pci_gp104_private_withdrawn(e.pci, sample.as_mut_ptr()),
             }
         };
         match rc {
@@ -138,8 +181,15 @@ impl Observation {
     }
 
     #[cfg(test)]
-    fn bar1(e: &LiveEngine, userd: u64, suspended: bool) -> Result<[u32; 3], i32> {
-        super::super::tests::mock_private_progress(e.pci, userd, suspended)
+    fn bar1(e: &LiveEngine, userd: u64, window: Window) -> Result<[u32; 3], i32> {
+        match window {
+            Window::Withdrawn => super::super::tests::mock_private_withdrawn(e.pci, userd),
+            _ => super::super::tests::mock_private_progress(
+                e.pci,
+                userd,
+                matches!(window, Window::Suspended),
+            ),
+        }
     }
 
     fn pointers(e: &LiveEngine, userd: u64, gp_get: u32, gp_put: u32) -> Result<Words, i32> {
@@ -169,12 +219,39 @@ impl Observation {
     // _nv027839rm checks +8c, +88 then +44, +40 if the GP pair
     // matches. SD-34 also records the pointers on a pending channel.
     // The adapter only returns a sample after reading GP_PUT == 1.
-    fn bar_words(e: &LiveEngine, userd: u64, suspended: bool) -> Result<Words, i32> {
-        let [gp_get, get, put] = Self::bar1(e, userd, suspended)?;
+    fn bar_words(e: &LiveEngine, userd: u64, window: Window) -> Result<Words, i32> {
+        let [gp_get, get, put] = Self::bar1(e, userd, window)?;
         if gp_get > 1 || get == UNSEEN || put == UNSEEN {
             return Err(-116);
         }
         Ok([gp_get, 1, get, put])
+    }
+
+    fn bracket(e: &LiveEngine, userd: u64, window: Window) -> Result<Bracket, i32> {
+        let (before, _) = Self::pramin_words(e, userd)?;
+        let bar1 = Self::bar_words(e, userd, window)?;
+        let (after, _) = Self::pramin_words(e, userd)?;
+        Ok(Bracket {
+            before,
+            bar1,
+            after,
+        })
+    }
+
+    // Before erasing USERD, require a fresh read of all four words
+    // through both apertures after the channel and engines have stopped.
+    #[inline(never)]
+    pub(super) fn withdrawn(&mut self, e: &LiveEngine, userd: u64) -> Result<(), i32> {
+        let r = &mut self.retirement;
+        if !r.eligible || r.drained != 1 || self.wait_expired {
+            return Err(-116);
+        }
+        r.withdrawn = Self::bracket(e, userd, Window::Withdrawn)?;
+        r.drained = 2;
+        if !r.withdrawn.complete() {
+            return Err(-116);
+        }
+        Ok(())
     }
 
     // One fresh observation after re-suspension, before preemption. It
@@ -185,14 +262,7 @@ impl Observation {
             return Err(-116);
         }
         self.suspend_state = 2;
-        let (before, _) = Self::pramin_words(e, userd)?;
-        let bar1 = Self::bar_words(e, userd, true)?;
-        let (after, _) = Self::pramin_words(e, userd)?;
-        self.suspended = Bracket {
-            before,
-            bar1,
-            after,
-        };
+        self.suspended = Self::bracket(e, userd, Window::Suspended)?;
         self.suspend_state = 1;
         if !self.suspended.complete() {
             return Err(-116);
@@ -211,7 +281,7 @@ impl Observation {
     ) -> Result<bool, i32> {
         // Reuse both PRAMIN words just sampled by Command::sample.
         let first = Self::pointers(e, userd, gp[0], gp[1])?;
-        let middle = Self::bar_words(e, userd, false)?;
+        let middle = Self::bar_words(e, userd, Window::Running)?;
         let [bar1, _, get, put] = middle;
         if bar1 == 1 && self.bar1_ns == UNSEEN {
             self.bar1_ns = elapsed(start);
@@ -318,5 +388,6 @@ impl Observation {
         self.active.report(0x6b8, &mut note);
         note(0x6c4, self.suspend_state.into());
         self.suspended.report(0x6c5, &mut note);
+        self.retirement.report(note);
     }
 }

@@ -290,10 +290,11 @@ impl Command {
     }
 
     #[inline(never)]
-    fn suspended(&self, e: &LiveEngine, loaded: List, p: &mut Probe) -> Result<(), i32> {
+    fn parked_window(&self, e: &LiveEngine, loaded: List, p: &Probe) -> Result<(), i32> {
         if !p.execute
             || !p.engines.active
             || !p.fifo.clean(true)
+            || e.read_pri_register(SCHED_DISABLE_REG as u32) != Some(PARKED)
             || List::read(e)? != loaded
             || e.read_pri_register(super::EVENTS) != Some(0)
             || e.read_pri_register(0x2100) != Some(0)
@@ -302,13 +303,64 @@ impl Command {
         {
             return Err(-116);
         }
-        // The CE idle and stop proof belongs after preemption and unbind.
-        // The PCI sampler guards the parked mask and CCSR around BAR1.
-        p.userd.suspended(e, self.userd)
+        super::shared_engines::quiet(e)
+    }
+
+    // One bounded, read-only revalidation with all lists parked. A
+    // semaphore alone cannot show that the descriptor and payload still
+    // match. Preserve the active sample and its original deadline.
+    #[inline(never)]
+    fn suspended(
+        &self,
+        e: &LiveEngine,
+        loaded: List,
+        p: &mut Probe,
+        table: &Channels,
+        ring: u64,
+    ) -> Result<(), i32> {
+        if p.userd.retirement.parked != 0 {
+            return Err(-116);
+        }
+        self.parked_window(e, loaded, p)?;
+        let r = &mut p.userd.retirement;
+        r.token = self.token;
+        r.parked = 1;
+        let signal = self.start + PAGE;
+        let first = e.pramin_read32_checked(signal).ok_or(-5)?;
+        p.userd.retirement.first = first;
+        p.userd.retirement.parked = 2;
+        if first != self.token {
+            return Err(-116);
+        }
+        self.mappings(e, table, ring)?;
+        self.image(e, ring, self.token)?;
+        p.userd.retirement.parked = 3;
+        let second = e.pramin_read32_checked(signal).ok_or(-5)?;
+        p.userd.retirement.second = second;
+        p.userd.retirement.parked = 4;
+        if second != self.token {
+            return Err(-116);
+        }
+        self.parked_window(e, loaded, p)?;
+        p.userd.suspended(e, self.userd)?;
+        // An expired wait never authorizes preemption, even if all reads
+        // now agree. Stop immediately on any failed read or guard.
+        if p.userd.wait_expired {
+            return Err(-110);
+        }
+        self.parked_window(e, loaded, p)?;
+        Ok(())
     }
 
     #[inline(never)]
-    pub(super) fn issue(&self, e: &LiveEngine, loaded: List, p: &mut Probe) -> Result<(), i32> {
+    pub(super) fn issue(
+        &self,
+        e: &LiveEngine,
+        loaded: List,
+        p: &mut Probe,
+        table: &Channels,
+        ring: u64,
+    ) -> Result<(), i32> {
         super::parked(e, p)?;
         p.step = Step::ExecPut;
         if loaded.entries != 2
@@ -378,16 +430,17 @@ impl Command {
             {
                 // A late match or any diagnostic fault leaves the original
                 // timeout intact. result? below still prevents preemption.
-                let _ = self.suspended(e, loaded, p);
+                let _ = self.suspended(e, loaded, p, table, ring);
             }
         }
         p.step = phase;
         let [active, get, signal] = result?;
         p.step = Step::ExecSuspend;
+        self.suspended(e, loaded, p, table, ring)?;
         if self.sample(e, p, None)? != [1, 1, self.token] {
             return Err(-116);
         }
-        self.suspended(e, loaded, p)?;
+        p.userd.retirement.eligible = true;
         p.progress = None;
         p.execution = Some([
             (self.start >> 12) as u32,
@@ -417,12 +470,17 @@ impl Command {
         p: &mut Probe,
     ) -> Result<(), i32> {
         p.step = Step::ExecReadback;
+        p.userd.retirement.drained = 1;
         self.mappings(e, table, ring)?;
+        p.userd.withdrawn(e, self.userd)?;
         let retired = self.sample(e, p, None)?;
+        p.userd.retirement.signal = retired[2];
+        p.userd.retirement.drained = 3;
         if retired != [1, 1, self.token] {
             return Err(-116);
         }
         self.image(e, ring, self.token)?;
+        p.userd.retirement.drained = 4;
         p.progress = None;
         p.step = Step::ExecErase;
         if e.userd_clear(e.gpu_id, self.userd, USERD_BYTES as u32) != super::status::OK {

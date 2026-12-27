@@ -2307,7 +2307,7 @@ def rm_extension_error(rows, key, phase, result):
 # report a transition on list 0, even when the final state is empty.
 RM_PFIFO_LOADED = (0x1fec20, 2)
 RM_PFIFO_EMPTY = (0x1fec10, 0)
-RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n:x}" for n in range(3, 14))
+RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n:x}" for n in range(3, 15))
 RM_EXEC_KEYS = range(0x650, 0x65c)
 RM_FIFO_OBSERVATIONS = range(0x670, 0x691)
 RM_ENGINE_KEYS = range(0x691, 0x6a1)
@@ -2315,6 +2315,7 @@ RM_USERD_KEYS = range(0x6a1, 0x6ab)
 RM_BAR1_KEYS = range(0x6ab, 0x6b3)
 RM_L2_KEYS = range(0x6b3, 0x6b6)
 RM_VIEW_KEYS = range(0x6b6, 0x6d1)
+RM_RETIRE_KEYS = range(0x6d1, 0x6e4)
 RM_USERD_END = (1, 1, 0x00402030, 0x00402030)
 RM_L2_STEPS = ("NON_TENTEE", "VERIFICATION_TRADUCTION", "BARRIERE", "TOPOLOGIE",
                "NETTOYAGE", "INVALIDATION", "RELECTURE_TRADUCTION", "TERMINEE")
@@ -2389,10 +2390,11 @@ def rm_engine_observations(values, keys, *, stage, fifo_size):
     if (len(keys) not in rm_engine_sizes(stage, fifo_size)
             or keys != tuple(RM_ENGINE_KEYS[:len(keys)]) or any(_pri_bad(values[k]) for k in keys)):
         return None
-    if stage is None:
+    if stage is None or values.get(0x6d6, 0):
         # GR stays enabled. Both CEs must be powered in the active sample.
-        # Both readings after their shutdown must match the initial PMC.
-        if (values[0x692] != 0x400071e1
+        # A post-drain observation also requires both shutdown readings,
+        # even if the subsequent USERD read or erase failed.
+        if (len(keys) != len(RM_ENGINE_KEYS) or values[0x692] != 0x400071e1
                 or any(values[k] != 0x40007121 for k in (0x691, 0x69b, 0x69c))
                 or any(values[k] & 0x8000e000 for k in (0x699, 0x69a))
                 or any(values[0x693 + lane] != values[0x697 + lane] for lane in (0, 1))
@@ -2510,7 +2512,70 @@ def rm_view_masks(views):
     return gaps, transitions
 
 
-def rm_userd_views(values, stage, fifo_size, engine_size):
+def rm_userd_bracket(fields, phase, views):
+    """Keep incomplete or out-of-range observations out of the report."""
+    prefix = f"RM_PFIFO_USERD_{phase}_"
+    for name, view in zip(("PRAMIN_AVANT", "BAR1", "PRAMIN_APRES"), views):
+        if view[0] > 1 or view[1] != 1 or 0xffffffff in view[2:]:
+            return False
+        fields[prefix + name] = " ".join(f"{word:08x}" for word in view)
+    stable, changing = rm_view_masks(views)
+    fields[prefix + "ECARTS"] = f"{stable:x}"
+    fields[prefix + "TRANSITIONS"] = f"{changing:x}"
+    return True
+
+
+def rm_retirement_observations(values, stage, fields):
+    """A complete parked image cannot promote an expired wait or prove withdrawal."""
+    token, park, first, last, eligible, retired, signal, *words = (values[k] for k in RM_RETIRE_KEYS)
+    if (token & 0x80000001 != 1 or values.get(0x663, token) != token
+            or (stage is None and values.get(0x655) != token)):
+        return False
+    # A missing read leaves a zero in its slot. A measured zero is
+    # preserved as a mismatch, never confused with an absent sample.
+    if (not 1 <= park <= 4 or (park < 2 and first) or (park < 4 and last)
+            or (park >= 3 and first != token)):
+        return False
+    confirmed = park == 4 and last == token
+    if (eligible or values[0x6c4]) and not confirmed:
+        return False
+    if stage in (48, 49):
+        phases = (0,)
+    elif stage is None or 35 <= stage <= 42 or stage == 51:
+        phases = (4,)
+    elif stage == 50:
+        phases = (1, 2, 3)
+    elif 24 <= stage <= 34 or stage in (56, 57, 58):
+        phases = (0,)
+    else:
+        return False
+    if (eligible != int(stage not in (48, 49)) or retired not in phases
+            or (retired < 2 and any(words)) or (retired < 3 and signal)):
+        return False
+    if retired >= 2:
+        views = tuple(tuple(words[i:i+4]) for i in (0, 4, 8))
+        if not rm_userd_bracket(fields, "RETIRE", views):
+            return False
+        # The final signal is sampled only after all three views match.
+        if retired >= 3 and views != (RM_USERD_END,) * 3:
+            return False
+        if retired == 4 and signal != token:
+            return False
+    fields.update(
+        RM_PFIFO_JETON_ATTENDU=f"{token:08x}",
+        RM_PFIFO_SIGNAL_AVANT_IMAGE=f"{first:08x}" if park >= 2 else "NON_OBSERVE",
+        RM_PFIFO_SIGNAL_APRES_IMAGE=f"{last:08x}" if park == 4 else "NON_OBSERVE",
+        RM_PFIFO_IMAGE_SUSPENDUE="VERIFIEE" if park >= 3 else "NON_CONFIRMEE",
+        RM_PFIFO_PREEMPTION_AUTORISEE="OUI" if eligible else "NON",
+        RM_PFIFO_RELECTURE_APRES_DRAINAGE=("NON_TENTEE", "INCOMPLETE", "COMPTEURS_LUS",
+                                          "COMPTEURS_ET_SIGNAL_LUS", "VERIFIEE")[retired],
+        RM_PFIFO_SIGNAL_RELU_APRES_DRAINAGE=f"{signal:08x}" if retired >= 3 else "NON_OBSERVE",
+        RM_PFIFO_IMAGE_APRES_DRAINAGE="VERIFIEE" if retired == 4 else "NON_CONFIRMEE",
+    )
+    return True
+
+
+def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement):
     """Keep the post-suspension observation separate from every in-budget witness."""
     gaps, transitions, *words = (values[k] for k in RM_VIEW_KEYS)
     active = tuple(tuple(words[i:i+4]) for i in (0, 4, 8))
@@ -2518,17 +2583,18 @@ def rm_userd_views(values, stage, fifo_size, engine_size):
     suspended = tuple(tuple(words[i:i+4]) for i in (13, 17, 21))
     if state not in (0, 1, 2) or (state != 1 and any(words[13:])):
         return None
-    if state and (fifo_size != len(RM_FIFO_OBSERVATIONS) or engine_size < 8 or stage == 55
-                  or any(values[k] for k in (0x68c, 0x68d, 0x68f, 0x690, 0x695, 0x696))
-                  or any(values[0x693 + lane] != values[0x697 + lane] for lane in (0, 1))):
+    started = state or has_retirement
+    if started and (fifo_size != len(RM_FIFO_OBSERVATIONS) or engine_size < 8 or stage == 55
+                    or any(values[k] for k in (0x68c, 0x68d, 0x68f, 0x690, 0x695, 0x696))
+                    or any(values[0x693 + lane] != values[0x697 + lane] for lane in (0, 1))):
         return None
-    if stage == 48 and state and (
+    if stage == 48 and started and (
             _signed_i32(values[0x63f]) != -110 or values[0x6b4] not in (0, 7)
             or (values[0x683] != 50_000 and values[0x684] < 50_000_000)):
         return None
     # A timeout can still be followed by a diagnostic read. If suspension
     # itself fails, a read was only possible after in-budget agreement.
-    if stage == 49 and state and active != (RM_USERD_END,) * 3:
+    if stage == 49 and started and active != (RM_USERD_END,) * 3:
         return None
     # Every later stage needs both brackets at the exact packet end.
     if stage is None or 24 <= stage <= 42 or stage in (50, 51, 56, 57, 58):
@@ -2552,17 +2618,10 @@ def rm_userd_views(values, stage, fifo_size, engine_size):
     fields = dict(RM_PFIFO_USERD_ECARTS_CUMULES=f"{gaps:x}",
                   RM_PFIFO_USERD_TRANSITIONS_CUMULEES=f"{transitions:x}",
                   RM_PFIFO_USERD_SUSPENSION=("NON_TENTEE", "TERMINEE", "LECTURE_REFUSEE")[state])
-    for phase, views in (("ACTIF", active), ("SUSPENDU", suspended)):
-        if phase == "SUSPENDU" and state != 1:
-            break
-        prefix = f"RM_PFIFO_USERD_{phase}_"
-        for name, view in zip(("PRAMIN_AVANT", "BAR1", "PRAMIN_APRES"), views):
-            if view[0] > 1 or view[1] != 1 or 0xffffffff in view[2:]:
-                return None
-            fields[prefix + name] = " ".join(f"{word:08x}" for word in view)
-        stable, changing = rm_view_masks(views)
-        fields[prefix + "ECARTS"] = f"{stable:x}"
-        fields[prefix + "TRANSITIONS"] = f"{changing:x}"
+    if (not rm_userd_bracket(fields, "ACTIF", active)
+            or (state == 1 and not rm_userd_bracket(fields, "SUSPENDU", suspended))
+            or (has_retirement and not rm_retirement_observations(values, stage, fields))):
+        return None
     return fields
 
 
@@ -2574,9 +2633,13 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
     legacy = stage is not None and keys == tuple(RM_USERD_KEYS)
     pair = (*RM_USERD_KEYS, *RM_BAR1_KEYS)
     with_l2 = (*pair, *RM_L2_KEYS)
-    has_views = keys == (*with_l2, *RM_VIEW_KEYS)
+    with_views = (*with_l2, *RM_VIEW_KEYS)
+    has_retirement = keys == (*with_views, *RM_RETIRE_KEYS)
+    has_views = has_retirement or (stage is not None and keys == with_views)
     if (not (has_views or legacy or (stage is not None and keys in (pair, with_l2)))
-            or fifo_size < 14 or engine_size < 6):
+            or fifo_size < 14 or engine_size < 6
+            or (has_retirement and (fifo_size != len(RM_FIFO_OBSERVATIONS) or engine_size < 8
+                                    or values[0x691] != 0x40007121 or values[0x692] != 0x400071e1))):
         return None
     samples, last, signal, pramin, bar1, elapsed, before, via_bar1, after, transitions = (
         values[k] for k in RM_USERD_KEYS)
@@ -2588,10 +2651,14 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
             or (0x683 in values and last > values[0x683])
             or elapsed == 0xffffffff or max(before, via_bar1, after) > 1 or transitions > samples):
         return None
-    if stage is None:
+    # Once the parked reread starts, only an expired wait may lack
+    # in-budget agreement. A later fault cannot revive an earlier timeout.
+    wait_stage = None if has_retirement and stage != 48 else stage
+    if wait_stage is None:
         # Ordered observations of the same slot. A transition inside the
         # last bracket or a signal alone cannot qualify a submission.
-        if (last != values[0x683] or max(signal, pramin, bar1) > elapsed or elapsed > values[0x684]
+        if (last != values[0x683] or max(signal, pramin, bar1) > elapsed
+                or not elapsed <= values[0x684] < 50_000_000
                 or (before, via_bar1, after) != (1, 1, 1)
                 or transitions > 1 or transitions >= samples):
             return None
@@ -2600,17 +2667,17 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
     fields = {"RM_PFIFO_" + name: ("NON_OBSERVE" if values[k] == 0xffffffff else values[k])
               for k, name in zip(RM_USERD_KEYS, RM_USERD_FIELDS)}
     if not legacy:
-        detail = rm_bar1_observations(values, stage)
+        detail = rm_bar1_observations(values, wait_stage)
         if detail is None:
             return None
         fields.update(detail)
     if keys == with_l2 or has_views:
-        detail = rm_l2_observations(values, stage)
+        detail = rm_l2_observations(values, wait_stage)
         if detail is None:
             return None
         fields.update(detail)
     if has_views:
-        detail = rm_userd_views(values, stage, fifo_size, engine_size)
+        detail = rm_userd_views(values, stage, fifo_size, engine_size, has_retirement)
         if detail is None:
             return None
         fields.update(detail)
@@ -2803,7 +2870,7 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
     after_save = (0x624, 0x625, 0x626, 0x627, 0x628, 0x62a)
     channel = range(0x630, 0x63f) if pfifo else ()
     observations = (*RM_FIFO_OBSERVATIONS, *RM_ENGINE_KEYS, *RM_USERD_KEYS,
-                    *RM_BAR1_KEYS, *RM_L2_KEYS, *RM_VIEW_KEYS) if execute else ()
+                    *RM_BAR1_KEYS, *RM_L2_KEYS, *RM_VIEW_KEYS, *RM_RETIRE_KEYS) if execute else ()
     execution = (*RM_EXEC_KEYS, *observations) if execute else ()
     keys = (*before_save, *channel, *execution, *after_save)
     words = {}
@@ -2844,7 +2911,7 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
             expected = (0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 1, token, 0x7f, token)
             if token & 0x80000001 != 1 or tuple(words[k] for k in RM_EXEC_KEYS) != expected:
                 return None
-        if key == RM_VIEW_KEYS[-1]:
+        if key == RM_RETIRE_KEYS[-1]:
             diagnostic = rm_fifo_observations(words, observations)
             if diagnostic is None:
                 return None

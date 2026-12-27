@@ -166,6 +166,11 @@ fn gp104_resident_private_execute_and_drain() {
     let proof = probe.execution.unwrap();
     let token = proof[5];
     assert_ne!(token, 0);
+    let retired = retirement_notes(&probe);
+    assert_eq!(&retired[..7], &[token, 4, token, token, 1, 4, token]);
+    for row in retired[7..].chunks_exact(4) {
+        assert_eq!(row, &[1, 1, PRIVATE_END, PRIVATE_END]);
+    }
     assert_eq!(
         proof,
         [0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 1, token, 0x7f, token]
@@ -742,7 +747,7 @@ fn gp104_resident_private_execute_incomplete_stop_cannot_release() {
 fn userd_notes(probe: &PrivateProbe) -> Vec<u32> {
     let mut notes = Vec::new();
     probe.report_fifo(|key, value| {
-        if key >= 0x6a1 {
+        if (0x6a1..=0x6d0).contains(&key) {
             assert_eq!(usize::from(key), 0x6a1 + notes.len());
             notes.push(value);
         }

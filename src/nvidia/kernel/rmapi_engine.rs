@@ -14625,6 +14625,7 @@ mod tests {
         private_put: Option<fn(&mut MockPramin, u64) -> Result<(), i32>>,
         private_get_reads: u32,
         private_bar1_pair: Option<[u32; 2]>,
+        private_withdrawn: Option<fn(&mut MockPramin, u64) -> Result<[u32; 3], i32>>,
         private_suspended_reads: u32,
         private_suspended: Option<fn(&mut MockPramin, u64) -> Result<[u32; 3], i32>>,
         private_get: Option<fn(&mut MockPramin, u64) -> Result<u32, i32>>,
@@ -14710,6 +14711,7 @@ mod tests {
                 private_put: None,
                 private_get_reads: 0,
                 private_bar1_pair: None,
+                private_withdrawn: None,
                 private_suspended_reads: 0,
                 private_suspended: None,
                 private_get: None,
@@ -15087,6 +15089,25 @@ mod tests {
                 return None;
             }
             Some(p.pci_read32(offset))
+        })
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    pub(super) fn mock_private_withdrawn(pci: *mut c_void, userd: u64) -> Result<[u32; 3], i32> {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
+            return Err(-19);
+        }
+        MOCK_PRAMIN.with(|m| {
+            let mut slot = m.borrow_mut();
+            let io = slot.as_mut().ok_or(-19)?;
+            assert_eq!((io.sched_disabled, io.runlist_status), (0x7f, 0));
+            assert_eq!(io.plain_regs[&0x200], 0x40007121);
+            assert_eq!(io.plain_regs[&0x800000], 0);
+            if let Some(sample) = io.private_withdrawn {
+                return sample(io, userd);
+            }
+            let pair = io.read64(userd + 0x40);
+            Ok([io.read64(userd + 0x88) as u32, (pair >> 32) as u32, pair as u32])
         })
     }
 

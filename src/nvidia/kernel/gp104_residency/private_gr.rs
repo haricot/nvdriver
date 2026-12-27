@@ -582,7 +582,7 @@ struct Switched {
 #[inline(never)]
 fn publish_parked(
     e: &mut LiveEngine,
-    command: Option<&execute::Command>,
+    command: Option<(&execute::Command, &Channels, u64)>,
     m: RunlistChannel,
     probe: &mut Probe,
 ) -> Result<Switched, i32> {
@@ -626,8 +626,8 @@ fn publish_parked(
     )?;
     parked(e, probe)?;
     let (loaded, first) = switch(e, initial, Some(m), probe)?;
-    if let Some(cmd) = command {
-        cmd.issue(e, loaded, probe)?;
+    if let Some((cmd, table, ring)) = command {
+        cmd.issue(e, loaded, probe, table, ring)?;
     }
     probe.step = Step::Preempt;
     probe.checked(e.uvm_disable_preempt_ce_channel(tsg, chid))?;
@@ -823,7 +823,12 @@ fn with_table(
         None
     };
     let cursor = e.vram_cursor;
-    let lists = publish_parked(e, command.as_ref(), member, probe)?;
+    let lists = publish_parked(
+        e,
+        command.as_ref().map(|cmd| (cmd, &*t, ring)),
+        member,
+        probe,
+    )?;
     probe.step = Step::RoutesAfter;
     slot::check_parked_routes(e)?;
     probe.step = Step::CheckAndDrain;

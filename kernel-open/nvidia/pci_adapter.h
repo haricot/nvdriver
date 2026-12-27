@@ -130,6 +130,7 @@ int nv_rs_pci_gp104_private_put(struct nv_rs_pci *pci);
  * Leave the output untouched on error. */
 int nv_rs_pci_gp104_private_progress(struct nv_rs_pci *pci, u32 sample[3]);
 int nv_rs_pci_gp104_private_suspended(struct nv_rs_pci *pci, u32 sample[3]);
+int nv_rs_pci_gp104_private_withdrawn(struct nv_rs_pci *pci, u32 sample[3]);
 int nv_rs_pci_gp104_runtime_drain(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_runtime_end(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *pci, u64 bar3,

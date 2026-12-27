@@ -266,6 +266,7 @@ struct nv_rs_pci {
     bool gp104_runtime_published;
     bool gp104_execute;
     bool gp104_shared_active;
+    u64 gp104_drained_ticket;
     u64 gp104_put_confirmed; /* Ticket after the one verified GP_PUT. */
     u64 gp104_put_ticket;
     enum { COMPUTE_READY, COMPUTE_HELD, COMPUTE_DONE, COMPUTE_REVOKED } gp104_compute;
@@ -2578,6 +2579,11 @@ static int gp104_compute_call(struct nv_rs_pci *p, u64 token, enum gp104_compute
             else
                 error = gp104_compute_boundary_locked(p);
         }
+        /* Only a post-STOP drain on this worker's published PUT can
+         * authorize the read-only, empty-list USERD observation. */
+        if (!error && runtime && op == GP104_DRAIN && p->gp104_execute &&
+            p->gp104_runtime_published && p->gp104_put_confirmed == token)
+            p->gp104_drained_ticket = token;
         if (!error && op == GP104_RETIRE)
             gp104_compute_finish_locked(p, true);
     }
@@ -2653,15 +2659,32 @@ out:
     return error;
 }
 
-enum gp104_userd_op { GP104_USERD_POST, GP104_USERD_ACTIVE, GP104_USERD_SUSPENDED };
+enum gp104_userd_op {
+    GP104_USERD_POST, GP104_USERD_ACTIVE, GP104_USERD_SUSPENDED, GP104_USERD_WITHDRAWN
+};
 
-/* _nv027787rm list 0 status and _nv028277rm scheduler mask. Both
- * read paths also pin the cold BAR1 USERD base and channel 0 enable
- * predicate (_nv027717rm, mask 1). Reject PCI and PRI error reads. */
+/* _nv028338rm waits for PENDING (bit 20) to clear. The type can
+ * remain latched. Accept only zero or our completed TSG 0 request. */
+static bool gp104_private_preempt_done(struct nv_rs_pci *p)
+{
+    u32 value = readl(p->bar0 + 0x2634);
+
+    return value == 0 || value == 0x01000000;
+}
+
+/* _nv027787rm list 0 status and _nv028277rm scheduler mask. Check
+ * the USERD base with the CCSR state appropriate to this window. */
 static bool gp104_private_window_locked(struct nv_rs_pci *p, enum gp104_userd_op op)
 {
     u32 ccsr;
 
+    /* After _nv027719rm there is no enabled channel to query. Require
+     * independent evidence of withdrawal on both sides of the read. */
+    if (op == GP104_USERD_WITHDRAWN)
+        return gp104_private_preempt_done(p) && !readl(p->bar0 + 0x2284) &&
+               readl(p->bar0 + 0x2630) == 0x7f && readl(p->bar0 + 0x200) == 0x40007121 &&
+               readl(p->bar0 + 0x2254) == 0x10000200 && !readl(p->bar0 + 0x800000) &&
+               !readl(p->bar0 + 0x800004) && gp104_private_preempt_done(p);
     if (readl(p->bar0 + 0x2284) != 2 ||
         readl(p->bar0 + 0x2630) != (op == GP104_USERD_ACTIVE ? 0x7e : 0x7f) ||
         readl(p->bar0 + 0x200) != 0x400071e1)
@@ -2700,7 +2723,9 @@ static int gp104_private_userd(struct nv_rs_pci *p, u32 sample[3], enum gp104_us
     error = gp104_compute_boundary_locked(p);
     if (error)
         goto out;
-    if (!p->gp104_shared_active) {
+    if (op == GP104_USERD_WITHDRAWN ?
+        (p->gp104_shared_active || p->gp104_drained_ticket != p->gp104_ticket || p->bar1) :
+        !p->gp104_shared_active) {
         error = -EACCES;
         goto out;
     }
@@ -2794,6 +2819,11 @@ int nv_rs_pci_gp104_private_progress(struct nv_rs_pci *p, u32 sample[3])
 int nv_rs_pci_gp104_private_suspended(struct nv_rs_pci *p, u32 sample[3])
 {
     return gp104_private_userd(p, sample, GP104_USERD_SUSPENDED);
+}
+
+int nv_rs_pci_gp104_private_withdrawn(struct nv_rs_pci *p, u32 sample[3])
+{
+    return gp104_private_userd(p, sample, GP104_USERD_WITHDRAWN);
 }
 
 int nv_rs_pci_gp104_runtime_drain(struct nv_rs_pci *p)
