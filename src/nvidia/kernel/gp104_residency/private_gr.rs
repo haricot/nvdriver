@@ -12,7 +12,7 @@ use nv_rs_core::{
     gpu::{
         gp104_acr_lifecycle::{PMC_OFF, SEC2_RESET_BIT},
         gp104_compute::{
-            image::{Area, Failure},
+            image::{Area, Failure, PrivateImage},
             Buffers,
         },
         gp104_fecs_lifecycle::GR_RESET_BIT,
@@ -362,10 +362,17 @@ fn verify_image(
     }
     let instance = c.instance.address;
     let [lo, hi] = fifo::userd_words(c.userd, c.userd_aperture).map_err(|_| -22)?;
-    b.check_private(&view(e, t), ring, saved)
+    // Only the second verification, after Command::finish, can use saved
+    // RAMFC state. Requesting execution does not change admission.
+    let image = if executed {
+        PrivateImage::Executed
+    } else {
+        PrivateImage::Initial
+    };
+    b.check_private_image(&view(e, t), ring, saved, image)
         .map_err(&mut stale)?;
     let mut check_word = |area, off, address, expected| {
-        Failure::word(
+        image.check_word(
             area,
             off,
             address,

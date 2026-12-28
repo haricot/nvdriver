@@ -413,6 +413,45 @@ fn gp104_resident_private_failed_bind_publish_or_preempt_pins_image() {
 }
 
 #[test]
+fn gp104_resident_private_rejects_saved_words_before_execution() {
+    for (offset, value) in [(0xac, 0x0300_0000), (0x84, 0x6040_0000)] {
+        for prepared in [true, false] {
+            let (mut m, b, floor, saved) = private_fixture();
+            let mut probe = PrivateProbe::new();
+            // An execution request cannot relax admission. With no request
+            // the image is still pristine after withdrawing the parked list.
+            probe.execute = prepared;
+            let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |e, point| {
+                if (prepared && point == gp104_private::Boundary::Prepared)
+                    || (!prepared && point == gp104_private::Boundary::Withdrawn)
+                {
+                    m.mock.with(|io| {
+                        io.vram.insert(e.vram_cursor + offset, value);
+                    });
+                }
+                Ok(())
+            });
+            assert_eq!(result.err(), Some(-116));
+            assert_eq!(probe.step as u32, if prepared { 15 } else { 35 });
+            assert_eq!((probe.sample, probe.rm), (None, None));
+            assert!(probe.execution.is_none());
+            assert_eq!(m.engine.vram_floor, floor);
+            m.mock.with(|io| {
+                assert_eq!(io.sched_disabled, 0x7f);
+                assert_eq!(io.runlist_writes.len(), if prepared { 0 } else { 4 });
+                if prepared {
+                    assert!(io.ccsr_writes.is_empty());
+                }
+            });
+            if !prepared {
+                assert!(m.engine.check_gp104_control(m.engine.pci).is_err());
+                assert_ne!(m.engine.rm_default_pdb, 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn gp104_resident_private_late_change_prevents_reuse() {
     for fault in 0..4 {
         let (mut m, b, floor, saved) = private_fixture();

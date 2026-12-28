@@ -33,6 +33,39 @@ pub enum Kind {
     MissingReference = 4,
 }
 
+/// Stock divergence SD-34. Only the private channel's final readback follows a completed submission.
+/// A parked channel keeps the creation image even after withdrawal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivateImage {
+    Initial,
+    Executed,
+}
+
+impl PrivateImage {
+    /// GP104 can save HOST state into TARGET and set FIRST in PB_HEADER.
+    /// Accept only the complete words seen on the Max-Q. Preserve the raw
+    /// sample and the creation value for any failure, including a lost read.
+    pub fn check_word(
+        self,
+        area: Area,
+        offset: u32,
+        address: u64,
+        expected: u32,
+        observed: Option<u32>,
+    ) -> Result<(), Failure> {
+        if self == Self::Executed
+            && matches!(
+                (area, offset, expected, observed),
+                (Area::Instance, 0xac, 0, Some(0x0300_0000))
+                    | (Area::Ramfc, 0x84, 0x2040_0000, Some(0x6040_0000))
+            )
+        {
+            return Ok(());
+        }
+        Failure::word(area, offset, address, expected, observed)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub area: Area,

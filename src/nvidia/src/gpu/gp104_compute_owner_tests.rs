@@ -17,6 +17,39 @@ include!("../../tests/gp104/fifo_fixture.rs");
 
 const GPU: u32 = 0x10de_1be0;
 
+#[test]
+fn private_image_saved_words_are_exact_and_scoped() {
+    for (area, off, initial, saved) in [
+        (Area::Instance, 0xac, 0, 0x0300_0000),
+        (Area::Ramfc, 0x84, 0x2040_0000, 0x6040_0000),
+    ] {
+        for phase in [PrivateImage::Initial, PrivateImage::Executed] {
+            let read = |value| phase.check_word(area, off, 0x1000 + u64::from(off), initial, value);
+            assert_eq!(read(None).unwrap_err().kind, image::Kind::Unreadable);
+            for base in [initial, saved] {
+                for mask in core::iter::once(0).chain((0..32).map(|bit| 1u32 << bit)) {
+                    let raw = base ^ mask;
+                    let result = read(Some(raw));
+                    if raw == initial || (phase == PrivateImage::Executed && raw == saved) {
+                        assert_eq!(result, Ok(()));
+                    } else {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.kind, image::Kind::Mismatch);
+                        assert_eq!((error.area, error.offset), (area, off));
+                        assert_eq!(error.expected, u64::from(initial));
+                        assert_eq!(error.observed, u64::from(raw));
+                    }
+                }
+            }
+            for (other, pos) in [(Area::Userd, off), (Area::Ring, off), (area, off + 4)] {
+                assert!(phase
+                    .check_word(other, pos, 0, initial, Some(saved))
+                    .is_err());
+            }
+        }
+    }
+}
+
 fn layout(generation: u64) -> Layout {
     let id = CaptureId {
         gpu_id: GPU,

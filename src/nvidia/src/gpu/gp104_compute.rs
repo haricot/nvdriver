@@ -35,7 +35,7 @@ use core::{borrow::BorrowMut, cell::Cell};
 pub mod image;
 pub mod roundtrip;
 
-use image::{Area, Failure};
+use image::{Area, Failure, PrivateImage};
 
 /// Seven physical lists on this board. The 16 double buffers reserved by
 /// the legacy RM allocator describe storage only.
@@ -399,14 +399,25 @@ impl Buffers {
         self.check_private(io, ring, saved).is_ok()
     }
 
-    /// Identical acceptance criteria for admission and withdrawal. On failure,
-    /// return the first observation without repeating any transport operation.
+    /// Admission and parked withdrawal both require the initial image.
     #[inline(never)]
     pub fn check_private(
         &self,
         io: &impl GrReadback,
         ring: u64,
         saved: (u32, u32),
+    ) -> Result<(), Failure> {
+        self.check_private_image(io, ring, saved, PrivateImage::Initial)
+    }
+
+    /// Return the first failure without repeating any transport operation.
+    #[inline(never)]
+    pub fn check_private_image(
+        &self,
+        io: &impl GrReadback,
+        ring: u64,
+        saved: (u32, u32),
+        image: PrivateImage,
     ) -> Result<(), Failure> {
         let link = io.gr_link().ok_or(Failure::metadata(Area::Link))?;
         let page = Bar1::PAGE;
@@ -436,7 +447,7 @@ impl Buffers {
         let (nonzero, hash) = gr.group_copy_signature(io)?;
         Failure::word(Area::Nonzero, 0, 0, saved.0, Some(nonzero))?;
         Failure::word(Area::Hash, 0, 0, saved.1, Some(hash))?;
-        gr.check_resident_gr(io)?;
+        gr.check_resident_image(io, image)?;
         gr.check_page(io, Area::RingPte, 0, link.gpfifo, ring)?;
         let second = link
             .gpfifo
@@ -496,6 +507,14 @@ impl ResidentGr {
     }
 
     fn check_resident_gr(&self, io: &(impl GrReadback + ?Sized)) -> Result<(), Failure> {
+        self.check_resident_image(io, PrivateImage::Initial)
+    }
+
+    fn check_resident_image(
+        &self,
+        io: &(impl GrReadback + ?Sized),
+        image: PrivateImage,
+    ) -> Result<(), Failure> {
         use crate::rmapi::{channel::PageDir, channel_image::PdbWords};
         let link = self.link;
         let base = PdbWords::new(
@@ -507,14 +526,14 @@ impl ResidentGr {
             false,
         );
         // _nv027693rm encodes the virtual WFI pointer. GP104 selects
-        // _nv028289rm and leaves the zeroed TARGET untouched.
+        // _nv028289rm and leaves the zeroed TARGET untouched at creation.
         let va = self.buffers.group.0;
         if io.gr_link() != Some(link) {
             return Err(Failure::metadata(Area::Link));
         }
         let instance = |off: u32, expected| {
             let address = link.instance + u64::from(off);
-            Failure::word(Area::Instance, off, address, expected, io.gr_word(address))
+            image.check_word(Area::Instance, off, address, expected, io.gr_word(address))
         };
         instance(0x200, base.lo)?;
         instance(0x204, base.hi)?;

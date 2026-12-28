@@ -226,17 +226,19 @@ fn gp104_resident_private_execute_resident_end_requires_drain_and_full_writeback
 
 #[test]
 fn gp104_resident_private_execute_resident_end_first_image_error() {
-    // Synthetic faults after a successful RAMFC save. The first five
-    // used to generate identical records despite different bad words.
+    // Synthetic faults after a successful RAMFC save. Preserve the
+    // original value and the first failing address in each diagnostic.
     for (area, kind, base, offset) in [
         (5, 1, 0x1_fe22_c000, 0),
         (8, 1, RESIDENT_INSTANCE, 0xac),
         (8, 1, RESIDENT_INSTANCE, 0x210),
+        (12, 1, RESIDENT_INSTANCE, 0x84),
         (12, 1, RESIDENT_INSTANCE, 0x9c),
         (12, 1, RESIDENT_INSTANCE, 0xf4),
         (4, 4, 0x1_fe74_d000, 0x24),
         (5, 2, 0x1_fe22_c000, 0x24),
         (8, 2, RESIDENT_INSTANCE, 0xac),
+        (12, 2, RESIDENT_INSTANCE, 0x84),
         (12, 2, RESIDENT_INSTANCE, 0xf4),
         (13, 1, PRIVATE_USERD, 0x100),
         (14, 1, 0x1_fe22_a000, 0x1004),
@@ -257,8 +259,11 @@ fn gp104_resident_private_execute_resident_end_first_image_error() {
                     io.ones_read_remaining = 1;
                     pair.set((0, u32::MAX));
                 } else if kind == 1 {
-                    io.vram.insert(address, original ^ 1);
-                    pair.set((original, original ^ 1));
+                    // FIRST alone is legal on a saved header. A second
+                    // changed bit must still report the full observed word.
+                    let bad = original ^ if offset == 0x84 { 0x4000_0001 } else { 1 };
+                    io.vram.insert(address, bad);
+                    pair.set((original, bad));
                     // The last fixed RAMFC word must never be reached.
                     io.fail_read_phys = Some(RESIDENT_INSTANCE + 0xf8);
                     io.fail_read_remaining = 1;
@@ -602,9 +607,44 @@ fn target_notes(p: &PrivateProbe) -> Vec<u32> {
 }
 
 #[test]
+fn gp104_resident_private_execute_resident_end_saved_ramfc() {
+    // Both headers were seen on the Max-Q. The active channel had the
+    // saved TARGET after preemption, the other seven kept the initial one.
+    for saved_target in [false, true] {
+        let p = resident_cycle(
+            1_000,
+            |io| {
+                io.private_schedule = Some(|io, mask| {
+                    resident_schedule(io, mask);
+                    if mask == 0x7e {
+                        io.vram.insert(RESIDENT_INSTANCE + 0x84, 0x6040_0000);
+                    }
+                });
+                io.pfifo_effect = Some(resident_evict_saved);
+                if saved_target {
+                    io.ccsr_effect = Some(|io, reg, value| {
+                        private_ccsr(io, reg, value);
+                        if reg == 0x800004 && value & 0x800 != 0 {
+                            io.vram.insert(RESIDENT_INSTANCE + 0xac, 0x0300_0000);
+                        }
+                    });
+                }
+            },
+            |io| {
+                resident_writeback(io);
+                Ok(())
+            },
+            None,
+        );
+        let saved = if saved_target { 0x0300_0000 } else { 0 };
+        assert_eq!(target_notes(&p), [0, saved, saved, saved, saved]);
+    }
+}
+
+#[test]
 fn gp104_resident_private_execute_resident_end_target_tracks_the_pinned_instance() {
-    // Distinct writes model the five observation boundaries. Keep the
-    // fxTIaEDy word through erasure. It MUST still veto release.
+    // Distinct writes model the five observation boundaries. A saved
+    // TARGET with one extra bit must still veto release.
     const TARGET: u64 = RESIDENT_INSTANCE + 0xac;
     let p = resident_cycle(
         1_000,
@@ -633,19 +673,19 @@ fn gp104_resident_private_execute_resident_end_target_tracks_the_pinned_instance
         },
         |io| {
             resident_writeback(io);
-            io.vram.insert(TARGET, 0x03000000);
+            io.vram.insert(TARGET, 0x0300_0001);
             Ok(())
         },
         Some((35, -116)),
     );
-    assert_eq!(target_notes(&p), [1, 2, 3, 4, 0x03000000]);
+    assert_eq!(target_notes(&p), [1, 2, 3, 4, 0x0300_0001]);
     let mut notes = Vec::new();
     p.report(|k, v| notes.push((k, v)));
     assert_eq!(notes[0], (0x643, 35));
     assert_eq!(notes[1], (0x647, 8));
     assert_eq!(notes[3], (0x649, 0xac));
     assert_eq!(notes[4], (0x64a, TARGET as u32));
-    assert_eq!(notes[8], (0x64e, 0x03000000));
+    assert_eq!(notes[8], (0x64e, 0x0300_0001));
 }
 
 #[test]
