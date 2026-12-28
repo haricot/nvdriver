@@ -224,11 +224,15 @@ impl Channel<'_> {
             && projection.user_bytes() >= PAGES * Bar1::PAGE
             && (0..PAGES).all(|page| {
                 let offset = page * Bar1::PAGE;
-                self.gr.page_matches(
-                    self.io,
-                    trial.fifo + offset,
-                    projection.user_region().base + offset,
-                )
+                self.gr
+                    .check_page(
+                        self.io,
+                        super::Area::RingPte,
+                        offset as u32,
+                        trial.fifo + offset,
+                        projection.user_region().base + offset,
+                    )
+                    .is_ok()
             })
     }
 
@@ -253,7 +257,7 @@ impl Channel<'_> {
         }
         self.io.gr_word(pages.completion) == Some(signal)
             && self.transfer_pages_match(trial)
-            && self.gr.check_resident_gr(self.io)
+            && self.gr.check_resident_gr(self.io).is_ok()
             && self.admit()
     }
 

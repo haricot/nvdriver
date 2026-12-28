@@ -177,6 +177,13 @@ def resident_observations(token, *, eviction=(0, 0, 0), final=END_COUNTERS):
     return [restore_note(0x728 + j, value) for j, value in enumerate(words)]
 
 
+def image_error(zone, kind, offset=0, address=0, expected=0, actual=0):
+    words = [zone, kind, offset]
+    for pair in (address, expected, actual):
+        words.extend((pair & 0xffffffff, pair >> 32))
+    return [restore_note(0x647 + j, value) for j, value in enumerate(words)]
+
+
 def resident_samples(token, *, state=1, suspended=RESIDENT_VIEWS, engines=16, **retirement):
     fifo = fifo_observations(count=8, elapsed=380000)
     for offset in (9, 14):
@@ -777,6 +784,140 @@ class RuntimeReport(unittest.TestCase):
             changed[i] = restore_note(0x728 + i, 1)
             result = self.fifo_refusal(resident_samples(token, engines=8, retired=0) + changed, stage=30)
             self.assertNotIn("RM_PFIFO_RC", result)
+
+    def test_private_image_first_failure_is_separate_from_the_verified_packet(self):
+        token = 0x513da229
+        samples = resident_samples(token) + resident_observations(token, eviction=END_COUNTERS)
+        old = self.fifo_refusal(samples, stage=35, rc=-116)
+        self.assertEqual(old["RM_PFIFO_ETAPE"], "IMAGE_APRES")
+        self.assertNotIn("RM_PFIFO_IMAGE_ZONE", old)
+        # Five failures with the same step, errno and execution transcript.
+        instance = 0x1fe21c000
+        for zone, label, base, offset, expected in (
+                (5, "COPIE_GR", 0x1fe22c000, 0xeb0fc, 0x12345678), (8, "INSTANCE", instance, 0xac, 0),
+                (8, "INSTANCE", instance, 0x210, 4), (12, "RAMFC", instance, 0x9c, 0x100),
+                (12, "RAMFC", instance, 0xf4, 0)):
+            group = image_error(zone, 1, offset, base + offset, expected, expected ^ 1)
+            result = self.fifo_refusal(group + samples, stage=35, rc=-116)
+            self.assertEqual(result.pop("RM_PFIFO_IMAGE_ZONE"), label)
+            self.assertEqual(result.pop("RM_PFIFO_IMAGE_TYPE"), "DIFFERENCE")
+            self.assertEqual(result.pop("RM_PFIFO_IMAGE_DECALAGE"), hex(offset))
+            self.assertEqual(result.pop("RM_PFIFO_IMAGE_VRAM"), hex(base + offset))
+            self.assertEqual(result.pop("RM_PFIFO_IMAGE_ATTENDU"), f"{expected:08x}")
+            self.assertEqual(result.pop("RM_PFIFO_IMAGE_LU"), f"{expected ^ 1:08x}")
+            self.assertEqual(result, old)
+            self.assertEqual(result["RM_PFIFO_IMAGE_APRES_DRAINAGE"], "VERIFIEE")
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            self.assertEqual(result["RM_RESTITUTION"], "NON_CONFIRMEE")
+
+    def test_private_image_metadata_reference_and_missing_read_never_report_fictitious_words(self):
+        # The converged path also reaches verify_image without resident-only notes.
+        lines = self.execute_log()
+        start = lines.index(restore_note(0x670, 0xb000000c))
+        samples = lines[start:lines.index(restore_note(0x624, 0x801fe221))]
+
+        def refusal(*args):
+            return self.fifo_refusal(image_error(*args) + samples, stage=35, rc=-116)
+
+        for zone, label in enumerate(("CANAL_TSG", "LIAISON_GR", "GEOMETRIE_GR"), 1):
+            result = refusal(zone, 3)
+            self.assertEqual(result["RM_PFIFO_IMAGE_ZONE"], label)
+            self.assertEqual(result["RM_PFIFO_IMAGE_TYPE"], "METADONNEE")
+            for name in ("LU", "ATTENDU", "VRAM", "VA", "DECALAGE"):
+                self.assertNotIn("RM_PFIFO_IMAGE_" + name, result)
+        main = refusal(4, 4, 4, 0x1fe74d004)
+        self.assertEqual(main["RM_PFIFO_IMAGE_TYPE"], "REFERENCE_INDISPONIBLE")
+        self.assertNotIn("RM_PFIFO_IMAGE_ATTENDU", main)
+        self.assertEqual(main["RM_PFIFO_IMAGE_LU"], "NON_OBSERVE")
+        missing = refusal(5, 2, 4, 0x1fe22c004, 0)
+        self.assertEqual(missing["RM_PFIFO_IMAGE_TYPE"], "LECTURE_INDISPONIBLE")
+        self.assertEqual(missing["RM_PFIFO_IMAGE_ATTENDU"], "00000000")
+        self.assertEqual(missing["RM_PFIFO_IMAGE_LU"], "NON_OBSERVE")
+        self.assertEqual(refusal(5, 1, 4, 0x1fe22c004, 1, 0)["RM_PFIFO_IMAGE_LU"], "00000000")
+        for zone, expected, actual in ((6, 13732, 13733), (7, 0x12345678, 0), (15, 64, 63)):
+            result = refusal(zone, 1, 0, 0, expected, actual)
+            self.assertEqual(result["RM_PFIFO_IMAGE_LU"], f"{actual:08x}")
+            for name in ("VRAM", "VA", "DECALAGE"):
+                self.assertNotIn("RM_PFIFO_IMAGE_" + name, result)
+        for zone, address, offset in ((13, 0x1fec401fc, 0x1fc), (14, 0x1fe22bffc, 0x1ffc)):
+            result = refusal(zone, 1, offset, address, 0, 0xbad00001)
+            self.assertEqual(result["RM_PFIFO_IMAGE_LU"], "bad00001")
+
+    def test_private_image_static_slots_are_bound_to_the_executed_channel(self):
+        token = 0x513da229
+        samples = resident_samples(token) + resident_observations(token)
+        for zone, slots, expected in (
+                (8, (0x200, 0x204, 0x210, 0x214, 0xac), (0xfe229000 | 0xc00, 1, 4, 1, 0)),
+                (12, (8, 12, 0x48, 0x4c, 0x84, 0x94, 0x9c, 0xe4, 0xe8, 0xf4, 0xf8),
+                 (0xfec40000, 1, 0x400000, 10 << 16 | 2, 0x20400000, 0x30000001, 0x100, 0, 0, 0, 0x10003080))):
+            for offset, word in zip(slots, expected):
+                group = image_error(zone, 1, offset, 0x1fe21c000 + offset, word, 0xffffffff)
+                result = self.fifo_refusal(group + samples, stage=35, rc=-116)
+                self.assertEqual(result["RM_PFIFO_IMAGE_LU"], "ffffffff")
+                self.assertEqual(result["RM_PFIFO_IMAGE_ATTENDU"], f"{word:08x}")
+                group[5] = restore_note(0x64c, word ^ 1)
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(group + samples, stage=35, rc=-116))
+
+    def test_private_image_pte_is_a_full_entry_at_a_gpu_virtual_address(self):
+        token = 0x513da229
+        samples = resident_samples(token) + resident_observations(token)
+        for zone, va, offset, expected in (
+                (9, 0x100202000, 0x2000, 0x1fe74c01), (9, 0x10022f000, 0x1f000, 0x1fe74901),
+                (9, 0x10080f000, 0x40f000, 0x1fe72901), (10, 0x1000eb000, 0xeb000, 0x1fe31701),
+                (11, 0x200401000, 0x1000, 0x1fe22b01)):
+            group = image_error(zone, 1, offset, va, expected, 0x1234567800000000 | expected)
+            result = self.fifo_refusal(group + samples, stage=35, rc=-116)
+            self.assertEqual(result["RM_PFIFO_IMAGE_VA"], hex(va))
+            self.assertNotIn("RM_PFIFO_IMAGE_VRAM", result)
+            self.assertEqual(result["RM_PFIFO_IMAGE_ATTENDU"], f"{expected:016x}")
+            self.assertEqual(result["RM_PFIFO_IMAGE_LU"], f"12345678{expected:08x}")
+            absent = image_error(zone, 2, offset, va, expected)
+            result = self.fifo_refusal(absent + samples, stage=35, rc=-116)
+            self.assertEqual(result["RM_PFIFO_IMAGE_LU"], "NON_OBSERVE")
+
+    def test_private_image_rejects_impossible_values_and_addresses(self):
+        token = 0x513da229
+        samples = resident_samples(token) + resident_observations(token)
+        for args in (
+                (0, 3), (16, 3), (1, 4), (2, 3, 0, 1), (3, 3, 4), (3, 3, 0, 0, 0, 1),
+                (4, 2, 0, 0x1fe74d000), (4, 4, 0, 0x1fe74d000, 1),
+                (5, 1, 0, 0x1fe22c000, 1, 1), (5, 2, 0, 0x1fe22c000, 1, 2),
+                (5, 1, 0xeb100, 0x1fe317100, 0, 1), (5, 1, 1, 0x1fe22c001, 0, 1),
+                (5, 1, 0, 0x1fe22c000, 1 << 32), (5, 4, 0, 0x1fe22c000),
+                (6, 1, 0, 0, 65, 63), (6, 1, 0, 0, 65, 0xeb100 // 4 + 1), (7, 1, 4, 0, 1),
+                (8, 1, 0x210, 0x1fe21c210, 0, 1), (8, 1, 0x208, 0x1fe21c208, 0, 1),
+                (9, 1, 0x3000, 0x100203000, 0x1fe74d01), (10, 1, 4, 0x100000004, 0x1fe22c01),
+                (11, 1, 0, 0x200400000, 0x1fe22b01), (11, 1, 0x1000, 0x200400000, 0x1fe22b01),
+                (12, 1, 0x44, 0x1fe21c044, 0, 1), (12, 1, 0x9c, 0x1fe21c09c, 0x100, 1 << 32),
+                (13, 1, 0x200, 0x1fec40200, 0, 1), (13, 1, 0, 0x1fec40000, 1),
+                (14, 1, 0, 0x1fe22b000, 0, 1), (14, 1, 0x2000, 0x1fe22c000, 0, 1),
+                (15, 1, 0, 0, 64, 65), (15, 1, 0, 0, 63, 62)):
+            result = self.fifo_refusal(image_error(*args) + samples, stage=35, rc=-116)
+            self.assertNotIn("RM_PFIFO_RC", result, args)
+            self.assertNotIn("RM_PFIFO_IMAGE_ZONE", result, args)
+
+    def test_private_image_diagnostic_is_atomic_and_exclusive_to_post_execution_failure(self):
+        token = 0x513da229
+        samples = resident_samples(token) + resident_observations(token)
+        group = image_error(12, 1, 0x9c, 0x1fe21c09c, 0x100, 0x101)
+        for i, row in enumerate(group):
+            for replacement in ([], [row, row], [row + "0"]):
+                bad = group[:i] + replacement + group[i+1:]
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(bad + samples, stage=35, rc=-116))
+            if i:
+                swapped = group[:i-1] + [row, group[i-1]] + group[i+1:]
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(swapped + samples, stage=35, rc=-116))
+        for stage, rc, notes in ((35, -5, group + samples), (36, -116, group + samples),
+                                 (15, -116, group + samples[:4]), (35, -116, samples + group),
+                                 (35, -116, group), (35, -116, group + samples[:116])):
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(notes, stage=stage, rc=rc))
+        self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(group, stage=35, rc=-116, execute=False))
+        passed = self.resident_log()
+        for key in (restore_note(0x630, 0x1fe21c), restore_note(0x624, 0x801fe221)):
+            i = passed.index(key)
+            result, ok = self.pfifo_verdict(passed[:i] + group + passed[i:], execute=True)
+            self.assertFalse(ok)
+            self.assertNotIn("RM_PFIFO_IMAGE_ZONE", result)
 
     def test_resident_empty_list_mismatch_on_either_side_of_eviction(self):
         token = 0x513da229

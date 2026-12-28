@@ -11,7 +11,10 @@ use nv_rs_core::{
     fifo::{self, RunlistChannel},
     gpu::{
         gp104_acr_lifecycle::{PMC_OFF, SEC2_RESET_BIT},
-        gp104_compute::Buffers,
+        gp104_compute::{
+            image::{Area, Failure},
+            Buffers,
+        },
         gp104_fecs_lifecycle::GR_RESET_BIT,
         gr_golden as gr,
     },
@@ -314,9 +317,22 @@ fn verify_image(
     ring: u64,
     saved: (u32, u32),
     executed: bool,
+    probe: &mut Probe,
 ) -> Result<RunlistChannel, i32> {
-    let c = t.channel(CLIENT, CHANNEL).ok_or(-116)?;
-    let g = t.group(CLIENT, TSG).ok_or(-116)?;
+    // Publish only the terminal post-execution observation. In particular,
+    // a failed read is never retried and an absent value is not a zero.
+    let mut stale = |failure| {
+        if executed {
+            probe.image = Some(failure);
+        }
+        -116
+    };
+    let c = t
+        .channel(CLIENT, CHANNEL)
+        .ok_or_else(|| stale(Failure::metadata(Area::Channel)))?;
+    let g = t
+        .group(CLIENT, TSG)
+        .ok_or_else(|| stale(Failure::metadata(Area::Channel)))?;
     if !c.bound
         || c.enabled
         || c.on_runlist
@@ -342,13 +358,22 @@ fn verify_image(
         || c.gpu != e.gpu_id
         || g.gpu != e.gpu_id
     {
-        return Err(-116);
+        return Err(stale(Failure::metadata(Area::Channel)));
     }
     let instance = c.instance.address;
     let [lo, hi] = fifo::userd_words(c.userd, c.userd_aperture).map_err(|_| -22)?;
-    if !b.verify_private(&view(e, t), ring, saved) {
-        return Err(-116);
-    }
+    b.check_private(&view(e, t), ring, saved)
+        .map_err(&mut stale)?;
+    let mut check_word = |area, off, address, expected| {
+        Failure::word(
+            area,
+            off,
+            address,
+            expected,
+            e.pramin_read32_checked(address),
+        )
+        .map_err(&mut stale)
+    };
     let slots = nv_rs_core::rmapi::channel_image::gp104_ramfc_slots(
         FIFO_VA,
         pascal::ENTRIES.trailing_zeros(),
@@ -374,19 +399,13 @@ fn verify_image(
             12 => hi,
             _ => slots.iter().find(|(k, _)| *k == off).map_or(0, |v| v.1),
         };
-        if e.pramin_read32_checked(instance + u64::from(off)) != Some(expected) {
-            return Err(-116);
-        }
+        check_word(Area::Ramfc, off, instance + u64::from(off), expected)?;
     }
     for off in (0..fifo::USERD_BYTES).step_by(4) {
-        if e.pramin_read32_checked(c.userd + off as u64) != Some(0) {
-            return Err(-116);
-        }
+        check_word(Area::Userd, off as u32, c.userd + off as u64, 0)?;
     }
     for p in (ring..ring + RING_BYTES).step_by(4) {
-        if e.pramin_read32_checked(p) != Some(0) {
-            return Err(-116);
-        }
+        check_word(Area::Ring, (p - ring) as u32, p, 0)?;
     }
     Ok(RunlistChannel {
         tsg: g.id as u16,
@@ -823,7 +842,7 @@ fn with_table(
     probe.step = Step::CheckPrepared;
     verify(e, Boundary::Prepared)?;
     probe.step = Step::ImageBefore;
-    let member = verify_image(e, t, b, ring, saved, false)?;
+    let member = verify_image(e, t, b, ring, saved, false, probe)?;
     let root = e.rm_default_pdb;
     let command = if probe.execute {
         let cmd = execute::Command::prepare(e, t, member, ring, probe)?;
@@ -849,7 +868,7 @@ fn with_table(
         cmd.finish(e, t, ring, probe)?;
     }
     probe.step = Step::ImageAfter;
-    verify_image(e, t, b, ring, saved, command.is_some())?;
+    verify_image(e, t, b, ring, saved, command.is_some(), probe)?;
     probe.step = Step::CheckWithdrawal;
     parked(e, probe)?;
     lists.empty.confirm(e, 4)?;

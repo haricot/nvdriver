@@ -2308,6 +2308,28 @@ def rm_extension_error(rows, key, phase, result):
 RM_PFIFO_LOADED = (0x1fec20, 2)
 RM_PFIFO_EMPTY = (0x1fec10, 0)
 RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n:x}" for n in range(3, 15)) + ("bringup note 4c5207",)
+RM_IMAGE_KEYS = range(0x647, 0x650)
+RM_IMAGE_ZONES = (
+    None, "CANAL_TSG", "LIAISON_GR", "GEOMETRIE_GR", "MAIN", "COPIE_GR",
+    "COMPTE_NON_NULS", "SIGNATURE", "INSTANCE", "PTE_GLOBAUX_GR", "PTE_GROUPE",
+    "PTE_GPFIFO", "RAMFC", "USERD", "ANNEAU_GPFIFO", "SEUIL_NON_NULS",
+)
+RM_IMAGE_TYPES = (None, "DIFFERENCE", "LECTURE_INDISPONIBLE", "METADONNEE", "REFERENCE_INDISPONIBLE")
+# Buffer VA, VRAM and mapped bytes on the fixed 13 MiB layout. The copy
+# comparison ends at MAIN's actual length, before the final page's padding.
+RM_IMAGE_PTES = {
+    9: ((0x100200000, 0x1fe74a000, 0x3000), (0x100210000, 0x1fe72a000, 0x20000),
+        (0x100400000, 0x1fe31a000, 0x410000)),
+    10: ((0x100000000, 0x1fe22c000, 0xec000),),
+    11: ((0x200400000, 0x1fe22a000, 0x2000),),
+}
+# The static post-execution subset checked by verify_image. GP_GET,
+# Get and Put are live counters and cannot cause an IMAGE_APRES mismatch.
+RM_IMAGE_WORDS = {
+    8: {0x200: 0xfe229c00, 0x204: 1, 0x210: 4, 0x214: 1, 0xac: 0},
+    12: {8: 0xfec40000, 12: 1, 0x48: 0x00400000, 0x4c: 0x000a0002, 0x84: 0x20400000,
+         0x94: 0x30000001, 0x9c: 0x100, 0xe4: 0, 0xe8: 0, 0xf4: 0, 0xf8: 0x10003080},
+}
 RM_EXEC_KEYS = range(0x650, 0x65c)
 RM_FIFO_OBSERVATIONS = range(0x670, 0x691)
 RM_ENGINE_KEYS = range(0x691, 0x6a1)
@@ -2924,6 +2946,53 @@ def rm_pfifo_sample(stage, reg, value, rc, *, execute, shared):
             and reg in (0x200, 0x2100, 0x2630, 0x2a00, 0x400700, 0x40060c, 0x409b00))
 
 
+def rm_image_error(values):
+    """Decode a single failed check without inferring a read from a zero placeholder."""
+    zone, kind, offset, addr_lo, addr_hi, exp_lo, exp_hi, got_lo, got_hi = (values[k] for k in RM_IMAGE_KEYS)
+    address, expected, actual = addr_lo | addr_hi << 32, exp_lo | exp_hi << 32, got_lo | got_hi << 32
+    if not (0 < zone < len(RM_IMAGE_ZONES) and 0 < kind < len(RM_IMAGE_TYPES)):
+        return None
+    fields = dict(RM_PFIFO_IMAGE_ZONE=RM_IMAGE_ZONES[zone], RM_PFIFO_IMAGE_TYPE=RM_IMAGE_TYPES[kind])
+    if zone <= 3:
+        return fields if kind == 3 and not (offset or address or expected or actual) else None
+    if ((kind == 1 and expected == actual) or (kind == 2 and actual) or kind == 3
+            or (kind == 4) != (zone == 4) or (zone not in RM_IMAGE_PTES and (exp_hi or got_hi))):
+        return None
+    if zone in (6, 7, 15):
+        if (kind != 1 or offset or address
+                or (zone == 6 and not (64 <= min(expected, actual) and max(expected, actual) <= 0xeb100 // 4))
+                or (zone == 15 and (expected != 64 or actual >= expected))):
+            return None
+    else:
+        fields["RM_PFIFO_IMAGE_DECALAGE"] = f"{offset:#x}"
+        if zone in RM_IMAGE_PTES:
+            if offset % 4096 or not any(
+                    offset < size and address == va + offset and expected == (((phys + offset) >> 12) << 8 | 1)
+                    for va, phys, size in RM_IMAGE_PTES[zone]):
+                return None
+            fields["RM_PFIFO_IMAGE_VA"] = f"{address:#x}"
+        else:
+            if offset % 4:
+                return None
+            if zone in RM_IMAGE_WORDS:
+                if address != 0x1fe21c000 + offset or RM_IMAGE_WORDS[zone].get(offset) != expected:
+                    return None
+            elif zone in (4, 5):
+                base = 0x1fe74d000 if zone == 4 else 0x1fe22c000
+                if offset >= 0xeb100 or address != base + offset or (zone == 4 and (expected or actual)):
+                    return None
+            else:
+                base, size = (0x1fec40000, 0x200) if zone == 13 else (0x1fe22a000, 0x2000)
+                if offset >= size or address != base + offset or expected:
+                    return None
+            fields["RM_PFIFO_IMAGE_VRAM"] = f"{address:#x}"
+    width = 16 if zone in RM_IMAGE_PTES else 8
+    if kind != 4:
+        fields["RM_PFIFO_IMAGE_ATTENDU"] = f"{expected:0{width}x}"
+    fields["RM_PFIFO_IMAGE_LU"] = f"{actual:0{width}x}" if kind == 1 else "NON_OBSERVE"
+    return fields
+
+
 def rm_pfifo_error(rows, result, *, late, before, pmc, context, execute):
     """Report only a single contiguous refusal on the private channel path."""
     notes = [row for row in rows if row.startswith(RM_PFIFO_PREFIXES)]
@@ -2987,6 +3056,15 @@ def rm_pfifo_error(rows, result, *, late, before, pmc, context, execute):
             return
         detail.update(RM_PFIFO_GP_GET_LU=values[0x660], RM_PFIFO_GP_PUT_LU=values[0x661],
                       RM_PFIFO_SIGNAL_LU=f"{values[0x662]:08x}", RM_PFIFO_JETON=f"{values[0x663]:08x}")
+    elif extra == (0x643, *RM_IMAGE_KEYS):
+        # A new IMAGE_APRES refusal must include the complete active and
+        # suspended brackets, verified drainage and both engine stop reads.
+        if not execute or stage != 35 or rc != -116 or RM_INTERNAL_SUSPENDED[-1] not in values:
+            return
+        image = rm_image_error(values)
+        if image is None:
+            return
+        detail.update(image)
     elif extra not in ((), (0x643,), (0x643, 0x644, 0x645), (0x643, 0x646)):
         return
     if stage is not None:

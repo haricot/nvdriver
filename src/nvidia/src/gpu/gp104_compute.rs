@@ -32,7 +32,10 @@ use crate::{
 };
 use core::{borrow::BorrowMut, cell::Cell};
 
+pub mod image;
 pub mod roundtrip;
+
+use image::{Area, Failure};
 
 /// Seven physical lists on this board. The 16 double buffers reserved by
 /// the legacy RM allocator describe storage only.
@@ -393,9 +396,19 @@ impl Buffers {
     /// The caller checks the exact allocation order under the live lock.
     #[inline(never)]
     pub fn verify_private(&self, io: &impl GrReadback, ring: u64, saved: (u32, u32)) -> bool {
-        let Some(link) = io.gr_link() else {
-            return false;
-        };
+        self.check_private(io, ring, saved).is_ok()
+    }
+
+    /// Identical acceptance criteria for admission and withdrawal. On failure,
+    /// return the first observation without repeating any transport operation.
+    #[inline(never)]
+    pub fn check_private(
+        &self,
+        io: &impl GrReadback,
+        ring: u64,
+        saved: (u32, u32),
+    ) -> Result<(), Failure> {
+        let link = io.gr_link().ok_or(Failure::metadata(Area::Link))?;
         let page = Bar1::PAGE;
         if link.copy != self.group.1.start
             || link.main != self.globals[0].1.end
@@ -410,7 +423,7 @@ impl Buffers {
                 .iter()
                 .all(|p| p.is_multiple_of(page))
         {
-            return false;
+            return Err(Failure::metadata(Area::Layout));
         }
         let gr = ResidentGr {
             buffers: *self,
@@ -420,13 +433,16 @@ impl Buffers {
                 end: ring,
             },
         };
-        gr.group_copy_signature(io) == Some(saved)
-            && gr.check_resident_gr(io)
-            && gr.page_matches(io, link.gpfifo, ring)
-            && link
-                .gpfifo
-                .checked_add(page)
-                .is_some_and(|p| gr.page_matches(io, p, ring + page))
+        let (nonzero, hash) = gr.group_copy_signature(io)?;
+        Failure::word(Area::Nonzero, 0, 0, saved.0, Some(nonzero))?;
+        Failure::word(Area::Hash, 0, 0, saved.1, Some(hash))?;
+        gr.check_resident_gr(io)?;
+        gr.check_page(io, Area::RingPte, 0, link.gpfifo, ring)?;
+        let second = link
+            .gpfifo
+            .checked_add(page)
+            .ok_or(Failure::metadata(Area::Layout))?;
+        gr.check_page(io, Area::RingPte, page as u32, second, ring + page)
     }
 }
 
@@ -434,28 +450,52 @@ impl ResidentGr {
     /// Validate the promoted copy once before scheduling. A context save
     /// can subsequently change it, so do not equate it with static MAIN
     /// on the running channel. Never touch the last page's padding.
-    fn group_copy_signature(&self, io: &impl GrReadback) -> Option<(u32, u32)> {
+    fn group_copy_signature(&self, io: &impl GrReadback) -> Result<(u32, u32), Failure> {
         let mut nonzero = 0;
         let mut hash = gr::MAIN_HASH_INIT;
         let mut offset = 0;
         while offset < self.link.bytes {
-            let word = io.gr_word(self.link.main + offset)?;
-            if io.gr_word(self.link.copy + offset) != Some(word) {
-                return None;
-            }
+            let main = self.link.main + offset;
+            let word = io
+                .gr_word(main)
+                .ok_or_else(|| Failure::missing_main(offset as u32, main))?;
+            let copy = self.link.copy + offset;
+            Failure::word(Area::GroupCopy, offset as u32, copy, word, io.gr_word(copy))?;
             nonzero += u32::from(word != 0);
             hash = gr::main_hash_word(hash, word);
             offset += 4;
         }
-        (nonzero >= gr::GOLDEN_MIN_NONZERO_DWORDS).then_some((nonzero, hash))
+        if nonzero < gr::GOLDEN_MIN_NONZERO_DWORDS {
+            Failure::word(
+                Area::Minimum,
+                0,
+                0,
+                gr::GOLDEN_MIN_NONZERO_DWORDS,
+                Some(nonzero),
+            )?;
+        }
+        Ok((nonzero, hash))
     }
 
-    fn page_matches(&self, io: &(impl GrReadback + ?Sized), va: u64, phys: u64) -> bool {
+    fn check_page(
+        &self,
+        io: &(impl GrReadback + ?Sized),
+        area: Area,
+        offset: u32,
+        va: u64,
+        phys: u64,
+    ) -> Result<(), Failure> {
         let expected = crate::mmu::v2_map::encode_v2_pte(phys, 0, 0, false, false);
-        io.gr_pte(self.link.root, self.tables, va) == Some(expected)
+        Failure::compare(
+            area,
+            offset,
+            va,
+            expected,
+            io.gr_pte(self.link.root, self.tables, va),
+        )
     }
 
-    fn check_resident_gr(&self, io: &(impl GrReadback + ?Sized)) -> bool {
+    fn check_resident_gr(&self, io: &(impl GrReadback + ?Sized)) -> Result<(), Failure> {
         use crate::rmapi::{channel::PageDir, channel_image::PdbWords};
         let link = self.link;
         let base = PdbWords::new(
@@ -469,30 +509,41 @@ impl ResidentGr {
         // _nv027693rm encodes the virtual WFI pointer. GP104 selects
         // _nv028289rm and leaves the zeroed TARGET untouched.
         let va = self.buffers.group.0;
-        if io.gr_link() != Some(link)
-            || io.gr_word(link.instance + 0x200) != Some(base.lo)
-            || io.gr_word(link.instance + 0x204) != Some(base.hi)
-            || io.gr_word(link.instance + 0x210) != Some(va as u32 | 4)
-            || io.gr_word(link.instance + 0x214) != Some((va >> 32) as u32)
-            || io.gr_word(link.instance + 0xac) != Some(0)
-        {
-            return false;
+        if io.gr_link() != Some(link) {
+            return Err(Failure::metadata(Area::Link));
         }
-        for &(va, span) in self
+        let instance = |off: u32, expected| {
+            let address = link.instance + u64::from(off);
+            Failure::word(Area::Instance, off, address, expected, io.gr_word(address))
+        };
+        instance(0x200, base.lo)?;
+        instance(0x204, base.hi)?;
+        instance(0x210, va as u32 | 4)?;
+        instance(0x214, (va >> 32) as u32)?;
+        instance(0xac, 0)?;
+        for (index, &(va, span)) in self
             .buffers
             .globals
             .iter()
             .chain(core::iter::once(&self.buffers.group))
+            .enumerate()
         {
+            let area = if index < self.buffers.globals.len() {
+                Area::GlobalPte
+            } else {
+                Area::GroupPte
+            };
             let mut phys = span.start;
             while phys < span.end {
-                if !self.page_matches(io, va + (phys - span.start), phys) {
-                    return false;
-                }
+                let offset = phys - span.start;
+                self.check_page(io, area, offset as u32, va + offset, phys)?;
                 phys += Bar1::PAGE;
             }
         }
-        io.gr_link() == Some(link)
+        if io.gr_link() != Some(link) {
+            return Err(Failure::metadata(Area::Link));
+        }
+        Ok(())
     }
 }
 
@@ -821,7 +872,7 @@ impl<S: BorrowMut<residency::Residency>, D: BorrowMut<DeviceState>> Owner<S, D> 
             link,
             tables,
         };
-        if gr.group_copy_signature(io).is_none() || !gr.check_resident_gr(io) {
+        if gr.group_copy_signature(io).is_err() || gr.check_resident_gr(io).is_err() {
             return Err(Error::Context);
         }
         fifo.gr = Some(gr);
@@ -860,7 +911,9 @@ impl<S: BorrowMut<residency::Residency>, D: BorrowMut<DeviceState>> Owner<S, D> 
     ) -> Option<T> {
         let fifo = self.state.borrow().fifo.as_ref()?;
         let gr = fifo.gr.as_ref()?;
-        if fifo.lost.get() || !self.fifo_matches(grants, cache, actual) || !gr.check_resident_gr(io)
+        if fifo.lost.get()
+            || !self.fifo_matches(grants, cache, actual)
+            || gr.check_resident_gr(io).is_err()
         {
             fifo.lost.set(true);
             return None;

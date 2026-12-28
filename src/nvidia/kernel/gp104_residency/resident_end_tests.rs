@@ -41,6 +41,13 @@ fn resident_save(io: &mut MockPramin) {
     }
 }
 
+fn resident_evict_saved(io: &mut MockPramin, reg: u64, value: u32) {
+    resident_evict(io, reg, value);
+    if (reg, value) == (0x2274, 0) {
+        resident_save(io);
+    }
+}
+
 fn resident_writeback(io: &mut MockPramin) {
     io.vram.insert(PRIVATE_USERD + 0x88, 1);
     io.write64(PRIVATE_USERD + 0x40, PRIVATE_POINTERS);
@@ -97,10 +104,11 @@ fn resident_cycle(
         userd_notes(&p)
     );
     let before_preempt = matches!(failure, Some((48 | 49, _)));
+    let image_failure = failure == Some((35, -116));
     assert_eq!(cleared, failure.is_none());
     assert_eq!(
         withdrawn,
-        failure.is_none() || matches!(failure, Some((34 | 50, _)))
+        cleared || image_failure || matches!(failure, Some((34 | 50, _)))
     );
     assert_eq!(
         m.engine.vram_cursor,
@@ -117,16 +125,26 @@ fn resident_cycle(
             assert_ne!(io.plain_regs[&0x800000], 0);
             assert_eq!(io.plain_regs[&0x200], 0x400071e1);
         }
+        if cleared || image_failure {
+            assert_eq!(io.read64(PRIVATE_USERD + 0x88), 0);
+            assert_eq!(io.read64(PRIVATE_PUSH), 0);
+            assert_eq!(io.read64(PRIVATE_SIGNAL), 0);
+        } else {
+            assert_ne!(io.read64(PRIVATE_PUSH), 0);
+            assert_ne!(io.read64(PRIVATE_USERD + 0x88), 0);
+        }
         if cleared {
             assert_eq!(l2_writes(io), CLEAN_INVALIDATE);
-            assert_eq!(io.read64(PRIVATE_USERD + 0x88), 0);
             assert!(io
                 .vram
                 .range(PRIVATE_PUSH..b.globals[2].1.start)
                 .all(|(_, &v)| v == 0));
-        } else {
-            assert_ne!(io.read64(PRIVATE_PUSH), 0);
-            assert_ne!(io.read64(PRIVATE_USERD + 0x88), 0);
+        } else if image_failure {
+            assert_eq!(io.plain_regs[&0x200], 0x40007121);
+            assert_eq!(io.plain_regs[&0x800000], 0);
+            if io.fail_read_phys.is_some() {
+                assert_eq!(io.fail_read_remaining, 1, "read past first image error");
+            }
         }
     });
     if before_preempt {
@@ -138,7 +156,20 @@ fn resident_cycle(
         let proof = p.execution.unwrap();
         assert_ne!(proof[5], 0);
         assert_eq!(&proof[6..11], &[1, 0x7e, 0, proof[5], 0x7f]);
-        assert_eq!(proof[11], if cleared { proof[5] } else { 0 });
+        assert_eq!(
+            proof[11],
+            if cleared || image_failure {
+                proof[5]
+            } else {
+                0
+            }
+        );
+    }
+    if image_failure {
+        assert_ne!(m.engine.rm_default_pdb, 0);
+        assert!(m.engine.check_gp104_control(m.engine.pci).is_err());
+    } else {
+        p.report(|key, _| assert!(!(0x647..=0x64f).contains(&key)));
     }
     p
 }
@@ -150,12 +181,7 @@ fn gp104_resident_private_execute_resident_end_requires_drain_and_full_writeback
             1_000,
             |io| {
                 if early {
-                    io.pfifo_effect = Some(|io, reg, value| {
-                        resident_evict(io, reg, value);
-                        if (reg, value) == (0x2274, 0) {
-                            resident_save(io);
-                        }
-                    });
+                    io.pfifo_effect = Some(resident_evict_saved);
                 }
             },
             |io| {
@@ -194,6 +220,132 @@ fn gp104_resident_private_execute_resident_end_requires_drain_and_full_writeback
         for row in retired[7..].chunks_exact(4) {
             assert_eq!(row, &[1, 1, PRIVATE_END, PRIVATE_END]);
         }
+    }
+}
+
+#[test]
+fn gp104_resident_private_execute_resident_end_first_image_error() {
+    // Synthetic faults after a successful RAMFC save. The first five
+    // used to generate identical records despite different bad words.
+    for (area, kind, base, offset) in [
+        (5, 1, 0x1_fe22_c000, 0),
+        (8, 1, RESIDENT_INSTANCE, 0xac),
+        (8, 1, RESIDENT_INSTANCE, 0x210),
+        (12, 1, RESIDENT_INSTANCE, 0x9c),
+        (12, 1, RESIDENT_INSTANCE, 0xf4),
+        (4, 4, 0x1_fe74_d000, 0x24),
+        (5, 2, 0x1_fe22_c000, 0x24),
+        (8, 2, RESIDENT_INSTANCE, 0xac),
+        (12, 2, RESIDENT_INSTANCE, 0xf4),
+        (13, 1, PRIVATE_USERD, 0x100),
+        (14, 1, 0x1_fe22_a000, 0x1004),
+    ] {
+        let address = base + u64::from(offset);
+        let pair = core::cell::Cell::new((0, 0));
+        let p = resident_cycle(
+            1_000,
+            |io| io.pfifo_effect = Some(resident_evict_saved),
+            |io| {
+                resident_writeback(io);
+                let original = io.vram.get(&address).copied().unwrap_or(0);
+                if area == 13 || area == 14 {
+                    // This mock matches a pair of words. The ring pair is
+                    // checked twice (packet, erase) before ImageAfter.
+                    io.ones_read_phys = Some(address);
+                    io.ones_read_skip = if area == 14 { 4 } else { 0 };
+                    io.ones_read_remaining = 1;
+                    pair.set((0, u32::MAX));
+                } else if kind == 1 {
+                    io.vram.insert(address, original ^ 1);
+                    pair.set((original, original ^ 1));
+                    // The last fixed RAMFC word must never be reached.
+                    io.fail_read_phys = Some(RESIDENT_INSTANCE + 0xf8);
+                    io.fail_read_remaining = 1;
+                } else {
+                    // A second read would consume the remaining fault.
+                    io.fail_read_phys = Some(address);
+                    io.fail_read_remaining = 2;
+                    pair.set((if kind == 4 { 0 } else { original }, 0));
+                }
+                Ok(())
+            },
+            Some((35, -116)),
+        );
+        let mut notes = Vec::new();
+        p.report(|key, value| notes.push((key, value)));
+        assert_eq!(notes[0], (0x643, 35));
+        let (expected, observed) = pair.get();
+        let detail = [
+            area,
+            kind,
+            offset,
+            address as u32,
+            (address >> 32) as u32,
+            expected,
+            0,
+            observed,
+            0,
+        ];
+        for (i, value) in detail.into_iter().enumerate() {
+            assert_eq!(notes[1 + i], (0x647 + i as u16, value), "{address:x}");
+        }
+        let mut fifo = Vec::new();
+        p.report_fifo(|key, value| fifo.push((key, value)));
+        assert_eq!(&notes[10..], fifo);
+        assert_eq!(&internal_notes(&p)[48..], &RESIDENT_FINISHED);
+        assert_eq!(retirement_notes(&p)[5], 4);
+    }
+}
+
+#[test]
+fn gp104_resident_private_execute_resident_end_reports_pte_va_and_both_halves() {
+    // Fault the high word only. Log the mapped VA, never the address
+    // of the page table slot or a value derived from a corrupt entry.
+    for (area, va, expected) in [
+        (9, 0x1_0020_1000, 0x1fe7_4b01),
+        (10, 0x1_0000_1000, 0x1fe2_2d01),
+        (11, FIFO_VA + 4096, 0x1fe2_2b01),
+    ] {
+        let p = resident_cycle(
+            1_000,
+            |io| io.pfifo_effect = Some(resident_evict_saved),
+            |io| {
+                resident_writeback(io);
+                let root = io.read64(RESIDENT_INSTANCE + 0x200) & !0xfff;
+                let (_, pt) =
+                    LiveEngine::walk_v2_pte4k_with_slot_using(root, va, |p| Ok(io.read64(p)))
+                        .unwrap()
+                        .unwrap();
+                let slot = pt + 8 * ((va >> 12) & 0x1ff);
+                assert_eq!(io.read64(slot), u64::from(expected));
+                // Command::finish verifies both ring mappings before erasure.
+                io.ones_read_phys = Some(slot);
+                io.ones_read_skip = if area == 11 { 3 } else { 1 };
+                io.ones_read_remaining = 1;
+                Ok(())
+            },
+            Some((35, -116)),
+        );
+        let mut words = Vec::new();
+        p.report(|key, value| {
+            if (0x647..=0x64f).contains(&key) {
+                words.push(value);
+            }
+        });
+        assert_eq!(
+            words,
+            [
+                area,
+                1,
+                4096,
+                va as u32,
+                (va >> 32) as u32,
+                expected,
+                0,
+                expected,
+                u32::MAX
+            ]
+        );
     }
 }
 

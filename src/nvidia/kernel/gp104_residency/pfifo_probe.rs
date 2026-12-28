@@ -2,7 +2,7 @@
 //! Diagnostic for one terminal private channel operation. The caller
 //! emits the failing step only on error, before the original 0x63f note.
 //! No logging, retries or second MMIO reads on the transition path.
-use super::{slot, LiveEngine, NvStatus};
+use super::{slot, Failure, LiveEngine, NvStatus};
 
 // Stable 0x643 payloads decoded by tools/gp104/report.py.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +80,7 @@ pub(crate) struct Probe {
     pub(super) fifo: super::fifo_observation::Observation,
     pub(crate) execution: Option<[u32; 12]>,
     pub(super) progress: Option<[u32; 4]>,
+    pub(super) image: Option<Failure>,
 }
 
 impl Probe {
@@ -96,6 +97,7 @@ impl Probe {
             fifo: Default::default(),
             execution: None,
             progress: None,
+            image: None,
         }
     }
 
@@ -148,7 +150,20 @@ impl Probe {
 
     pub(crate) fn report(&self, mut note: impl FnMut(u16, u32)) {
         note(0x643, self.step as u32);
-        if let Some((reg, value)) = self.sample {
+        if let Some(f) = self
+            .image
+            .filter(|_| self.step == Step::ImageAfter && self.execute)
+        {
+            note(0x647, f.area as u32);
+            note(0x648, f.kind as u32);
+            note(0x649, f.offset);
+            note(0x64a, f.address as u32);
+            note(0x64b, (f.address >> 32) as u32);
+            note(0x64c, f.expected as u32);
+            note(0x64d, (f.expected >> 32) as u32);
+            note(0x64e, f.observed as u32);
+            note(0x64f, (f.observed >> 32) as u32);
+        } else if let Some((reg, value)) = self.sample {
             note(0x644, reg);
             note(0x645, value);
         } else if let Some(status) = self.rm {
