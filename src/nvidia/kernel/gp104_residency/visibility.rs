@@ -29,7 +29,7 @@ fn budget(start: u64) -> Result<(), i32> {
 // Check the root, limit, all four levels, the unused big-page half of
 // the dual directory and the complete 64-bit PTE for channel zero.
 #[inline(never)]
-fn translation(e: &LiveEngine, userd: u64) -> Result<(), i32> {
+pub(super) fn translation(e: &LiveEngine, userd: u64) -> Result<(), i32> {
     let binding = e.live_pascal_userd().ok_or(-116)?;
     if userd != 0x1_fec4_0000 || binding.data != userd || binding.bytes != Span::VA {
         return Err(-116);

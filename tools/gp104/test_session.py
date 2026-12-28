@@ -15,7 +15,7 @@ import gates
 RM_ACTIVE = ("gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension", "gp104-rm-gr", "gp104-rm-pfifo", "gp104-rm-execute")
 RM_FLAGS = ("gp104_rm_reserve_compute", "gp104_rm_test_extension", "gp104_rm_hold_gr",
             "gp104_rm_pfifo", "gp104_rm_execute", "gp104_rm_shared_ce", "gp104_rm_userd_l2")
-VISIBILITY_CONSENT = "VERIFIER VISIBILITE PFIFO"
+PBDMA_CONSENT = "COMPARER PBDMA ET RAMFC"
 
 
 class Session(unittest.TestCase):
@@ -227,7 +227,7 @@ class Session(unittest.TestCase):
                 """
                 with self.assertRaises(subprocess.CalledProcessError) as error:
                     phrase = {"gp104-rm-gr": "MAINTENIR GR", "gp104-rm-pfifo": "VERIFIER PFIFO",
-                              "gp104-rm-execute": VISIBILITY_CONSENT}.get(mode, "TESTER EXTENSION")
+                              "gp104-rm-execute": PBDMA_CONSENT}.get(mode, "TESTER EXTENSION")
                     self.shell(command + f" <<< '{phrase}'")
                 self.assertEqual(error.exception.stdout, "Confirmation locale requise\n")
                 self.assertEqual(list(self.root.glob("*.confirmed")), [])
@@ -467,7 +467,7 @@ class Session(unittest.TestCase):
                            ("gp104-rm-extension", "TESTER EXTENSION"),
                            ("gp104-rm-gr", "MAINTENIR GR"),
                            ("gp104-rm-pfifo", "VERIFIER PFIFO"),
-                           ("gp104-rm-execute", VISIBILITY_CONSENT),
+                           ("gp104-rm-execute", PBDMA_CONSENT),
                            ("dma-observe", "OUI DMA"), ("scan-observe", "OUI ECRAN"),
                            ("surface-observe", "OUI EVO"), ("mire-observe", "OUI MIRE"),
                            ("window-observe", "OUI LISTES"), ("nvdec-observe", "OUI NVDEC"),
@@ -500,14 +500,16 @@ class Session(unittest.TestCase):
                                     "retrait explicite", "corruption de la VRAM", "quarantaine",
                                     "Aucun transfert DMA de calcul", "Aucune soumission CE"):
                         self.assertIn(warning, prompt)
-                    token = {"gp104-rm-pfifo": "PFIFO", "gp104-rm-execute": "VISIBILITE_PFIFO"}.get(mode, "GR_ACTIF")
-                    if token == "VISIBILITE_PFIFO":
+                    token = {"gp104-rm-pfifo": "PFIFO", "gp104-rm-execute": "PBDMA_RAMFC"}.get(mode, "GR_ACTIF")
+                    if token == "PBDMA_RAMFC":
                         for warning in ("activer brièvement la liste 0", "canal GR privé", "sémaphore en VRAM",
                                         "contrôle PCI exclusif", "CE0 et CE1 avec GR déjà actif", "Aucun transfert CE",
                                         "un seul paquet hôte", "interruptions PBDMA sans les acquitter", "GP_GET",
                                         "arrêt vérifié de CE0 et CE1", "six autres listes restent suspendues",
                                         "bus master PCI reste coupé", "USERD par BAR1 et PRAMIN", "50 ms",
                                         "GP_PUT et GP_GET puis Get et Put", "BAR1 avance avant PRAMIN",
+                                        "deux voies PBDMA et dans RAMFC", "canal avant et après",
+                                        "ne permettent pas à eux seuls le retrait",
                                         "jeton exact du sémaphore", "relectures BAR1 confirmant la fin du paquet",
                                         "une seule tentative de nettoyage et d’invalidation", "cache L2 de toute la carte",
                                         "corrompre la VRAM ou geler la machine", "même limite de 50 ms",
@@ -568,8 +570,8 @@ class Session(unittest.TestCase):
                           "RESERVER 13 MIO", "RESERVER 13 MIO ", "RESERVER 8 MIO",
                           "TESTER EXTENSION", "TESTER EXTENSION ", "TESTER", "OUI RESIDENCE",
                           "MAINTENIR GR", "MAINTENIR GR ", " MAINTENIR GR", "VERIFIER PFIFO",
-                          "EXECUTER PFIFO", "VERIFIER BAR1 POUR PFIFO", VISIBILITY_CONSENT,
-                          " " + VISIBILITY_CONSENT, VISIBILITY_CONSENT + " "):
+                          "EXECUTER PFIFO", "VERIFIER BAR1 POUR PFIFO", PBDMA_CONSENT,
+                          " " + PBDMA_CONSENT, PBDMA_CONSENT + " "):
                 if other != word:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.shell(command + f' <<< "{other}"')
@@ -581,7 +583,7 @@ class Session(unittest.TestCase):
         last.mkdir()
         for token in ("NVDEC", "CAPACITE", "QUALIFICATION", "SCRUB", "VRAM", "ACR", "FECS", "GOLDEN",
                       "RM", "RM_ACTIF", "RESERVATION_13MIO", "EXTENSION", "GR_ACTIF", "PFIFO",
-                      "EXECUTION_PFIFO", "MOTEURS_PFIFO", "USERD_PFIFO", "BAR1_PFIFO", "VISIBILITE_PFIFO"):
+                      "EXECUTION_PFIFO", "MOTEURS_PFIFO", "USERD_PFIFO", "BAR1_PFIFO", "VISIBILITE_PFIFO", "PBDMA_RAMFC"):
             (last / "launch.log").write_text(f"CONFIRMATION_{token}=ACCEPTEE\n")
             for mode in ("nvdec-observe", "nvdec-capacity", "nvdec-qualification", "nvdec-scrub-trial",
                          "gp104-vram-check", "gp104-acr-check", "gp104-fecs-check", "gp104-golden-check",
@@ -653,17 +655,18 @@ class Session(unittest.TestCase):
                 ("GR_ACTIF", 0, "VERIFIER PFIFO", False), ("PFIFO", 0, "MAINTENIR GR", False),
                 ("PFIFO", 1, "VERIFIER PFIFO", False), ("PFIFO", 0, "", False),
                 ("PFIFO", 0, "OUI RM ACTIF", False), ("PFIFO", 0, "VERIFIER PFIFO", True),
-                ("PFIFO", 0, VISIBILITY_CONSENT, False), ("VISIBILITE_PFIFO", 0, "VERIFIER PFIFO", False),
-                ("VISIBILITE_PFIFO", 1, VISIBILITY_CONSENT, False), ("VISIBILITE_PFIFO", 0, "", False),
-                ("VISIBILITE_PFIFO", 0, "EXECUTER PFIFO", False),
-                ("VISIBILITE_PFIFO", 0, "ACTIVER CE0 CE1 POUR PFIFO", False),
-                ("VISIBILITE_PFIFO", 0, "COMPARER USERD POUR PFIFO", False),
-                ("VISIBILITE_PFIFO", 0, "VERIFIER BAR1 POUR PFIFO", False),
-                ("VISIBILITE_PFIFO", 0, VISIBILITY_CONSENT, True)):
+                ("PFIFO", 0, PBDMA_CONSENT, False), ("PBDMA_RAMFC", 0, "VERIFIER PFIFO", False),
+                ("PBDMA_RAMFC", 1, PBDMA_CONSENT, False), ("PBDMA_RAMFC", 0, "", False),
+                ("PBDMA_RAMFC", 0, "EXECUTER PFIFO", False),
+                ("PBDMA_RAMFC", 0, "ACTIVER CE0 CE1 POUR PFIFO", False),
+                ("PBDMA_RAMFC", 0, "COMPARER USERD POUR PFIFO", False),
+                ("PBDMA_RAMFC", 0, "VERIFIER BAR1 POUR PFIFO", False),
+                ("PBDMA_RAMFC", 0, "VERIFIER VISIBILITE PFIFO", False),
+                ("PBDMA_RAMFC", 0, PBDMA_CONSENT, True)):
             mode = {"ECRAN": "scan-observe", "EVO": "surface-observe", "RM_ACTIF": "gp104-rm-runtime",
                     "RESERVATION_13MIO": "gp104-rm-reserve", "EXTENSION": "gp104-rm-extension",
                     "GR_ACTIF": "gp104-rm-gr", "PFIFO": "gp104-rm-pfifo",
-                    "VISIBILITE_PFIFO": "gp104-rm-execute"}.get(
+                    "PBDMA_RAMFC": "gp104-rm-execute"}.get(
                         name, name.lower() + "-observe")
             master, slave = pty.openpty()
             try:
@@ -681,9 +684,9 @@ class Session(unittest.TestCase):
             self.assertEqual("TESTER EXTENSION" in p.stdout, name == "EXTENSION" and not signal_rc)
             self.assertEqual("MAINTENIR GR" in p.stdout, name == "GR_ACTIF" and not signal_rc)
             self.assertEqual("VERIFIER PFIFO" in p.stdout, name == "PFIFO" and not signal_rc)
-            self.assertEqual(VISIBILITY_CONSENT in p.stdout, name == "VISIBILITE_PFIFO" and not signal_rc)
-            if name in ("VISIBILITE_PFIFO", "EXTENSION") and not signal_rc:
-                visible = VISIBILITY_CONSENT if name == "VISIBILITE_PFIFO" else "TESTER EXTENSION"
+            self.assertEqual(PBDMA_CONSENT in p.stdout, name == "PBDMA_RAMFC" and not signal_rc)
+            if name in ("PBDMA_RAMFC", "EXTENSION") and not signal_rc:
+                visible = PBDMA_CONSENT if name == "PBDMA_RAMFC" else "TESTER EXTENSION"
                 self.assertLess(p.stdout.index("MOCK_SIGNAL=2"), p.stdout.index(visible))
             for profile in RM_ACTIVE:
                 marker = self.root / (profile.removeprefix("gp104-") + ".confirmed")

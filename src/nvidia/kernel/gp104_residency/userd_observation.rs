@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! Compare the two CPU apertures of Pascal channel zero. No PBDMA
-//! debug register is sampled on a running or merely suspended list.
-use super::LiveEngine;
+//! Compare the two CPU apertures of Pascal channel zero. Keep each
+//! ordered PBDMA/RAMFC observation paired with one complete USERD bracket.
+use super::{pbdma_observation::Snapshot, LiveEngine};
 
 const UNSEEN: u32 = u32::MAX;
 
@@ -80,6 +80,8 @@ impl Retirement {
 
 pub(super) struct Observation {
     pub(super) retirement: Retirement,
+    active_internal: Option<Snapshot>,
+    suspended_internal: Option<Snapshot>,
     active: Bracket,
     suspended: Bracket,
     differences: u8,
@@ -108,6 +110,8 @@ impl Observation {
     pub(super) fn new() -> Self {
         Self {
             retirement: Retirement::default(),
+            active_internal: None,
+            suspended_internal: None,
             active: Bracket::default(),
             suspended: Bracket::default(),
             differences: 0,
@@ -262,7 +266,10 @@ impl Observation {
             return Err(-116);
         }
         self.suspend_state = 2;
-        self.suspended = Self::bracket(e, userd, Window::Suspended)?;
+        let internal = Snapshot::begin(e, userd)?;
+        let suspended = Self::bracket(e, userd, Window::Suspended)?;
+        self.suspended_internal = Some(internal.finish(e, userd)?);
+        self.suspended = suspended;
         self.suspend_state = 1;
         if !self.suspended.complete() {
             return Err(-116);
@@ -279,14 +286,25 @@ impl Observation {
         poll: u32,
         gp: [u32; 2],
     ) -> Result<bool, i32> {
-        // Reuse both PRAMIN words just sampled by Command::sample.
-        let first = Self::pointers(e, userd, gp[0], gp[1])?;
+        // Command::sample ran before the identity reads. Take both GP
+        // words again inside the window and reject any regression.
+        let internal = Snapshot::begin(e, userd)?;
+        let (first, _) = Self::pramin_words(e, userd)?;
+        if first[0] < gp[0] || first[1] != gp[1] {
+            return Err(-116);
+        }
+        // GP_GET can advance during the PBDMA reads. Date this
+        // witness before BAR1, but still require a fresh outer sample.
+        if first[0] == 1 {
+            self.pramin(start);
+        }
         let middle = Self::bar_words(e, userd, Window::Running)?;
         let [bar1, _, get, put] = middle;
         if bar1 == 1 && self.bar1_ns == UNSEEN {
             self.bar1_ns = elapsed(start);
         }
         let (last, saved) = Self::pramin_words(e, userd)?;
+        self.active_internal = Some(internal.finish(e, userd)?);
         let (before, after) = (first[0], last[0]);
         let now = elapsed(start);
         if after == 1 && self.pramin_ns == UNSEEN {
@@ -331,7 +349,10 @@ impl Observation {
         if self.last != [1, 1, 1] {
             return Ok(false);
         }
-        if self.leads != 0 && self.convergence_ns == UNSEEN {
+        // Preserve convergence on a terminal poll. After L2, confirm
+        // it at the poll where the independent outer GP_GET also agrees.
+        if self.leads != 0 && (self.convergence_ns == UNSEEN || (self.l2.attempted() && gp[0] == 1))
+        {
             self.convergence_ns = now;
         }
         Ok(self.active.complete())
@@ -388,6 +409,12 @@ impl Observation {
         self.active.report(0x6b8, &mut note);
         note(0x6c4, self.suspend_state.into());
         self.suspended.report(0x6c5, &mut note);
-        self.retirement.report(note);
+        self.retirement.report(&mut note);
+        if let Some(active) = &self.active_internal {
+            active.report(0x700, self.last_poll, &mut note);
+        }
+        if let Some(suspended) = &self.suspended_internal {
+            suspended.report(0x714, self.last_poll, &mut note);
+        }
     }
 }

@@ -185,15 +185,20 @@ fn gp104_resident_private_execute_l2_persistent_split_and_endpoint_regression() 
 fn gp104_resident_private_execute_l2_guard_translation_and_topology() {
     for offset in [0x5200, 0x5208, 0, 0x1000, 0x2000, 0x3010, 0x3018, 0x4000] {
         for half in [0, 4] {
-            refuse_visibility(
+            // The very first internal snapshot now verifies the same
+            // translation before BAR1 sampling or any L2 operation.
+            let p = internal_refusal(
                 |io| {
                     let address = 0x1_fec3_a000 + offset + half;
                     *io.vram.entry(address).or_default() ^= 1;
+                    io.private_schedule = Some(delayed_userd);
+                    io.private_get = Some(|_, _| panic!("BAR1 after translation failure"));
                 },
-                1,
+                48,
                 -116,
-                0,
             );
+            assert!(internal_notes(&p).is_empty());
+            assert!(userd_notes(&p).is_empty());
         }
     }
     refuse_visibility(

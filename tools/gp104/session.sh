@@ -393,14 +393,15 @@ confirm_local() {
             if [[ $mode == gp104-rm-@(pfifo|execute) ]]; then
                 echo "À la fermeture, le pilote tentera de publier puis de retirer un canal GR privé sur la liste 0."
                 if [[ $mode == gp104-rm-execute ]]; then
-                    confirmation="VERIFIER VISIBILITE PFIFO"
-                    token=VISIBILITE_PFIFO
+                    confirmation="COMPARER PBDMA ET RAMFC"
+                    token=PBDMA_RAMFC
                     echo "Sous contrôle PCI exclusif, le pilote tentera d’activer CE0 et CE1 avec GR déjà actif. Aucun transfert CE."
                     echo "Il tentera d’activer brièvement la liste 0 avec un seul paquet hôte pour écrire un sémaphore en VRAM via la GPFIFO."
                     echo "Les six autres listes restent suspendues. Le bus master PCI reste coupé. Aucun échange DMA avec l’hôte."
                     echo "Le pilote lira les interruptions PBDMA sans les acquitter et vérifiera GP_GET et le sémaphore."
-                    echo "Le pilote comparera GP_GET dans USERD par BAR1 et PRAMIN, sans lire les compteurs internes PBDMA."
-                    echo "Sur BAR1, il comparera GP_PUT et GP_GET puis Get et Put si les deux premiers sont égaux."
+                    echo "Le pilote lira USERD par BAR1 et PRAMIN. Il comparera GP_PUT et GP_GET puis Get et Put."
+                    echo "En activité puis après suspension, il relèvera GP_GET, Get et Put sur les deux voies PBDMA et dans RAMFC."
+                    echo "Il contrôlera le canal avant et après ces lectures successives. Ces relevés ne permettent pas à eux seuls le retrait."
                     echo "Si BAR1 avance avant PRAMIN, le pilote exigera le jeton exact du sémaphore et des relectures BAR1 confirmant la fin du paquet."
                     echo "Sous contrôle PCI exclusif, cet écart autorise alors une seule tentative de nettoyage et d’invalidation du cache L2 de toute la carte."
                     echo "Cette opération peut corrompre la VRAM ou geler la machine. L’accord reste obligatoire dans la même limite de 50 ms."
@@ -480,7 +481,7 @@ start_user() {
     exec 8>"$state/prepare.lock"
     flock -n 8 || fail "Concurrent preparation or attempt"
     if [[ $mode != check && -s $state/last/launch.log ]] &&
-            grep -Eqx 'CONFIRMATION_(RM(_ACTIF)?|RESERVATION_13MIO|EXTENSION|GR_ACTIF|PFIFO|EXECUTION_PFIFO|MOTEURS_PFIFO|USERD_PFIFO|BAR1_PFIFO|VISIBILITE_PFIFO)=ACCEPTEE' "$state/last/launch.log"; then
+            grep -Eqx 'CONFIRMATION_(RM(_ACTIF)?|RESERVATION_13MIO|EXTENSION|GR_ACTIF|PFIFO|EXECUTION_PFIFO|MOTEURS_PFIFO|USERD_PFIFO|BAR1_PFIFO|VISIBILITE_PFIFO|PBDMA_RAMFC)=ACCEPTEE' "$state/last/launch.log"; then
         fail "Essai RM déjà confirmé. Conserver le rapport sans relancer."
     fi
     if [[ $mode != check && -s $state/last/launch.log ]] &&

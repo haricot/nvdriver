@@ -29,6 +29,8 @@ use nv_rs_core::{
 mod execute;
 #[path = "fifo_observation.rs"]
 mod fifo_observation;
+#[path = "pbdma_observation.rs"]
+mod pbdma_observation;
 #[path = "pfifo_probe.rs"]
 mod pfifo_probe;
 #[path = "shared_engines.rs"]

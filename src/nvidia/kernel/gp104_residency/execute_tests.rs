@@ -462,7 +462,11 @@ fn gp104_resident_private_execute_timeout_keeps_three_distinct_snapshots() {
         &notes[..4],
         &[(0x643, 48), (0x660, 0), (0x661, 1), (0x662, 0)]
     );
-    assert_eq!(notes.len(), 94);
+    // No token, so no complete parked comparison. Only the active
+    // window follows the 94 existing observations.
+    assert_eq!(notes.len(), 114);
+    assert_eq!(notes[94], (0x700, userd_notes(&p)[1]));
+    assert_eq!(internal_notes(&p).len(), 20);
     assert_eq!(
         &userd_notes(&p)[10..16],
         &[u32::MAX, u32::MAX, 0, u32::MAX, u32::MAX, 0]
@@ -1050,3 +1054,4 @@ include!("visibility_tests.rs");
 include!("private_tlb_tests.rs");
 
 include!("userd_quad_tests.rs");
+include!("pbdma_tests.rs");

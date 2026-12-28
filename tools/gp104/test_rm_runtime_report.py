@@ -157,6 +157,18 @@ def retirement_observations(token, *, park=4, eligible=1, retired=4, views=END_V
     return [restore_note(0x6d1 + j, value) for j, value in enumerate(words)]
 
 
+LANE0 = (0x801fe21c, 0x10003000, 0x2000, 0x08040480, 0x42)
+LANE1 = (0x801fe21c, 0x08040480, 0x42, 0x10003000, 0x2000)
+END_COUNTERS = (1, 0x402030, 0x402030)
+
+
+def internal_observations(poll, *, base=0x700, before=LANE0, after=None, lane0=END_COUNTERS,
+                          lane1=(0x11, 0x22, 0x33), ramfc=(0, 0, 0)):
+    # Synthetic PBDMA registers and RAMFC, independently of the two USERD views.
+    words = (poll, *before, *lane0, *lane1, *ramfc, *(before if after is None else after))
+    return [restore_note(base + j, value) for j, value in enumerate(words)]
+
+
 class RuntimeReport(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory()))
@@ -229,7 +241,8 @@ class RuntimeReport(unittest.TestCase):
         samples = len({polls, *(1 << i for i in range(polls.bit_length()))})
         userd = userd_observations(samples, polls, elapsed, elapsed, elapsed, elapsed, 1, 1, 1, 0)
         lines[i:i] = [*fifo_observations(**observed), *engine_observations(), *userd,
-                      *bar1_observations(), *l2_observations(), *userd_views(), *retirement_observations(token)]
+                      *bar1_observations(), *l2_observations(), *userd_views(), *retirement_observations(token),
+                      *internal_observations(polls), *internal_observations(polls, base=0x714)]
         lines[i:i] = [restore_note(0x650 + j, value) for j, value in enumerate(observations)]
         return lines
 
@@ -573,6 +586,134 @@ class RuntimeReport(unittest.TestCase):
         self.assertFalse(ok)
         self.assertNotIn("PASS", result.values())
         return result
+
+    def test_internal_counters_follow_the_attributed_lane_in_each_bracket(self):
+        lines = self.execute_log()
+        start = lines.index(restore_note(0x700, 17))
+        lines[start+20:start+40] = internal_observations(
+            17, base=0x714, before=LANE1, lane0=(0, 0, 0), lane1=END_COUNTERS,
+            ramfc=(1, 0x40202c, 0x402030))
+        result, ok = self.pfifo_verdict(lines, execute=True)
+        self.assertTrue(ok)
+        for phase, channel, gaps in (("ACTIF", "PBDMA0", "d"), ("SUSPENDU", "PBDMA1", "4")):
+            prefix = f"RM_PFIFO_INTERNE_{phase}_"
+            self.assertEqual(result[prefix + "TOUR"], 17)
+            self.assertEqual(result[prefix + "CANAL_0"], channel)
+            self.assertEqual(result[prefix + channel], "00000001 00402030 00402030")
+            for when in ("AVANT", "APRES"):
+                self.assertEqual(result[prefix + "INST_" + when], "801fe21c")
+                self.assertEqual(result[prefix + channel + "_STATUT_" + when], "10003000")
+                self.assertEqual(result[prefix + channel + "_CHID_" + when], "00002000")
+            self.assertEqual(result[prefix + "ECARTS_PBDMA_BAR1"], "0")
+            self.assertEqual(result[prefix + "ECARTS_PBDMA_RAMFC"], gaps)
+            self.assertEqual(result[prefix + "ECARTS_PBDMA_PRAMIN"], "0")
+            self.assertEqual(result[prefix + "ECARTS_RAMFC_PRAMIN"], gaps)
+        self.assertEqual(result["RM_PFIFO_INTERNE_ACTIF_PBDMA1"], "00000011 00000022 00000033")
+        self.assertEqual(result["RM_PFIFO_INTERNE_SUSPENDU_RAMFC"], "00000001 0040202c 00402030")
+
+    def test_internal_counters_never_identify_a_channel_from_tsg_or_counters_alone(self):
+        lines = self.execute_log()
+        start = lines.index(restore_note(0x700, 17))
+        prefix = "RM_PFIFO_INTERNE_ACTIF_"
+        # A valid complete retirement can lack a stable resident lane.
+        # Keep the raw values but withhold attribution and derived gaps.
+        for before, after in (
+                (LANE0, LANE1),
+                (LANE0, (*LANE0[:4], 0x43)),
+                ((LANE0[0], 0x10003001, *LANE0[2:]), None),
+                ((LANE0[0], 0x10002000, *LANE0[2:]), None),
+                ((LANE0[0], 0x1000d000, *LANE0[2:]), None),
+                ((LANE0[0], 0x10003000, 0, *LANE0[3:]), None),
+                ((LANE0[0], 0x10003000, 0x2001, *LANE0[3:]), None),
+                ((*LANE0[:3], 0x10003000, 0x2000), None),
+                ((*LANE0[:3], 0x10003001, 0x2001), None),
+                ((LANE0[0], 0, 0, 0, 0), None)):
+            with self.subTest(before=before, after=after):
+                group = internal_observations(17, before=before, after=after)
+                result, ok = self.pfifo_verdict(lines[:start] + group + lines[start+20:], execute=True)
+                self.assertTrue(ok)
+                self.assertEqual(result[prefix + "CANAL_0"], "NON_DEMONTRE")
+                self.assertIn(prefix + "PBDMA0", result)
+                self.assertFalse(any(k.startswith(prefix + "ECARTS_") for k in result))
+                self.assertEqual(result["RM_PFIFO_INTERNE_SUSPENDU_CANAL_0"], "PBDMA0")
+
+    def test_internal_groups_are_complete_ordered_and_bound_to_the_same_last_poll(self):
+        lines = self.execute_log()
+        start = lines.index(restore_note(0x700, 17))
+        for offset, length in ((0, 40), (0, 20), (20, 20)):
+            i = start + offset
+            self.assertFalse(self.pfifo_verdict(lines[:i] + lines[i+length:], execute=True)[1])
+        for j in range(40):
+            i, key, slot = start+j, 0x700+j, j % 20
+            row = lines[i]
+            with self.subTest(key=hex(key)):
+                replacements = [[], [row, row], [row + "0"], [row, sample(0x123, 0)], [restore_note(key, -1)]]
+                if slot not in (12, 13, 14):
+                    replacements.append([restore_note(key, 0xbad00000)])
+                if slot in (0, 1, 15):
+                    replacements.append([restore_note(key, 16 if not slot else 0x801fe21d)])
+                for replacement in replacements:
+                    self.assertFalse(self.pfifo_verdict(lines[:i] + replacement + lines[i+1:], execute=True)[1])
+                self.assertFalse(self.pfifo_verdict(lines[:i] + [lines[i+1], row] + lines[i+2:], execute=True)[1])
+        # Unlike PRI status and counters, ordinary RAMFC words may start with 0xbad.
+        memory = internal_observations(17, ramfc=(1, 0xbad01234, 0x402030))
+        result, ok = self.pfifo_verdict(lines[:start] + memory + lines[start+20:], execute=True)
+        self.assertTrue(ok)
+        self.assertEqual(result["RM_PFIFO_INTERNE_ACTIF_ECARTS_PBDMA_RAMFC"], "4")
+
+    def test_internal_counter_agreement_cannot_promote_an_expired_wait(self):
+        token = 0x513da229
+        prefix = [restore_note(0x660 + i, value) for i, value in enumerate((0, 1, token, token))]
+        prefix += fifo_observations(count=937, elapsed=50_050_000) + engine_observations()[:8]
+        prefix += userd_observations(10, 512, 60000, -1, 125000, 28_000_000, 0, 1, 0, 0)
+        prefix += bar1_observations(0x402030, 0x402030, 10, 170000, -1, 0, 0x200, 0x200)
+        prefix += l2_observations(2, 7, 8)
+        stale = (0, 1, 0, 0)
+        split = (stale, END_WORDS, stale)
+        group = retirement_observations(token, eligible=0, retired=0)
+        active = internal_observations(512)
+        parked = internal_observations(512, base=0x714, ramfc=END_COUNTERS)
+        for suspended, difference in ((split, "d"), (END_VIEWS, "0")):
+            views = userd_views(gaps=0xd, active=split, suspended=suspended)
+            older = self.fifo_refusal(prefix + views + group)
+            self.assertFalse(any(k.startswith("RM_PFIFO_INTERNE_") for k in older))
+            result = self.fifo_refusal(prefix + views + group + active + parked)
+            self.assertEqual(result["RM_PFIFO_RC"], -110)
+            self.assertEqual(result["RM_PFIFO_PREEMPTION_AUTORISEE"], "NON")
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            self.assertEqual(result["RM_RESTITUTION"], "NON_CONFIRMEE")
+            self.assertEqual(result["RM_PFIFO_INTERNE_ACTIF_ECARTS_PBDMA_RAMFC"], "d")
+            self.assertEqual(result["RM_PFIFO_INTERNE_ACTIF_ECARTS_PBDMA_BAR1"], "0")
+            self.assertEqual(result["RM_PFIFO_INTERNE_ACTIF_ECARTS_RAMFC_PRAMIN"], "0")
+            self.assertEqual(result["RM_PFIFO_INTERNE_SUSPENDU_ECARTS_RAMFC_PRAMIN"], difference)
+            self.assertEqual(result["RM_PFIFO_INTERNE_SUSPENDU_ECARTS_PBDMA_PRAMIN"], difference)
+            for wrong in (active, parked, parked + active, active + parked[:-1], active + parked + parked,
+                          internal_observations(937) + parked, active + internal_observations(937, base=0x714)):
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + views + group + wrong))
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + views + active + parked))
+        # A complete active bracket remains available on a suspended read fault.
+        for state in (0, 2):
+            recorded = prefix + userd_views(gaps=0xd, active=split, state=state) + group + active
+            result = self.fifo_refusal(recorded)
+            self.assertEqual(result["RM_PFIFO_INTERNE_ACTIF_CANAL_0"], "PBDMA0")
+            self.assertFalse(any(k.startswith("RM_PFIFO_INTERNE_SUSPENDU_") for k in result))
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(recorded + parked))
+        self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + active))
+        self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + userd_views(
+            gaps=0xd, active=split, suspended=split) + group + active + parked, execute=False))
+
+    def test_internal_counters_do_not_assign_a_pramin_gap_across_a_transition(self):
+        prefix = fifo_observations()[:14] + engine_observations()[:6]
+        prefix += userd_observations(1, 1, 10, 5, 15, 75, 1, 1, 1, 0)
+        prefix += bar1_observations() + l2_observations()
+        moving = (END_WORDS, END_WORDS, (1, 1, 0x40202c, 0x402030))
+        prefix += userd_views(transitions=4, active=moving, state=0)
+        result = self.fifo_refusal(prefix + internal_observations(1, lane0=(0, 0x402030, 0)), rc=-116)
+        self.assertEqual(result["RM_PFIFO_INTERNE_ACTIF_ECARTS_PBDMA_BAR1"], "9")
+        self.assertEqual(result["RM_PFIFO_INTERNE_ACTIF_ECARTS_PBDMA_RAMFC"], "4")
+        self.assertNotIn("RM_PFIFO_INTERNE_ACTIF_ECARTS_PBDMA_PRAMIN", result)
+        self.assertNotIn("RM_PFIFO_INTERNE_ACTIF_ECARTS_RAMFC_PRAMIN", result)
+        self.assertEqual(result["RM_QUARANTAINE"], "OUI")
 
     def test_retirement_requires_the_same_token_and_all_three_drained_views(self):
         token = 0x513da229

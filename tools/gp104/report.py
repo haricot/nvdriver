@@ -2307,7 +2307,7 @@ def rm_extension_error(rows, key, phase, result):
 # report a transition on list 0, even when the final state is empty.
 RM_PFIFO_LOADED = (0x1fec20, 2)
 RM_PFIFO_EMPTY = (0x1fec10, 0)
-RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n:x}" for n in range(3, 15))
+RM_PFIFO_PREFIXES = tuple(f"bringup note 4c5206{n:x}" for n in range(3, 15)) + ("bringup note 4c5207",)
 RM_EXEC_KEYS = range(0x650, 0x65c)
 RM_FIFO_OBSERVATIONS = range(0x670, 0x691)
 RM_ENGINE_KEYS = range(0x691, 0x6a1)
@@ -2316,6 +2316,8 @@ RM_BAR1_KEYS = range(0x6ab, 0x6b3)
 RM_L2_KEYS = range(0x6b3, 0x6b6)
 RM_VIEW_KEYS = range(0x6b6, 0x6d1)
 RM_RETIRE_KEYS = range(0x6d1, 0x6e4)
+RM_INTERNAL_ACTIVE = range(0x700, 0x714)
+RM_INTERNAL_SUSPENDED = range(0x714, 0x728)
 RM_USERD_END = (1, 1, 0x00402030, 0x00402030)
 RM_L2_STEPS = ("NON_TENTEE", "VERIFICATION_TRADUCTION", "BARRIERE", "TOPOLOGIE",
                "NETTOYAGE", "INVALIDATION", "RELECTURE_TRADUCTION", "TERMINEE")
@@ -2575,7 +2577,55 @@ def rm_retirement_observations(values, stage, fields):
     return True
 
 
-def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement):
+def rm_internal_observations(fields, phase, values, keys, views):
+    """Attribute a lane only within its own stable bracket. Never establish completion."""
+    poll, *words = (values[key] for key in keys)
+    before, after = words[:5], words[14:]
+    counters = (words[5:8], words[8:11])
+    ramfc = words[11:14]
+    # RAMFC is memory. A 0xbadxxxxx data word there is not a PRI error.
+    if (poll != values[0x6a2] or before[0] != 0x801fe21c or after[0] != before[0]
+            or 0xffffffff in ramfc or any(_pri_bad(w) for w in (*words[:11], *after))):
+        return False
+    prefix = f"RM_PFIFO_INTERNE_{phase}_"
+    fields[prefix + "TOUR"] = poll
+    for when, witness in (("AVANT", before), ("APRES", after)):
+        names = ("INST", "PBDMA0_STATUT", "PBDMA0_CHID", "PBDMA1_STATUT", "PBDMA1_CHID")
+        for name, value in zip(names, witness):
+            fields[f"{prefix}{name}_{when}"] = f"{value:08x}"
+    # The triplets are GP_GET, Get low and Put low. GP_FETCH is unrelated.
+    for name, row in (("PBDMA0", counters[0]), ("PBDMA1", counters[1]), ("RAMFC", ramfc)):
+        fields[prefix + name] = " ".join(f"{word:08x}" for word in row)
+
+    fields[prefix + "CANAL_0"] = "NON_DEMONTRE"
+    if before != after:
+        return True
+    _, status0, chid0, status1, chid1 = before
+    # A TSG 0 indication alone does not identify CHID 0. Require a
+    # valid channel word and a vacant second lane at both boundaries.
+    if status0 & 0xffff == 0x3000 and chid0 & 0x2fff == 0x2000 and not status1 & 0xe000:
+        lane = 0
+    elif status1 & 0xffff == 0x3000 and chid1 & 0x2fff == 0x2000 and not status0 & 0xe000:
+        lane = 1
+    else:
+        return True
+    fields[prefix + "CANAL_0"] = f"PBDMA{lane}"
+
+    def compare(pair, left, right):
+        # Reuse the USERD masks, leaving the CPU's GP_PUT bit clear.
+        mask = sum(bit for bit, a, b in zip((1, 4, 8), left, right) if a != b)
+        fields[prefix + "ECARTS_" + pair] = f"{mask:x}"
+
+    pramin, bar1, last = ([row[0], row[2], row[3]] for row in views)
+    compare("PBDMA_BAR1", counters[lane], bar1)
+    compare("PBDMA_RAMFC", counters[lane], ramfc)
+    if pramin == last:
+        compare("PBDMA_PRAMIN", counters[lane], pramin)
+        compare("RAMFC_PRAMIN", ramfc, pramin)
+    return True
+
+
+def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, internal):
     """Keep the post-suspension observation separate from every in-budget witness."""
     gaps, transitions, *words = (values[k] for k in RM_VIEW_KEYS)
     active = tuple(tuple(words[i:i+4]) for i in (0, 4, 8))
@@ -2622,6 +2672,15 @@ def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement):
             or (state == 1 and not rm_userd_bracket(fields, "SUSPENDU", suspended))
             or (has_retirement and not rm_retirement_observations(values, stage, fields))):
         return None
+    # Old refusals may predate the internal observations. A new record
+    # must cover exactly the USERD brackets that were read completely.
+    if internal or stage is None:
+        expected = (*RM_INTERNAL_ACTIVE, *RM_INTERNAL_SUSPENDED) if state == 1 else tuple(RM_INTERNAL_ACTIVE)
+        if (internal != expected or (state and not has_retirement)
+                or not rm_internal_observations(fields, "ACTIF", values, RM_INTERNAL_ACTIVE, active)
+                or (state == 1 and not rm_internal_observations(
+                    fields, "SUSPENDU", values, RM_INTERNAL_SUSPENDED, suspended))):
+            return None
     return fields
 
 
@@ -2630,13 +2689,16 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
     if not keys and stage is not None:
         # Legacy refusals, or a failure before any complete BAR1 sample.
         return {}
+    split = keys.index(0x700) if 0x700 in keys else len(keys)
+    keys, internal = keys[:split], keys[split:]
     legacy = stage is not None and keys == tuple(RM_USERD_KEYS)
     pair = (*RM_USERD_KEYS, *RM_BAR1_KEYS)
     with_l2 = (*pair, *RM_L2_KEYS)
     with_views = (*with_l2, *RM_VIEW_KEYS)
     has_retirement = keys == (*with_views, *RM_RETIRE_KEYS)
     has_views = has_retirement or (stage is not None and keys == with_views)
-    if (not (has_views or legacy or (stage is not None and keys in (pair, with_l2)))
+    if ((internal and not has_views)
+            or not (has_views or legacy or (stage is not None and keys in (pair, with_l2)))
             or fifo_size < 14 or engine_size < 6
             or (has_retirement and (fifo_size != len(RM_FIFO_OBSERVATIONS) or engine_size < 8
                                     or values[0x691] != 0x40007121 or values[0x692] != 0x400071e1))):
@@ -2677,7 +2739,7 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
             return None
         fields.update(detail)
     if has_views:
-        detail = rm_userd_views(values, stage, fifo_size, engine_size, has_retirement)
+        detail = rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, internal)
         if detail is None:
             return None
         fields.update(detail)
@@ -2869,8 +2931,9 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
     before_save = (0x620, 0x621, 0x622, 0x623, 0x629, 5)
     after_save = (0x624, 0x625, 0x626, 0x627, 0x628, 0x62a)
     channel = range(0x630, 0x63f) if pfifo else ()
-    observations = (*RM_FIFO_OBSERVATIONS, *RM_ENGINE_KEYS, *RM_USERD_KEYS,
-                    *RM_BAR1_KEYS, *RM_L2_KEYS, *RM_VIEW_KEYS, *RM_RETIRE_KEYS) if execute else ()
+    observations = (*RM_FIFO_OBSERVATIONS, *RM_ENGINE_KEYS, *RM_USERD_KEYS, *RM_BAR1_KEYS,
+                    *RM_L2_KEYS, *RM_VIEW_KEYS, *RM_RETIRE_KEYS,
+                    *RM_INTERNAL_ACTIVE, *RM_INTERNAL_SUSPENDED) if execute else ()
     execution = (*RM_EXEC_KEYS, *observations) if execute else ()
     keys = (*before_save, *channel, *execution, *after_save)
     words = {}
@@ -2911,7 +2974,7 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
             expected = (0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 1, token, 0x7f, token)
             if token & 0x80000001 != 1 or tuple(words[k] for k in RM_EXEC_KEYS) != expected:
                 return None
-        if key == RM_RETIRE_KEYS[-1]:
+        if key == RM_INTERNAL_SUSPENDED[-1]:
             diagnostic = rm_fifo_observations(words, observations)
             if diagnostic is None:
                 return None
