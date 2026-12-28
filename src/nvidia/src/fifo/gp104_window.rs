@@ -888,9 +888,10 @@ fn protections(
     Ok(words)
 }
 
-// Keep comparisons in the kernel object, without external memory calls.
+/// Compare complete GP104 register snapshots without external memory
+/// calls in the kernel object. Include every raw word, even on idle lanes.
 #[inline(never)]
-fn matches<const N: usize>(a: &[u32; N], b: &[u32; N]) -> bool {
+pub fn matches<const N: usize>(a: &[u32; N], b: &[u32; N]) -> bool {
     a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 

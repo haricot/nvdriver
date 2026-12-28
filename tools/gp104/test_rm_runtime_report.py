@@ -160,6 +160,7 @@ def retirement_observations(token, *, park=4, eligible=1, retired=4, views=END_V
 LANE0 = (0x801fe21c, 0x10003000, 0x2000, 0x08040480, 0x42)
 LANE1 = (0x801fe21c, 0x08040480, 0x42, 0x10003000, 0x2000)
 END_COUNTERS = (1, 0x402030, 0x402030)
+RESIDENT_VIEWS = ((0, 1, 0, 0), END_WORDS, (0, 1, 0, 0))
 
 
 def internal_observations(poll, *, base=0x700, before=LANE0, after=None, lane0=END_COUNTERS,
@@ -167,6 +168,28 @@ def internal_observations(poll, *, base=0x700, before=LANE0, after=None, lane0=E
     # Synthetic PBDMA registers and RAMFC, independently of the two USERD views.
     words = (poll, *before, *lane0, *lane1, *ramfc, *(before if after is None else after))
     return [restore_note(base + j, value) for j, value in enumerate(words)]
+
+
+def resident_observations(token, *, eviction=(0, 0, 0), final=END_COUNTERS):
+    words = [4, 230000, token]
+    for readback in (eviction, final):
+        words.extend((int(readback is not None), *(readback or (0, 0, 0))))
+    return [restore_note(0x728 + j, value) for j, value in enumerate(words)]
+
+
+def resident_samples(token, *, state=1, suspended=RESIDENT_VIEWS, engines=16, **retirement):
+    fifo = fifo_observations(count=8, elapsed=380000)
+    for offset in (9, 14):
+        for i, word in enumerate((3, LANE0[1], LANE0[3])):
+            fifo[offset + i] = restore_note(0x670 + offset + i, word)
+    return [*fifo, *engine_observations()[:engines],
+            *userd_observations(4, 8, 60000, -1, 92000, 373000, 0, 1, 0, 0),
+            *bar1_observations(gaps=4, first=120000, first_window=0), *l2_observations(2, 7, 8),
+            *userd_views(gaps=0xd, active=RESIDENT_VIEWS, state=state,
+                         suspended=suspended if state == 1 else None),
+            *retirement_observations(token, **retirement),
+            *internal_observations(8),
+            *(internal_observations(8, base=0x714, lane1=(0x33, 0x22, 0x11)) if state == 1 else [])]
 
 
 class RuntimeReport(unittest.TestCase):
@@ -244,6 +267,15 @@ class RuntimeReport(unittest.TestCase):
                       *bar1_observations(), *l2_observations(), *userd_views(), *retirement_observations(token),
                       *internal_observations(polls), *internal_observations(polls, base=0x714)]
         lines[i:i] = [restore_note(0x650 + j, value) for j, value in enumerate(observations)]
+        return lines
+
+    def resident_log(self, token=0x513da229, **readback):
+        lines = self.execute_log(token)
+        i = lines.index(restore_note(0x658, 1))
+        lines[i] = restore_note(0x658, 0)
+        start = lines.index(restore_note(0x670, 0xb000000c))
+        end = lines.index(restore_note(0x624, 0x801fe221))
+        lines[start:end] = resident_samples(token) + resident_observations(token, **readback)
         return lines
 
     def pfifo_verdict(self, lines, *, execute=False, **override):
@@ -586,6 +618,186 @@ class RuntimeReport(unittest.TestCase):
         self.assertFalse(ok)
         self.assertNotIn("PASS", result.values())
         return result
+
+    def test_resident_preemption_keeps_the_stale_active_pramin_read_separate(self):
+        for eviction in ((0, 0, 0), END_COUNTERS):
+            result, ok = self.pfifo_verdict(self.resident_log(eviction=eviction), execute=True)
+            self.assertTrue(ok)
+            self.assertEqual(result["RM_PFIFO_MODE_PREEMPTION"], "PBDMA0_BAR1_RESIDENT")
+            self.assertEqual(result["RM_PFIFO_PREUVE_RESIDENTE_TOUR"], 4)
+            self.assertEqual(result["RM_PFIFO_PREUVE_RESIDENTE_NS"], 230000)
+            self.assertEqual(result["RM_PFIFO_PREUVE_RESIDENTE_JETON"], result["RM_PFIFO_JETON"])
+            self.assertEqual(result["RM_PFIFO_SIGNAL"], result["RM_PFIFO_JETON"])
+            self.assertEqual(result["RM_PFIFO_GP_GET"], 0)
+            self.assertEqual(result["RM_PFIFO_PREMIER_GET_PRAMIN_NS"], "NON_OBSERVE")
+            self.assertEqual(result["RM_PFIFO_USERD_CONVERGENCE_NS"], "NON_OBSERVE")
+            self.assertEqual(result["RM_PFIFO_USERD_DIVERGENCE"], "PERSISTANTE_AUX_SONDAGES")
+            self.assertEqual(result["RM_PFIFO_USERD_SUSPENDU_ECARTS"], "d")
+            self.assertEqual(result["RM_PFIFO_USERD_RETIRE_ECARTS"], "0")
+            self.assertEqual(result["RM_PFIFO_RAMFC_APRES_EVICTION"], " ".join(f"{n:08x}" for n in eviction))
+            self.assertEqual(result["RM_PFIFO_RAMFC_APRES_DRAINAGE"], "00000001 00402030 00402030")
+            self.assertEqual(result["RM_PFIFO_PREEMPTION_AUTORISEE"], "OUI")
+            self.assertEqual(result["RM_PFIFO_RETRAIT"], "PASS")
+            self.assertEqual(result["RM_PFIFO_EXECUTION"], "PASS")
+            self.assertEqual(result["RM_RUNTIME_STOP"], "PASS")
+            self.assertEqual(result["LISTES_RESTITUEES"], "7/7")
+
+    def test_resident_extension_is_atomic_ordered_and_exclusive_to_the_split_path(self):
+        token = 0x513da229
+        lines, group = self.resident_log(), resident_observations(token)
+        i = lines.index(group[0])
+        for malformed in ([], group * 2, group[::-1]):
+            self.assertFalse(self.pfifo_verdict(lines[:i] + malformed + lines[i+len(group):], execute=True)[1])
+        for j in range(i, i + len(group)):
+            for replaced in ([], [lines[j]] * 2, [lines[j+1]]):
+                with self.subTest(index=j, replaced=replaced):
+                    self.assertFalse(self.pfifo_verdict(lines[:j] + replaced + lines[j+1:], execute=True)[1])
+            self.assertFalse(self.pfifo_verdict(lines[:j] + [lines[j+1], lines[j]] + lines[j+2:], execute=True)[1])
+        legacy = self.execute_log()
+        j = legacy.index(restore_note(0x624, 0x801fe221))
+        self.assertFalse(self.pfifo_verdict(legacy[:j] + group + legacy[j:], execute=True)[1])
+        self.assertFalse(self.pfifo_verdict(lines[:i] + lines[i+len(group):] + group, execute=True)[1])
+
+    def test_resident_proof_requires_active_suspended_and_post_drain_witnesses(self):
+        lines = self.resident_log()
+        # A changed PBDMA1 triplet is admissible, a changed identity is not.
+        bad = {0x658: 1, 0x659: 0, 0x65b: 0, 0x679: 2, 0x67a: 0x3000, 0x67b: 0, 0x67e: 1,
+               0x67f: 0x3000, 0x680: 0, 0x683: 9, 0x684: 50000000,
+               0x6a1: 5, 0x6a2: 4, 0x6a3: 92001, 0x6a4: 211000, 0x6a5: 120001,
+               0x6a6: 380001, 0x6aa: 1, 0x6ab: 0x40202c, 0x6ac: 0x40202c, 0x6ad: 3,
+               0x6ae: 230001, 0x6af: 370000, 0x6b0: 1, 0x6b1: 0x200, 0x6b2: 0x200,
+               0x6b3: 4, 0x6b4: 6, 0x6b5: 0,
+               0x6b6: 1, 0x6b7: 4, 0x6ba: 0x402030, 0x6c5: 1, 0x6ca: 0, 0x6ce: 2,
+               0x6d3: 0, 0x6d4: 0, 0x6d5: 0, 0x6d6: 3, 0x6d7: 0, 0x6d8: 0, 0x6df: 0, 0x6e3: 0,
+               0x728: 2, 0x729: 119999, 0x72a: 0x513da22b, 0x72b: 0, 0x72c: 1, 0x72d: 2, 0x72e: 3,
+               0x72f: 0, 0x730: 0, 0x731: 0, 0x732: 0}
+        for base in (0x700, 0x714):
+            for j in (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16, 17, 18, 19):
+                bad[base + j] = 123
+        for key, value in (*bad.items(), (0x729, 373001), (0x72b, 2), (0x72f, 2)):
+            with self.subTest(key=hex(key), value=value):
+                i = next(i for i, row in enumerate(lines) if f"4c52{key:04x} " in row)
+                self.assertFalse(self.pfifo_verdict(lines[:i] + [restore_note(key, value)] + lines[i+1:],
+                                                    execute=True)[1])
+        for witness in (LANE1, (LANE0[0], LANE0[1], 0x2001, *LANE0[3:]),
+                        (*LANE0[:3], 0x2000, LANE0[4]), (*LANE0[:4], 0x43)):
+            changed = lines.copy()
+            i = lines.index(restore_note(0x714, 8))
+            changed[i:i+20] = internal_observations(8, base=0x714, before=witness)
+            self.assertFalse(self.pfifo_verdict(changed, execute=True)[1])
+        for invalid in (dict(eviction=None), dict(final=None), dict(final=(0, 0, 0))):
+            self.assertFalse(self.pfifo_verdict(self.resident_log(**invalid), execute=True)[1])
+
+    def test_resident_proof_cannot_remove_the_channel_if_suspension_fails(self):
+        token = 0x513da229
+        prefix = [restore_note(0x660 + i, value) for i, value in enumerate((0, 1, token, token))]
+        extension = resident_observations(token, eviction=None, final=None)
+        for kwargs in (dict(park=2, state=0), dict(state=2), dict(suspended=END_VIEWS)):
+            observations = resident_samples(token, eligible=0, retired=0, engines=8, **kwargs)
+            notes = prefix + observations + extension
+            result = self.fifo_refusal(notes, stage=49, rc=-116)
+            self.assertEqual(result["RM_PFIFO_PREEMPTION_AUTORISEE"], "NON")
+            self.assertEqual(result["RM_PFIFO_RAMFC_APRES_EVICTION"], "NON_OBSERVE")
+            self.assertEqual(result["RM_PFIFO_RAMFC_APRES_DRAINAGE"], "NON_OBSERVE")
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            for invalid in (extension[:3], extension * 2, extension[::-1], extension[1:],
+                            resident_observations(token ^ 2, eviction=None, final=None),
+                            resident_observations(token, final=None), resident_observations(token, eviction=None)):
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + observations + invalid, stage=49))
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(notes, stage=48))
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(notes, stage=24))
+
+        # The mask can fail before the FIFO reread. The engine check
+        # requires the post-suspension FIFO capture to have completed.
+        samples = resident_samples(token, state=0, engines=6, eligible=0, retired=0)
+        i = samples.index(restore_note(0x6d1, token))
+        del samples[i:i+19]
+        for stage in (49, 55):
+            for fifo in (samples, samples[:14] + samples[33:]):
+                result = self.fifo_refusal(prefix + fifo + extension, stage=stage, rc=-5)
+                if stage == 55 and fifo != samples:
+                    self.assertNotIn("RM_PFIFO_RC", result)
+                    continue
+                self.assertEqual(result["RM_PFIFO_PREUVE_RESIDENTE_TOUR"], 4)
+                self.assertNotIn("RM_PFIFO_PREEMPTION_AUTORISEE", result)
+                self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+                wrong = resident_observations(token ^ 2, eviction=None, final=None)
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + fifo + wrong, stage=stage, rc=-5))
+                for bad in ([], [restore_note(0x660, 1), *prefix[1:]],
+                            [*prefix[:2], restore_note(0x662, 0), prefix[3]]):
+                    self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(bad + fifo + extension, stage=stage, rc=-5))
+
+    def test_resident_ramfc_readbacks_follow_the_eviction_and_drain_stages(self):
+        token = 0x513da229
+        for stage, engines in ((24, 8), (29, 8), (30, 8), (31, 8), (34, 16), (56, 8), (57, 10), (58, 12)):
+            prefix = resident_samples(token, engines=engines, retired=0)
+            for eviction in (None, (0, 0, 0), (1, 0, 0), END_COUNTERS):
+                group = resident_observations(token, eviction=eviction, final=None)
+                expected = stage == 30 or (stage < 30 and eviction is None) or (
+                    stage > 30 and eviction in ((0, 0, 0), END_COUNTERS))
+                result = self.fifo_refusal(prefix + group, stage=stage, rc=-116)
+                self.assertEqual("RM_PFIFO_RC" in result, expected, (stage, eviction))
+                if expected:
+                    self.assertEqual(result["RM_PFIFO_PREEMPTION_AUTORISEE"], "OUI")
+                    self.assertEqual(result["RM_PFIFO_RAMFC_APRES_DRAINAGE"], "NON_OBSERVE")
+                    self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + resident_observations(token), stage=stage))
+        progress = [restore_note(0x660 + i, value) for i, value in enumerate((1, 1, token, token))]
+        for phase in (1, 2, 3):
+            samples = resident_samples(token, retired=phase)
+            prefix = progress + samples if phase == 3 else samples
+            malformed = samples if phase == 3 else progress + samples
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(malformed + resident_observations(token), stage=50))
+            for final in (None, (0, 0, 0), END_COUNTERS):
+                group = resident_observations(token, final=final)
+                result = self.fifo_refusal(prefix + group, stage=50, rc=-116)
+                self.assertEqual("RM_PFIFO_RC" in result, phase == 1 or final is not None, (phase, final))
+                if "RM_PFIFO_RC" in result:
+                    self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+                    self.assertEqual(result["RM_PFIFO_IMAGE_APRES_DRAINAGE"], "NON_CONFIRMEE")
+                self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(prefix + group, stage=51))
+        # A post-drain discrepancy is reportable only when both copies
+        # of the last signal agree, even when it is a measured zero.
+        notes = progress + resident_samples(token, retired=3) + resident_observations(token)
+        notes[2] = restore_note(0x662, 0)
+        self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(notes, stage=50, rc=-116))
+        notes[notes.index(restore_note(0x6d7, token))] = restore_note(0x6d7, 0)
+        result = self.fifo_refusal(notes, stage=50, rc=-116)
+        self.assertEqual(result["RM_PFIFO_SIGNAL_RELU_APRES_DRAINAGE"], "00000000")
+        self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+        for stage in (35, 42, 51):
+            for final in (None, (0, 0, 0), END_COUNTERS):
+                group = resident_observations(token, final=final)
+                result = self.fifo_refusal(resident_samples(token) + group, stage=stage, rc=-116)
+                self.assertEqual("RM_PFIFO_RC" in result, final == END_COUNTERS, (stage, final))
+        # An absent triplet cannot contain even one stale word.
+        group = resident_observations(token, eviction=None, final=None)
+        for i in (4, 5, 6, 8, 9, 10):
+            changed = group.copy()
+            changed[i] = restore_note(0x728 + i, 1)
+            result = self.fifo_refusal(resident_samples(token, engines=8, retired=0) + changed, stage=30)
+            self.assertNotIn("RM_PFIFO_RC", result)
+
+    def test_resident_empty_list_mismatch_on_either_side_of_eviction(self):
+        token = 0x513da229
+        log = self.gr_log()
+        prefix = log[:log.index(restore_note(5, 0)) + 1]
+
+        def mismatch(observations):
+            notes = [restore_note(0x640, 3), restore_note(0x641, 0x1fec20), restore_note(0x642, 2),
+                     restore_note(0x643, 30), *observations, restore_note(0x63f, -116)]
+            result, ok = self.pfifo_verdict([*prefix, *notes, *teardown_failure()[-2:]], execute=True)
+            self.assertFalse(ok)
+            return result
+
+        for eviction in (None, (0, 0, 0), END_COUNTERS):
+            group = resident_observations(token, eviction=eviction, final=None)
+            result = mismatch(resident_samples(token, engines=8, retired=0) + group)
+            self.assertEqual(result["RM_PFIFO_ETAPE"], "REPOS_PBDMA")
+            self.assertEqual(result["RM_PFIFO_PHASE_LISTE"], "LISTE_VIDE")
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+        # A legacy module never performed this particular check.
+        self.assertNotIn("RM_PFIFO_RC", mismatch(fifo_observations() + engine_observations()[:8]))
 
     def test_internal_counters_follow_the_attributed_lane_in_each_bracket(self):
         lines = self.execute_log()

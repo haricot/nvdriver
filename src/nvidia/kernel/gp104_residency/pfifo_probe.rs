@@ -73,6 +73,8 @@ pub(crate) struct Probe {
     pub sample: Option<(u32, u32)>,
     pub rm: Option<u32>,
     pub(crate) execute: bool,
+    #[cfg(test)]
+    pub(crate) resident_end: bool,
     pub(super) engines: super::shared_engines::Window,
     pub(super) userd: super::userd_observation::Observation,
     pub(super) fifo: super::fifo_observation::Observation,
@@ -87,12 +89,28 @@ impl Probe {
             sample: None,
             rm: None,
             execute: false,
+            #[cfg(test)]
+            resident_end: false,
             engines: Default::default(),
             userd: super::userd_observation::Observation::new(),
             fifo: Default::default(),
             execution: None,
             progress: None,
         }
+    }
+
+    pub(super) fn resident_end_enabled(&self) -> bool {
+        #[cfg(test)]
+        let enabled = self.resident_end;
+        #[cfg(not(test))]
+        let enabled = {
+            unsafe extern "C" {
+                fn nv_rs_gp104_rm_resident_end() -> bool;
+            }
+            // SAFETY: immutable module parameters, no pointers or hardware access.
+            unsafe { nv_rs_gp104_rm_resident_end() }
+        };
+        self.execute && enabled
     }
 
     // Only the terminal error path records a sample. A missing read must

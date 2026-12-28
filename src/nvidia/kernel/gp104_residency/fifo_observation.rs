@@ -92,6 +92,12 @@ impl Observation {
         Ok(())
     }
 
+    // Active samples are refreshed on powers of two only.
+    pub(super) fn resident(&self, after: bool, id: &[u32; 5]) -> bool {
+        let row = if after { self.after } else { self.active };
+        matches!(row, Some([3, first, second, _, 2]) if first == id[1] && second == id[3])
+    }
+
     pub(super) fn clean(&self, after: bool) -> bool {
         let lanes = if after {
             self.dma_after

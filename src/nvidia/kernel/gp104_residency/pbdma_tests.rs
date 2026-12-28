@@ -254,3 +254,5 @@ fn gp104_resident_private_execute_internal_advance_inside_identity_window() {
         }
     });
 }
+
+include!("resident_end_tests.rs");

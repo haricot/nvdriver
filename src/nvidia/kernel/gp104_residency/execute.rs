@@ -212,6 +212,8 @@ impl Command {
         let mask = self.running(e, loaded, &mut p.engines, &mut p.step)?;
         p.step = Step::ExecWait;
         let (mut advanced, mut released) = (false, false);
+        let resident_end = p.resident_end_enabled();
+        let mut witness = None;
         for poll in 1..=50_000u32 {
             self.running(e, loaded, &mut p.engines, &mut p.step)?;
             let [get, put, signal] = self.sample(e, p, Some(start))?;
@@ -276,6 +278,41 @@ impl Command {
                     .elapsed(crate::clock::LinuxClock.monotonic_ns().wrapping_sub(start));
                 result?;
                 continue;
+            }
+            // SD-34 opt-in. The resident route may end the active wait
+            // only on the second post-L2 observation. A late match or
+            // any failure cannot be retried on a later periodic poll.
+            if resident_end
+                && p.userd.l2.attempted()
+                && matches!(poll, 4 | 8)
+                && released
+                && !advanced
+                && !p.userd.advanced()
+            {
+                let (id, ns) = p.userd.candidate(poll)?;
+                if !p.fifo.resident(false, &id)
+                    || e.pramin_read32_checked(self.start + PAGE).ok_or(-5)? != self.token
+                {
+                    return Err(-116);
+                }
+                self.running(e, loaded, &mut p.engines, &mut p.step)?;
+                p.engines.live(e)?;
+                let checked = crate::clock::LinuxClock.monotonic_ns().wrapping_sub(start);
+                p.fifo.elapsed(checked);
+                if checked >= super::visibility::LIMIT_NS {
+                    break;
+                }
+                if poll == 4 {
+                    witness = Some((id, ns));
+                } else {
+                    let (first, first_ns) = witness.ok_or(-116)?;
+                    if !super::pbdma_observation::same_identity(&first, &id) || first_ns > ns {
+                        return Err(-116);
+                    }
+                    p.userd.resident.first_ns = first_ns;
+                    p.userd.resident.token = self.token;
+                    return Ok([mask, get, signal]);
+                }
             }
             if advanced && released && complete {
                 self.running(e, loaded, &mut p.engines, &mut p.step)?;
@@ -343,6 +380,12 @@ impl Command {
         }
         self.parked_window(e, loaded, p)?;
         p.userd.suspended(e, self.userd)?;
+        if p.userd.resident.token != 0
+            && (p.userd.resident.token != self.token
+                || !p.fifo.resident(true, &p.userd.resident_id()?))
+        {
+            return Err(-116);
+        }
         // An expired wait never authorizes preemption, even if all reads
         // now agree. Stop immediately on any failed read or guard.
         if p.userd.wait_expired {
@@ -437,7 +480,11 @@ impl Command {
         let [active, get, signal] = result?;
         p.step = Step::ExecSuspend;
         self.suspended(e, loaded, p, table, ring)?;
-        if self.sample(e, p, None)? != [1, 1, self.token] {
+        // Preserve the actual PRAMIN value, including zero on the
+        // resident route. Only a post-drain one can authorize erasure.
+        if get != u32::from(p.userd.resident.token == 0)
+            || self.sample(e, p, None)? != [get, 1, self.token]
+        {
             return Err(-116);
         }
         p.userd.retirement.eligible = true;
@@ -459,6 +506,21 @@ impl Command {
         Ok(())
     }
 
+    // Called with the instance still bound, both lanes idle and an
+    // empty runlist. A partial writeback cannot be attributed safely.
+    #[inline(never)]
+    pub(super) fn evicted(&self, e: &LiveEngine, p: &mut Probe) -> Result<(), i32> {
+        if p.userd.resident.token != self.token || !p.userd.retirement.eligible {
+            return Err(-116);
+        }
+        let saved = super::pbdma_observation::saved(e, self.userd)?;
+        p.userd.resident.evicted = Some(saved);
+        if saved != [0; 3] && saved != [1, END_LOW, END_LOW] {
+            return Err(-116);
+        }
+        Ok(())
+    }
+
     // Called only after preemption, two idle PBDMAs, unbind, the full
     // parked observation and the independent PCI drain.
     #[inline(never)]
@@ -472,11 +534,20 @@ impl Command {
         p.step = Step::ExecReadback;
         p.userd.retirement.drained = 1;
         self.mappings(e, table, ring)?;
+        if p.userd.resident.token != 0 {
+            if p.userd.resident.token != self.token || p.userd.resident.evicted.is_none() {
+                return Err(-116);
+            }
+            p.userd.resident.drained = Some(super::pbdma_observation::saved(e, self.userd)?);
+        }
         p.userd.withdrawn(e, self.userd)?;
         let retired = self.sample(e, p, None)?;
         p.userd.retirement.signal = retired[2];
         p.userd.retirement.drained = 3;
-        if retired != [1, 1, self.token] {
+        if retired != [1, 1, self.token]
+            || (p.userd.resident.token != 0
+                && p.userd.resident.drained != Some([1, END_LOW, END_LOW]))
+        {
             return Err(-116);
         }
         self.image(e, ring, self.token)?;

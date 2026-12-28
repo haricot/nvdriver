@@ -635,7 +635,7 @@ fn publish_parked(
     probe.checked(e.uvm_disable_preempt_ce_channel(tsg, chid))?;
     probe.step = Step::AfterPreempt;
     parked(e, probe)?;
-    let disabled = slot::verify_slot(
+    let mut disabled = slot::verify_slot(
         e,
         chid,
         LIST,
@@ -645,24 +645,34 @@ fn publish_parked(
     )?;
     let (empty, second) = switch(e, loaded, None, probe)?;
     probe.step = Step::IdlePbdma;
-    parked(e, probe)?;
-    // Check both lanes before removing INST, while the instance and
-    // both tables are still pinned. Repeat after unbinding below.
-    for lane in [0, 1] {
-        slot::check_idle_samples(e, LIST, lane)?;
+    // The usual path checks once. On the resident path enclose the
+    // RAMFC read in two full idle checks, preserving a zero CCSR once
+    // observed. A failed check leaves INST and the allocation pinned.
+    let resident = probe.userd.resident.token != 0;
+    for pass in 0..=u8::from(resident) {
+        parked(e, probe)?;
+        if resident {
+            empty.confirm(e, 3)?;
+        }
+        for lane in [0, 1] {
+            slot::check_idle_samples(e, LIST, lane)?;
+        }
+        disabled = slot::verify_slot(
+            e,
+            chid,
+            LIST,
+            m.instance_address,
+            if disabled == 0 {
+                slot::SlotCheck::StillIdle
+            } else {
+                slot::SlotCheck::AfterPreempt
+            },
+            &mut probe.sample,
+        )?;
+        if resident && pass == 0 {
+            command.ok_or(-116)?.0.evicted(e, probe)?;
+        }
     }
-    slot::verify_slot(
-        e,
-        chid,
-        LIST,
-        m.instance_address,
-        if disabled == 0 {
-            slot::SlotCheck::StillIdle
-        } else {
-            slot::SlotCheck::AfterPreempt
-        },
-        &mut probe.sample,
-    )?;
     probe.step = Step::UnbindCcsr;
     slot::unbind_slot(e, chid, &mut probe.sample)?;
     probe.step = Step::VacantAfter;

@@ -81,7 +81,8 @@ rm_probe_arguments() {
     esac
     probe_args+=("gp104_rm_reserve_compute=$reserve" "gp104_rm_test_extension=$extension"
                  "gp104_rm_hold_gr=$hold_gr" "gp104_rm_pfifo=$pfifo"
-                 "gp104_rm_execute=$execute" "gp104_rm_shared_ce=$execute" "gp104_rm_userd_l2=$execute")
+                 "gp104_rm_execute=$execute" "gp104_rm_shared_ce=$execute" "gp104_rm_userd_l2=$execute"
+                 gp104_rm_resident_end=0)
 }
 
 verify_acr_images() {
@@ -105,7 +106,8 @@ verify_rm_inputs() {
     local params flag
     params=$(modinfo -F parm "$1") || fail "Module RM illisible"
     for flag in gp104_rm_attach_check gp104_rm_reserve_compute gp104_rm_test_extension \
-                gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute gp104_rm_shared_ce gp104_rm_userd_l2; do
+                gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute gp104_rm_shared_ce gp104_rm_userd_l2 \
+                gp104_rm_resident_end; do
         grep -q "^$flag:" <<<"$params" || fail "Module sans $flag"
     done
     if [[ $mode == gp104-rm-attach ]]; then return 0; fi
@@ -213,7 +215,8 @@ verify_module_parameters() {
     for pair in "pci_target:$bdf" bringup:0 runtime_engines:$runtime gp104_display_handoff:$handoff \
         gp104_protection_diagnostic:$diagnostic gp104_cold_topology:N enable_resizable_bar:N live_pci_irq:N \
         gp104_rm_test_extension:$extension gp104_rm_hold_gr:$hold_gr gp104_rm_pfifo:$pfifo \
-        gp104_rm_execute:$execute gp104_rm_shared_ce:$execute gp104_rm_userd_l2:$execute; do
+        gp104_rm_execute:$execute gp104_rm_shared_ce:$execute gp104_rm_userd_l2:$execute \
+        gp104_rm_resident_end:N; do
         [[ $(<"$directory/${pair%%:*}") == "${pair#*:}" ]] || fail "Parameter $pair"
     done
     if [[ ${2:-} == pmu-observe ]]; then expected=Y; fi

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Compare the two CPU apertures of Pascal channel zero. Keep each
 //! ordered PBDMA/RAMFC observation paired with one complete USERD bracket.
-use super::{pbdma_observation::Snapshot, LiveEngine};
+use super::{
+    pbdma_observation::{Cursors, Identity, Snapshot},
+    LiveEngine,
+};
 
 const UNSEEN: u32 = u32::MAX;
 
@@ -23,6 +26,11 @@ struct Bracket {
 }
 
 impl Bracket {
+    fn split(&self) -> bool {
+        let end = super::execute::END_LOW;
+        self.before == [0, 1, 0, 0] && self.after == self.before && self.bar1 == [1, 1, end, end]
+    }
+
     fn complete(&self) -> bool {
         let end = super::execute::END_LOW;
         self.bar1 == [1, 1, end, end] && self.before == self.bar1 && self.after == self.bar1
@@ -78,7 +86,35 @@ impl Retirement {
     }
 }
 
+// SD-34. Only a fresh pair of resident observations inside the wait
+// can set token. This allows checking the parked image, never erasure.
+#[derive(Default)]
+pub(super) struct ResidentEnd {
+    pub(super) first_ns: u32,
+    pub(super) token: u32,
+    pub(super) evicted: Option<Cursors>,
+    pub(super) drained: Option<Cursors>,
+}
+
+impl ResidentEnd {
+    fn report(&self, note: &mut impl FnMut(u16, u32)) {
+        if self.token == 0 {
+            return;
+        }
+        note(0x728, 4);
+        note(0x729, self.first_ns);
+        note(0x72a, self.token);
+        for (base, sample) in [(0x72b, self.evicted), (0x72f, self.drained)] {
+            note(base, u32::from(sample.is_some()));
+            for (i, word) in sample.unwrap_or_default().into_iter().enumerate() {
+                note(base + i as u16 + 1, word);
+            }
+        }
+    }
+}
+
 pub(super) struct Observation {
+    pub(super) resident: ResidentEnd,
     pub(super) retirement: Retirement,
     active_internal: Option<Snapshot>,
     suspended_internal: Option<Snapshot>,
@@ -109,6 +145,7 @@ pub(super) struct Observation {
 impl Observation {
     pub(super) fn new() -> Self {
         Self {
+            resident: ResidentEnd::default(),
             retirement: Retirement::default(),
             active_internal: None,
             suspended_internal: None,
@@ -271,7 +308,17 @@ impl Observation {
         self.suspended_internal = Some(internal.finish(e, userd)?);
         self.suspended = suspended;
         self.suspend_state = 1;
-        if !self.suspended.complete() {
+        if self.resident.token != 0 {
+            let id = self.resident_id()?;
+            let parked = self
+                .suspended_internal
+                .as_ref()
+                .and_then(Snapshot::resident)
+                .ok_or(-116)?;
+            if !self.suspended.split() || !super::pbdma_observation::same_identity(&id, &parked) {
+                return Err(-116);
+            }
+        } else if !self.suspended.complete() {
             return Err(-116);
         }
         Ok(())
@@ -358,6 +405,40 @@ impl Observation {
         Ok(self.active.complete())
     }
 
+    pub(super) fn resident_id(&self) -> Result<Identity, i32> {
+        self.active_internal
+            .as_ref()
+            .and_then(Snapshot::resident)
+            .ok_or(-116)
+    }
+
+    // One descriptor, no wrap. Two leading BAR1 samples triggered the
+    // only L2 operation. Only the next two periodic brackets may qualify.
+    pub(super) fn candidate(&self, poll: u32) -> Result<(Identity, u32), i32> {
+        if !matches!(poll, 4 | 8)
+            || self.last_poll != poll
+            || self.count != poll.ilog2() + 1
+            || self.leads != self.count
+            || self.signal_ns > self.bar1_ns
+            || self.bar1_ns > self.first_lead_ns
+            || self.first_lead_ns > self.last_ns
+            || self.pramin_ns != UNSEEN
+            || self.convergence_ns != UNSEEN
+            || self.changes != 0
+            || self.differences != 0xd
+            || self.first_window != self.last_window
+            || self.transitions != 0
+            || self.pending != 0
+            || self.l2.words() != [2, 7, 8]
+            || !self.active.split()
+            || self.wait_expired
+            || self.resident.token != 0
+        {
+            return Err(-116);
+        }
+        Ok((self.resident_id()?, self.last_ns))
+    }
+
     pub(super) fn at_end(&self, end: u32) -> bool {
         self.pointers == [end; 2]
     }
@@ -416,5 +497,6 @@ impl Observation {
         if let Some(suspended) = &self.suspended_internal {
             suspended.report(0x714, self.last_poll, &mut note);
         }
+        self.resident.report(&mut note);
     }
 }

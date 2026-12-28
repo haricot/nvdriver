@@ -121,6 +121,13 @@ module_param(gp104_rm_userd_l2, bool, 0400);
 MODULE_PARM_DESC(gp104_rm_userd_l2,
     "Laboratory only, allow one GPU-wide L2 clean and invalidate for a USERD visibility mismatch with gp104_rm_execute");
 
+/* This opt-in changes neither the bootstrap mode nor the published PCI
+ * owner. The normal execution profile still requires active USERD agreement. */
+static bool gp104_rm_resident_end;
+module_param(gp104_rm_resident_end, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_resident_end,
+    "Laboratory only, require resident channel evidence for deferred USERD comparison with gp104_rm_execute");
+
 static bool gp104_display_handoff;
 module_param(gp104_display_handoff, bool, 0400);
 MODULE_PARM_DESC(gp104_display_handoff,
@@ -950,7 +957,7 @@ static int nv_rs_probe_admitted(struct pci_dev *pdev)
 #ifndef NV_RS_PCI_TEST_EDU
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev);
 
-static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
+static bool gp104_other_parameters(bool runtime)
 {
     return gp104_display_handoff != runtime || gp104_pmu_observe || gp104_retained_console ||
            gp104_schedule_window || gp104_nvdec_observe || gp104_nvdec_capacity ||
@@ -961,13 +968,19 @@ static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
            gp104_surface_observe || nv_rs_runtime_engines() != runtime || nv_rs_live_pci_irq() ||
            nv_rs_gp104_cold_topology() || nv_rs_gp104_protection_diagnostic() ||
            nv_rs_pascal_cold_post_unverified() || nv_rs_hardware_inventory() ||
-           nv_rs_bringup_level() || nv_rs_bringup_bar1() ||
+           nv_rs_bringup_level() || nv_rs_bringup_bar1();
+}
+
+static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
+{
+    return gp104_other_parameters(runtime) ||
            nv_rs_gpu_pm_quarantine_state(nv_rs_pdev_gpu_id(pdev)) != NV_RS_PM_QUARANTINE_NONE;
 }
 
 static bool gp104_competing_paths(struct pci_dev *pdev)
 {
-    return gp104_rm_userd_l2 || gp104_rm_shared_ce || gp104_rm_execute || gp104_rm_pfifo ||
+    return gp104_rm_resident_end || gp104_rm_userd_l2 || gp104_rm_shared_ce ||
+           gp104_rm_execute || gp104_rm_pfifo ||
            gp104_rm_hold_gr || gp104_rm_test_extension || gp104_rm_reserve_compute ||
            nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime() ||
            gp104_other_paths(pdev, false);
@@ -982,6 +995,22 @@ static unsigned int gp104_initial_mode(void)
            (gp104_rm_execute ? 16u : 0u);
 }
 #endif
+
+/* Immutable parameter policy only. The caller must independently own the
+ * device and validate the current private channel and drain generation. */
+bool nv_rs_gp104_rm_resident_end(void)
+{
+#ifdef NV_RS_PCI_TEST_EDU
+    return false;
+#else
+    return gp104_rm_resident_end && gp104_rm_execute && gp104_rm_shared_ce &&
+           gp104_rm_userd_l2 && gp104_rm_pfifo && gp104_rm_hold_gr &&
+           gp104_rm_reserve_compute && !gp104_rm_test_extension && gp104_rm_initial &&
+           nv_rs_gp104_rm_runtime() && !nv_rs_gp104_rm_attach_check() &&
+           pci_target && !strcmp(pci_target, "0000:01:00.0") &&
+           !nv_rs_pci_resizable_bar_enabled() && !gp104_other_parameters(true);
+#endif
+}
 
 #include "gp104_compute_probe.h"
 
@@ -1002,7 +1031,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     error = nv_rs_probe_admitted(pdev);
     if (error) return error;
-    if (gp104_rm_shared_ce != gp104_rm_execute ||
+    if ((gp104_rm_resident_end && !nv_rs_gp104_rm_resident_end()) ||
+        gp104_rm_shared_ce != gp104_rm_execute ||
         gp104_rm_userd_l2 != gp104_rm_execute ||
         (gp104_rm_execute && !gp104_rm_pfifo) ||
         (gp104_rm_pfifo && !gp104_rm_hold_gr) ||
