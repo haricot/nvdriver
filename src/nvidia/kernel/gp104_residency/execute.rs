@@ -2,8 +2,8 @@
 //! A single host-class release on the private Pascal channel. No external
 //! command, VA, mapping, channel or scheduling bit is accepted.
 use super::{
-    clear, view, Channels, Engine, List, LiveEngine, Probe, RunlistChannel, Step, FIFO_VA, PAGE,
-    RING_BYTES, SCHED_DISABLE_REG,
+    clear, pfifo_probe::TargetPoint, view, Channels, Engine, List, LiveEngine, Probe,
+    RunlistChannel, Step, FIFO_VA, PAGE, RING_BYTES, SCHED_DISABLE_REG,
 };
 use nv_rs_core::{
     channels::{GpEntry, HostFormat},
@@ -46,7 +46,7 @@ fn descriptor() -> Result<u64, i32> {
 }
 
 pub(super) struct Command {
-    start: u64,
+    pub(super) start: u64,
     userd: u64,
     token: u32,
 }
@@ -391,6 +391,9 @@ impl Command {
         if p.userd.wait_expired {
             return Err(-110);
         }
+        if p.userd.resident.token != 0 {
+            p.target.observe(e, self.start, TargetPoint::Suspended)?;
+        }
         self.parked_window(e, loaded, p)?;
         Ok(())
     }
@@ -518,7 +521,7 @@ impl Command {
         if saved != [0; 3] && saved != [1, END_LOW, END_LOW] {
             return Err(-116);
         }
-        Ok(())
+        p.target.observe(e, self.start, TargetPoint::Evicted)
     }
 
     // Called only after preemption, two idle PBDMAs, unbind, the full
@@ -539,6 +542,7 @@ impl Command {
                 return Err(-116);
             }
             p.userd.resident.drained = Some(super::pbdma_observation::saved(e, self.userd)?);
+            p.target.observe(e, self.start, TargetPoint::Drained)?;
         }
         p.userd.withdrawn(e, self.userd)?;
         let retired = self.sample(e, p, None)?;

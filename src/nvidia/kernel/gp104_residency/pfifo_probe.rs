@@ -68,6 +68,55 @@ pub(crate) enum Step {
     EngineStopped = 58,
 }
 
+// The initial TARGET == 0 check precedes scheduling. These five samples
+// track the backing image only. Never infer the contents of a live PBDMA
+// register or permit retirement from the value of an observation.
+#[derive(Default)]
+pub(super) struct Target {
+    words: [u32; 5],
+    count: u8,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(super) enum TargetPoint {
+    Suspended,
+    Preempted,
+    Evicted,
+    BeforeDrain,
+    Drained,
+}
+
+impl Target {
+    // Command::prepare pinned this instance two pages above the private
+    // push allocation. The worker holds its exclusive ticket throughout,
+    // including after INST is unbound. Never follow a new CCSR pointer.
+    #[inline(never)]
+    pub(super) fn observe(
+        &mut self,
+        e: &LiveEngine,
+        start: u64,
+        point: TargetPoint,
+    ) -> Result<(), i32> {
+        let instance = start.checked_add(2 * super::PAGE).ok_or(-116)?;
+        if instance != 0x1_fe21_c000
+            || start != e.vram_cursor
+            || start < e.vram_floor
+            || e.pt_quiescence_unconfirmed()
+            || self.count != point as u8
+        {
+            return Err(-116);
+        }
+        let value = e
+            .pramin_read32_checked(instance + 0xac)
+            .filter(|&word| word != u32::MAX)
+            .ok_or(-5)?;
+        self.words[point as usize] = value;
+        self.count += 1;
+        Ok(())
+    }
+}
+
 pub(crate) struct Probe {
     pub step: Step,
     pub sample: Option<(u32, u32)>,
@@ -81,6 +130,7 @@ pub(crate) struct Probe {
     pub(crate) execution: Option<[u32; 12]>,
     pub(super) progress: Option<[u32; 4]>,
     pub(super) image: Option<Failure>,
+    pub(super) target: Target,
 }
 
 impl Probe {
@@ -98,6 +148,7 @@ impl Probe {
             execution: None,
             progress: None,
             image: None,
+            target: Target::default(),
         }
     }
 
@@ -145,9 +196,20 @@ impl Probe {
     pub(crate) fn report_fifo(&self, mut note: impl FnMut(u16, u32)) {
         self.fifo.report(&mut note);
         self.engines.report(&mut note);
-        self.userd.report(note);
+        self.userd.report(&mut note);
+        // Only publish a complete series after Command::finish. A partial
+        // series has no implicit zeroes and never replaces an earlier error.
+        if usize::from(self.target.count) == self.target.words.len()
+            && self.execution.as_ref().is_some_and(|proof| proof[11] != 0)
+        {
+            for (index, &word) in self.target.words.iter().enumerate() {
+                note(0x733 + index as u16, word);
+            }
+        }
     }
 
+    // Keep diagnostic temporaries out of the frame holding the probe.
+    #[inline(never)]
     pub(crate) fn report(&self, mut note: impl FnMut(u16, u32)) {
         note(0x643, self.step as u32);
         if let Some(f) = self

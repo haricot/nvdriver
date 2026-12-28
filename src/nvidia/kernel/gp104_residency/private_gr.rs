@@ -662,12 +662,19 @@ fn publish_parked(
         slot::SlotCheck::AfterPreempt,
         &mut probe.sample,
     )?;
+    let resident = probe.userd.resident.token != 0;
+    if resident {
+        probe.target.observe(
+            e,
+            command.ok_or(-116)?.0.start,
+            pfifo_probe::TargetPoint::Preempted,
+        )?;
+    }
     let (empty, second) = switch(e, loaded, None, probe)?;
     probe.step = Step::IdlePbdma;
     // The usual path checks once. On the resident path enclose the
     // RAMFC read in two full idle checks, preserving a zero CCSR once
     // observed. A failed check leaves INST and the allocation pinned.
-    let resident = probe.userd.resident.token != 0;
     for pass in 0..=u8::from(resident) {
         parked(e, probe)?;
         if resident {
@@ -863,6 +870,13 @@ fn with_table(
     probe.step = Step::RoutesAfter;
     slot::check_parked_routes(e)?;
     probe.step = Step::CheckAndDrain;
+    if probe.userd.resident.token != 0 {
+        probe.target.observe(
+            e,
+            command.as_ref().ok_or(-116)?.start,
+            pfifo_probe::TargetPoint::BeforeDrain,
+        )?;
+    }
     verify(e, Boundary::Withdrawn)?;
     if let Some(cmd) = &command {
         cmd.finish(e, t, ring, probe)?;

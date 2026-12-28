@@ -14642,6 +14642,7 @@ mod tests {
         fail_gr_cur_ctx_read: bool,
         forward_pci_command: bool,
         fail_sysmem_flush_write_val: Option<u32>,
+        fail_read_skip: usize,
     }
 
     impl MockPramin {
@@ -14686,6 +14687,7 @@ mod tests {
                 skip_fail_write_hits: 0,
                 fail_read_phys: None,
                 fail_read_remaining: 0,
+                fail_read_skip: 0,
                 ones_read_phys: None,
                 ones_read_skip: 0,
                 ones_read_remaining: 0,
@@ -14862,8 +14864,12 @@ mod tests {
                 let phys = (u64::from(self.win) << 16) + (offset - PRAMIN_BASE);
                 if let Some(target) = self.fail_read_phys {
                     if (phys == target || phys == target + 4) && self.fail_read_remaining > 0 {
-                        self.fail_read_remaining -= 1;
-                        return Err(status::INVALID_STATE);
+                        if self.fail_read_skip != 0 {
+                            self.fail_read_skip -= 1;
+                        } else {
+                            self.fail_read_remaining -= 1;
+                            return Err(status::INVALID_STATE);
+                        }
                     }
                 }
                 if let Some(target) = self.ones_read_phys {

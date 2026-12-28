@@ -177,6 +177,10 @@ def resident_observations(token, *, eviction=(0, 0, 0), final=END_COUNTERS):
     return [restore_note(0x728 + j, value) for j, value in enumerate(words)]
 
 
+def target_observations(*words):
+    return [restore_note(0x733 + j, value) for j, value in enumerate(words)]
+
+
 def image_error(zone, kind, offset=0, address=0, expected=0, actual=0):
     words = [zone, kind, offset]
     for pair in (address, expected, actual):
@@ -784,6 +788,51 @@ class RuntimeReport(unittest.TestCase):
             changed[i] = restore_note(0x728 + i, 1)
             result = self.fifo_refusal(resident_samples(token, engines=8, retired=0) + changed, stage=30)
             self.assertNotIn("RM_PFIFO_RC", result)
+
+    def test_resident_target_samples_preserve_the_independent_image_verdict(self):
+        # Reproduce the final INSTANCE mismatch with synthetic earlier
+        # reads. The point of change is unknown in pre-TARGET archives.
+        token = 0x5a2becd3
+        samples = resident_samples(token) + resident_observations(token, eviction=END_COUNTERS)
+        mismatch = image_error(8, 1, 0xac, 0x1fe21c0ac, 0, 0x03000000)
+        baseline = self.fifo_refusal(mismatch + samples, stage=35, rc=-116)
+        self.assertEqual(baseline["RM_PFIFO_IMAGE_LU"], "03000000")
+        self.assertEqual(baseline["RM_QUARANTAINE"], "OUI")
+        self.assertEqual(baseline["RM_RESTITUTION"], "NON_CONFIRMEE")
+        phases = ("SUSPENDU", "APRES_PREEMPTION", "APRES_EVICTION", "AVANT_DRAINAGE", "APRES_DRAINAGE")
+        for words in ((0, 0, 0x03000000, 0x03000000, 0x03000000), (0,) * 5,
+                      (0, 1, 0x1234, 0x89abcdef, 0xfffffffe)):
+            result = self.fifo_refusal(mismatch + samples + target_observations(*words), stage=35, rc=-116)
+            for name, value in zip(phases, words):
+                self.assertEqual(result.pop("RM_PFIFO_TARGET_" + name), f"{value:08x}")
+            self.assertEqual(result, baseline)
+
+    def test_resident_target_trace_requires_all_readings_and_the_complete_drain(self):
+        token = 0x513da229
+        trace = target_observations(0, 0, 0, 0, 0)
+        lines = self.resident_log(token)
+        end = lines.index(restore_note(0x624, 0x801fe221))
+        archived, ok = self.pfifo_verdict(lines, execute=True)
+        self.assertTrue(ok)
+        expected = dict(archived)
+        for name in ("SUSPENDU", "APRES_PREEMPTION", "APRES_EVICTION", "AVANT_DRAINAGE", "APRES_DRAINAGE"):
+            expected["RM_PFIFO_TARGET_" + name] = "00000000"
+        self.assertEqual(self.pfifo_verdict(lines[:end] + trace + lines[end:], execute=True), (expected, True))
+        samples = resident_samples(token) + resident_observations(token)
+        for j, row in enumerate(trace):
+            for replacement in ([], [row, row], [trace[(j + 1) % 5]], [restore_note(0x733 + j, -1)]):
+                bad = trace[:j] + replacement + trace[j+1:]
+                with self.subTest(index=j, replacement=replacement):
+                    self.assertFalse(self.pfifo_verdict(lines[:end] + bad + lines[end:], execute=True)[1])
+                    self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(samples + bad, stage=35, rc=-116))
+        for log in (self.execute_log(), self.resident_log(final=None), self.resident_log(final=(1, 0, 0))):
+            i = log.index(restore_note(0x624, 0x801fe221))
+            self.assertFalse(self.pfifo_verdict(log[:i] + trace + log[i:], execute=True)[1])
+        for i in (end - 1, end + 1, len(lines)):
+            self.assertFalse(self.pfifo_verdict(lines[:i] + trace + lines[i:], execute=True)[1])
+        for stage, group in ((34, resident_samples(token, retired=0) + resident_observations(token, final=None)),
+                             (51, samples), (35, resident_samples(token))):
+            self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(group + trace, stage=stage, rc=-116))
 
     def test_private_image_first_failure_is_separate_from_the_verified_packet(self):
         token = 0x513da229

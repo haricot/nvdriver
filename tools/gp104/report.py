@@ -2341,6 +2341,8 @@ RM_RETIRE_KEYS = range(0x6d1, 0x6e4)
 RM_INTERNAL_ACTIVE = range(0x700, 0x714)
 RM_INTERNAL_SUSPENDED = range(0x714, 0x728)
 RM_RESIDENT_KEYS = range(0x728, 0x733)
+RM_TARGET_KEYS = tuple(range(0x733, 0x738))
+RM_TARGET_FIELDS = ("SUSPENDU", "APRES_PREEMPTION", "APRES_EVICTION", "AVANT_DRAINAGE", "APRES_DRAINAGE")
 RM_USERD_END = (1, 1, 0x00402030, 0x00402030)
 RM_RESIDENT_VIEWS = ((0, 1, 0, 0), RM_USERD_END, (0, 1, 0, 0))
 RM_COUNTERS_END = (RM_USERD_END[0], *RM_USERD_END[2:])
@@ -2794,6 +2796,12 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
         return {}
     split = keys.index(0x700) if 0x700 in keys else len(keys)
     keys, internal = keys[:split], keys[split:]
+    # Newer modules append the five raw RAMFC_TARGET readings only once
+    # erasure has completed. They never substitute for the resident proof
+    # or the separate check of the final image at INSTANCE + 0xac.
+    target = internal[-len(RM_TARGET_KEYS):] == RM_TARGET_KEYS
+    if target:
+        internal = internal[:-len(RM_TARGET_KEYS)]
     resident = internal[-len(RM_RESIDENT_KEYS):] == tuple(RM_RESIDENT_KEYS)
     if resident:
         internal = internal[:-len(RM_RESIDENT_KEYS)]
@@ -2803,6 +2811,9 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
     with_views = (*with_l2, *RM_VIEW_KEYS)
     has_retirement = keys == (*with_views, *RM_RETIRE_KEYS)
     has_views = has_retirement or (stage is not None and keys == with_views)
+    if target and (not resident or not has_retirement or (stage is not None and not 35 <= stage <= 42)
+                   or any(values[k] == 0xffffffff for k in RM_TARGET_KEYS)):
+        return None
     if ((internal and not has_views) or (resident and (not internal or not has_views))
             or not (has_views or legacy or (stage is not None and keys in (pair, with_l2)))
             or fifo_size < 14 or engine_size < 6
@@ -2850,6 +2861,9 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
         if detail is None:
             return None
         fields.update(detail)
+    if target:
+        fields.update((f"RM_PFIFO_TARGET_{name}", f"{values[k]:08x}")
+                      for name, k in zip(RM_TARGET_FIELDS, RM_TARGET_KEYS))
     return fields
 
 
@@ -3105,6 +3119,9 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
     resident = execute and len(rows) > position and rows[position].startswith("bringup note 4c520728 ")
     if resident:
         observations = (*observations, *RM_RESIDENT_KEYS)
+        position += len(RM_RESIDENT_KEYS)
+        if len(rows) > position and rows[position].startswith("bringup note 4c520733 "):
+            observations = (*observations, *RM_TARGET_KEYS)
     execution = (*RM_EXEC_KEYS, *observations) if execute else ()
     keys = (*before_save, *channel, *execution, *after_save)
     words = {}

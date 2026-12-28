@@ -194,6 +194,7 @@ fn gp104_resident_private_execute_resident_end_requires_drain_and_full_writeback
             None,
         );
         let token = p.execution.unwrap()[5];
+        assert_eq!(target_notes(&p), [0; 5]);
         let views = userd_notes(&p);
         assert_eq!(&views[..2], &[4, 8]);
         assert_eq!(&views[18..23], &[2, 7, 8, 0xd, 0]);
@@ -264,6 +265,9 @@ fn gp104_resident_private_execute_resident_end_first_image_error() {
                 } else {
                     // A second read would consume the remaining fault.
                     io.fail_read_phys = Some(address);
+                    // Skip the new post-drain observation to inject the
+                    // original failure at the final comparison itself.
+                    io.fail_read_skip = usize::from(area == 8 && offset == 0xac);
                     io.fail_read_remaining = 2;
                     pair.set((if kind == 4 { 0 } else { original }, 0));
                 }
@@ -354,7 +358,7 @@ fn gp104_resident_private_execute_resident_end_reports_pte_va_and_both_halves() 
 fn resident_notes(p: &PrivateProbe) -> Vec<u32> {
     let mut notes = Vec::new();
     p.report_fifo(|key, word| {
-        if key >= 0x728 {
+        if (0x728..=0x732).contains(&key) {
             assert_eq!(usize::from(key), 0x728 + notes.len());
             notes.push(word);
         }
@@ -584,4 +588,85 @@ fn gp104_resident_private_execute_resident_end_last_deadline_check_vetoes_preemp
     assert!(userd_notes(&p)[5] < 50_000_000);
     assert_eq!(&internal_notes(&p)[..20], &internal_notes(&p)[20..]);
     assert_eq!(&retirement_notes(&p)[4..7], &[0; 3]);
+}
+
+fn target_notes(p: &PrivateProbe) -> Vec<u32> {
+    let mut notes = Vec::new();
+    p.report_fifo(|key, word| {
+        if key >= 0x733 {
+            assert_eq!(usize::from(key), 0x733 + notes.len());
+            notes.push(word);
+        }
+    });
+    notes
+}
+
+#[test]
+fn gp104_resident_private_execute_resident_end_target_tracks_the_pinned_instance() {
+    // Distinct writes model the five observation boundaries. Keep the
+    // fxTIaEDy word through erasure. It MUST still veto release.
+    const TARGET: u64 = RESIDENT_INSTANCE + 0xac;
+    let p = resident_cycle(
+        1_000,
+        |io| {
+            io.private_schedule = Some(|io, mask| {
+                resident_schedule(io, mask);
+                if mask == 0x7f {
+                    io.vram.insert(TARGET, 1);
+                }
+            });
+            io.ccsr_effect = Some(|io, reg, value| {
+                private_ccsr(io, reg, value);
+                if reg == 0x800004 && value & 0x800 != 0 {
+                    io.vram.insert(TARGET, 2);
+                }
+                if (reg, value) == (0x800000, 0) {
+                    io.vram.insert(TARGET, 4);
+                }
+            });
+            io.pfifo_effect = Some(|io, reg, value| {
+                resident_evict_saved(io, reg, value);
+                if (reg, value) == (0x2274, 0) {
+                    io.vram.insert(TARGET, 3);
+                }
+            });
+        },
+        |io| {
+            resident_writeback(io);
+            io.vram.insert(TARGET, 0x03000000);
+            Ok(())
+        },
+        Some((35, -116)),
+    );
+    assert_eq!(target_notes(&p), [1, 2, 3, 4, 0x03000000]);
+    let mut notes = Vec::new();
+    p.report(|k, v| notes.push((k, v)));
+    assert_eq!(notes[0], (0x643, 35));
+    assert_eq!(notes[1], (0x647, 8));
+    assert_eq!(notes[3], (0x649, 0xac));
+    assert_eq!(notes[4], (0x64a, TARGET as u32));
+    assert_eq!(notes[8], (0x64e, 0x03000000));
+}
+
+#[test]
+fn gp104_resident_private_execute_resident_end_target_read_fault_vetoes_erase() {
+    for unavailable in [false, true] {
+        let p = resident_cycle(
+            1_000,
+            |io| io.pfifo_effect = Some(resident_evict_saved),
+            |io| {
+                resident_writeback(io);
+                if unavailable {
+                    io.fail_read_phys = Some(RESIDENT_INSTANCE + 0xac);
+                    io.fail_read_remaining = 1;
+                } else {
+                    io.vram.insert(RESIDENT_INSTANCE + 0xac, u32::MAX);
+                }
+                Ok(())
+            },
+            Some((50, -5)),
+        );
+        assert!(target_notes(&p).is_empty());
+        assert_eq!(retirement_notes(&p)[5], 1);
+    }
 }

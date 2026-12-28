@@ -4,7 +4,7 @@
 fn internal_notes(p: &PrivateProbe) -> Vec<u32> {
     let mut notes = Vec::new();
     p.report_fifo(|key, word| {
-        if key >= 0x700 {
+        if (0x700..=0x732).contains(&key) {
             assert_eq!(key as usize, 0x700 + notes.len());
             notes.push(word);
         }
