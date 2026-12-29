@@ -2343,9 +2343,26 @@ RM_INTERNAL_SUSPENDED = range(0x714, 0x728)
 RM_RESIDENT_KEYS = range(0x728, 0x733)
 RM_TARGET_KEYS = tuple(range(0x733, 0x738))
 RM_TARGET_FIELDS = ("SUSPENDU", "APRES_PREEMPTION", "APRES_EVICTION", "AVANT_DRAINAGE", "APRES_DRAINAGE")
+RM_CE_COPY_KEYS = tuple(range(0x740, 0x74c))
 RM_USERD_END = (1, 1, 0x00402030, 0x00402030)
 RM_RESIDENT_VIEWS = ((0, 1, 0, 0), RM_USERD_END, (0, 1, 0, 0))
 RM_COUNTERS_END = (RM_USERD_END[0], *RM_USERD_END[2:])
+RM_CE_COPY_END_LOW = 0x0040209c
+RM_CE_COPY_USERD_END = (1, 1, RM_CE_COPY_END_LOW, RM_CE_COPY_END_LOW)
+RM_CE_COPY_RESIDENT_VIEWS = ((0, 1, 0, 0), RM_CE_COPY_USERD_END, (0, 1, 0, 0))
+RM_CE_COPY_COUNTERS_END = (RM_CE_COPY_USERD_END[0], *RM_CE_COPY_USERD_END[2:])
+
+
+def rm_userd_end(ce_copy=False):
+    return RM_CE_COPY_USERD_END if ce_copy else RM_USERD_END
+
+
+def rm_resident_views(ce_copy=False):
+    return RM_CE_COPY_RESIDENT_VIEWS if ce_copy else RM_RESIDENT_VIEWS
+
+
+def rm_counters_end(ce_copy=False):
+    return RM_CE_COPY_COUNTERS_END if ce_copy else RM_COUNTERS_END
 RM_L2_STEPS = ("NON_TENTEE", "VERIFICATION_TRADUCTION", "BARRIERE", "TOPOLOGIE",
                "NETTOYAGE", "INVALIDATION", "RELECTURE_TRADUCTION", "TERMINEE")
 RM_USERD_FIELDS = (
@@ -2499,7 +2516,7 @@ def rm_bar1_observations(values, stage, *, resident=False):
                 RM_PFIFO_PRAMIN_FENETRE_DERNIERE=word(window), RM_PFIFO_USERD_DIVERGENCE=state)
 
 
-def rm_l2_observations(values, stage, *, resident=False):
+def rm_l2_observations(values, stage, *, resident=False, ce_copy=False):
     """A completed L2 operation still needs a fresh, independent USERD comparison."""
     poll, phase, ltc = (values[k] for k in RM_L2_KEYS)
     if phase >= len(RM_L2_STEPS) or bool(poll) != bool(phase) or ltc != (8 if phase >= 4 else 0):
@@ -2522,7 +2539,8 @@ def rm_l2_observations(values, stage, *, resident=False):
         if phase < 7 and (stage not in (48, 49, 55) or last != poll):
             return None
         # Preserve evidence of a pointer regression on a later refusal.
-        if (stage is None or last == poll) and (get != 0x00402030 or put != get):
+        end_low = RM_CE_COPY_END_LOW if ce_copy else 0x00402030
+        if (stage is None or last == poll) and (get != end_low or put != get):
             return None
         if last == poll and (stage is None or (before, via_bar1, after) != (0, 1, 0)
                              or (phase < 7 and pramin != 0xffffffff)):
@@ -2556,7 +2574,7 @@ def rm_userd_bracket(fields, phase, views):
     return True
 
 
-def rm_retirement_observations(values, stage, fields):
+def rm_retirement_observations(values, stage, fields, *, ce_copy=False):
     """A complete parked image cannot promote an expired wait or prove withdrawal."""
     token, park, first, last, eligible, retired, signal, *words = (values[k] for k in RM_RETIRE_KEYS)
     if (token & 0x80000001 != 1 or values.get(0x663, token) != token
@@ -2588,7 +2606,7 @@ def rm_retirement_observations(values, stage, fields):
         if not rm_userd_bracket(fields, "RETIRE", views):
             return False
         # The final signal is sampled only after all three views match.
-        if retired >= 3 and views != (RM_USERD_END,) * 3:
+        if retired >= 3 and views != (rm_userd_end(ce_copy),) * 3:
             return False
         if retired == 4 and signal != token:
             return False
@@ -2654,8 +2672,10 @@ def rm_internal_observations(fields, phase, values, keys, views):
     return True
 
 
-def rm_resident_observations(values, stage, fields):
+def rm_resident_observations(values, stage, fields, *, ce_copy=False):
     """Authorize only the dedicated two-sample path, with separate RAMFC readbacks."""
+    userd_end = rm_userd_end(ce_copy)
+    counters_end = rm_counters_end(ce_copy)
     poll, timestamp, token, evicted, *rest = (values[k] for k in RM_RESIDENT_KEYS)
     eviction, drained, final = tuple(rest[:3]), rest[3], tuple(rest[4:])
     samples, last, signal, pramin, bar1, elapsed, _, _, _, transitions = (values[k] for k in RM_USERD_KEYS)
@@ -2665,7 +2685,7 @@ def rm_resident_observations(values, stage, fields):
     if ((samples, last, poll, gaps, transitions, pending) != (4, 8, 4, 4, 0, 0)
             or not signal <= bar1 <= first <= timestamp <= elapsed < 50_000_000
             or first_window != window
-            or (pramin, converged) != (0xffffffff, 0xffffffff) or (get, put) != RM_USERD_END[2:]
+            or (pramin, converged) != (0xffffffff, 0xffffffff) or (get, put) != userd_end[2:]
             or tuple(values[k] for k in RM_L2_KEYS) != (2, 7, 8)
             or (values[0x6b6], values[0x6b7]) != (0xd, 0)
             or token & 0x80000001 != 1 or any(values.get(k, token) != token for k in (0x655, 0x663, 0x6d1))
@@ -2680,7 +2700,7 @@ def rm_resident_observations(values, stage, fields):
         return (fields[f"RM_PFIFO_INTERNE_{phase}_CANAL_0"] == "PBDMA0"
                 and values[ccsr] == 3 and values[ccsr + 4] == RM_PFIFO_LOADED[1]
                 and (values[ccsr + 1], values[ccsr + 2]) == (values[keys[2]], values[keys[4]])
-                and tuple(values[k] for k in keys[6:9]) == RM_COUNTERS_END
+                and tuple(values[k] for k in keys[6:9]) == counters_end
                 and not any(values[k] for k in keys[12:15]))
 
     if not resident_lane("ACTIF", RM_INTERNAL_ACTIVE, 0x679):
@@ -2711,9 +2731,9 @@ def rm_resident_observations(values, stage, fields):
             or 0xffffffff in (*eviction, *final)
             or (not evicted and any(eviction)) or (not drained and any(final))
             or (stage != 30 and evicted != int(past_eviction))
-            or (past_eviction and eviction not in ((0, 0, 0), RM_COUNTERS_END))
+            or (past_eviction and eviction not in ((0, 0, 0), counters_end))
             or (retired != 1 and drained != int(retired >= 2))
-            or (retired == 4 and final != RM_COUNTERS_END)):
+            or (retired == 4 and final != counters_end)):
         return False
 
     def triplet(read, words):
@@ -2727,7 +2747,7 @@ def rm_resident_observations(values, stage, fields):
     return True
 
 
-def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, internal, *, resident=False):
+def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, internal, *, resident=False, ce_copy=False):
     """Keep the post-suspension observation separate from every in-budget witness."""
     gaps, transitions, *words = (values[k] for k in RM_VIEW_KEYS)
     active = tuple(tuple(words[i:i+4]) for i in (0, 4, 8))
@@ -2746,7 +2766,7 @@ def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, intern
         return None
     # A timeout can still be followed by a diagnostic read. If suspension
     # itself fails, a read was only possible after in-budget agreement.
-    target = RM_RESIDENT_VIEWS if resident else (RM_USERD_END,) * 3
+    target = rm_resident_views(ce_copy) if resident else (rm_userd_end(ce_copy),) * 3
     if stage == 49 and started and active != target:
         return None
     # Keep both brackets bound to the same mode through preemption.
@@ -2773,7 +2793,7 @@ def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, intern
                   RM_PFIFO_USERD_SUSPENSION=("NON_TENTEE", "TERMINEE", "LECTURE_REFUSEE")[state])
     if (not rm_userd_bracket(fields, "ACTIF", active)
             or (state == 1 and not rm_userd_bracket(fields, "SUSPENDU", suspended))
-            or (has_retirement and not rm_retirement_observations(values, stage, fields))):
+            or (has_retirement and not rm_retirement_observations(values, stage, fields, ce_copy=ce_copy))):
         return None
     # Old refusals may predate the internal observations. A new record
     # must cover exactly the USERD brackets that were read completely.
@@ -2784,7 +2804,7 @@ def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, intern
                 or (state == 1 and not rm_internal_observations(
                     fields, "SUSPENDU", values, RM_INTERNAL_SUSPENDED, suspended))):
             return None
-    if resident and (active != target or not rm_resident_observations(values, stage, fields)):
+    if resident and (active != target or not rm_resident_observations(values, stage, fields, ce_copy=ce_copy)):
         return None
     return fields
 
@@ -2799,6 +2819,9 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
     # Newer modules append the five raw RAMFC_TARGET readings only once
     # erasure has completed. They never substitute for the resident proof
     # or the separate check of the final image at INSTANCE + 0xac.
+    ce_copy = internal[-len(RM_CE_COPY_KEYS):] == RM_CE_COPY_KEYS
+    if ce_copy:
+        internal = internal[:-len(RM_CE_COPY_KEYS)]
     target = internal[-len(RM_TARGET_KEYS):] == RM_TARGET_KEYS
     if target:
         internal = internal[:-len(RM_TARGET_KEYS)]
@@ -2811,6 +2834,14 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
     with_views = (*with_l2, *RM_VIEW_KEYS)
     has_retirement = keys == (*with_views, *RM_RETIRE_KEYS)
     has_views = has_retirement or (stage is not None and keys == with_views)
+    if ce_copy and (not target or not resident or not has_retirement
+                    or (values[0x740] & 1) == 0
+                    or _pri_bad(values[0x740]) or _pri_bad(values[0x741]) or _pri_bad(values[0x742])
+                    or values[0x743] not in (0, 1)
+                    or values[0x744] != 1024 or values[0x746] != 1024
+                    or values[0x748] != 0 or values[0x749] != 0
+                    or values[0x74a] != 0 or values[0x74b] != 0):
+        return None
     if target and (not resident or not has_retirement or (stage is not None and not 35 <= stage <= 42)
                    or any(values[k] == 0xffffffff for k in RM_TARGET_KEYS)):
         return None
@@ -2851,19 +2882,33 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
             return None
         fields.update(detail)
     if keys == with_l2 or has_views:
-        detail = rm_l2_observations(values, wait_stage, resident=resident)
+        detail = rm_l2_observations(values, wait_stage, resident=resident, ce_copy=ce_copy)
         if detail is None:
             return None
         fields.update(detail)
     if has_views:
         detail = rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, internal,
-                                resident=resident)
+                                resident=resident, ce_copy=ce_copy)
         if detail is None:
             return None
         fields.update(detail)
     if target:
         fields.update((f"RM_PFIFO_TARGET_{name}", f"{values[k]:08x}")
                       for name, k in zip(RM_TARGET_FIELDS, RM_TARGET_KEYS))
+    if ce_copy:
+        fields.update(
+            RM_CE_COPY="PASS",
+            RM_CE_PCE_MAP=f"{values[0x740]:08x}",
+            RM_CE_PCE2LCE_INITIAL=f"{values[0x741]:08x}",
+            RM_CE_GRCE_INITIAL=f"{values[0x742]:08x}",
+            RM_CE_MAPPING_APPLIQUE=int(values[0x743]),
+            RM_CE_COPY_DST0_MOTS=int(values[0x744]),
+            RM_CE_COPY_DST0_CHECKSUM=f"{values[0x745]:08x}",
+            RM_CE_COPY_DST1_MOTS=int(values[0x746]),
+            RM_CE_COPY_DST1_CHECKSUM=f"{values[0x747]:08x}",
+            RM_CE_LAUNCHERR=f"{values[0x748]:08x} {values[0x749]:08x}",
+            RM_CE_INTR_FINAL=f"{values[0x74a]:08x} {values[0x74b]:08x}",
+        )
     return fields
 
 
@@ -3122,6 +3167,10 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
         position += len(RM_RESIDENT_KEYS)
         if len(rows) > position and rows[position].startswith("bringup note 4c520733 "):
             observations = (*observations, *RM_TARGET_KEYS)
+            position += len(RM_TARGET_KEYS)
+            if len(rows) > position and rows[position].startswith("bringup note 4c520740 "):
+                observations = (*observations, *RM_CE_COPY_KEYS)
+    ce_copy = resident and (0x740 in observations)
     execution = (*RM_EXEC_KEYS, *observations) if execute else ()
     keys = (*before_save, *channel, *execution, *after_save)
     words = {}
@@ -3159,7 +3208,8 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
             # A single submission with a fresh VRAM signal, checked while
             # list 0 alone runs and again after withdrawal and PCI drain.
             token = words[0x655]
-            expected = (0x1fe21a, 0x1fe21b, 0, 0, 0, token, 1, 0x7e, 0 if resident else 1, token, 0x7f, token)
+            push_page, signal_page = (0x1fe216, 0x1fe217) if ce_copy else (0x1fe21a, 0x1fe21b)
+            expected = (push_page, signal_page, 0, 0, 0, token, 1, 0x7e, 0 if resident else 1, token, 0x7f, token)
             if token & 0x80000001 != 1 or tuple(words[k] for k in RM_EXEC_KEYS) != expected:
                 return None
         if execute and key == observations[-1]:
@@ -3182,7 +3232,9 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
                   RM_GR_ATTRIB_PHYS=f"{attrib << 12:#x}", RM_GR_INSTANCE_PHYS=f"{instance << 12:#x}",
                   RM_GR_CUR_CTX_AVANT=f"{before:08x}", RM_GR_CUR_CTX_APRES=f"{after:08x}",
                   RM_GR_PMC_AVANT=f"{pmc_before:08x}", RM_GR_PMC_APRES=f"{pmc_after:08x}",
-                  RM_CE="ACTIVES_SANS_COPIE_PUIS_ARRETES" if execute else "DESACTIVE_LISTES_VIDES",
+                  RM_CE=("COPIE_VRAM_PUIS_ARRETES" if ce_copy
+                         else "ACTIVES_SANS_COPIE_PUIS_ARRETES" if execute
+                         else "DESACTIVE_LISTES_VIDES"),
                   RM_GR_CUR_CTX_RETRAIT=f"{retired:08x}", RM_GR_MAIN_NON_NULS=count,
                   RM_GR_MAIN_CHECKSUM=f"{checksum:08x}")
     if pfifo:

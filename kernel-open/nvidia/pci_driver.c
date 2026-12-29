@@ -128,6 +128,11 @@ module_param(gp104_rm_resident_end, bool, 0400);
 MODULE_PARM_DESC(gp104_rm_resident_end,
     "Laboratory only, require resident channel evidence for deferred USERD comparison with gp104_rm_execute");
 
+static bool gp104_rm_ce_copy;
+module_param(gp104_rm_ce_copy, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_ce_copy,
+    "Laboratory only, execute two 4 KiB VRAM-to-VRAM CE copies on GRCE with gp104_rm_resident_end");
+
 static bool gp104_display_handoff;
 module_param(gp104_display_handoff, bool, 0400);
 MODULE_PARM_DESC(gp104_display_handoff,
@@ -979,8 +984,8 @@ static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
 
 static bool gp104_competing_paths(struct pci_dev *pdev)
 {
-    return gp104_rm_resident_end || gp104_rm_userd_l2 || gp104_rm_shared_ce ||
-           gp104_rm_execute || gp104_rm_pfifo ||
+    return gp104_rm_ce_copy || gp104_rm_resident_end || gp104_rm_userd_l2 ||
+           gp104_rm_shared_ce || gp104_rm_execute || gp104_rm_pfifo ||
            gp104_rm_hold_gr || gp104_rm_test_extension || gp104_rm_reserve_compute ||
            nv_rs_gp104_rm_attach_check() || nv_rs_gp104_rm_runtime() ||
            gp104_other_paths(pdev, false);
@@ -1012,6 +1017,15 @@ bool nv_rs_gp104_rm_resident_end(void)
 #endif
 }
 
+bool nv_rs_gp104_rm_ce_copy(void)
+{
+#ifdef NV_RS_PCI_TEST_EDU
+    return false;
+#else
+    return gp104_rm_ce_copy && nv_rs_gp104_rm_resident_end();
+#endif
+}
+
 #include "gp104_compute_probe.h"
 
 #ifndef NV_RS_PCI_TEST_EDU
@@ -1031,7 +1045,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     error = nv_rs_probe_admitted(pdev);
     if (error) return error;
-    if ((gp104_rm_resident_end && !nv_rs_gp104_rm_resident_end()) ||
+    if ((gp104_rm_ce_copy && !nv_rs_gp104_rm_ce_copy()) ||
+        (gp104_rm_resident_end && !nv_rs_gp104_rm_resident_end()) ||
         gp104_rm_shared_ce != gp104_rm_execute ||
         gp104_rm_userd_l2 != gp104_rm_execute ||
         (gp104_rm_execute && !gp104_rm_pfifo) ||

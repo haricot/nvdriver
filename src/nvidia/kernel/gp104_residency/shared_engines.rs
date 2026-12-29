@@ -8,12 +8,31 @@ use nv_rs_core::fifo::load;
 pub(super) const BASE: u32 = PMC_OFF | SEC2_RESET_BIT | GR_RESET_BIT;
 const CE: [u32; 2] = [1 << 6, 1 << 7];
 const CONTROL: [u32; 2] = [0x104414, 0x104494];
+const PCE_MAP_REG: u32 = 0x10_4028;
+const PCE2LCE_REG: u32 = 0x10_402c;
+const GRCE_CONFIG_REG: u32 = 0x10_4034;
+const CE_INTR_EN: [u32; 2] = [0x10_440c, 0x10_448c];
+const CE_INTR: [u32; 2] = [0x10_4410, 0x10_4490];
+const CE_LAUNCHERR: [u32; 2] = [0x10_6000, 0x10_6004];
+// RM 580.196.11 _nv019074rm: PCE0->LCE1 (shared by GRCE0/CE0), PCE1->LCE2, PCE2->LCE3.
+const GP104_PCE2LCE_DEFAULT: u32 = 0x7777_7321;
+const GP104_GRCE_DEFAULT: u32 = 0x0000_0009;
 pub(super) const ACTIVE: u32 = BASE | CE[0] | CE[1];
+
+#[derive(Clone, Copy)]
+struct CeCopyConfig {
+    pce_map: u32,
+    orig_pce2lce: u32,
+    orig_grce: u32,
+    applied: bool,
+    ce_intr_en: [u32; 2],
+}
 
 #[derive(Default)]
 pub(super) struct Window {
     pub(super) active: bool,
     controls: [u32; 2],
+    ce_copy: Option<CeCopyConfig>,
     // Contiguous prefix only. Unmeasured registers must never look clean.
     words: [u32; 16],
     count: usize,
@@ -21,6 +40,13 @@ pub(super) struct Window {
 
 fn read(e: &LiveEngine, reg: u32) -> Result<u32, i32> {
     e.read_pri_register(reg).ok_or(-5)
+}
+fn read_valid(e: &LiveEngine, reg: u32) -> Result<u32, i32> {
+    let value = read(e, reg)?;
+    if value == u32::MAX || value >> 20 == 0xbad {
+        return Err(-116);
+    }
+    Ok(value)
 }
 fn expect(e: &LiveEngine, reg: u32, expected: u32) -> Result<(), i32> {
     if read(e, reg)? != expected {
@@ -105,6 +131,7 @@ impl Window {
 
     #[inline(never)]
     pub(super) fn start(e: &LiveEngine, p: &mut Probe) -> Result<(), i32> {
+        let ce_copy = p.ce_copy_enabled();
         p.step = Step::EngineCheck;
         let w = &mut p.engines;
         if !p.execute || w.active || w.count != 0 {
@@ -131,6 +158,35 @@ impl Window {
             e.write_pascal_register(reg.into(), old & !1)?;
             expect(e, reg, old & !1)?;
         }
+        if ce_copy {
+            expect(e, super::SCHED_DISABLE_REG as u32, 0x7f)?;
+            ce_idle(e, |_| {})?;
+            let pce_map = read_valid(e, PCE_MAP_REG)?;
+            let orig_pce2lce = read_valid(e, PCE2LCE_REG)?;
+            let orig_grce = read_valid(e, GRCE_CONFIG_REG)?;
+            let ce_intr_en = [read_valid(e, CE_INTR_EN[0])?, read_valid(e, CE_INTR_EN[1])?];
+            let ce_intr = [read_valid(e, CE_INTR[0])?, read_valid(e, CE_INTR[1])?];
+            let ce_launcherr = [read_valid(e, CE_LAUNCHERR[0])?, read_valid(e, CE_LAUNCHERR[1])?];
+            if pce_map & 1 == 0 || ce_intr != [0; 2] || ce_launcherr != [0; 2] {
+                return Err(-116);
+            }
+            let applied = (orig_pce2lce, orig_grce) != (GP104_PCE2LCE_DEFAULT, GP104_GRCE_DEFAULT);
+            if applied {
+                // Exact _nv019074rm 3-write order under parked runlists.
+                e.write_pascal_register(GRCE_CONFIG_REG.into(), 0)?;
+                e.write_pascal_register(PCE2LCE_REG.into(), GP104_PCE2LCE_DEFAULT)?;
+                e.write_pascal_register(GRCE_CONFIG_REG.into(), GP104_GRCE_DEFAULT)?;
+            }
+            expect(e, PCE2LCE_REG, GP104_PCE2LCE_DEFAULT)?;
+            expect(e, GRCE_CONFIG_REG, GP104_GRCE_DEFAULT)?;
+            w.ce_copy = Some(CeCopyConfig {
+                pce_map,
+                orig_pce2lce,
+                orig_grce,
+                applied,
+                ce_intr_en,
+            });
+        }
         w.words[1] = read(e, gr::PMC_ENABLE)?;
         w.count = 2;
         if w.words[1] != ACTIVE {
@@ -144,6 +200,15 @@ impl Window {
         expect(e, gr::PMC_ENABLE, ACTIVE)?;
         for i in [0, 1] {
             expect(e, CONTROL[i], self.controls[i] & !1)?;
+        }
+        if let Some(cfg) = &self.ce_copy {
+            expect(e, PCE2LCE_REG, GP104_PCE2LCE_DEFAULT)?;
+            expect(e, GRCE_CONFIG_REG, GP104_GRCE_DEFAULT)?;
+            for i in [0, 1] {
+                expect(e, CE_INTR_EN[i], cfg.ce_intr_en[i])?;
+                expect(e, CE_INTR[i], 0)?;
+                expect(e, CE_LAUNCHERR[i], 0)?;
+            }
         }
         ce_idle(e, |_| {})?;
         quiet(e)
@@ -201,6 +266,42 @@ impl Window {
         })?;
         quiet(e)?;
         p.step = Step::EngineStop;
+        if let Some(cfg) = w.ce_copy.take() {
+            let ce_intr_final = [read_valid(e, CE_INTR[0])?, read_valid(e, CE_INTR[1])?];
+            let ce_launcherr_final = [
+                read_valid(e, CE_LAUNCHERR[0])?,
+                read_valid(e, CE_LAUNCHERR[1])?,
+            ];
+            for i in [0, 1] {
+                expect(e, CE_INTR_EN[i], cfg.ce_intr_en[i])?;
+            }
+            if ce_intr_final != [0; 2] || ce_launcherr_final != [0; 2] {
+                return Err(-116);
+            }
+            if cfg.applied {
+                expect(e, PCE2LCE_REG, GP104_PCE2LCE_DEFAULT)?;
+                expect(e, GRCE_CONFIG_REG, GP104_GRCE_DEFAULT)?;
+                e.write_pascal_register(GRCE_CONFIG_REG.into(), 0)?;
+                e.write_pascal_register(PCE2LCE_REG.into(), cfg.orig_pce2lce)?;
+                e.write_pascal_register(GRCE_CONFIG_REG.into(), cfg.orig_grce)?;
+                expect(e, PCE2LCE_REG, cfg.orig_pce2lce)?;
+                expect(e, GRCE_CONFIG_REG, cfg.orig_grce)?;
+            }
+            p.ce_copy_stats = Some([
+                cfg.pce_map,
+                cfg.orig_pce2lce,
+                cfg.orig_grce,
+                u32::from(cfg.applied),
+                0,
+                0,
+                0,
+                0,
+                ce_launcherr_final[0],
+                ce_launcherr_final[1],
+                ce_intr_final[0],
+                ce_intr_final[1],
+            ]);
+        }
         let mut pmc = ACTIVE;
         // _nv030646rm unload order, _nv019108rm -> _nv019098rm.
         // The bounded owner additionally undoes its bit-0 changes while

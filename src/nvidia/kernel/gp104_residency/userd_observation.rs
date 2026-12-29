@@ -26,13 +26,11 @@ struct Bracket {
 }
 
 impl Bracket {
-    fn split(&self) -> bool {
-        let end = super::execute::END_LOW;
+    fn split(&self, end: u32) -> bool {
         self.before == [0, 1, 0, 0] && self.after == self.before && self.bar1 == [1, 1, end, end]
     }
 
-    fn complete(&self) -> bool {
-        let end = super::execute::END_LOW;
+    fn complete(&self, end: u32) -> bool {
         self.bar1 == [1, 1, end, end] && self.before == self.bar1 && self.after == self.bar1
     }
 
@@ -282,14 +280,14 @@ impl Observation {
     // Before erasing USERD, require a fresh read of all four words
     // through both apertures after the channel and engines have stopped.
     #[inline(never)]
-    pub(super) fn withdrawn(&mut self, e: &LiveEngine, userd: u64) -> Result<(), i32> {
+    pub(super) fn withdrawn(&mut self, e: &LiveEngine, userd: u64, end: u32) -> Result<(), i32> {
         let r = &mut self.retirement;
         if !r.eligible || r.drained != 1 || self.wait_expired {
             return Err(-116);
         }
         r.withdrawn = Self::bracket(e, userd, Window::Withdrawn)?;
         r.drained = 2;
-        if !r.withdrawn.complete() {
+        if !r.withdrawn.complete(end) {
             return Err(-116);
         }
         Ok(())
@@ -298,27 +296,35 @@ impl Observation {
     // One fresh observation after re-suspension, before preemption. It
     // can veto retirement, never change the active evidence or its clock.
     #[inline(never)]
-    pub(super) fn suspended(&mut self, e: &LiveEngine, userd: u64) -> Result<(), i32> {
+    pub(super) fn suspended(
+        &mut self,
+        e: &LiveEngine,
+        userd: u64,
+        pages: u64,
+        end: u32,
+    ) -> Result<(), i32> {
         if self.count == 0 || self.suspend_state != 0 {
             return Err(-116);
         }
         self.suspend_state = 2;
-        let internal = Snapshot::begin(e, userd)?;
+        let internal = Snapshot::begin(e, userd, pages)?;
         let suspended = Self::bracket(e, userd, Window::Suspended)?;
-        self.suspended_internal = Some(internal.finish(e, userd)?);
+        self.suspended_internal = Some(internal.finish(e, userd, pages)?);
         self.suspended = suspended;
         self.suspend_state = 1;
         if self.resident.token != 0 {
-            let id = self.resident_id()?;
+            let id = self.resident_id(end)?;
             let parked = self
                 .suspended_internal
                 .as_ref()
-                .and_then(Snapshot::resident)
+                .and_then(|s| s.resident(end))
                 .ok_or(-116)?;
-            if !self.suspended.split() || !super::pbdma_observation::same_identity(&id, &parked) {
+            if !self.suspended.split(end)
+                || !super::pbdma_observation::same_identity(&id, &parked)
+            {
                 return Err(-116);
             }
-        } else if !self.suspended.complete() {
+        } else if !self.suspended.complete(end) {
             return Err(-116);
         }
         Ok(())
@@ -332,10 +338,12 @@ impl Observation {
         start: u64,
         poll: u32,
         gp: [u32; 2],
+        pages: u64,
+        end: u32,
     ) -> Result<bool, i32> {
         // Command::sample ran before the identity reads. Take both GP
         // words again inside the window and reject any regression.
-        let internal = Snapshot::begin(e, userd)?;
+        let internal = Snapshot::begin(e, userd, pages)?;
         let (first, _) = Self::pramin_words(e, userd)?;
         if first[0] < gp[0] || first[1] != gp[1] {
             return Err(-116);
@@ -351,7 +359,7 @@ impl Observation {
             self.bar1_ns = elapsed(start);
         }
         let (last, saved) = Self::pramin_words(e, userd)?;
-        self.active_internal = Some(internal.finish(e, userd)?);
+        self.active_internal = Some(internal.finish(e, userd, pages)?);
         let (before, after) = (first[0], last[0]);
         let now = elapsed(start);
         if after == 1 && self.pramin_ns == UNSEEN {
@@ -402,19 +410,19 @@ impl Observation {
         {
             self.convergence_ns = now;
         }
-        Ok(self.active.complete())
+        Ok(self.active.complete(end))
     }
 
-    pub(super) fn resident_id(&self) -> Result<Identity, i32> {
+    pub(super) fn resident_id(&self, end: u32) -> Result<Identity, i32> {
         self.active_internal
             .as_ref()
-            .and_then(Snapshot::resident)
+            .and_then(|s| s.resident(end))
             .ok_or(-116)
     }
 
     // One descriptor, no wrap. Two leading BAR1 samples triggered the
     // only L2 operation. Only the next two periodic brackets may qualify.
-    pub(super) fn candidate(&self, poll: u32) -> Result<(Identity, u32), i32> {
+    pub(super) fn candidate(&self, poll: u32, end: u32) -> Result<(Identity, u32), i32> {
         if !matches!(poll, 4 | 8)
             || self.last_poll != poll
             || self.count != poll.ilog2() + 1
@@ -430,13 +438,13 @@ impl Observation {
             || self.transitions != 0
             || self.pending != 0
             || self.l2.words() != [2, 7, 8]
-            || !self.active.split()
+            || !self.active.split(end)
             || self.wait_expired
             || self.resident.token != 0
         {
             return Err(-116);
         }
-        Ok((self.resident_id()?, self.last_ns))
+        Ok((self.resident_id(end)?, self.last_ns))
     }
 
     pub(super) fn at_end(&self, end: u32) -> bool {

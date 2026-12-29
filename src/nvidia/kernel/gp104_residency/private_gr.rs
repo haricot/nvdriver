@@ -48,6 +48,7 @@ pub(super) const CLIENT: u32 = 1;
 pub(super) const TSG: u32 = 2;
 pub(super) const CHANNEL: u32 = 3;
 pub(super) const COMPUTE: u32 = 4;
+pub(super) const COPY: u32 = 5;
 pub(super) const FIFO_VA: u64 = 0x2_0040_0000;
 pub(super) type Channels = channel::Table<crate::rmapi_node::kernel_alloc::KernelAlloc>;
 
@@ -139,6 +140,7 @@ fn alloc_channel(
     e: &mut LiveEngine,
     table: &mut Channels,
     internal: &dyn Fn(u32, u32) -> Option<u32>,
+    ce_copy: bool,
 ) -> Result<(), NvStatus> {
     let gpu = e.gpu_id;
     // A runtime word fill avoids a kernel memset relocation for these
@@ -184,6 +186,26 @@ fn alloc_channel(
     ))?;
 
     let obj = table.object(CLIENT, COMPUTE).ok_or(status::INVALID_STATE)?;
+    if ce_copy {
+        rm_ok(table.object_alloc(
+            e,
+            &DefaultSpace,
+            &channel::ObjectRequest {
+                client: CLIENT,
+                handle: COPY,
+                parent: CHANNEL,
+                class: channel::CLASS_COPY_PASCAL_A,
+                params: &[0; 16],
+                class_on: &|class, desc| {
+                    records_for_arch([0x130, 4, 0], Stage::Constructed).any(|p| p == (class, desc))
+                },
+            },
+        ))?;
+        let copy = table.object(CLIENT, COPY).ok_or(status::INVALID_STATE)?;
+        if (copy.class, copy.engine) != (channel::CLASS_COPY_PASCAL_A, channel::ENGINE_COPY0) {
+            return Err(status::INVALID_STATE);
+        }
+    }
     let ch = table
         .channel(CLIENT, CHANNEL)
         .ok_or(status::INVALID_STATE)?;
@@ -234,7 +256,7 @@ pub(super) fn map_channel(
     }
     rm_ok(e.map_rm_default_vram(FIFO_VA, fifo, bytes, 0))?;
     probe.step = Step::Channel;
-    alloc_channel(e, table, &|a, b| handles.alloc(a, b))?;
+    alloc_channel(e, table, &|a, b| handles.alloc(a, b), probe.ce_copy_enabled())?;
     probe.step = Step::Promotion;
     promote(e, table, buffers)
 }
@@ -319,6 +341,7 @@ fn verify_image(
     executed: bool,
     probe: &mut Probe,
 ) -> Result<RunlistChannel, i32> {
+    let exec_pages = probe.exec_pages();
     // Publish only the terminal post-execution observation. In particular,
     // a failed read is never retried and an absent value is not a zero.
     let mut stale = |failure| {
@@ -349,7 +372,7 @@ fn verify_image(
         || c.runqueue != 0
         || c.userd_aperture != Aperture::Video
         || e.vram_cursor
-            .checked_add(if executed { 2 * PAGE } else { 0 })
+            .checked_add(if executed { exec_pages * PAGE } else { 0 })
             != Some(c.instance.address)
         || c.instance.aperture != Aperture::Video
         || t.member_count(CLIENT, TSG) != 1
@@ -671,9 +694,11 @@ fn publish_parked(
     )?;
     let resident = probe.userd.resident.token != 0;
     if resident {
+        let cmd = command.ok_or(-116)?.0;
         probe.target.observe(
             e,
-            command.ok_or(-116)?.0.start,
+            cmd.start,
+            cmd.pages,
             pfifo_probe::TargetPoint::Preempted,
         )?;
     }
@@ -878,9 +903,11 @@ fn with_table(
     slot::check_parked_routes(e)?;
     probe.step = Step::CheckAndDrain;
     if probe.userd.resident.token != 0 {
+        let cmd = command.as_ref().ok_or(-116)?;
         probe.target.observe(
             e,
-            command.as_ref().ok_or(-116)?.start,
+            cmd.start,
+            cmd.pages,
             pfifo_probe::TargetPoint::BeforeDrain,
         )?;
     }

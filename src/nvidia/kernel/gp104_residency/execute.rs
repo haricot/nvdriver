@@ -14,9 +14,86 @@ use nv_rs_core::{
 
 const PUSH: u64 = FIFO_VA + RING_BYTES;
 pub(super) const END_LOW: u32 = (PUSH + 48) as u32;
+pub(super) const CE_COPY_END_LOW: u32 =
+    (PUSH + 4 * crate::gp104_residency::compute::pascal_copy::CE_COPY_WORDS as u64) as u32;
 const SIGNAL: u64 = PUSH + PAGE;
+const SRC0_VA: u64 = PUSH + 2 * PAGE;
+const DST0_VA: u64 = PUSH + 3 * PAGE;
+const SRC1_VA: u64 = PUSH + 4 * PAGE;
+const DST1_VA: u64 = PUSH + 5 * PAGE;
 const PARKED: u32 = 0x7f;
 const RUNNING: u32 = PARKED & !1;
+const PAGE_WORDS: usize = (PAGE / 4) as usize;
+
+// Deterministic per-token patterns and distinct guards for the two 4 KiB
+// VRAM-to-VRAM copies. Computed word-by-word to avoid large stack buffers.
+pub(super) fn pattern_a(token: u32, idx: u32) -> u32 {
+    token.rotate_left(7) ^ idx.wrapping_mul(0x9e37_79b1) ^ 0x51a7_3c9d
+}
+pub(super) fn sentinel_a(token: u32, idx: u32) -> u32 {
+    let pat = pattern_a(token, idx);
+    let s = pat.rotate_left(13) ^ 0xa5a5_5a5a;
+    s ^ u32::from(s == pat)
+}
+pub(super) fn pattern_b(token: u32, idx: u32) -> u32 {
+    let a = pattern_a(token, idx);
+    let b = token.rotate_right(5) ^ idx.wrapping_mul(0x85eb_ca6b) ^ 0xc2b2_ae35;
+    b ^ u32::from(b == a)
+}
+pub(super) fn sentinel_b(token: u32, idx: u32) -> u32 {
+    let pat = pattern_b(token, idx);
+    let s = pat.rotate_right(11) ^ 0x3c3c_c3c3;
+    s ^ u32::from(s == pat)
+}
+fn fnv1a_word(mut h: u32, word: u32) -> u32 {
+    for b in word.to_le_bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+#[inline(never)]
+fn stage_ce_data(e: &LiveEngine, start: u64, token: u32) -> Result<(), i32> {
+    let src0 = start + 2 * PAGE;
+    let dst0 = start + 3 * PAGE;
+    let src1 = start + 4 * PAGE;
+    let dst1 = start + 5 * PAGE;
+    for idx in 0..PAGE_WORDS as u32 {
+        let off = u64::from(idx) * 4;
+        e.pramin_write32_checked(src0 + off, pattern_a(token, idx))
+            .map_err(|_| -5)?;
+        e.pramin_write32_checked(dst0 + off, sentinel_a(token, idx))
+            .map_err(|_| -5)?;
+        e.pramin_write32_checked(src1 + off, pattern_b(token, idx))
+            .map_err(|_| -5)?;
+        e.pramin_write32_checked(dst1 + off, sentinel_b(token, idx))
+            .map_err(|_| -5)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_ce_page(
+    e: &LiveEngine,
+    base: u64,
+    token: u32,
+    word: fn(u32, u32) -> u32,
+) -> Result<(u32, u32), i32> {
+    let mut matched = 0u32;
+    let mut hash = 0x811c_9dc5u32;
+    for idx in 0..PAGE_WORDS as u32 {
+        let got = e
+            .pramin_read32_checked(base + u64::from(idx) * 4)
+            .ok_or(-5)?;
+        if got != word(token, idx) {
+            return Err(-116);
+        }
+        matched += 1;
+        hash = fnv1a_word(hash, got);
+    }
+    Ok((matched, hash))
+}
 
 // 580.178.04 uvm_hal_maxwell_host_semaphore_release with clear push flags.
 // uvm_hal_wfi_membar dispatches host +18 and +20 to Maxwell WFI and
@@ -39,8 +116,8 @@ fn packet(token: u32) -> [u32; 12] {
         0x0110_0002,
     ]
 }
-fn descriptor() -> Result<u64, i32> {
-    GpEntry::encode(HostFormat::PascalUser, PUSH, 48, false)
+fn descriptor(bytes: u32) -> Result<u64, i32> {
+    GpEntry::encode(HostFormat::PascalUser, PUSH, bytes, false)
         .map(|d| d.0)
         .map_err(|_| -22)
 }
@@ -49,6 +126,9 @@ pub(super) struct Command {
     pub(super) start: u64,
     userd: u64,
     token: u32,
+    pub(super) pages: u64,
+    pub(super) end_low: u32,
+    ce_copy: bool,
 }
 impl Command {
     // Extend the leaf already covering the GPFIFO. No new table may
@@ -73,8 +153,11 @@ impl Command {
         {
             return Err(-116);
         }
-        let start = e.alloc_vram(2 * PAGE, PAGE).ok_or(-28)?;
-        if start + 2 * PAGE != m.instance_address {
+        let ce_copy = p.ce_copy_enabled();
+        let pages = p.exec_pages();
+        let end_low = p.exec_end_low();
+        let start = e.alloc_vram(pages * PAGE, PAGE).ok_or(-28)?;
+        if start + pages * PAGE != m.instance_address {
             return Err(-116);
         }
         clear(e, start, m.instance_address, None)?;
@@ -82,22 +165,65 @@ impl Command {
             start,
             userd: m.userd_address,
             token: (crate::clock::LinuxClock.monotonic_ns() as u32 & 0x7fff_ffff) | 1,
+            pages,
+            end_low,
+            ce_copy,
         };
         for (va, pa, ro) in [(PUSH, start, true), (SIGNAL, start + PAGE, false)] {
             e.map_rm_default_vram_with_flags(va, pa, PAGE, 0, ro, false, false)
                 .map_err(|_| -5)?;
         }
+        if ce_copy {
+            for (va, pa, ro) in [
+                (SRC0_VA, start + 2 * PAGE, true),
+                (DST0_VA, start + 3 * PAGE, false),
+                (SRC1_VA, start + 4 * PAGE, true),
+                (DST1_VA, start + 5 * PAGE, false),
+            ] {
+                e.map_rm_default_vram_with_flags(va, pa, PAGE, 0, ro, false, false)
+                    .map_err(|_| -5)?;
+            }
+        }
         p.step = Step::ExecPrepare;
         cmd.mappings(e, table, ring)?;
-        for (i, w) in packet(cmd.token).into_iter().enumerate() {
-            e.pramin_write32_checked(start + 4 * i as u64, w)
-                .map_err(|_| -5)?;
+        if ce_copy {
+            use crate::gp104_residency::compute::pascal_copy::{
+                encode_vram_copy_pair, Class, CE_COPY_WORDS,
+            };
+            let mut words = [0u32; CE_COPY_WORDS];
+            encode_vram_copy_pair(
+                &mut words,
+                Class::PascalA,
+                (SRC0_VA, DST0_VA),
+                (SRC1_VA, DST1_VA),
+                PAGE as u32,
+                SIGNAL,
+                cmd.token,
+            )?;
+            for (i, &w) in words.iter().enumerate() {
+                e.pramin_write32_checked(start + 4 * i as u64, w)
+                    .map_err(|_| -5)?;
+            }
+            stage_ce_data(e, start, cmd.token)?;
+        } else {
+            for (i, w) in packet(cmd.token).into_iter().enumerate() {
+                e.pramin_write32_checked(start + 4 * i as u64, w)
+                    .map_err(|_| -5)?;
+            }
         }
-        e.pramin_write64_checked(ring, descriptor()?)
+        e.pramin_write64_checked(ring, descriptor(cmd.packet_bytes())?)
             .map_err(|_| -5)?;
         e.flush_bus_checked().map_err(|_| -5)?;
-        cmd.image(e, ring, 0)?;
+        let _ = cmd.image(e, ring, 0, false)?;
         Ok(cmd)
+    }
+
+    fn packet_bytes(&self) -> u32 {
+        if self.ce_copy {
+            4 * crate::gp104_residency::compute::pascal_copy::CE_COPY_WORDS as u32
+        } else {
+            48
+        }
     }
 
     fn mappings(&self, e: &LiveEngine, table: &Channels, ring: u64) -> Result<(), i32> {
@@ -105,7 +231,7 @@ impl Command {
         let link = v.gr_link().ok_or(-116)?;
         if e.vram_cursor != self.start
             || self.start < e.vram_floor
-            || link.instance != self.start + 2 * PAGE
+            || link.instance != self.start + self.pages * PAGE
             || link.root + PAGE != ring
             || link.gpfifo != FIFO_VA
             || e.pt_quiescence_unconfirmed()
@@ -127,15 +253,31 @@ impl Command {
                 return Err(-116);
             }
         }
+        if self.ce_copy {
+            for (va, pa, ro) in [
+                (SRC0_VA, self.start + 2 * PAGE, true),
+                (DST0_VA, self.start + 3 * PAGE, false),
+                (SRC1_VA, self.start + 4 * PAGE, true),
+                (DST1_VA, self.start + 5 * PAGE, false),
+            ] {
+                if v.gr_pte(link.root, tables, va) != Some(encode_v2_pte(pa, 0, 0, ro, false)) {
+                    return Err(-116);
+                }
+            }
+        }
         Ok(())
     }
     #[inline(never)]
-    fn image(&self, e: &LiveEngine, ring: u64, result: u32) -> Result<(), i32> {
-        let entry = descriptor()?;
-        let words = packet(self.token);
+    fn image(
+        &self,
+        e: &LiveEngine,
+        ring: u64,
+        result: u32,
+        complete: bool,
+    ) -> Result<Option<[u32; 4]>, i32> {
+        let entry = descriptor(self.packet_bytes())?;
         for (base, size, data) in [
             (ring, RING_BYTES, &[entry as u32, (entry >> 32) as u32][..]),
-            (self.start, PAGE, &words[..]),
             (self.start + PAGE, PAGE, &[result][..]),
         ] {
             for off in (0..size).step_by(4) {
@@ -146,7 +288,51 @@ impl Command {
                 }
             }
         }
-        Ok(())
+        if self.ce_copy {
+            use crate::gp104_residency::compute::pascal_copy::{
+                encode_vram_copy_pair, Class, CE_COPY_WORDS,
+            };
+            let mut words = [0u32; CE_COPY_WORDS];
+            encode_vram_copy_pair(
+                &mut words,
+                Class::PascalA,
+                (SRC0_VA, DST0_VA),
+                (SRC1_VA, DST1_VA),
+                PAGE as u32,
+                SIGNAL,
+                self.token,
+            )?;
+            for off in (0..PAGE).step_by(4) {
+                let expected = words.get(off as usize / 4).copied().unwrap_or(0);
+                if e.pramin_read32_checked(self.start + off) != Some(expected) {
+                    return Err(-116);
+                }
+            }
+            check_ce_page(e, self.start + 2 * PAGE, self.token, pattern_a)?;
+            let (m0, h0) = check_ce_page(
+                e,
+                self.start + 3 * PAGE,
+                self.token,
+                if complete { pattern_a } else { sentinel_a },
+            )?;
+            check_ce_page(e, self.start + 4 * PAGE, self.token, pattern_b)?;
+            let (m1, h1) = check_ce_page(
+                e,
+                self.start + 5 * PAGE,
+                self.token,
+                if complete { pattern_b } else { sentinel_b },
+            )?;
+            return Ok(complete.then_some([m0, h0, m1, h1]));
+        }
+        let words = packet(self.token);
+        for off in (0..PAGE).step_by(4) {
+            if e.pramin_read32_checked(self.start + off)
+                != Some(words.get(off as usize / 4).copied().unwrap_or(0))
+            {
+                return Err(-116);
+            }
+        }
+        Ok(None)
     }
 
     fn sample(&self, e: &LiveEngine, p: &mut Probe, start: Option<u64>) -> Result<[u32; 3], i32> {
@@ -233,15 +419,24 @@ impl Command {
                 || (!released && signal == self.token);
             // Require two complete, successive BAR1 observations of the
             // exact end of this packet, each with a matching VRAM signal.
-            let previous = released && p.userd.leading(END_LOW);
+            let previous = released && p.userd.leading(self.end_low);
             advanced = get == 1;
             released = signal == self.token;
             p.fifo.poll(e)?;
             let clean = p.engines.poll(e, false)?;
             // Only a fresh, complete sample can release the wait. In
             // particular, a pending Get/Put pair cannot pass between polls.
-            let complete =
-                clean && compare && p.userd.compare(e, self.userd, start, poll, [get, put])?;
+            let complete = clean
+                && compare
+                && p.userd.compare(
+                    e,
+                    self.userd,
+                    start,
+                    poll,
+                    [get, put],
+                    self.pages,
+                    self.end_low,
+                )?;
             let elapsed = crate::clock::LinuxClock.monotonic_ns().wrapping_sub(start);
             p.fifo.elapsed(elapsed);
             if !clean {
@@ -255,14 +450,14 @@ impl Command {
             // If GP_GET now agrees, require the entire bracket on that poll.
             if compare
                 && p.userd.l2.attempted()
-                && (!p.userd.at_end(END_LOW) || (advanced && p.userd.advanced() && !complete))
+                && (!p.userd.at_end(self.end_low) || (advanced && p.userd.advanced() && !complete))
             {
                 return Err(-116);
             }
             if compare
                 && previous
                 && released
-                && p.userd.leading(END_LOW)
+                && p.userd.leading(self.end_low)
                 && !p.userd.l2.attempted()
             {
                 if !p.execute || !p.engines.active {
@@ -289,7 +484,7 @@ impl Command {
                 && !advanced
                 && !p.userd.advanced()
             {
-                let (id, ns) = p.userd.candidate(poll)?;
+                let (id, ns) = p.userd.candidate(poll, self.end_low)?;
                 if !p.fifo.resident(false, &id)
                     || e.pramin_read32_checked(self.start + PAGE).ok_or(-5)? != self.token
                 {
@@ -370,7 +565,7 @@ impl Command {
             return Err(-116);
         }
         self.mappings(e, table, ring)?;
-        self.image(e, ring, self.token)?;
+        let _ = self.image(e, ring, self.token, true)?;
         p.userd.retirement.parked = 3;
         let second = e.pramin_read32_checked(signal).ok_or(-5)?;
         p.userd.retirement.second = second;
@@ -379,10 +574,10 @@ impl Command {
             return Err(-116);
         }
         self.parked_window(e, loaded, p)?;
-        p.userd.suspended(e, self.userd)?;
+        p.userd.suspended(e, self.userd, self.pages, self.end_low)?;
         if p.userd.resident.token != 0
             && (p.userd.resident.token != self.token
-                || !p.fifo.resident(true, &p.userd.resident_id()?))
+                || !p.fifo.resident(true, &p.userd.resident_id(self.end_low)?))
         {
             return Err(-116);
         }
@@ -392,7 +587,8 @@ impl Command {
             return Err(-110);
         }
         if p.userd.resident.token != 0 {
-            p.target.observe(e, self.start, TargetPoint::Suspended)?;
+            p.target
+                .observe(e, self.start, self.pages, TargetPoint::Suspended)?;
         }
         self.parked_window(e, loaded, p)?;
         Ok(())
@@ -516,12 +712,13 @@ impl Command {
         if p.userd.resident.token != self.token || !p.userd.retirement.eligible {
             return Err(-116);
         }
-        let saved = super::pbdma_observation::saved(e, self.userd)?;
+        let saved = super::pbdma_observation::saved(e, self.userd, self.pages)?;
         p.userd.resident.evicted = Some(saved);
-        if saved != [0; 3] && saved != [1, END_LOW, END_LOW] {
+        if saved != [0; 3] && saved != [1, self.end_low, self.end_low] {
             return Err(-116);
         }
-        p.target.observe(e, self.start, TargetPoint::Evicted)
+        p.target
+            .observe(e, self.start, self.pages, TargetPoint::Evicted)
     }
 
     // Called only after preemption, two idle PBDMAs, unbind, the full
@@ -541,27 +738,36 @@ impl Command {
             if p.userd.resident.token != self.token || p.userd.resident.evicted.is_none() {
                 return Err(-116);
             }
-            p.userd.resident.drained = Some(super::pbdma_observation::saved(e, self.userd)?);
-            p.target.observe(e, self.start, TargetPoint::Drained)?;
+            p.userd.resident.drained =
+                Some(super::pbdma_observation::saved(e, self.userd, self.pages)?);
+            p.target
+                .observe(e, self.start, self.pages, TargetPoint::Drained)?;
         }
-        p.userd.withdrawn(e, self.userd)?;
+        p.userd.withdrawn(e, self.userd, self.end_low)?;
         let retired = self.sample(e, p, None)?;
         p.userd.retirement.signal = retired[2];
         p.userd.retirement.drained = 3;
         if retired != [1, 1, self.token]
             || (p.userd.resident.token != 0
-                && p.userd.resident.drained != Some([1, END_LOW, END_LOW]))
+                && p.userd.resident.drained != Some([1, self.end_low, self.end_low]))
         {
             return Err(-116);
         }
-        self.image(e, ring, self.token)?;
+        let ce_data = self.image(e, ring, self.token, true)?;
+        if let Some([m0, h0, m1, h1]) = ce_data {
+            let stats = p.ce_copy_stats.as_mut().ok_or(-116)?;
+            stats[4] = m0;
+            stats[5] = h0;
+            stats[6] = m1;
+            stats[7] = h1;
+        }
         p.userd.retirement.drained = 4;
         p.progress = None;
         p.step = Step::ExecErase;
         if e.userd_clear(e.gpu_id, self.userd, USERD_BYTES as u32) != super::status::OK {
             return Err(-5);
         }
-        clear(e, self.start, self.start + 2 * PAGE, None)?;
+        clear(e, self.start, self.start + self.pages * PAGE, None)?;
         clear(e, ring, ring + RING_BYTES, None)?;
         p.execution.as_mut().ok_or(-116)?[11] = retired[2];
         Ok(())

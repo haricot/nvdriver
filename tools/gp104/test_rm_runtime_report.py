@@ -181,6 +181,14 @@ def target_observations(*words):
     return [restore_note(0x733 + j, value) for j, value in enumerate(words)]
 
 
+def ce_copy_observations(pce_map=0x0000000f, pce2lce=0x77777210, grce=0x00000000, applied=1,
+                         dst0_words=1024, dst0_crc=0x12345678, dst1_words=1024, dst1_crc=0x87654321,
+                         launcherr=(0, 0), intr=(0, 0)):
+    words = (pce_map, pce2lce, grce, applied, dst0_words, dst0_crc, dst1_words, dst1_crc,
+             launcherr[0], launcherr[1], intr[0], intr[1])
+    return [restore_note(0x740 + j, value) for j, value in enumerate(words)]
+
+
 def image_error(zone, kind, offset=0, address=0, expected=0, actual=0):
     words = [zone, kind, offset]
     for pair in (address, expected, actual):
@@ -833,6 +841,84 @@ class RuntimeReport(unittest.TestCase):
         for stage, group in ((34, resident_samples(token, retired=0) + resident_observations(token, final=None)),
                              (51, samples), (35, resident_samples(token))):
             self.assertNotIn("RM_PFIFO_RC", self.fifo_refusal(group + trace, stage=stage, rc=-116))
+
+    def test_ce_copy_report_accepts_dual_4k_and_rejects_bad_fields(self):
+        token = 0x513da229
+        ce_end = (1, 1, 0x0040209c, 0x0040209c)
+        ce_counters = (1, 0x0040209c, 0x0040209c)
+        ce_views = ((0, 1, 0, 0), ce_end, (0, 1, 0, 0))
+        fifo = fifo_observations(count=8, elapsed=380000)
+        for offset in (9, 14):
+            for i, word in enumerate((3, LANE0[1], LANE0[3])):
+                fifo[offset + i] = restore_note(0x670 + offset + i, word)
+        samples = [
+            *fifo, *engine_observations(),
+            *userd_observations(4, 8, 60000, -1, 92000, 373000, 0, 1, 0, 0),
+            *bar1_observations(get=0x0040209c, put=0x0040209c, gaps=4, first=120000, first_window=0),
+            *l2_observations(2, 7, 8),
+            *userd_views(gaps=0xd, active=ce_views, state=1, suspended=ce_views),
+            *retirement_observations(token, views=(ce_end,) * 3),
+            *internal_observations(8, lane0=ce_counters),
+            *internal_observations(8, base=0x714, lane0=ce_counters),
+            *resident_observations(token, final=ce_counters),
+            *target_observations(0, 0x03000000, 0x03000000, 0x03000000, 0x03000000),
+        ]
+
+        def build(ce_notes, *, push=0x1fe216, signal=0x1fe217, body=samples):
+            lines = self.pfifo_log(0)
+            i = lines.index(restore_note(0x624, 0x801fe221))
+            execution = [push, signal, 0, 0, 0, token, 1, 0x7e, 0, token, 0x7f, token]
+            lines[i:i] = [*body, *ce_notes]
+            lines[i:i] = [restore_note(0x650 + j, value) for j, value in enumerate(execution)]
+            return lines
+
+        for applied in (0, 1):
+            ce_notes = ce_copy_observations(applied=applied)
+            result, ok = self.pfifo_verdict(build(ce_notes), execute=True)
+            self.assertTrue(ok)
+            self.assertEqual(result["RM_CE"], "COPIE_VRAM_PUIS_ARRETES")
+            self.assertEqual(result["RM_CE_COPY"], "PASS")
+            self.assertEqual(result["RM_CE_PCE_MAP"], "0000000f")
+            self.assertEqual(result["RM_CE_PCE2LCE_INITIAL"], "77777210")
+            self.assertEqual(result["RM_CE_GRCE_INITIAL"], "00000000")
+            self.assertEqual(result["RM_CE_MAPPING_APPLIQUE"], applied)
+            self.assertEqual(result["RM_CE_COPY_DST0_MOTS"], 1024)
+            self.assertEqual(result["RM_CE_COPY_DST0_CHECKSUM"], "12345678")
+            self.assertEqual(result["RM_CE_COPY_DST1_MOTS"], 1024)
+            self.assertEqual(result["RM_CE_COPY_DST1_CHECKSUM"], "87654321")
+            self.assertEqual(result["RM_CE_LAUNCHERR"], "00000000 00000000")
+            self.assertEqual(result["RM_CE_INTR_FINAL"], "00000000 00000000")
+
+        # Negative field checks.
+        bad_ce = (
+            ce_copy_observations(pce_map=0x0000000e),
+            ce_copy_observations(pce_map=0xbadf1201),
+            ce_copy_observations(pce2lce=0xffffffff),
+            ce_copy_observations(grce=0xbadf0000),
+            ce_copy_observations(applied=2),
+            ce_copy_observations(dst0_words=1023),
+            ce_copy_observations(dst1_words=1025),
+            ce_copy_observations(launcherr=(1, 0)),
+            ce_copy_observations(launcherr=(0, 2)),
+            ce_copy_observations(intr=(1, 0)),
+            ce_copy_observations(intr=(0, 4)),
+            ce_copy_observations()[:-1],
+            ce_copy_observations() + [restore_note(0x74c, 0)],
+        )
+        for bad in bad_ce:
+            with self.subTest(bad=bad):
+                self.assertFalse(self.pfifo_verdict(build(bad), execute=True)[1])
+
+        # Reject pairing ce_copy notes with non-ce_copy push/signal pages or 0x00402030 end offset.
+        self.assertFalse(self.pfifo_verdict(build(ce_copy_observations(), push=0x1fe21a, signal=0x1fe21b), execute=True)[1])
+        self.assertFalse(self.pfifo_verdict(build(ce_copy_observations(), push=0x1fe21a), execute=True)[1])
+        self.assertFalse(self.pfifo_verdict(build(ce_copy_observations(), signal=0x1fe21b), execute=True)[1])
+        old_body = resident_samples(token) + resident_observations(token) + target_observations(0, 0, 0, 0, 0)
+        self.assertFalse(self.pfifo_verdict(build(ce_copy_observations(), body=old_body), execute=True)[1])
+        # Reject ce_copy without the target trace (0x733..0x737).
+        self.assertFalse(self.pfifo_verdict(build(ce_copy_observations(), body=samples[:-5]), execute=True)[1])
+        # Reject 0x0040209c / 0x1fe216 without ce_copy notes.
+        self.assertFalse(self.pfifo_verdict(build([]), execute=True)[1])
 
     def test_private_image_first_failure_is_separate_from_the_verified_packet(self):
         token = 0x513da229

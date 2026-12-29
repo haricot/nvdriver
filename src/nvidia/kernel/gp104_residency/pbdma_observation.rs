@@ -40,8 +40,8 @@ fn identity(e: &LiveEngine, instance: u64) -> Result<(Identity, bool), i32> {
 // Reuse the private allocation checked by Command::prepare. Both USERD and
 // RAMFC belong to the same pinned generation. No BAR1 writes or L2 commands.
 #[inline(never)]
-fn binding(e: &LiveEngine, userd: u64) -> Result<u64, i32> {
-    let instance = e.vram_cursor.checked_add(2 * PAGE).ok_or(-116)?;
+fn binding(e: &LiveEngine, userd: u64, pages: u64) -> Result<u64, i32> {
+    let instance = e.vram_cursor.checked_add(pages * PAGE).ok_or(-116)?;
     if instance != 0x1_fe21_c000 || e.vram_cursor < e.vram_floor || e.pt_quiescence_unconfirmed() {
         return Err(-116);
     }
@@ -85,10 +85,10 @@ fn cursors(e: &LiveEngine, instance: u64) -> Result<Cursors, i32> {
 // The instance remains pinned after preemption, even after INST is
 // cleared. Never infer its address from a disabled channel.
 #[inline(never)]
-pub(super) fn saved(e: &LiveEngine, userd: u64) -> Result<Cursors, i32> {
-    let instance = binding(e, userd)?;
+pub(super) fn saved(e: &LiveEngine, userd: u64, pages: u64) -> Result<Cursors, i32> {
+    let instance = binding(e, userd, pages)?;
     let words = cursors(e, instance)?;
-    if binding(e, userd)? != instance {
+    if binding(e, userd, pages)? != instance {
         return Err(-116);
     }
     Ok(words)
@@ -104,8 +104,8 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     #[inline(never)]
-    pub(super) fn begin(e: &LiveEngine, userd: u64) -> Result<Self, i32> {
-        let instance = binding(e, userd)?;
+    pub(super) fn begin(e: &LiveEngine, userd: u64, pages: u64) -> Result<Self, i32> {
+        let instance = binding(e, userd, pages)?;
         let (before, enabled) = identity(e, instance)?;
         let lanes = [lane(e, 0)?, lane(e, 1)?];
         let ramfc = cursors(e, instance)?;
@@ -119,17 +119,16 @@ impl Snapshot {
     }
 
     #[inline(never)]
-    pub(super) fn finish(mut self, e: &LiveEngine, userd: u64) -> Result<Self, i32> {
-        let instance = binding(e, userd)?;
+    pub(super) fn finish(mut self, e: &LiveEngine, userd: u64, pages: u64) -> Result<Self, i32> {
+        let instance = binding(e, userd, pages)?;
         let (after, enabled) = identity(e, instance)?;
         self.after = after;
         self.enabled &= enabled;
         Ok(self)
     }
 
-    pub(super) fn resident(&self) -> Option<Identity> {
+    pub(super) fn resident(&self, end: u32) -> Option<Identity> {
         let [_, first, chid, second, _] = self.before;
-        let end = super::execute::END_LOW;
         (self.enabled
             && same_identity(&self.before, &self.after)
             && first & 0xffff == 0x3000

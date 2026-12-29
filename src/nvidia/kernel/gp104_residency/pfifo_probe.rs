@@ -96,9 +96,10 @@ impl Target {
         &mut self,
         e: &LiveEngine,
         start: u64,
+        pages: u64,
         point: TargetPoint,
     ) -> Result<(), i32> {
-        let instance = start.checked_add(2 * super::PAGE).ok_or(-116)?;
+        let instance = start.checked_add(pages * super::PAGE).ok_or(-116)?;
         if instance != 0x1_fe21_c000
             || start != e.vram_cursor
             || start < e.vram_floor
@@ -124,10 +125,13 @@ pub(crate) struct Probe {
     pub(crate) execute: bool,
     #[cfg(test)]
     pub(crate) resident_end: bool,
+    #[cfg(test)]
+    pub(crate) ce_copy: bool,
     pub(super) engines: super::shared_engines::Window,
     pub(super) userd: super::userd_observation::Observation,
     pub(super) fifo: super::fifo_observation::Observation,
     pub(crate) execution: Option<[u32; 12]>,
+    pub(super) ce_copy_stats: Option<[u32; 12]>,
     pub(super) progress: Option<[u32; 4]>,
     pub(super) image: Option<Failure>,
     pub(super) target: Target,
@@ -142,10 +146,13 @@ impl Probe {
             execute: false,
             #[cfg(test)]
             resident_end: false,
+            #[cfg(test)]
+            ce_copy: false,
             engines: Default::default(),
             userd: super::userd_observation::Observation::new(),
             fifo: Default::default(),
             execution: None,
+            ce_copy_stats: None,
             progress: None,
             image: None,
             target: Target::default(),
@@ -164,6 +171,32 @@ impl Probe {
             unsafe { nv_rs_gp104_rm_resident_end() }
         };
         self.execute && enabled
+    }
+
+    pub(super) fn ce_copy_enabled(&self) -> bool {
+        #[cfg(test)]
+        let enabled = self.ce_copy;
+        #[cfg(not(test))]
+        let enabled = {
+            unsafe extern "C" {
+                fn nv_rs_gp104_rm_ce_copy() -> bool;
+            }
+            // SAFETY: immutable module parameters, no pointers or hardware access.
+            unsafe { nv_rs_gp104_rm_ce_copy() }
+        };
+        self.resident_end_enabled() && enabled
+    }
+
+    pub(super) fn exec_pages(&self) -> u64 {
+        if self.ce_copy_enabled() { 6 } else { 2 }
+    }
+
+    pub(super) fn exec_end_low(&self) -> u32 {
+        if self.ce_copy_enabled() {
+            super::execute::CE_COPY_END_LOW
+        } else {
+            super::execute::END_LOW
+        }
     }
 
     // Only the terminal error path records a sample. A missing read must
@@ -204,6 +237,11 @@ impl Probe {
         {
             for (index, &word) in self.target.words.iter().enumerate() {
                 note(0x733 + index as u16, word);
+            }
+            if let Some(stats) = &self.ce_copy_stats {
+                for (index, &word) in stats.iter().enumerate() {
+                    note(0x740 + index as u16, word);
+                }
             }
         }
     }

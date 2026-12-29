@@ -14,7 +14,7 @@ class InitialProbe(unittest.TestCase):
         params = re.findall(r"^static bool gp104_[a-z0-9_]+;$", source, re.M)
         for flag in ("gp104_rm_reserve_compute", "gp104_rm_test_extension", "gp104_rm_hold_gr",
                      "gp104_rm_pfifo", "gp104_rm_execute", "gp104_rm_shared_ce", "gp104_rm_userd_l2",
-                     "gp104_rm_resident_end"):
+                     "gp104_rm_resident_end", "gp104_rm_ce_copy"):
             self.assertIn(f"static bool {flag};", params)
             self.assertIn(f"module_param({flag}, bool, 0400);", source)
         admit = re.search(r"error = nv_rs_gp104_initial_admit\([^;]+\);", source)
@@ -24,7 +24,8 @@ class InitialProbe(unittest.TestCase):
         self.assertIsNotNone(mode)
         code = FIXTURE + "\n".join(params) + "\n" + mode[0] + SELECTED.replace("INITIAL_ADMIT", admit[0])
         for name in ("gp104_other_parameters", "gp104_other_paths", "gp104_competing_paths",
-                     "nv_rs_gp104_rm_resident_end", "gp104_probe_with_images", "nv_rs_probe"):
+                     "nv_rs_gp104_rm_resident_end", "nv_rs_gp104_rm_ce_copy",
+                     "gp104_probe_with_images", "nv_rs_probe"):
             match = re.search(r"^(?:static )?(?:int|bool) " + name +
                               r"\([^;{]+\)\n\{.*?^\}\n", source, re.M | re.S)
             self.assertIsNotNone(match, name)
@@ -184,6 +185,11 @@ int main(void) {
            !gp104_rm_pfifo && !gp104_rm_execute && !gp104_rm_shared_ce && !gp104_rm_userd_l2);
     assert(!gp104_competing_paths(&p));
     assert(!gp104_rm_resident_end && !nv_rs_gp104_rm_resident_end());
+    assert(!gp104_rm_ce_copy && !nv_rs_gp104_rm_ce_copy());
+    gp104_rm_ce_copy = true;
+    assert(gp104_competing_paths(&p) && !nv_rs_gp104_rm_ce_copy());
+    assert(nv_rs_probe(&p, NULL) == -EINVAL && !requested && !called && !dispatched);
+    gp104_rm_ce_copy = false;
     gp104_rm_resident_end = true;
     assert(gp104_competing_paths(&p) && !nv_rs_gp104_rm_resident_end());
     assert(nv_rs_probe(&p, NULL) == -EINVAL && !requested && !called && !dispatched);
@@ -206,7 +212,7 @@ int main(void) {
 #ifdef NV_RS_PCI_TEST_EDU
     (void)gp104_other_paths;
     (void)dispatch_error;
-    for (unsigned mode = 1; mode < 256; mode++) {
+    for (unsigned mode = 1; mode < 512; mode++) {
         gp104_rm_reserve_compute = !!(mode & 1);
         gp104_rm_test_extension = !!(mode & 2);
         gp104_rm_hold_gr = !!(mode & 4);
@@ -215,10 +221,12 @@ int main(void) {
         gp104_rm_shared_ce = !!(mode & 32);
         gp104_rm_userd_l2 = !!(mode & 64);
         gp104_rm_resident_end = !!(mode & 128);
+        gp104_rm_ce_copy = !!(mode & 256);
         gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = false;
         assert(nv_rs_probe(&p, NULL) == -EINVAL);
         gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = true;
         assert(!nv_rs_gp104_rm_resident_end());
+        assert(!nv_rs_gp104_rm_ce_copy());
         assert(nv_rs_probe(&p, NULL) == -EINVAL);
     }
     assert(!dispatched && !called && !requested && !pins);
@@ -226,7 +234,8 @@ int main(void) {
     int n = 0;
     const unsigned execute = 15 | 64 | 512 | 1024 | 2048 | 4096 | 8192;
     const unsigned resident = execute | 16384;
-    for (unsigned i = 0; i < 32768; i++) {
+    const unsigned ce_copy = resident | 32768;
+    for (unsigned i = 0; i < 65536; i++) {
         gp104_rm_initial = !(i & 256);
         gp104_rm_reserve_compute = !!(i & 64);
         gp104_rm_test_extension = !!(i & 128);
@@ -236,9 +245,10 @@ int main(void) {
         gp104_rm_shared_ce = !!(i & 4096);
         gp104_rm_userd_l2 = !!(i & 8192);
         gp104_rm_resident_end = !!(i & 16384);
+        gp104_rm_ce_copy = !!(i & 32768);
         if (!gp104_rm_initial && !gp104_rm_reserve_compute && !gp104_rm_test_extension &&
             !gp104_rm_hold_gr && !gp104_rm_pfifo && !gp104_rm_execute && !gp104_rm_shared_ce &&
-            !gp104_rm_userd_l2 && !gp104_rm_resident_end)
+            !gp104_rm_userd_l2 && !gp104_rm_resident_end && !gp104_rm_ce_copy)
             continue;  /* Ordinary transfer, attach and lab controls follow. */
         runtime = !!(i & 1);
         gp104_nvdec_scrub = !!(i & 2);
@@ -246,12 +256,13 @@ int main(void) {
         gp104_display_handoff = !!(i & 8);
         setup = !!(i & 16);
         gp104_nvdec_qualify = !!(i & 32);
-        assert(nv_rs_gp104_rm_resident_end() == (i == resident));
+        assert(nv_rs_gp104_rm_resident_end() == (i == resident || i == ce_copy));
+        assert(nv_rs_gp104_rm_ce_copy() == (i == ce_copy));
         loan_checks = dispatched = requested = called = released = stage = 0;
         int rc = nv_rs_probe(&p, NULL);
         if (i == 15 || i == (15 | 64) || i == (15 | 64 | 128) ||
             i == (15 | 64 | 512) || i == (15 | 64 | 512 | 1024) ||
-            i == execute || i == resident) {
+            i == execute || i == resident || i == ce_copy) {
             bool exclusive = gp104_rm_test_extension || gp104_rm_hold_gr;
             assert(!rc && called == 1 && with_images && requested == 3 && released == 14);
             assert(dispatched == !exclusive && loan_checks == exclusive);
@@ -268,9 +279,11 @@ int main(void) {
                          &gp104_dma_observe, &gp104_schedule_window, &protection, &rebar};
     /* Test vector marker only. The actual initial_mode remains 29. */
     const unsigned deferred = 32;
-    const unsigned valid_modes[] = {0, 1, 3, 5, 13, 29, 29 | deferred};
+    const unsigned copy_mode = 64;
+    const unsigned valid_modes[] = {0, 1, 3, 5, 13, 29, 29 | deferred, 29 | deferred | copy_mode};
     for (unsigned j = 2; j < sizeof(valid_modes) / sizeof(*valid_modes); j++) {
         unsigned mode = valid_modes[j];
+        gp104_rm_ce_copy = !!(mode & copy_mode);
         gp104_rm_resident_end = !!(mode & deferred);
         gp104_rm_test_extension = !!(mode & 2);
         gp104_rm_hold_gr = !!(mode & 4);
@@ -280,11 +293,13 @@ int main(void) {
         for (unsigned i = 0; i < sizeof(conflicts) / sizeof(*conflicts); i++) {
             *conflicts[i] = true;
             assert(!nv_rs_gp104_rm_resident_end());
+            assert(!nv_rs_gp104_rm_ce_copy());
             assert(nv_rs_probe(&p, NULL) == -EINVAL && !dispatched && !loan_checks && !called && !requested);
             *conflicts[i] = false;
         }
         pci_target = "*";
         assert(!nv_rs_gp104_rm_resident_end());
+        assert(!nv_rs_gp104_rm_ce_copy());
         assert(nv_rs_probe(&p, NULL) == -EINVAL && !dispatched && !called && !requested);
         pci_target = pci_name(&p);
         gp104_pending = &p;
@@ -295,13 +310,14 @@ int main(void) {
         assert(loan_checks == 2 && !gp104_loan_lock);
         gp104_blocked = false;
     }
-    gp104_rm_resident_end = gp104_rm_test_extension = gp104_rm_hold_gr = gp104_rm_pfifo =
+    gp104_rm_ce_copy = gp104_rm_resident_end = gp104_rm_test_extension = gp104_rm_hold_gr = gp104_rm_pfifo =
         gp104_rm_execute = gp104_rm_shared_ce = gp104_rm_userd_l2 = false;
     dispatch_error = -EBUSY;
     assert(nv_rs_probe(&p, NULL) == -EBUSY && dispatched == 1 && !called && !requested);
     dispatch_error = 0;
     for (unsigned j = 0; j < sizeof(valid_modes) / sizeof(*valid_modes); j++) {
         unsigned mode = valid_modes[j];
+        gp104_rm_ce_copy = !!(mode & copy_mode);
         gp104_rm_resident_end = !!(mode & deferred);
         gp104_rm_reserve_compute = !!(mode & 1);
         gp104_rm_test_extension = !!(mode & 2);
@@ -319,7 +335,7 @@ int main(void) {
     }
     failure = 0;
     requested = called = released = stage = 0;
-    gp104_rm_resident_end = gp104_rm_userd_l2 = gp104_rm_shared_ce = gp104_rm_execute = gp104_rm_pfifo =
+    gp104_rm_ce_copy = gp104_rm_resident_end = gp104_rm_userd_l2 = gp104_rm_shared_ce = gp104_rm_execute = gp104_rm_pfifo =
         gp104_rm_hold_gr = gp104_rm_test_extension = gp104_rm_reserve_compute = false;
     gp104_rm_initial = false;
     assert(nv_rs_probe(&p, NULL) == -EINVAL && !called && !requested);
