@@ -247,6 +247,12 @@ pub struct RamfcPolicy {
 /// What the graphics side is asked for when a 0xc3c0 object is allocated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrObject {
+    pub client: u32,
+    pub space: u32,
+    /// Hardware group IDs can be reused before the last UVM pin goes away.
+    pub generation: u32,
+    /// The original directory in the instance, not a later replacement of the VA space.
+    pub root: Option<(u64, bool)>,
     pub group: u32,
     pub channel: u32,
     pub veid: u32,
@@ -2172,6 +2178,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
 /// Scoped to `(gpu, address)` so another GPU with the same numeric offset is unaffected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvmPin {
+    // Separate the native (client, handle) namespace from FFI registry handles.
+    tree: Option<u64>,
     pub retained: u64,
     pub gpu: u32,
     pub address: u64,
@@ -2318,10 +2326,27 @@ impl<A: RmAlloc> Table<A> {
                 .any(|d| d.gpu == gpu)
     }
 
+    /// The in-kernel UVM path uses (client, handle) as its release token.
+    /// A duplicate retain must not unwind an older registration or deferred pin.
+    pub fn uvm_pin_unique(&mut self, tree: u64, retained: u64, client: u32, handle: u32) -> NvStatus {
+        if self.uvm_pinned_tree(retained).is_some() || self.channel(client, handle).is_none() {
+            return status::INVALID_STATE;
+        }
+        self.uvm_pin_inner(retained, client, handle, Some(tree))
+    }
+
+    pub fn uvm_pinned_tree(&self, retained: u64) -> Option<u64> {
+        self.uvm_pins.iter().flatten().find(|p| p.retained == retained && p.tree.is_some())?.tree
+    }
+
     /// Pins the instance block of channel `(client, handle)` for UVM retain `retained`.
     /// An unknown channel needs no pin (UVM then gets instance 0). Reserves the deferred
     /// release record up front so retirement while pinned cannot lose the block on OOM.
     pub fn uvm_pin(&mut self, retained: u64, client: u32, handle: u32) -> NvStatus {
+        self.uvm_pin_inner(retained, client, handle, None)
+    }
+
+    fn uvm_pin_inner(&mut self, retained: u64, client: u32, handle: u32, tree: Option<u64>) -> NvStatus {
         let Some(ch) = self.channel(client, handle) else {
             return status::OK;
         };
@@ -2344,6 +2369,7 @@ impl<A: RmAlloc> Table<A> {
             }
         };
         let pin = UvmPin {
+            tree,
             retained,
             gpu: ch.gpu,
             address: ch.instance.address,
@@ -2363,10 +2389,21 @@ impl<A: RmAlloc> Table<A> {
     /// whose final pin just ended so the caller can return it to the engine pool.
     /// Reclaims any unused reservation when release precedes channel retirement.
     pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance)> {
+        self.uvm_unpin_inner(retained, None)
+    }
+
+    pub fn uvm_unpin_tree(&mut self, engine: &mut dyn Engine, retained: u64, tree: u64) {
+        if let Some((gpu, id, instance)) = self.uvm_unpin_inner(retained, Some(tree)) {
+            engine.instance_free(gpu, id, instance);
+        }
+    }
+
+    fn uvm_unpin_inner(&mut self, retained: u64, tree: Option<u64>) -> Option<(u32, u32, Instance)> {
         let mut removed = None;
         for slot in self.uvm_pins.iter_mut() {
             if let Some(p) = *slot
                 && p.retained == retained
+                && p.tree == tree
             {
                 *slot = None;
                 removed = Some((p.gpu, p.address));
@@ -3683,12 +3720,18 @@ impl<A: RmAlloc> Table<A> {
                         })
                         .is_some_and(|other| other.group == ch_group)
             });
-            let external_space = resolver
-                .space(request.client, ch_space)
-                .is_ok_and(|space| space.space.externally_owned);
+            let external_space = match resolver.space(request.client, ch_space) {
+                Ok(space) => space.space.externally_owned,
+                Err(st) if engine.uses_gp104_ramfc(ch_gpu) => return st,
+                Err(_) => false,
+            };
             let result = engine.gr_object_alloc(
                 ch_gpu,
                 &GrObject {
+                    client: request.client,
+                    space: ch_space,
+                    generation: group.unique_id,
+                    root: self.channel_root(request.client, request.parent),
                     group: group.id,
                     channel: ch_id,
                     veid: ch_veid,
@@ -3752,6 +3795,10 @@ impl<A: RmAlloc> Table<A> {
         engine.gr_object_free(
             channel.gpu,
             &GrObject {
+                client,
+                space: channel.space,
+                generation: group.unique_id,
+                root: self.channel_root(client, object.channel),
                 group: group.id,
                 channel: channel.id,
                 veid: channel.veid,
@@ -6002,6 +6049,12 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// What `nvGpuOpsRetainChannel` reads of a user channel.
+    /// First directory captured by the physical constructor. Pascal has one PDB.
+    pub fn channel_root(&self, client: u32, handle: u32) -> Option<(u64, bool)> {
+        let slot = self.channel(client, handle)?.roots?;
+        self.roots[slot].as_ref()?.first().copied()
+    }
+
     pub fn channel_info(&self, client: u32, channel: u32) -> Option<ChannelInfo> {
         let channel = self.channel(client, channel)?;
         let group = self.group(client, channel.group)?;

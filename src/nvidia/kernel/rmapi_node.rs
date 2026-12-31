@@ -2681,6 +2681,63 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     nv_rs_core::rmapi::status::OK
 }
 
+/// A GP104 graphics channel cannot fall back to the single-buffer FFI layout.
+/// Callers serialize both the channel table and the engine pool with the RM lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp104_external_channel(client: u32, handle: u32) -> bool {
+    use nv_rs_core::rmapi::channel::Engine;
+    unsafe {
+        let Some(node) = RMAPI_NODE_PTR.as_ref() else { return false };
+        let Some(ch) = node.classes.channels.channel(client, handle) else { return false };
+        ch.runlist == 0 && ch.space != 0 && (&*ptr::addr_of!(LIVE_ENGINES)).uses_gp104_ramfc(ch.gpu)
+    }
+}
+
+/// Keep the tree, RM space, physical PDB and TSG generation from the same
+/// locked lookup. Do not recover a failed GP104 lookup from the private grant.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn retain_gp104_gr(
+    client: u32,
+    handle: u32,
+    token: u64,
+    tree: u64,
+    gpu: u32,
+    space_id: u64,
+    root: (u64, bool),
+) -> Result<(u32, [(u64, u64); 2]), nv_rs_abi::NvStatus> {
+    use nv_rs_core::rmapi::status;
+    unsafe {
+        let node = RMAPI_NODE_PTR.as_mut().ok_or(status::INVALID_STATE)?;
+        let ch = node.classes.channels.channel(client, handle).ok_or(status::INVALID_CHANNEL)?;
+        let st = nv_rs_core::uvm::va_space::verify_channel_va_space(
+            Some((gpu, space_id)), (ch.gpu, node.classes.space_id_of(client, ch.space)),
+        );
+        if st != status::OK {
+            return Err(st);
+        }
+        if gpu != ch.gpu || node.classes.memory.video_held(gpu) {
+            return Err(status::INVALID_STATE);
+        }
+        let eng = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu).ok_or(status::INVALID_STATE)?;
+        eng.retain_gp104_images(&mut node.classes.channels, client, handle, token, tree, root)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp104_retained_tree(token: u64) -> Option<u64> {
+    unsafe { RMAPI_NODE_PTR.as_ref()?.classes.channels.uvm_pinned_tree(token) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn release_gp104_gr(token: u64, tree: u64) {
+    unsafe {
+        if let Some(node) = RMAPI_NODE_PTR.as_mut() {
+            node.classes.channels.uvm_unpin_tree(&mut *ptr::addr_of_mut!(LIVE_ENGINES), token, tree);
+        }
+    }
+}
+
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
 /// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
 /// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).

@@ -386,6 +386,8 @@ struct SysmemPageTree {
     /// True after one or more `map_channel_resource` PTE writes until the batched
     /// `flush_channel_resources` (or another confirmed full-tree TLB invalidate) succeeds.
     channel_tlb_dirty: bool,
+    // Requires whole-page resources and confirmed invalidation before unpin.
+    gp104_client_gr: bool,
     /// Quarantine detached the RM/GSP-RM page directory (`UNSET` confirmed): require a confirmed
     /// `set_page_directory` rebind (or VA space replacement) even after TLB invalidation succeeds.
     pdb_detached: bool,
@@ -425,6 +427,7 @@ impl SysmemPageTree {
             has_pending_splits: false,
             tlb_rollback_pending: false,
             channel_tlb_dirty: false,
+            gp104_client_gr: false,
             pdb_detached: false,
             quarantine_unset_pending: false,
             closed_owner: 0,
@@ -765,6 +768,7 @@ impl SysmemPageTree {
         self.ga10x_leaf = ga10x_leaf(gpu_id);
         self.vid = None;
         self.vid_lost = false;
+        self.gp104_client_gr = false;
         self.channel_tlb_dirty = false;
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
@@ -3477,6 +3481,27 @@ struct KernelUvmBackend {
     releasing_file: bool,
 }
 
+fn gp104_gr_descriptors(
+    out: &mut ChannelInfo,
+    token: u64,
+    group: u32,
+    spans: [(u64, u64); 2],
+) {
+    out.token = token;
+    out.runlist_id = 0;
+    out.tsg = Some(group);
+    for (i, (descriptor, size)) in spans.into_iter().enumerate() {
+        out.resources[i] = ChannelResource {
+            id: [0, 2][i],
+            descriptor,
+            alignment: PAGE_4K,
+            size,
+            page_size: PAGE_4K,
+        };
+    }
+    out.resource_count = 2;
+}
+
 impl KernelUvmBackend {
     fn record_split_prep_err(&mut self, err: SplitPrepErr) -> NvStatus {
         let (stage, st) = match err {
@@ -4282,6 +4307,27 @@ impl Backend for KernelUvmBackend {
             // (`add_user_channel`)
             return Ok(NvStatus(st));
         }
+        // A Pascal external GR context has two local resources. Resolving
+        // just MAIN via the legacy tuple could alias a private FECS image.
+        if unsafe { rmapi_node::gp104_external_channel(channel.client, channel.object) } {
+            let Some(tree) = find_tree_mut(gpu_va_space) else {
+                return Ok(status::INVALID_STATE);
+            };
+            let token = (u64::from(channel.client) << 32) | u64::from(channel.object);
+            let held = unsafe {
+                rmapi_node::retain_gp104_gr(
+                    channel.client, channel.object, token, gpu_va_space, tree.gpu_id,
+                    tree.rm_space_id, (tree.root_phys, !tree.root_vid()),
+                )
+            };
+            let (group, spans) = match held {
+                Ok(pair) => pair,
+                Err(st) => return Ok(st),
+            };
+            tree.gp104_client_gr = true;
+            gp104_gr_descriptors(out, token, group, spans);
+            return Ok(status::OK);
+        }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
             match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
                 Ok(found) => found,
@@ -4320,6 +4366,16 @@ impl Backend for KernelUvmBackend {
         if let Err(st) = tree.ensure_ready() {
             return Ok(st);
         }
+        if tree.gp104_client_gr
+            && (resource.descriptor == 0 || resource.size == 0
+                || !resource.descriptor.is_multiple_of(PAGE_4K)
+                || !resource.size.is_multiple_of(PAGE_4K)
+                || !va.is_multiple_of(PAGE_4K)
+                || va.checked_add(resource.size).is_none()
+                || resource.descriptor.checked_add(resource.size).is_none())
+        {
+            return Ok(status::INVALID_ADDRESS);
+        }
         if resource.descriptor == 0 || resource.size == 0 {
             return Ok(status::OK);
         }
@@ -4339,7 +4395,9 @@ impl Backend for KernelUvmBackend {
             ) {
                 if i > 0 {
                     for j in 0..i {
-                        tree.unmap_page_4k(va + j * PAGE_4K);
+                        if !tree.unmap_page_4k(va + j * PAGE_4K) && tree.gp104_client_gr {
+                            return Err(Unavailable("GP104 channel rollback incomplete"));
+                        }
                     }
                     if tree.flush_tlb_checked().is_err() {
                         tree.tlb_rollback_pending = true;
@@ -4376,7 +4434,12 @@ impl Backend for KernelUvmBackend {
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             for i in 0..(size / PAGE_4K) {
-                tree.unmap_page_4k(va + i * PAGE_4K);
+                if !tree.unmap_page_4k(va + i * PAGE_4K) && tree.gp104_client_gr {
+                    return Err(Unavailable("GP104 channel PTE still live"));
+                }
+            }
+            if tree.gp104_client_gr {
+                tree.channel_tlb_dirty = true;
             }
         }
         Ok(())
@@ -4456,7 +4519,17 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
-    fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
+    fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
+        if let Some(token) = unsafe { rmapi_node::gp104_retained_tree(channel) } {
+            let tree = find_tree_mut(token).ok_or(Unavailable("GP104 retained tree"))?;
+            if (tree.channel_tlb_dirty || tree.tlb_rollback_pending)
+                && tree.flush_tlb_checked().is_err()
+            {
+                tree.tlb_rollback_pending = true;
+                return Err(Unavailable("GP104 channel invalidation unconfirmed"));
+            }
+            unsafe { rmapi_node::release_gp104_gr(channel, token) };
+        }
         Ok(())
     }
 

@@ -2679,16 +2679,23 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
             Ok(h) => {
                 *retained_out = h;
                 #[cfg(not(nv_rs_edu_guest))]
-                let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
-                    Ok(v) => Some(v),
-                    Err(st)
-                        if st == NvStatus(0x65) || st == nv_rs_core::rmapi::status::NO_MEMORY =>
-                    {
-                        let _ = iface.release_channel(h);
-                        *retained_out = 0;
-                        return st.0;
+                let ch_lookup = {
+                    let gp104 = crate::rmapi_node::gp104_external_channel(user_client, user_channel);
+                    // The C bridge exports and binds only resource 0. External GP104 GR
+                    // needs both MAIN and PATCH, so refuse before pinning the channel.
+                    let lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
+                        Ok((0, ..)) if gp104 => Err(NV_ERR_NOT_SUPPORTED),
+                        result => result,
+                    };
+                    match lookup {
+                        Ok(v) => Some(v),
+                        Err(st) if gp104 || st == NvStatus(0x65) || st == status::NO_MEMORY => {
+                            let _ = iface.release_channel(h);
+                            *retained_out = 0;
+                            return st.0;
+                        }
+                        Err(_) => None,
                     }
-                    Err(_) => None,
                 };
                 #[cfg(not(nv_rs_edu_guest))]
                 {

@@ -1665,6 +1665,8 @@ pub struct LiveEngine {
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
+    client_images: KernelVec<client_gr::Image>,
+    client_members: KernelVec<client_gr::Member>,
     /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
     pub free_blocks: KernelVec<u64>,
     /// Backing VRAM physical addresses of the global GR circular buffers
@@ -1938,6 +1940,8 @@ impl LiveEngine {
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
             tsg_gr_ctxs: KernelVec::new(),
+            client_images: KernelVec::new(),
+            client_members: KernelVec::new(),
             free_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
@@ -2074,6 +2078,8 @@ impl LiveEngine {
     ) {
         if clear_gr_state {
             self.tsg_gr_ctxs.clear_and_free();
+            self.client_images.clear_and_free();
+            self.client_members.clear_and_free();
         }
         if runlist_clean {
             self.tracked_tsgs.clear_and_free();
@@ -8799,6 +8805,7 @@ impl LiveEngine {
     #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
     fn gp104_control_quiet(&self) -> bool {
         self.used_runlists == 0
+            && !self.client_gr_busy()
             && self.tracked_channels.is_empty()
             && self.tracked_tsgs.is_empty()
             && !self.pt_quiescence_unconfirmed()
@@ -10569,6 +10576,7 @@ impl Engine for LiveEngine {
     }
 
     fn method_buffers_free(&mut self, _gpu: u32, group: u32) {
+        self.retire_client_group(group);
         for slot in self.tsg_gr_ctxs.iter_mut() {
             if slot.active && slot.group_id == group {
                 slot.active = false;
@@ -10621,7 +10629,8 @@ impl Engine for LiveEngine {
     }
 
     /// Called after `unbind` (the core defers it while removal from a runlist is pending).
-    fn instance_free(&mut self, gpu: u32, _channel: u32, instance: Instance) {
+    fn instance_free(&mut self, gpu: u32, channel: u32, instance: Instance) {
+        self.retire_client_instance(channel, instance);
         // Scrub any queued or backpressured unread replayable-fault entries referencing this
         // instance block before it can be recycled to a successor channel; each entry keeps
         // its `page_va` with `inst_ptr = 0` so the fault is still reported as unattributable.
@@ -11314,11 +11323,18 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn gr_object_alloc(&mut self, _gpu: u32, _object: &GrObject) -> NvStatus {
+    fn gr_object_alloc(&mut self, gpu: u32, object: &GrObject) -> NvStatus {
+        if self.uses_gp104_ramfc(gpu) && object.external_space {
+            return self.acquire_client_gr(gpu, object).err().unwrap_or(status::OK);
+        }
         status::OK
     }
 
-    fn gr_object_free(&mut self, _gpu: u32, _object: &GrObject) {}
+    fn gr_object_free(&mut self, gpu: u32, object: &GrObject) {
+        if self.uses_gp104_ramfc(gpu) && gpu == self.gpu_id {
+            self.release_client_gr(object);
+        }
+    }
 
     fn gr_context_buffers(
         &mut self,
@@ -14472,6 +14488,9 @@ pub(crate) mod gp104_private;
 #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
 #[path = "gp104_residency/ce_scheduler.rs"]
 pub(crate) mod gp104_ce;
+
+#[path = "gp104_residency/client_gr.rs"]
+mod client_gr;
 
 /// Borrow the same locked engine and channel table across promotion,
 /// publication and completion. No cached RAMIN or caller-supplied PTEs.
