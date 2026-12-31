@@ -218,6 +218,43 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
     assert!(e.raw_method_bufs.is_empty());
 
     e.vram_floor = floor;
+    // The pair is allocated top down. Lose the second page after the
+    // first one was cleared, including failures at the end of readback.
+    for failure in 0..4 {
+        m.mock.with(|io| {
+            io.vram.insert(pages[0] + 0x800, 0xdead_beef);
+            match failure {
+                0 => io.fail_write_phys = Some(pages[0] + 0x800),
+                1 => {
+                    io.fail_read_phys = Some(pages[0] + Bar1::PAGE - 4);
+                    io.fail_read_remaining = 1;
+                }
+                2 => io.fail_bus_flush_after = Some(io.bus_flushes + 1),
+                _ => io.fail_window_restore_after_zeroing = Some(pages[0]),
+            }
+        });
+        let result = table.group_alloc(e, &ExplicitSpace, &request);
+        assert_eq!(result, status::INVALID_STATE, "fault {failure}");
+        assert!(table.group(CLIENT, TSG).is_none());
+        assert!(e.raw_method_bufs.is_empty());
+        assert_eq!(e.free_blocks.as_slice(), &pages);
+        assert_eq!(e.vram_cursor, pages[0]);
+        m.mock.with(|io| {
+            io.fail_write_phys = None;
+            io.fail_read_phys = None;
+            io.fail_bus_flush_after = None;
+            assert_eq!(io.fail_read_remaining, 0);
+            assert!(io.fail_window_restore_after_zeroing.is_none());
+            assert!(!io.fail_window_restore_armed);
+        });
+    }
+    // An instance can reuse a method page. A failed clear must leave
+    // both pages available and must not publish that instance either.
+    m.mock.with(|io| io.fail_write_phys = Some(pages[1] + 4));
+    assert!(matches!(e.instance_alloc(e.gpu_id, 0), Err(status::INVALID_STATE)));
+    assert_eq!(e.free_blocks.as_slice(), &pages);
+    m.mock.with(|io| io.fail_write_phys = None);
+
     for _ in 0..2 {
         m.mock.with(|io| {
             for addr in (b.methods.start..b.methods.end).step_by(4) {

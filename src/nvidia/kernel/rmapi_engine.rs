@@ -2530,6 +2530,29 @@ impl LiveEngine {
         self.free_blocks.pop().or_else(|| self.alloc_vram(0x1000, 0x1000))
     }
 
+    // Method and instance pages share the same LIFO. A previous owner may
+    // have left non-zero words anywhere in the page. Verify the whole page
+    // before publishing its address, including on constructor retries.
+    #[inline(never)]
+    fn clear_gp104_arena_block(&self, address: u64) -> Result<(), NvStatus> {
+        const PAGE: u64 = 0x1000;
+        if !address.is_multiple_of(PAGE)
+            || address < self.vram_floor
+            || address.checked_add(PAGE).is_none_or(|end| end > self.vram_cursor_init)
+        {
+            return Err(status::INVALID_ADDRESS);
+        }
+        self.pramin_zero_pascal_checked(address, PAGE)
+            .map_err(|_| status::INVALID_STATE)?;
+        self.flush_bus_checked().map_err(|_| status::INVALID_STATE)?;
+        for off in (0..PAGE).step_by(4) {
+            if self.pramin_read32_checked(address + off) != Some(0) {
+                return Err(status::INVALID_STATE);
+            }
+        }
+        Ok(())
+    }
+
     /// Puts a freed 4 KiB arena block on the reuse list.
     fn release_block(&mut self, addr: u64) {
         if nv_rs_core::rmapi::channel::reusable_block(
@@ -10493,18 +10516,36 @@ impl Engine for LiveEngine {
             let slice = self.method_bufs.as_slice();
             return Ok([slice[s0].va, slice[s1].va]);
         }
+        let gp104 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104);
+        // Rollback must not need a fresh allocation after either clear fails.
+        if gp104 && (!self.raw_method_bufs.reserve_one()
+            || !self.free_blocks.reserve(RUNQUEUES.saturating_sub(self.free_blocks.len())))
+        {
+            return Err(status::NO_MEMORY);
+        }
         let b0 = self.alloc_block().ok_or(status::NO_MEMORY)?;
         let Some(b1) = self.alloc_block() else {
             self.release_block(b0);
             return Err(status::NO_MEMORY);
         };
+        if gp104 {
+            let cleared = self.clear_gp104_arena_block(b0)
+                .and_then(|()| self.clear_gp104_arena_block(b1));
+            if let Err(error) = cleared {
+                self.release_block(b1);
+                self.release_block(b0);
+                return Err(error);
+            }
+        }
         if self.raw_method_bufs.push((group, [b0, b1])).is_none() {
             self.release_block(b1);
             self.release_block(b0);
             return Err(status::NO_MEMORY);
         }
-        self.pramin_zero(b0, 0x1000);
-        self.pramin_zero(b1, 0x1000);
+        if !gp104 {
+            self.pramin_zero(b0, 0x1000);
+            self.pramin_zero(b1, 0x1000);
+        }
         Ok([b0, b1])
     }
 
@@ -10540,9 +10581,20 @@ impl Engine for LiveEngine {
     }
 
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
+        let gp104 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104);
+        if gp104 && self.free_blocks.is_empty() && !self.free_blocks.reserve_one() {
+            return Err(status::NO_MEMORY);
+        }
         let addr = self.alloc_block().ok_or(status::NO_MEMORY)?;
-        self.pramin_zero(addr, 0x1000);
-        self.flush_bus();
+        if gp104 {
+            if let Err(error) = self.clear_gp104_arena_block(addr) {
+                self.release_block(addr);
+                return Err(error);
+            }
+        } else {
+            self.pramin_zero(addr, 0x1000);
+            self.flush_bus();
+        }
         Ok(Instance {
             address: addr,
             aperture: Aperture::Video,
