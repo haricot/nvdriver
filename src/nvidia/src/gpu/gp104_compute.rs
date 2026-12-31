@@ -233,6 +233,65 @@ impl Layout {
             && self.heap.internal().end == GP104_STAGE_BASE
     }
 
+    /// Plan only the user prefix of an enlarged Max-Q grant. The caller
+    /// projects the same inventory twice, withholding the entire prefix in
+    /// the resident view. This does not install either view or authorize
+    /// the control engine, UVM, or any VRAM access. The PCI owner must
+    /// still retain and revalidate the *whole* grant through retirement.
+    ///
+    /// The extra frame reported by the larger projection is the original
+    /// private 64 KiB guard. Exclude it from the RM allocator's bounds even
+    /// when the allocator has no occupied extents.
+    pub fn maxq_context_user_span<const N: usize>(
+        &self,
+        resident: &Self,
+        regions: &crate::mmu::placement::RegionTable<N>,
+    ) -> Option<Range> {
+        use crate::mmu::placement::{gp104_initial_region, Region};
+        use crate::rmapi::memory::PAGE_2M;
+
+        let grant = self.grant_range();
+        let private = resident.grant_range();
+        let user = Range {
+            start: grant.start,
+            end: private.start,
+        };
+        if !resident.maxq_transfer()
+            || self.binding.id != resident.binding.id
+            || self.heap.capacity() != resident.heap.capacity()
+            || self.heap.internal() != resident.heap.internal()
+            || self.userd != resident.userd
+            || self.tables != resident.tables
+            || user.start >= user.end
+            || !(user.start | user.end).is_multiple_of(PAGE_2M)
+        {
+            return None;
+        }
+
+        // Initial PCI survey: one inclusive descriptor must contain the
+        // entire grant (_nv044000rm). Both external intervals stay sealed.
+        let [below, free, above] = regions.regions() else {
+            return None;
+        };
+        let initial = gp104_initial_region(free.performance, self.heap.capacity().raw()).ok()?;
+        let sealed = |base: u64, limit: u64| Region {
+            base,
+            limit,
+            reserved: true,
+            reserved_bytes: limit + 1 - base,
+            ..initial
+        };
+        let expected = Region {
+            base: grant.start,
+            limit: grant.end - 1,
+            ..initial
+        };
+        (*below == sealed(0, grant.start - 1)
+            && *free == expected
+            && *above == sealed(grant.end, initial.limit))
+        .then_some(user)
+    }
+
     /// Keep the full claim private. The RM control engine receives the
     /// original 8 MiB bounds even on a separately attested 13 MiB grant.
     pub fn maxq_control_layout(

@@ -678,3 +678,283 @@ fn rm_control_binds_the_secure_claim_once_and_rejects_foreign_fecs() {
     assert!(bases[..7].iter().flatten().all(|&address| address != 0));
     assert!(bases[7..].iter().flatten().all(|&address| address == 0));
 }
+
+// The survey leaves the same BAR1 and secure tail in both projections.
+// These synthetic observations are never submitted to an actual GPU.
+mod maxq_context {
+    use super::*;
+    use crate::mmu::placement::{gp104_initial_region, Region, RegionTable};
+    use crate::rmapi::gp10x_layout::USER_GRANULE;
+    use crate::rmapi::memory::{self, PAGE_2M};
+
+    fn plan(extra: u64) -> Result<Layout, Error> {
+        let id = CaptureId {
+            gpu_id: GPU,
+            generation: 1.try_into().unwrap(),
+        };
+        let registers = snap_after_scrub();
+        let capacity = Gp10xCapacity::from_register(ChipId::Gp104, 0x208).unwrap();
+        let start = GP104_STAGE_BASE - Layout::RESIDENT_BYTES - extra;
+        let fwsec = registers.protection_envelope(maxq::TOP).ca8.unwrap();
+        // Keep the entire FWSEC interval and the uncharacterized gap
+        // above it excluded, as in the cold PCI survey.
+        if fwsec.end + 1 >= start {
+            return Err(Error::Protection);
+        }
+        // The scrubber unlocked VPR. Preserve the entire indexed span
+        // from the survey even though the active bounds now read None.
+        let raw = crate::mmu::gp10x_probe::vpr_decode::indexed([
+            registers.vpr_start_word,
+            registers.vpr_end_word,
+            registers.vpr_info,
+        ]);
+        let vpr = &[Range {
+            start: raw.start,
+            end: raw.last_inclusive + 1,
+        }];
+        let firmware = &[
+            Range {
+                start: 0,
+                end: maxq::WORK.end,
+            },
+            Range {
+                start: GP104_STAGE_BASE,
+                end: maxq::TOP,
+            },
+        ];
+        let withheld = &[
+            Range {
+                start: maxq::WORK.end,
+                end: fwsec.start,
+            },
+            Range {
+                start: fwsec.end + 1,
+                end: start,
+            },
+        ];
+        let inventory = ReservationInventory {
+            wpr: Some(&[]),
+            vpr: Some(vpr),
+            firmware: Some(firmware),
+            display: Some(&[maxq::SCREEN, maxq::WORK, maxq::DEST]),
+            existing_allocations: Some(withheld),
+            other: Some(&[Range {
+                start: fwsec.start,
+                end: fwsec.end + 1,
+            }]),
+        };
+        Layout::from_inventory(
+            capacity,
+            OwnershipReport {
+                id,
+                exclusive_driver: Confirmed,
+                memory_initialized: Confirmed,
+                prior_engines_quiesced: Confirmed,
+                display_detached: Confirmed,
+                selectors_restored: Confirmed,
+                inventory_complete: Confirmed,
+            },
+            ReservationSnapshot {
+                id,
+                capacity,
+                wpr1: reservations::Wpr1Observation::DisabledVerified,
+                vpr_status: Some(registers.vpr_info),
+                inventory,
+            },
+            ProtectionEvidence {
+                id,
+                capacity,
+                additional_wpr: Some(&[]),
+                vpr: Some(vpr),
+            },
+            registers,
+            GeometryRequest {
+                alignment: USER_GRANULE,
+                internal_bytes: Layout::RESIDENT_BYTES - USER_GRANULE,
+                min_user_bytes: USER_GRANULE + extra,
+            },
+        )
+    }
+
+    fn survey(span: Range) -> RegionTable {
+        let original = gp104_initial_region(8, 0x208).unwrap();
+        let mut table = RegionTable::from_regions(&[original]).unwrap();
+        for (base, limit) in [(0, span.start - 1), (span.end, maxq::TOP - 1)] {
+            table
+                .insert(Region {
+                    base,
+                    limit,
+                    reserved_bytes: limit + 1 - base,
+                    reserved: true,
+                    ..original
+                })
+                .unwrap();
+        }
+        table
+    }
+
+    #[test]
+    fn maxq_context_prefix_excludes_guard_until_last_client_and_dma_retire() {
+        let resident = plan(0).unwrap();
+        let fwsec = snap_after_scrub()
+            .protection_envelope(maxq::TOP)
+            .ca8
+            .unwrap();
+        assert_eq!(resident.grant_range().start - (fwsec.end + 1), 15 << 20);
+        let (_, graphics) = Placement::split(resident.heap).unwrap();
+        let private = LegacyVramLayout::from_gp104_projection(graphics).unwrap();
+        let initial = resident.binding.projection.preflight(0xeb100).unwrap();
+        let boot = resident.maxq_control_layout(private, &initial).unwrap();
+        assert_eq!(boot.internal_floor(), Layout::BOOT_FLOOR);
+        for count in 1..=7 {
+            let layout = plan(count * PAGE_2M).unwrap();
+            let span = layout.grant_range();
+            let mut table = survey(span);
+            let user = layout.maxq_context_user_span(&resident, &table).unwrap();
+            assert_eq!(user.end - user.start, count * PAGE_2M);
+            assert_eq!(user.end + USER_GRANULE, layout.heap.internal().start);
+            assert!(!layout.maxq_transfer());
+            let mut staged = table;
+            staged
+                .insert(Region {
+                    reserved_bytes: span.end - span.start,
+                    reserved: true,
+                    ..table.regions()[1]
+                })
+                .unwrap();
+            let c = cache();
+            let mut p = Provider::new(layout, c.owner());
+            let mut slot = residency::Residency::new();
+            let mut state = DeviceState::default();
+            let view = || c.published(c.owner()).unwrap();
+            // The previous control grant, even with the same capture
+            // identity, cannot cover the new pages.
+            p.coverage.vram = resident.grant_range();
+            assert_eq!(
+                Retained::acquire(&mut state, &mut slot, &mut p, view(), &layout).err(),
+                Some(Error::Grants)
+            );
+            assert!(slot.occupied().is_none());
+            p.coverage.vram = span;
+            let mut held =
+                Retained::acquire(&mut state, &mut slot, &mut p, view(), &layout).unwrap();
+            table.exchange_regions(&mut staged);
+            let bases = bind_test_fifo(&mut held);
+            assert!(held.fifo_matches(&bases));
+            let bound = held.bound_layout().unwrap();
+            let projected = layout.binding.projection.preflight(0xeb100).unwrap();
+            assert_eq!(projected.main_context(), initial.main_context());
+            assert_eq!(projected.runlists(), initial.runlists());
+            assert_eq!(layout.maxq_control_layout(bound, &projected), None);
+            assert_eq!(bound.user_base(), user.start);
+            assert_eq!(bound.user_last() + 1, user.end + USER_GRANULE);
+            let region = memory::VideoRegion {
+                base: user.start,
+                last: user.end - 1,
+            };
+            assert_eq!(region.last + 1, resident.grant_range().start);
+            // After consuming the prefix even a 64 KiB allocation must
+            // fail. A raw projection would still expose one guard frame.
+            let mut block = [0u8; memory::PARAMS];
+            block[..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+            block[8..12].copy_from_slice(&0x1_c101u32.to_le_bytes());
+            block[24..28].copy_from_slice(&0x1800_0000u32.to_le_bytes());
+            // The four 580.178.04 and 580.196.11 context allocations all
+            // request the same size, alignment and flags. Re-run each
+            // placement against the previous objects, including the small
+            // grants where cuCtxCreate cannot reach the first group.
+            block[64..72].copy_from_slice(&PAGE_2M.to_le_bytes());
+            block[72..80].copy_from_slice(&PAGE_2M.to_le_bytes());
+            let mut used = [memory::Extent { base: 0, last: 0 }; 7];
+            let used = &mut used[..count as usize];
+            for index in 0..used.len() {
+                let mut request = block;
+                let allocation =
+                    memory::video_sorted(&mut request, &region, &used[..index]).unwrap();
+                assert_eq!(allocation.offset, region.base + index as u64 * PAGE_2M);
+                assert_eq!(allocation.size, PAGE_2M);
+                used[index] = memory::Extent {
+                    base: allocation.offset,
+                    last: allocation.offset + allocation.size - 1,
+                };
+            }
+            assert_eq!(used.last().unwrap().last + 1, user.end);
+            assert_eq!(
+                memory::video_sorted(&mut { block }, &region, used),
+                Err(crate::rmapi::status::NO_MEMORY)
+            );
+            block[64..72].copy_from_slice(&USER_GRANULE.to_le_bytes());
+            block[72..80].copy_from_slice(&USER_GRANULE.to_le_bytes());
+            assert_eq!(
+                memory::video_sorted(&mut block, &region, used),
+                Err(crate::rmapi::status::NO_MEMORY)
+            );
+            let raw = layout.heap.user_region();
+            assert_eq!(
+                memory::video_sorted(&mut block, &raw, used).unwrap().offset,
+                user.end
+            );
+
+            held.provider.drain.clients_drained = Unknown;
+            assert_eq!(held.release_after_quiescence(), Err(Error::Busy));
+            held.provider.drain.clients_drained = Confirmed;
+            held.provider.drain.dma_drained = Refused;
+            assert_eq!(held.release_after_quiescence(), Err(Error::Busy));
+            assert!(table.regions().iter().all(|r| r.reserved));
+            assert!(held.owner.occupied());
+            held.provider.drain.dma_drained = Confirmed;
+            held.release_after_quiescence().unwrap();
+            assert!(slot.occupied().is_none());
+            table.exchange_regions(&mut staged);
+            assert_eq!(table, survey(span));
+        }
+        // An eighth 2 MiB page would cross the independent FwSec exclusion.
+        let start = resident.grant_range().start - 8 * PAGE_2M;
+        assert_eq!(fwsec.end + 1 - start, 1 << 20);
+        assert!(snap_after_scrub()
+            .protection_envelope(maxq::TOP)
+            .interval_conflicts(start, GP104_STAGE_BASE - start));
+        assert_eq!(plan(8 * PAGE_2M), Err(Error::Protection));
+    }
+
+    #[test]
+    fn maxq_context_prefix_rejects_split_stale_or_partial_grants() {
+        let mut resident = plan(0).unwrap();
+        let layout = plan(PAGE_2M).unwrap();
+        let span = layout.grant_range();
+        let mut table = survey(span);
+        let old = survey(resident.grant_range());
+        assert_eq!(layout.maxq_context_user_span(&resident, &old), None);
+        for length in [0, USER_GRANULE, PAGE_2M - USER_GRANULE] {
+            let short = plan(length).unwrap();
+            assert_eq!(
+                short.maxq_context_user_span(&resident, &survey(short.grant_range())),
+                None
+            );
+        }
+        resident.binding.id.generation = 2.try_into().unwrap();
+        assert_eq!(layout.maxq_context_user_span(&resident, &table), None);
+        let resident = plan(0).unwrap();
+        table
+            .insert(Region {
+                limit: resident.grant_range().start - 1,
+                ..table.regions()[1]
+            })
+            .unwrap();
+        assert_eq!(table.regions().len(), 4);
+        assert_eq!(layout.maxq_context_user_span(&resident, &table), None);
+        let clean = survey(span);
+        for case in 0..4 {
+            let mut changed = clean;
+            let mut row = changed.regions()[1];
+            match case {
+                0 => row.reserved = true,
+                1 => row.protected = true,
+                2 => row.internal_heap = true,
+                _ => row.reserved_bytes = 1,
+            }
+            changed.insert(row).unwrap();
+            assert_eq!(layout.maxq_context_user_span(&resident, &changed), None);
+        }
+    }
+}

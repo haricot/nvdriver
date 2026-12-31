@@ -320,7 +320,10 @@ fn maxq_control_frame_is_inside_resident_attrib_and_cannot_back_a_2m_video_reque
     assert_eq!(candidate.grant_range().end, t.layout.grant_range().end);
     assert_eq!(region.base + memory::PAGE_2M, t.layout.grant_range().start);
     // One occupied page prevents this contiguous request from fitting.
-    let used = memory::Extent { base: region.base, last: region.base + 4095 };
+    let used = memory::Extent {
+        base: region.base,
+        last: region.base + 4095,
+    };
     assert_eq!(
         memory::video_sorted(&mut block, &region, &[used, guard]),
         Err(status::NO_MEMORY)
@@ -329,7 +332,10 @@ fn maxq_control_frame_is_inside_resident_attrib_and_cannot_back_a_2m_video_reque
     assert_eq!((grant.offset, grant.size), (region.base, memory::PAGE_2M));
     assert_eq!(grant.offset + grant.size, guard.base);
     // A successful placement in the model does not authorize the live profile.
-    assert_eq!(retained::Firmware::fresh().preflight_transfer(&candidate), Err(-116));
+    assert_eq!(
+        retained::Firmware::fresh().preflight_transfer(&candidate),
+        Err(-116)
+    );
     assert!(table.video_held(gpu));
     t.retire().unwrap();
 }
