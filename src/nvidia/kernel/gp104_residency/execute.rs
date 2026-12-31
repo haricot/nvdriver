@@ -551,7 +551,7 @@ impl Command {
             }
             let saved_flush = e.read_pri_register(PFB_NISO_FLUSH_SYSMEM_ADDR).ok_or(-5)?;
             Some(Sm61Dma {
-                prefix_path: p.context_base.map(|_| context_prefix::path(e)).transpose()?,
+                prefix_path: p.context_steps.map(|_| context_prefix::path(e)).transpose()?,
                 root: e.rm_default_pdb,
                 flush_dma: addrs[0],
                 input_dma: addrs[1],
@@ -693,8 +693,8 @@ impl Command {
         probe: &mut Probe,
     ) -> Result<(), i32> {
         let Some(d) = self.dma else { return Ok(()) };
-        let observed = match probe.context_base {
-            Some(base) => context_prefix::exercise(e, &d, base, &mut probe.context_steps),
+        let observed = match probe.context_steps.as_mut() {
+            Some(steps) => context_prefix::exercise(e, &d, steps),
             None => d.invalidate_parked(e),
         };
         // Even a refused/ambiguous invalidate must attempt containment.

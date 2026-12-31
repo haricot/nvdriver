@@ -583,7 +583,7 @@ fn sm61_dma_cycle(
     p.resident_end = true;
     p.sm61_dma = true;
     if gp104_private::execute::mock_dma::STATE.with(|s| s.borrow().context) {
-        p.context_base = Some(0x1_fda0_0000);
+        p.context_steps = Some(0);
     }
     m.mock.with(|io| {
         sm61_init_regs(io);
@@ -766,7 +766,7 @@ fn gp104_sm61_dma_context_prefix_pins_on_collision_or_lost_lease() {
             |_, _| unreachable!(),
             Some((32, -116)),
         );
-        assert_eq!(p.context_steps, fail.saturating_sub(2) / 2);
+        assert_eq!(p.context_steps.map(u32::from), Some(fail.saturating_sub(2) / 2));
         assert!(p.dma_flush_after_ack.is_none());
         gp104_private::execute::mock_dma::STATE.with(|s| {
             let st = s.borrow();

@@ -829,7 +829,12 @@ impl<'a, 'b> Runtime<'a, 'b> {
                     return Err(-116);
                 }
             }
-            probe.context_base = Some(pages.span().start);
+            if pages.span().start != initial::InitialArena::ContextPrefix.span().start
+                || pages.span().end != initial::InitialArena::ReserveCompute.span().start
+            {
+                return Err(-116);
+            }
+            probe.context_steps = Some(0);
         }
         #[cfg(not(test))]
         let dma = if probe.sm61_dma_enabled() {
@@ -893,7 +898,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
         probe.step = Step::Generation;
         self.generation()?;
         if self.context.is_some()
-            && (probe.context_steps != 8 || probe.dma_flush_after_ack.is_none())
+            && (probe.context_steps != Some(8) || probe.dma_flush_after_ack.is_none())
         {
             return Err(-116);
         }

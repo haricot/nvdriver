@@ -104,7 +104,14 @@ fn entry(i: u64) -> Result<u32, i32> {
 
 #[inline(never)]
 fn verify(e: &LiveEngine, saved: &[u64; 4], mask: u32) -> Result<(), i32> {
-    if path(e)? != *saved {
+    // Compare each level as a scalar. The freestanding kernel may not
+    // use an out-of-line memcmp for the array.
+    let actual = path(e)?;
+    let mut changed = 0;
+    for i in 0..4 {
+        changed |= actual[i] ^ saved[i];
+    }
+    if changed != 0 {
         return Err(-116);
     }
     for i in 0..4 {
@@ -127,12 +134,10 @@ fn verify(e: &LiveEngine, saved: &[u64; 4], mask: u32) -> Result<(), i32> {
 pub(super) fn exercise(
     e: &mut LiveEngine,
     d: &Sm61Dma,
-    base: u64,
-    steps: &mut u32,
+    steps: &mut u8,
 ) -> Result<u32, i32> {
-    if base != BASE
-        || !base.is_multiple_of(mmu_v2::PAGE_2M)
-        || base + 4 * mmu_v2::PAGE_2M != InitialArena::ReserveCompute.span().start
+    if !BASE.is_multiple_of(mmu_v2::PAGE_2M)
+        || BASE + 4 * mmu_v2::PAGE_2M != InitialArena::ReserveCompute.span().start
         || *steps != 0
         || d.root != ROOT
     {
