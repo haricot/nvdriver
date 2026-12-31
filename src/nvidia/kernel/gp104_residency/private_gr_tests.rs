@@ -154,12 +154,15 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
 
     // Both 580 libraries submitted these 20 bytes for A06C after four
     // external mappings in TCG. Only the space handle is needed here.
-    // The test owns no UVM page directory and never schedules a channel.
+    // The host fixture below also supplies a UVM page directory. No scheduling.
     const PARAMS: [u8; channel::GROUP_PARAMS] = [
         0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0x5c, 1, 0, 0, 0, 0, 0, 0, 0,
     ];
     const SPACE: u32 = 0x5c00_0005;
-    struct ExplicitSpace;
+    const NOTIFIER: u32 = 0x5c00_0016;
+    const FIFO_MEMORY: u32 = 0x5c00_0012;
+    struct ExplicitSpace(Option<channel::PageDir>);
+    let detached = ExplicitSpace(None);
     impl channel::Resolver for ExplicitSpace {
         fn space(&self, client: u32, handle: u32) -> Result<channel::SpaceInfo, NvStatus> {
             if (client, handle) != (CLIENT, SPACE) {
@@ -171,12 +174,32 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                     externally_owned: true,
                     ..VaSpace::DEVICE_DEFAULT
                 },
-                directory: None,
+                directory: self.0,
             })
         }
 
-        fn memory(&self, _: u32, _: u32) -> Option<channel::MemoryInfo> {
-            None
+        fn memory(&self, client: u32, handle: u32) -> Option<channel::MemoryInfo> {
+            if client != CLIENT {
+                return None;
+            }
+            let size = match handle {
+                NOTIFIER => 4096,
+                FIFO_MEMORY => 32 << 20,
+                _ => return None,
+            };
+            Some(channel::MemoryInfo {
+                handle,
+                size,
+                backing: nv_rs_core::rmapi::memory::Backing::System {
+                    pages: u64::from(handle),
+                    contiguous: false,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                    shared: false,
+                    pte_kind: 0,
+                },
+            })
         }
     }
 
@@ -201,7 +224,7 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
     // Space resolution precedes the missing-engine refusal.
     let mut missing = channel::NoEngine;
     assert_eq!(table.group_alloc(&mut missing, &DefaultSpace, &request), status::OBJECT_NOT_FOUND);
-    assert_eq!(table.group_alloc(&mut missing, &ExplicitSpace, &request), status::NOT_SUPPORTED);
+    assert_eq!(table.group_alloc(&mut missing, &detached, &request), status::NOT_SUPPORTED);
     assert!(table.group(CLIENT, TSG).is_none());
 
     e.gp104_globals = b
@@ -212,7 +235,7 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
     e.vram_cursor = b.methods.end;
     // If only the first method page fits it must be returned to the pool.
     e.vram_floor = pages[1];
-    assert_eq!(table.group_alloc(e, &ExplicitSpace, &request), status::NO_MEMORY);
+    assert_eq!(table.group_alloc(e, &detached, &request), status::NO_MEMORY);
     assert!(table.group(CLIENT, TSG).is_none());
     assert_eq!(e.free_blocks.as_slice(), &[pages[1]]);
     assert!(e.raw_method_bufs.is_empty());
@@ -233,7 +256,7 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                 _ => io.fail_window_restore_after_zeroing = Some(pages[0]),
             }
         });
-        let result = table.group_alloc(e, &ExplicitSpace, &request);
+        let result = table.group_alloc(e, &detached, &request);
         assert_eq!(result, status::INVALID_STATE, "fault {failure}");
         assert!(table.group(CLIENT, TSG).is_none());
         assert!(e.raw_method_bufs.is_empty());
@@ -261,7 +284,7 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                 io.vram.insert(addr, 0x1234_5678);
             }
         });
-        assert_eq!(table.group_alloc(e, &ExplicitSpace, &request), status::OK);
+        assert_eq!(table.group_alloc(e, &detached, &request), status::OK);
         let group = table.group(CLIENT, TSG).unwrap();
         assert_eq!(group.space, Some(SPACE));
         assert_eq!(group.engine_param, channel::ENGINE_GR0);
@@ -308,26 +331,105 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
         io.reg_writes.iter().filter(|&&(reg, _)| reg == 0x100cbc).count()
     });
     let before = triggers();
-    crate::uvm_node::with_gp104_test_prefix(request.gpu, || {
+    crate::uvm_node::with_gp104_test_prefix(request.gpu, |root, sysmem| {
+        let linked = ExplicitSpace(Some(channel::PageDir {
+            address: root,
+            entries: 512,
+            sysmem: true,
+        }));
         assert_eq!(triggers(), before + 4);
         // SAFETY: held under the fixture's RM lock with no tree operation in flight.
         unsafe {
             crate::rmapi_node::with_live_engines_locked(|pool| {
-                assert_eq!(table.group_alloc(pool, &ExplicitSpace, &request), status::OK);
+                assert_eq!(table.group_alloc(pool, &linked, &request), status::OK);
                 let group = table.group(CLIENT, TSG).unwrap();
                 let engine = pool.by_gpu_mut(request.gpu).unwrap();
                 let (phys, size) = engine.gr_context_buffer_for_group(group.id, table).unwrap();
                 assert_eq!((phys, size), (b.group.1.start, u64::from(MAIN)));
                 assert_eq!(saved_main_signature(&m.mock, phys), saved);
+            });
+        }
+        // Never re-enter the pool from a page-table callback.
+        sysmem(true);
+        assert_eq!(triggers(), before + 6);
+        // SAFETY: same host-only lock, no mapping operation in progress.
+        unsafe {
+            crate::rmapi_node::with_live_engines_locked(|pool| {
+                // Both libcuda 580 builds sent this 368-byte C06F request.
+                let mut params = [0; channel::CHANNEL_PARAMS];
+                le::idx::put_u32(&mut params, 0, NOTIFIER);
+                le::idx::put_u32(&mut params, 4, FIFO_MEMORY);
+                le::idx::put_u64(&mut params, 8, 0x2_0020_0000);
+                le::idx::put_u32(&mut params, 16, 1024);
+                let next = core::cell::Cell::new(0x102u32);
+                unsafe extern "C" {
+                    fn nv_rs_test_userd_file(gpu: u32, block: u32, owner: u64);
+                }
+                struct UserdFile;
+                impl Drop for UserdFile {
+                    fn drop(&mut self) {
+                        // SAFETY: release this test thread's one mapping.
+                        unsafe { nv_rs_test_userd_file(0, 0, 0) };
+                    }
+                }
+                let _file = UserdFile;
+                nv_rs_test_userd_file(request.gpu, 0, 1);
+                assert!(!pool.userd_block_available(request.gpu, 0, 2));
+                assert!(!pool.userd_block_available(request.gpu, 1, 1));
+                let rc = table.channel_alloc(
+                    pool,
+                    &mut nv_rs_core::rmapi::memory::NoOs,
+                    &linked,
+                    &|_| Some(1),
+                    &mut channel::ChannelRequest {
+                        class: channel::CLASS_CHANNEL_PASCAL,
+                        client: CLIENT,
+                        handle: CHANNEL,
+                        parent: TSG,
+                        parent_is_group: true,
+                        va_mode: 2,
+                        gpu: request.gpu,
+                        admin: false,
+                        allow_sysmem_userd: false,
+                        owner: channel::IsolationId(1),
+                        userd_owner: channel::UserdFileOwner(1),
+                        params: &mut params,
+                        internal: &|_, _| {
+                            next.set(next.get() + 1);
+                            Some(next.get())
+                        },
+                    },
+                );
+                assert_eq!(rc, status::OK);
+                let ch = table.channel(CLIENT, CHANNEL).unwrap();
+                assert_eq!((ch.space, ch.gpfifo, ch.entries), (SPACE, 0x2_0020_0000, 1024));
+                assert_eq!(ch.notifier.unwrap().memory, NOTIFIER);
+                assert!(ch.pascal_bar1_userd);
+                assert!(!ch.bound && !ch.enabled && !ch.on_runlist);
+                m.mock.with(|io| {
+                    // Same UVM root and coherent sysmem target in the RAMIN image.
+                    let pdb = io.read64(ch.instance.address + 0x200);
+                    assert_eq!(pdb & !0xfff, root);
+                    assert_eq!(pdb & 7, 6);
+                });
+                table.channel_free(pool, CLIENT, CHANNEL);
+                assert!(table.channel(CLIENT, CHANNEL).is_none());
+                assert!(table.channels.iter().all(Option::is_none));
+            });
+        }
+        sysmem(false);
+        // SAFETY: the last DMA mapping has been retired and the lock is held.
+        unsafe {
+            crate::rmapi_node::with_live_engines_locked(|pool| {
                 table.group_free(pool, CLIENT, TSG);
                 assert!(table.group(CLIENT, TSG).is_none());
             });
         }
     });
-    assert_eq!(triggers(), before + 8);
+    assert_eq!(triggers(), before + 12);
     drop(guard);
     assert!(e.raw_method_bufs.is_empty());
-    assert_eq!(e.free_blocks.len(), 2);
+    assert_eq!(e.free_blocks.len(), 3);
 }
 
 #[test]

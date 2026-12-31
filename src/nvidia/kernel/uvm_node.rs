@@ -8377,11 +8377,15 @@ mod tests {
     /// the video leaf, commit and teardown paths with no TLB result hook.
     /// The physical prefix and fourth VA are test inputs, not grants.
     #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
-    pub(crate) fn with_gp104_test_prefix(gpu: u32, run: impl FnOnce()) {
+    pub(crate) fn with_gp104_test_prefix(
+        gpu: u32,
+        run: impl FnOnce(u64, &mut dyn FnMut(bool)),
+    ) {
         let _trees = PageTreesTestGuard::lock();
         let mut tree = tree_with_root(gpu);
         let root = tree.tlb_root();
         assert!(!root.vidmem && root.phys != 0);
+        assert!(root.phys.is_multiple_of(PAGE_4K));
         let addresses = [0x2_0000_0000, 0x101_0000_0000, 0x101_0200_0000, 0x7f00_0000_0000];
         let entries = core::array::from_fn::<_, 4, _>(|i| {
             mmu_v2::make_pte_4k_kind(
@@ -8403,7 +8407,52 @@ mod tests {
                     assert_eq!(status, nv_rs_core::rmapi::status::OK);
                     assert_eq!(leaf(&tree, va), pte);
                 }
-                run();
+                // The first two externally mapped system allocations precede
+                // the first C06F. Keep the observed VA and size, using test
+                // DMA addresses. The notifier has a CPU mapping only.
+                let buffers = [
+                    (0x2_0020_0000, 32 << 20, 0x4_0000_0000),
+                    (0x2_0220_0000, 48 << 20, 0x4_0200_0000),
+                ];
+                let mut transitions = 0;
+                run(root.phys, &mut |install| {
+                    assert_eq!(install, transitions == 0);
+                    transitions += 1;
+                    for index in 0..2 {
+                        let (va, len, phys) = buffers[if install { index } else { 1 - index }];
+                        if install {
+                            map_external_sysmem_runs_into(
+                                &mut tree, &mut [0u64; 512], va, len, 0,
+                                Protection::ReadWriteAtomic, false, mmu_v2::PTE_KIND_PITCH,
+                                |page, batch| {
+                                    for (i, slot) in batch.iter_mut().enumerate() {
+                                        *slot = phys + (page + i as u64) * PAGE_4K;
+                                    }
+                                    0
+                                },
+                            ).unwrap();
+                            assert_eq!(
+                                finish_or_rollback_external_map(&mut tree, va, len, None),
+                                nv_rs_core::rmapi::status::OK,
+                            );
+                        } else {
+                            assert!(tree.unmap_range(va, len));
+                            tree.flush_tlb_checked().unwrap();
+                        }
+                        for part in 0..len / PAGE_2M {
+                            let off = part * PAGE_2M;
+                            let value = if install {
+                                mmu_v2::make_pte_4k_kind(phys + off, false,
+                                    Protection::ReadWriteAtomic, false, mmu_v2::PTE_KIND_PITCH)
+                            } else {
+                                0
+                            };
+                            assert_eq!(leaf(&tree, va + off), value);
+                        }
+                        assert_eq!(tree.tlb_root(), root);
+                    }
+                });
+                assert_eq!(transitions, 2);
                 assert_eq!(tlb_invalidate_result(), None);
                 assert_eq!(tree.tlb_root(), root);
                 for i in [1, 2, 3, 0] {

@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -37,7 +38,11 @@ u64 nv_rs_clock_tick_resolution_ns(void) { return 1; }
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
-    *cpu = calloc(1, 4096);
+    /* The test uses the CPU address as DMA. RAMIN and PDEs require a
+     * page-aligned address, just like the kernel page allocator. */
+    *cpu = aligned_alloc(4096, 4096);
+    if (*cpu)
+        memset(*cpu, 0, 4096);
     *phys = (uintptr_t)*cpu;
     return *cpu ? 0 : -ENOMEM;
 }
@@ -411,7 +416,26 @@ bool nv_rs_rmapi_gp104_ce_config(u32, u32 *) { return false; }
 u64 nv_rs_rmapi_os_ctl_fd_owner(int) { return 0; }
 u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
-bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
+/* Single test file with a live BAR1 mapping. No other block belongs
+ * to this fixture. Keep the default denial for every other test. */
+static _Thread_local struct {
+    u32 gpu;
+    u32 block;
+    u64 owner;
+} userd_file;
+
+void nv_rs_test_userd_file(u32 gpu, u32 block, u64 owner)
+{
+    userd_file.gpu = gpu;
+    userd_file.block = block;
+    userd_file.owner = owner;
+}
+
+bool nv_rs_rmapi_userd_block_available(u32 gpu, u32 block, u64 owner)
+{
+    return owner && gpu == userd_file.gpu && block == userd_file.block &&
+           owner == userd_file.owner;
+}
 void nv_rs_uvm_fault_poll_start(void) {}
 void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
 void nv_rs_uvm_schedule_deferred_drain(void) {}
