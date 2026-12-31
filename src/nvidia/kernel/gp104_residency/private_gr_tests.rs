@@ -448,6 +448,41 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                     assert_eq!(pdb & !0xfff, root);
                     assert_eq!(pdb & 7, 6);
                 });
+                // NVOS33 on the first C06F followed by RM_ALLOC C1C0.
+                // Compare the active Pascal BAR1 translation with the 512-byte
+                // request, including the isolation block; no userspace mapping.
+                let engine = pool.by_gpu_mut(request.gpu).unwrap();
+                assert_eq!(ch.id, 0);
+                assert_eq!(engine.pascal_userd_offset(ch.userd, 512, 0), Some(Bar1::VA));
+                assert_eq!(engine.pascal_userd_offset(ch.userd, 513, 0), None);
+                assert_eq!(engine.pascal_userd_offset(ch.userd, 512, 1), None);
+
+                // Replay the class and parent only. The GR constructor takes
+                // its descriptor from the class, not from allocation parameters.
+                // A software object alone must never expose the FECS image.
+                use nv_rs_core::rmapi::providers::class_db::{Stage, records_for_arch};
+                const OBJECT: u32 = 0x5c00_0018;
+                let object = channel::ObjectRequest {
+                    client: CLIENT,
+                    handle: OBJECT,
+                    parent: CHANNEL,
+                    class: channel::CLASS_COMPUTE_PASCAL_B,
+                    params: &[],
+                    class_on: &|class, desc| {
+                        records_for_arch([0x130, 4, 0], Stage::Constructed)
+                            .any(|p| p == (class, desc))
+                    },
+                };
+                assert_eq!(table.object_alloc(pool, &linked, &object), status::OK);
+                let compute = table.object(CLIENT, OBJECT).unwrap();
+                assert_eq!((compute.class, compute.engine), (0xc1c0, channel::ENGINE_GR0));
+                let ch = table.channel(CLIENT, CHANNEL).unwrap();
+                assert!(ch.runlist_set && ch.runlist == 0);
+                assert!(!ch.bound && !ch.enabled && !ch.on_runlist);
+                let engine = pool.by_gpu_mut(request.gpu).unwrap();
+                assert_eq!(engine.uvm_global_ctx_buffers_phys(), Err(status::INVALID_STATE));
+                table.object_free(pool, &linked, CLIENT, OBJECT);
+                assert!(table.object(CLIENT, OBJECT).is_none());
                 table.channel_free(pool, CLIENT, CHANNEL);
                 assert!(table.channel(CLIENT, CHANNEL).is_none());
                 assert!(table.channels.iter().all(Option::is_none));
