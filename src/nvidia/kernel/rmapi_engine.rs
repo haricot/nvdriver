@@ -44,7 +44,10 @@ use nv_rs_core::rmapi::channel::{
 };
 use nv_rs_core::rmapi::memory::Extent;
 use nv_rs_core::rmapi::{gp104_vpr, status};
-use nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot;
+use nv_rs_core::uvm::interface_dispatch::{
+    UvmPageDirectoryRoot, UVM_CE_CHANNEL_BLOCKS, UVM_CE_HW_CHID_BASE, UVM_CE_HW_CHID_END,
+    UVM_CE_HW_TSG_BASE, UVM_CE_HW_TSG_END,
+};
 use nv_rs_core::uvm::replayable_faults::{
     CoalescedFault, FaultPageMapper, ReplayType, ReplayableFaultRing, ServiceSummary,
 };
@@ -5367,6 +5370,12 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || pde3 == 0 || !gpfifo_entries.is_power_of_two() {
             return Err((status::INVALID_STATE, None));
         }
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104)
+            && (!(UVM_CE_HW_CHID_BASE..UVM_CE_HW_CHID_END).contains(&hw_chid)
+                || hw_chid >= self.num_channels)
+        {
+            return Err((status::INVALID_STATE, None));
+        }
         // Allocate or reuse the hidden BAR2 fault method buffer BEFORE saving
         // `self.vram_cursor` so a failure rollback can never rewind the bump
         // allocator past VRAM backing retained in `self.method_bufs`.
@@ -10196,10 +10205,20 @@ impl Engine for LiveEngine {
 
     fn kernel_ids(&mut self, _gpu: u32) -> KernelIds {
         KernelIds {
-            channel_blocks: 0,
+            channel_blocks: if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+                UVM_CE_CHANNEL_BLOCKS
+            } else {
+                0
+            },
             groups: 0,
             channels: self.num_channels,
         }
+    }
+
+    // The UVM slice extends past KernelIds::groups' 64-bit bitmap.
+    fn group_id_reserved(&self, _gpu: u32, group: u32) -> bool {
+        self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104)
+            && (UVM_CE_HW_TSG_BASE..UVM_CE_HW_TSG_END).contains(&group)
     }
 
     fn engine_runlist(&mut self, _gpu: u32, engine: u32) -> Option<u32> {
@@ -13359,6 +13378,11 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn group_id_reserved(&self, gpu: u32, group: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|e| e.group_id_reserved(gpu, group))
+    }
+
     fn engine_runlist(&mut self, gpu: u32, engine: u32) -> Option<u32> {
         self.by_gpu_mut(gpu)?.engine_runlist(gpu, engine)
     }
@@ -15908,6 +15932,57 @@ mod tests {
             Err(status::INVALID_STATE)
         );
         assert_eq!(timeout_sleeps, 50_000);
+    }
+
+    #[test]
+    fn gp104_reserves_uvm_ce_ids_through_pool_without_affecting_gv100() {
+        use nv_rs_core::rmapi::channel::CHID_BLOCK;
+
+        let mut pool = LiveEnginePool::new();
+        for (index, gpu, arch) in [
+            (0, 0x100, EngineArchMode::Pascal(ChipId::Gp104)),
+            (1, 0x200, EngineArchMode::VoltaGv100),
+        ] {
+            let engine = &mut pool.engines[index];
+            engine.gpu_id = gpu;
+            engine.arch_mode = arch;
+            engine.active = true;
+            engine.num_channels = 4096;
+        }
+        let ids = pool.kernel_ids(0x100);
+        assert_eq!((ids.channels, ids.groups), (4096, 0));
+        for chid in 0..64 * CHID_BLOCK {
+            let reserved = ids.channel_blocks & (1u64 << (chid / CHID_BLOCK)) != 0;
+            assert_eq!(reserved, (64..320).contains(&chid), "CHID {chid}");
+        }
+        assert_eq!(pool.kernel_ids(0x200).channel_blocks, 0);
+        for id in 0..=160 {
+            assert_eq!(pool.group_id_reserved(0x100, id), (32..160).contains(&id), "TSG {id}");
+            assert!(!pool.group_id_reserved(0x200, id));
+        }
+        pool.engines[0].active = false;
+        assert!(!pool.group_id_reserved(0x100, 32));
+        assert_eq!(pool.kernel_ids(0x100).channel_blocks, 0);
+    }
+
+    #[test]
+    fn gp104_rejects_uvm_ce_chids_outside_reservation_before_io() {
+        let mock = MockPraminGuard::install();
+        let mut engine = LiveEngine::new();
+        engine.active = true;
+        engine.pci = mock.pci();
+        engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        let cursor = engine.vram_cursor;
+        for (count, chid) in [(4096, 63), (4096, 320), (128, 128)] {
+            engine.num_channels = count;
+            assert_eq!(
+                engine.uvm_bind_ce_channel(chid, 0x1000, 0x1_0000_0000, 1024, 0x20_0000),
+                Err((status::INVALID_STATE, None))
+            );
+            assert_eq!(engine.vram_cursor, cursor);
+            assert!(engine.tracked_channels.is_empty());
+            mock.with(|io| assert!(io.reg_writes.is_empty()));
+        }
     }
 
     #[test]

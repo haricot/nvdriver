@@ -38,6 +38,22 @@ pub const MAX_UVM_ADDRESS_SPACES: usize = 64;
 pub const MAX_UVM_P2P_OBJECTS: usize = 64;
 pub const MAX_UVM_TSGS: usize = 128;
 pub const MAX_UVM_CHANNELS: usize = 256;
+
+// UVM's existing slot-to-ID mapping (#1607). RM must account for the entire
+// slice before any user allocation, even if the first CE is created later.
+pub const UVM_CE_HW_TSG_BASE: u32 = 32;
+pub const UVM_CE_HW_TSG_END: u32 = UVM_CE_HW_TSG_BASE + MAX_UVM_TSGS as u32;
+pub const UVM_CE_HW_CHID_BASE: u32 = 64;
+pub const UVM_CE_HW_CHID_END: u32 = UVM_CE_HW_CHID_BASE + MAX_UVM_CHANNELS as u32;
+pub const UVM_CE_CHANNEL_BLOCKS: u64 = {
+    let block = crate::rmapi::channel::CHID_BLOCK;
+    assert!(UVM_CE_HW_CHID_BASE.is_multiple_of(block));
+    assert!(UVM_CE_HW_CHID_END.is_multiple_of(block));
+    assert!(UVM_CE_HW_CHID_END / block <= u64::BITS);
+    assert!(UVM_CE_HW_TSG_END <= u16::MAX as u32);
+    ((1u64 << (MAX_UVM_CHANNELS as u32 / block)) - 1) << (UVM_CE_HW_CHID_BASE / block)
+};
+
 pub const UVM_HW_PDE0_WINDOW_BASE: u64 = 0x1_0000_0000;
 pub const UVM_HW_PDE0_WINDOW_END: u64 = 0x1_2000_0000;
 pub const MAX_UVM_PAGING_CHANNELS: usize = 32;
@@ -3303,7 +3319,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         } else {
             0
         };
-        let hw_tsg_id = (32 + idx) as u16;
+        let hw_tsg_id = (UVM_CE_HW_TSG_BASE + idx as u32) as u16;
         Some((
             t.va_space_handle,
             gpu_id,
@@ -3328,7 +3344,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         for (idx, slot) in self.channels.iter_mut().enumerate() {
             if let Some(c) = slot.as_mut() {
                 if c.handle == channel {
-                    let hw_chid = (64 + idx) as u16;
+                    let hw_chid = (UVM_CE_HW_CHID_BASE + idx as u32) as u16;
                     c.hw_gpu_id = gpu_id;
                     c.hw_runlist = runlist;
                     c.hw_tsg_id = hw_tsg_id;
@@ -3439,7 +3455,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     /// Returns the deterministic `hw_chid` (`64 + slot_idx`) for a channel handle.
     pub fn channel_hw_chid(&self, channel: u64) -> Option<u16> {
-        self.channel_slot_index(channel).map(|i| (64 + i) as u16)
+        self.channel_slot_index(channel)
+            .map(|i| (UVM_CE_HW_CHID_BASE + i as u32) as u16)
     }
 
     /// Returns `(hw_gpu_id, hw_runlist, hw_tsg_id, hw_chid)` for a channel handle if hardware-bound.
