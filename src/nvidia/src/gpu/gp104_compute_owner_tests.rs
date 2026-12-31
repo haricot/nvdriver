@@ -50,6 +50,219 @@ fn private_image_saved_words_are_exact_and_scoped() {
     }
 }
 
+#[test]
+fn private_image_executed_ce_accepts_only_ce0_tag_7() {
+    let addr = 0x10ac;
+    // Initial and non-CE Executed must reject CE0 tag 7.
+    for phase in [PrivateImage::Initial, PrivateImage::Executed] {
+        assert_eq!(
+            phase
+                .check_word(Area::Instance, 0xac, addr, 0, Some(0x0000_0007))
+                .unwrap_err()
+                .kind,
+            image::Kind::Mismatch
+        );
+    }
+    // ExecutedCe accepts 0, 0x0300_0000, and 0x0000_0007 on INSTANCE +0xac,
+    // and 0x2040_0000 / 0x6040_0000 on RAMFC +0x84.
+    for ok_word in [0u32, 0x0300_0000, 0x0000_0007] {
+        assert_eq!(
+            PrivateImage::ExecutedCe.check_word(Area::Instance, 0xac, addr, 0, Some(ok_word)),
+            Ok(())
+        );
+    }
+    for ok_pb in [0x2040_0000u32, 0x6040_0000] {
+        assert_eq!(
+            PrivateImage::ExecutedCe.check_word(
+                Area::Ramfc,
+                0x84,
+                0x1084,
+                0x2040_0000,
+                Some(ok_pb)
+            ),
+            Ok(())
+        );
+    }
+    // Unreadable read is refused.
+    assert_eq!(
+        PrivateImage::ExecutedCe
+            .check_word(Area::Instance, 0xac, addr, 0, None)
+            .unwrap_err()
+            .kind,
+        image::Kind::Unreadable
+    );
+    // Every single-bit flip of 0x0000_0007 (including 0x0000_0006, 0x8000_0007, 0x0300_0007)
+    // and CE1 tag 0x0000_0008 must be rejected.
+    for bad in (0..32)
+        .map(|b| 0x0000_0007u32 ^ (1u32 << b))
+        .chain([0x0000_0008, 0x0300_0007])
+    {
+        let err = PrivateImage::ExecutedCe
+            .check_word(Area::Instance, 0xac, addr, 0, Some(bad))
+            .unwrap_err();
+        assert_eq!(err.kind, image::Kind::Mismatch);
+        assert_eq!((err.area, err.offset), (Area::Instance, 0xac));
+        assert_eq!(err.expected, 0);
+        assert_eq!(err.observed, u64::from(bad));
+    }
+    for (other, pos) in [
+        (Area::Userd, 0xac),
+        (Area::Ring, 0xac),
+        (Area::Instance, 0xb0),
+    ] {
+        assert!(PrivateImage::ExecutedCe
+            .check_word(other, pos, 0, 0, Some(0x0000_0007))
+            .is_err());
+    }
+}
+
+#[test]
+fn private_image_executed_ce_accepts_only_hce_subchsw_0x10() {
+    let addr = 0x10e4;
+    // Initial and non-CE Executed must reject HCE_SUBCHSW (0x0000_0010).
+    for phase in [PrivateImage::Initial, PrivateImage::Executed] {
+        let err = phase
+            .check_word(Area::Ramfc, 0xe4, addr, 0, Some(0x0000_0010))
+            .unwrap_err();
+        assert_eq!(err.kind, image::Kind::Mismatch);
+        assert_eq!((err.area, err.offset), (Area::Ramfc, 0xe4));
+        assert_eq!(err.expected, 0);
+        assert_eq!(err.observed, 0x0000_0010);
+    }
+    // ExecutedCe accepts strictly 0x0000_0000 or 0x0000_0010 on RAMFC +0xe4.
+    for ok_word in [0u32, 0x0000_0010] {
+        assert_eq!(
+            PrivateImage::ExecutedCe.check_word(Area::Ramfc, 0xe4, addr, 0, Some(ok_word)),
+            Ok(())
+        );
+    }
+    // Unreadable read is refused.
+    assert_eq!(
+        PrivateImage::ExecutedCe
+            .check_word(Area::Ramfc, 0xe4, addr, 0, None)
+            .unwrap_err()
+            .kind,
+        image::Kind::Unreadable
+    );
+    // Every single-bit flip of 0x10 (except 0) and of 0 (except 0x10), plus multi-bit combos.
+    for bad in (0..32)
+        .map(|b| 0x0000_0010u32 ^ (1u32 << b))
+        .chain((0..32).map(|b| 1u32 << b))
+        .chain([
+            0x0000_0011,
+            0x0000_0014,
+            0x0000_0020,
+            0x0000_0030,
+            0x8000_0010,
+            0xffff_ffff,
+        ])
+        .filter(|&v| v != 0 && v != 0x0000_0010)
+    {
+        let err = PrivateImage::ExecutedCe
+            .check_word(Area::Ramfc, 0xe4, addr, 0, Some(bad))
+            .unwrap_err();
+        assert_eq!(err.kind, image::Kind::Mismatch);
+        assert_eq!((err.area, err.offset), (Area::Ramfc, 0xe4));
+        assert_eq!(err.expected, 0);
+        assert_eq!(err.observed, u64::from(bad));
+    }
+    for (other, pos) in [
+        (Area::Instance, 0xe4),
+        (Area::Userd, 0xe4),
+        (Area::Ring, 0xe4),
+        (Area::Ramfc, 0xe0),
+        (Area::Ramfc, 0xe8),
+        (Area::Ramfc, 0xf4),
+        (Area::Ramfc, 0xf8),
+    ] {
+        assert!(PrivateImage::ExecutedCe
+            .check_word(other, pos, 0, 0, Some(0x0000_0010))
+            .is_err());
+    }
+}
+
+#[test]
+fn private_image_executed_ce_keeps_last_three_ramfc_words_strict() {
+    for (off, expected) in [(0xe8u32, 0u32), (0xf4, 0), (0xf8, 0x1000_3080)] {
+        let addr = 0x1000 + u64::from(off);
+        assert_eq!(
+            PrivateImage::ExecutedCe.check_word(Area::Ramfc, off, addr, expected, Some(expected)),
+            Ok(())
+        );
+        assert_eq!(
+            PrivateImage::ExecutedCe
+                .check_word(Area::Ramfc, off, addr, expected, None)
+                .unwrap_err()
+                .kind,
+            image::Kind::Unreadable
+        );
+        for bit in 0..32 {
+            let bad = expected ^ (1u32 << bit);
+            let err = PrivateImage::ExecutedCe
+                .check_word(Area::Ramfc, off, addr, expected, Some(bad))
+                .unwrap_err();
+            assert_eq!(err.kind, image::Kind::Mismatch);
+            assert_eq!((err.area, err.offset), (Area::Ramfc, off));
+            assert_eq!(err.expected, u64::from(expected));
+            assert_eq!(err.observed, u64::from(bad));
+        }
+    }
+
+    // ExecutedSm61 allows HOST TARGET/FIRST and HCE_SUBCHSW (RAMFC +0xe4 = 0x10),
+    // while strictly refusing CE0 engine tag (INSTANCE +0xac = 0x7) and other bits.
+    assert_eq!(
+        PrivateImage::ExecutedSm61.check_word(
+            Area::Instance,
+            0xac,
+            0x1fe2_1c0ac,
+            0,
+            Some(0x0300_0000)
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        PrivateImage::ExecutedSm61.check_word(
+            Area::Ramfc,
+            0x84,
+            0x1fe2_1c084,
+            0x2040_0000,
+            Some(0x6040_0000),
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        PrivateImage::ExecutedSm61.check_word(
+            Area::Ramfc,
+            0xe4,
+            0x1fe2_1c0e4,
+            0,
+            Some(0x0000_0010),
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        PrivateImage::ExecutedSm61
+            .check_word(Area::Instance, 0xac, 0x1fe2_1c0ac, 0, Some(0x0000_0007))
+            .unwrap_err()
+            .kind,
+        image::Kind::Mismatch
+    );
+    assert_eq!(
+        PrivateImage::ExecutedSm61
+            .check_word(Area::Ramfc, 0xe4, 0x1fe2_1c0e4, 0, Some(0x0000_0020))
+            .unwrap_err()
+            .kind,
+        image::Kind::Mismatch
+    );
+    assert_eq!(
+        PrivateImage::ExecutedSm61
+            .check_word(Area::Ramfc, 0xe4, 0x1fe2_1c0e4, 0, None)
+            .unwrap_err()
+            .kind,
+        image::Kind::Unreadable
+    );
+}
+
 fn layout(generation: u64) -> Layout {
     let id = CaptureId {
         gpu_id: GPU,

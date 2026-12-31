@@ -31,7 +31,9 @@ def profile_switches(reserve, extension, hold, pfifo, execute):
             "gp104_rm_shared_ce": "Y" if execute else "N",
             "gp104_rm_userd_l2": "Y" if execute else "N",
             "gp104_rm_resident_end": "N",
-            "gp104_rm_ce_copy": "N"}
+            "gp104_rm_ce_copy": "N",
+            "gp104_rm_sm61_compute": "N",
+            "gp104_rm_sm61_dma": "N"}
 
 
 class RuntimeClient(unittest.TestCase):
@@ -185,6 +187,10 @@ class RuntimeClient(unittest.TestCase):
         self.assertEqual(rm.EXECUTE_PARAMETERS["gp104_rm_resident_end"], "N")
         self.assertEqual(rm.PARAMETERS["gp104_rm_ce_copy"], "N")
         self.assertEqual(rm.EXECUTE_PARAMETERS["gp104_rm_ce_copy"], "N")
+        self.assertEqual(rm.PARAMETERS["gp104_rm_sm61_compute"], "N")
+        self.assertEqual(rm.EXECUTE_PARAMETERS["gp104_rm_sm61_compute"], "N")
+        self.assertEqual(rm.PARAMETERS["gp104_rm_sm61_dma"], "N")
+        self.assertEqual(rm.EXECUTE_PARAMETERS["gp104_rm_sm61_dma"], "N")
         self.assertEqual(rm.RESERVE_PARAMETERS, dict(rm.RUNTIME_PARAMETERS, gp104_rm_reserve_compute="Y"))
         self.assertEqual(rm.EXTENSION_PARAMETERS, dict(rm.RESERVE_PARAMETERS, gp104_rm_test_extension="Y"))
         self.assertEqual(rm.GR_PARAMETERS, dict(rm.RESERVE_PARAMETERS, gp104_rm_hold_gr="Y"))

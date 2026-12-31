@@ -82,6 +82,14 @@ impl window::Io for Access<'_> {
     }
 
     #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    fn pmu_vpr_restored(&mut self, observed: u8, position: u8) {
+        if self.ticket.is_none() {
+            crate::adapter_start::gp104_rm_note(self.lease, 0x504, u32::from(observed));
+            crate::adapter_start::gp104_rm_note(self.lease, 0x505, u32::from(position));
+        }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
     fn pmu_wpr_mismatch(&mut self, unload: u32, parked: u32) {
         if self.ticket.is_none() {
             crate::adapter_start::gp104_rm_note(self.lease, 0x502, unload);

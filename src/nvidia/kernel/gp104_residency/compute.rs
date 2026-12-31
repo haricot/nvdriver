@@ -16,6 +16,9 @@ pub(crate) mod firmware;
 mod inventory;
 #[path = "pascal_copy.rs"]
 pub(crate) mod pascal_copy;
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[path = "pascal_sm61.rs"]
+pub(crate) mod pascal_sm61;
 #[cfg(not(nv_rs_edu_guest))]
 #[path = "physical.rs"]
 pub(crate) mod physical;

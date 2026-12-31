@@ -319,6 +319,19 @@ impl LinuxDma {
     pub(crate) fn context_id(&self) -> Result<usize, i32> {
         self.context().map(|p| p.addr()).map_err(|e| e.0)
     }
+    /// # Safety
+    /// The caller holds this GP104's prepared DMA loan, worker ticket
+    /// and operation guard. Keep the loan until verified withdrawal.
+    #[cfg(not(test))]
+    pub(crate) unsafe fn bind_gp104(&mut self, pci: *mut c_void) -> Result<(), i32> {
+        unsafe extern "C" {
+            fn nv_rs_pci_gp104_private_dma_bind(pci: *mut c_void, ctx: *mut c_void) -> i32;
+        }
+        let ctx = self.context().map_err(|e| e.0)?;
+        // SAFETY: the loan exclusively owns ctx and pins this PCI function.
+        // C checks the context identity before caching the borrowed pointer.
+        status(unsafe { nv_rs_pci_gp104_private_dma_bind(pci, ctx) }).map_err(|e| e.0)
+    }
     /// Move the backend out of an emptied manager without releasing the
     /// preparation context. The old backend can neither use nor close it.
     pub(crate) fn take_context(&mut self) -> Result<Self, i32> {

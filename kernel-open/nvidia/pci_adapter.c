@@ -30,6 +30,9 @@
 #include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/swiotlb.h>
+#include <linux/iommu.h>
+#include "dma_adapter.h"
 #include <linux/pm_runtime.h>
 #include <linux/workqueue.h>
 #include <linux/vgaarb.h>
@@ -266,6 +269,18 @@ struct nv_rs_pci {
     bool gp104_runtime_published;
     bool gp104_execute;
     bool gp104_shared_active;
+    bool gp104_dma_allowed;
+    bool gp104_dma_allocated;
+    bool gp104_dma_master_active;
+    bool gp104_dma_master_used;
+    struct nv_rs_dma_context *gp104_dma_context;
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    struct iommu_domain *gp104_dma_domain;
+    struct nv_rs_dma_backing gp104_dma_backing[3];
+    struct nv_rs_dma_mapping gp104_dma_mapping[3];
+    void *gp104_dma_cpu[3];
+    u64 gp104_dma_addr[3];
+#endif
     u64 gp104_drained_ticket;
     u64 gp104_put_confirmed; /* Ticket after the one verified GP_PUT. */
     u64 gp104_put_ticket;
@@ -1004,6 +1019,46 @@ void nv_rs_pci_power_put(struct nv_rs_pci *p)
 #endif
 
 #ifdef NV_RS_GP104_PCI
+#ifndef NV_RS_PCI_HOST_FIXTURE
+/* This grant needs synchronous IOTLB invalidation. An identity domain,
+ * DMA-FQ, a switch of domain or a forced bounce cannot qualify. */
+static bool gp104_dma_strict(struct nv_rs_pci *p)
+{
+#if IS_ENABLED(CONFIG_IOMMU_API)
+    struct device *dev = &p->pdev->dev;
+    struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+
+    return pci_is_pcie(p->pdev) && domain && domain->type == IOMMU_DOMAIN_DMA &&
+           (!p->gp104_dma_domain || p->gp104_dma_domain == domain) &&
+           !is_swiotlb_force_bounce(dev);
+#else
+    (void)p;
+    return false;
+#endif
+}
+
+/* Also used on revocation. A failed drain leaves the active latch set
+ * and the LinuxDma context loaned. No release from the PCI destructor. */
+static int gp104_dma_stop_locked(struct nv_rs_pci *p)
+{
+    unsigned int poll;
+    u32 sample;
+
+    pci_clear_master(p->pdev);
+    for (poll = 0; poll < 500; poll++) {
+        if (nv_rs_dma_pci_sample(p->pdev, &sample) || (sample & PCI_COMMAND_MASTER))
+            return -EIO;
+        if (gp104_dma_parked(sample)) {
+            dma_rmb();
+            p->gp104_dma_master_active = false;
+            return 0;
+        }
+        udelay(100);
+    }
+    return -EBUSY;
+}
+#endif
+
 /* Serialized by access, before physical removal or any PM/AER transition.
  * The owner retains the pins on uncertainty. Never strand config waiters. */
 static void gp104_compute_finish_locked(struct nv_rs_pci *p, bool retired)
@@ -1012,6 +1067,10 @@ static void gp104_compute_finish_locked(struct nv_rs_pci *p, bool retired)
         return;
     p->gp104_put_ticket = 0;
     p->gp104_task = NULL;
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    if (p->gp104_dma_master_active)
+        (void)gp104_dma_stop_locked(p);
+#endif
     if (p->gp104_compute == COMPUTE_HELD)
         pci_cfg_access_unlock(p->pdev);
     p->gp104_compute = retired ? COMPUTE_DONE : COMPUTE_REVOKED;
@@ -2279,7 +2338,10 @@ static int gp104_compute_owned(struct nv_rs_pci *p, bool parked)
     }
     if (nv_rs_dma_pci_sample(p->pdev, &sample))
         return -EIO;
-    if (parked && !gp104_dma_parked(sample))
+    if (parked && (p->gp104_dma_master_active ?
+                   (!p->gp104_dma_allowed || !p->gp104_dma_allocated ||
+                    !p->gp104_shared_active || !(sample & PCI_COMMAND_MASTER)) :
+                   !gp104_dma_parked(sample)))
         return -EBUSY;
     if (parked && (!gp104_dma_prepared(p) ||
                    (p->gp104_runtime_published && !gp104_userd_complete(p))))
@@ -2358,7 +2420,8 @@ int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out,
     /* Bind the probe's validated mode to this private allocation, never
      * to a global parameter consulted by a later call. */
     if (initial_mode != 0 && initial_mode != 1 && initial_mode != 3 &&
-        initial_mode != 5 && initial_mode != 13 && initial_mode != 29)
+        initial_mode != 5 && initial_mode != 13 && initial_mode != 29 &&
+        initial_mode != 61)
         return -EINVAL;
     if (!pdev || !gp104_pci_active(pdev) || !nv_rs_pci_is_primary_display(pdev))
         return -ENODEV;
@@ -2367,8 +2430,10 @@ int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out,
     /* No ReBAR, relaxed ordering change or earlier binding's DMA drain. */
     error = gp104_config_bars_current(pdev) && !nv_rs_dma_pci_sample(pdev, &sample) ?
             nv_rs_pci_open_mode(pdev, out, NV_RS_GP104_RUNTIME) : -ESTALE;
-    if (!error)
-        (*out)->gp104_execute = initial_mode == 29;
+    if (!error) {
+        (*out)->gp104_execute = (initial_mode == 29 || initial_mode == 61);
+        (*out)->gp104_dma_allowed = (initial_mode == 61);
+    }
     pci_cfg_access_unlock(pdev);
     return error;
 }
@@ -2568,10 +2633,13 @@ static int gp104_compute_call(struct nv_rs_pci *p, u64 token, enum gp104_compute
             gp104_compute_finish_locked(p, false);
     } else {
         error = gp104_compute_boundary_locked(p);
-        if (!error && op != GP104_CHECK && (p->bar1 || p->gp104_shared_active))
+        if (!error && op != GP104_CHECK &&
+            (p->bar1 || p->gp104_shared_active || p->gp104_dma_master_active))
+            error = -EBUSY;
+        if (!error && op == GP104_RETIRE && p->gp104_dma_context)
             error = -EBUSY;
         if (!error && op != GP104_CHECK) {
-            /* The owner never permits MASTER. Verify it and TRPND before
+            /* Outside the SM61 window verify MASTER off and TRPND clear before
              * and after the existing non-sleeping disable/readback path. */
             error = nv_rs_pci_bus_master_locked(p, false);
             if (error)
@@ -2824,6 +2892,297 @@ int nv_rs_pci_gp104_private_suspended(struct nv_rs_pci *p, u32 sample[3])
 int nv_rs_pci_gp104_private_withdrawn(struct nv_rs_pci *p, u32 sample[3])
 {
     return gp104_private_userd(p, sample, GP104_USERD_WITHDRAWN);
+}
+
+/* SD-34. The worker lends the sole prepared 32-bit LinuxDma context
+ * from KernelGpu. No second mask negotiation or independent PCI owner. */
+int nv_rs_pci_gp104_private_dma_bind(struct nv_rs_pci *p, struct nv_rs_dma_context *ctx)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p;
+    (void)ctx;
+    return -EOPNOTSUPP;
+#else
+    int error = -EACCES;
+
+    if (!p || !ctx)
+        return -EINVAL;
+    if (!mutex_trylock(&p->access))
+        return -EBUSY;
+    if (!p->gp104_dma_allowed || p->gp104_dma_context || p->gp104_dma_master_used ||
+        !gp104_execution_ticket_locked(p, false))
+        goto out;
+    error = gp104_compute_boundary_locked(p);
+    if (error)
+        goto out;
+    if (!gp104_dma_strict(p) || !nv_rs_dma_gp104_prepared(ctx, p)) {
+        error = -EOPNOTSUPP;
+        goto out;
+    }
+    if (!p->dma_module_pin) {
+        if (!try_module_get(THIS_MODULE)) {
+            error = -ENODEV;
+            goto out;
+        }
+        p->dma_module_pin = true;
+    }
+    p->gp104_dma_domain = iommu_get_domain_for_dev(&p->pdev->dev);
+    p->gp104_dma_context = ctx;
+out:
+    mutex_unlock(&p->access);
+    return error;
+#endif
+}
+
+int nv_rs_pci_gp104_private_dma_alloc(struct nv_rs_pci *p, u64 addrs[3])
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p;
+    (void)addrs;
+    return -EOPNOTSUPP;
+#else
+    unsigned int i;
+    int error = -EACCES;
+
+    if (!p || !addrs)
+        return -EINVAL;
+    for (i = 0; i < 3; i++)
+        addrs[i] = 0;
+    if (!mutex_trylock(&p->access))
+        return -EBUSY;
+    if (!p->gp104_dma_context || !p->gp104_dma_allowed || !p->dma_module_pin ||
+        !gp104_execution_ticket_locked(p, false) || !gp104_dma_strict(p) ||
+        p->gp104_dma_allocated || p->gp104_dma_master_used || p->gp104_dma_master_active)
+        goto out;
+    error = gp104_compute_boundary_locked(p);
+    if (error)
+        goto out;
+    /* A partial allocation poisons this ticket. Only a fresh, empty
+     * context can ever enter the allocation loop. */
+    if (!nv_rs_dma_gp104_prepared(p->gp104_dma_context, p)) {
+        error = -ESTALE;
+        goto out;
+    }
+    for (i = 0; i < 3; i++) {
+        struct nv_rs_dma_backing *b = &p->gp104_dma_backing[i];
+        struct nv_rs_dma_mapping *m = &p->gp104_dma_mapping[i];
+        u64 size;
+
+        error = nv_rs_dma_allocate(p->gp104_dma_context, 4096, 4096, b);
+        if (error)
+            goto out;
+        error = nv_rs_dma_map(p->gp104_dma_context, b, m);
+        if (error)
+            goto out;
+        error = nv_rs_dma_cpu_ptr(p->gp104_dma_context, b, m, &p->gp104_dma_cpu[i], &size);
+        if (error)
+            goto out;
+        if (!b->coherent || size != 4096 || !m->address || (m->address & 4095) ||
+            m->address > U32_MAX || m->bytes != size) {
+            error = -ERANGE;
+            goto out;
+        }
+        p->gp104_dma_addr[i] = m->address;
+    }
+    if (p->gp104_dma_addr[0] == p->gp104_dma_addr[1] ||
+        p->gp104_dma_addr[0] == p->gp104_dma_addr[2] ||
+        p->gp104_dma_addr[1] == p->gp104_dma_addr[2]) {
+        error = -EIO;
+        goto out;
+    }
+    p->gp104_dma_allocated = true;
+    for (i = 0; i < 3; i++)
+        addrs[i] = p->gp104_dma_addr[i];
+out:
+    mutex_unlock(&p->access);
+    return error;
+#endif
+}
+
+int nv_rs_pci_gp104_private_dma_write(struct nv_rs_pci *p, u32 slot,
+                                      u32 start_word, const u32 *words, u32 count)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p;
+    (void)slot;
+    (void)start_word;
+    (void)words;
+    (void)count;
+    return -EOPNOTSUPP;
+#else
+    __le32 *dst;
+    u32 i;
+    int error = -EACCES;
+
+    if (!p || !words || (slot != 1 && slot != 2) || count == 0 || count > 64 ||
+        start_word > 1024 || count > 1024 - start_word)
+        return -EINVAL;
+    if (!mutex_trylock(&p->access))
+        return -EBUSY;
+    if (!p->gp104_dma_allocated || p->gp104_dma_master_active ||
+        p->gp104_dma_master_used || !p->gp104_dma_cpu[slot])
+        goto out;
+    error = gp104_compute_access_locked(p);
+    if (error)
+        goto out;
+    dst = (__le32 *)p->gp104_dma_cpu[slot];
+    for (i = 0; i < count; i++)
+        WRITE_ONCE(dst[start_word + i], cpu_to_le32(words[i]));
+    dma_wmb();
+out:
+    mutex_unlock(&p->access);
+    return error;
+#endif
+}
+
+int nv_rs_pci_gp104_private_dma_read(struct nv_rs_pci *p, u32 slot,
+                                     u32 start_word, u32 *words, u32 count)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p;
+    (void)slot;
+    (void)start_word;
+    (void)words;
+    (void)count;
+    return -EOPNOTSUPP;
+#else
+    const __le32 *src;
+    u32 i;
+    int error = -EACCES;
+
+    if (!p || !words || slot >= 3 || count == 0 || count > 64 ||
+        start_word > 1024 || count > 1024 - start_word)
+        return -EINVAL;
+    if (!mutex_trylock(&p->access))
+        return -EBUSY;
+    if (!p->gp104_dma_allocated || p->gp104_dma_master_active || !p->gp104_dma_cpu[slot] ||
+        (p->gp104_dma_master_used && (p->gp104_shared_active ||
+                                      p->gp104_drained_ticket != p->gp104_ticket)))
+        goto out;
+    error = gp104_compute_access_locked(p);
+    if (error)
+        goto out;
+    dma_rmb();
+    src = (const __le32 *)p->gp104_dma_cpu[slot];
+    for (i = 0; i < count; i++)
+        words[i] = le32_to_cpu(READ_ONCE(src[start_word + i]));
+out:
+    mutex_unlock(&p->access);
+    return error;
+#endif
+}
+
+int nv_rs_pci_gp104_private_dma_master(struct nv_rs_pci *p, bool enable)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p;
+    (void)enable;
+    return -EOPNOTSUPP;
+#else
+    u32 sample;
+    int error = -EACCES;
+
+    if (!p)
+        return -EINVAL;
+    if (!mutex_trylock(&p->access))
+        return -EBUSY;
+    if (!p->gp104_runtime || !p->gp104_dma_allowed || !p->gp104_shared_active ||
+        !p->gp104_dma_context || !p->gp104_dma_allocated || !p->dma_module_pin ||
+        !gp104_execution_ticket_locked(p, true))
+        goto out;
+    error = gp104_compute_boundary_locked(p);
+    if (error)
+        goto out;
+    if (enable) {
+        if (p->gp104_dma_master_active || p->gp104_dma_master_used) {
+            error = -EACCES;
+            goto out;
+        }
+        if (!gp104_dma_strict(p) || p->length < 0x100c14 ||
+            readl(p->bar0 + 0x2630) != 0x7f || readl(p->bar0 + 0x2284) != 2 ||
+            readl(p->bar0 + 0x200) != 0x400071e1 ||
+            readl(p->bar0 + 0x100c10) != (u32)(p->gp104_dma_addr[0] >> 8)) {
+            error = -ESTALE;
+            goto out;
+        }
+        dma_wmb();
+        p->gp104_dma_master_used = true;
+        p->gp104_dma_master_active = true;
+        pci_set_master(p->pdev);
+        if (nv_rs_dma_pci_sample(p->pdev, &sample) || !(sample & PCI_COMMAND_MASTER)) {
+            gp104_compute_finish_locked(p, false);
+            error = -EIO;
+        }
+    } else {
+        if (!p->gp104_dma_master_active) {
+            error = -EACCES;
+            goto out;
+        }
+        if (p->length < 0x2630 + sizeof(u32) ||
+            readl(p->bar0 + 0x2630) != 0x7f || readl(p->bar0 + 0x2284) != 0) {
+            gp104_compute_finish_locked(p, false);
+            error = -ESTALE;
+            goto out;
+        }
+        error = gp104_dma_stop_locked(p);
+        if (error)
+            gp104_compute_finish_locked(p, false);
+    }
+out:
+    mutex_unlock(&p->access);
+    return error;
+#endif
+}
+
+int nv_rs_pci_gp104_private_dma_free(struct nv_rs_pci *p)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p;
+    return -EOPNOTSUPP;
+#else
+    unsigned int i;
+    int error = -EACCES;
+
+    if (!p)
+        return -EINVAL;
+    if (!mutex_trylock(&p->access))
+        return -EBUSY;
+    if (!p->gp104_runtime || !p->gp104_dma_allocated || !p->gp104_dma_context ||
+        !p->gp104_dma_master_used || p->gp104_dma_master_active || p->gp104_shared_active ||
+        p->gp104_drained_ticket != p->gp104_ticket || !gp104_dma_strict(p))
+        goto out;
+    error = gp104_compute_boundary_locked(p);
+    if (error)
+        goto out;
+    for (i = 0; i < 3; i++) {
+        struct nv_rs_dma_backing *b = &p->gp104_dma_backing[i];
+        struct nv_rs_dma_mapping *m = &p->gp104_dma_mapping[i];
+
+        if (!p->gp104_dma_cpu[i]) {
+            error = -ESTALE;
+            goto out;
+        }
+        memzero_explicit(p->gp104_dma_cpu[i], 4096);
+        p->gp104_dma_cpu[i] = NULL;
+        error = nv_rs_dma_unmap(p->gp104_dma_context, b, m);
+        if (error)
+            goto out;
+        error = nv_rs_dma_release(p->gp104_dma_context, b);
+        if (error)
+            goto out;
+        p->gp104_dma_addr[i] = 0;
+    }
+    if (nv_rs_dma_context_live(p->gp104_dma_context)) {
+        error = -ESTALE;
+        goto out;
+    }
+    p->gp104_dma_allocated = false;
+    p->gp104_dma_context = NULL;
+    p->gp104_dma_domain = NULL;
+out:
+    mutex_unlock(&p->access);
+    return error;
+#endif
 }
 
 int nv_rs_pci_gp104_runtime_drain(struct nv_rs_pci *p)

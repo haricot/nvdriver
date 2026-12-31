@@ -39,12 +39,20 @@ pub enum Kind {
 pub enum PrivateImage {
     Initial,
     Executed,
+    ExecutedCe,
+    ExecutedSm61,
 }
 
 impl PrivateImage {
     /// GP104 can save HOST state into TARGET and set FIRST in PB_HEADER.
-    /// Accept only the complete words seen on the Max-Q. Preserve the raw
-    /// sample and the creation value for any failure, including a lost read.
+    /// After a fully verified ce_copy run, targeting GRCE0/CE0 (FIFO engine
+    /// tag 7) also saves `0x0000_0007` in INSTANCE +0xac (`NV_RAMFC_TARGET`)
+    /// and sets `HCE_SUBCHSW` (`0x0000_0010`, bit 4) in RAMFC +0xe4
+    /// (`NV_RAMFC_HCE_CTRL`). ExecutedSm61 also allows `HCE_SUBCHSW` (`0x10`)
+    /// from switching subchannel 1 (`0xc1c0`) back to HOST, while never
+    /// authorizing the CE0 engine tag (`INSTANCE +0xac = 0x7`).
+    /// Accept only those complete words; preserve the raw sample and creation
+    /// value for any failure, including a lost read.
     pub fn check_word(
         self,
         area: Area,
@@ -53,11 +61,27 @@ impl PrivateImage {
         expected: u32,
         observed: Option<u32>,
     ) -> Result<(), Failure> {
-        if self == Self::Executed
+        if matches!(self, Self::Executed | Self::ExecutedCe | Self::ExecutedSm61)
             && matches!(
                 (area, offset, expected, observed),
                 (Area::Instance, 0xac, 0, Some(0x0300_0000))
                     | (Area::Ramfc, 0x84, 0x2040_0000, Some(0x6040_0000))
+            )
+        {
+            return Ok(());
+        }
+        if matches!(self, Self::ExecutedCe | Self::ExecutedSm61)
+            && matches!(
+                (area, offset, expected, observed),
+                (Area::Ramfc, 0xe4, 0, Some(0x0000_0010))
+            )
+        {
+            return Ok(());
+        }
+        if self == Self::ExecutedCe
+            && matches!(
+                (area, offset, expected, observed),
+                (Area::Instance, 0xac, 0, Some(0x0000_0007))
             )
         {
             return Ok(());

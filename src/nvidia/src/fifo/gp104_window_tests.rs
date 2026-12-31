@@ -1594,6 +1594,7 @@ struct ScrubSim {
     post_halt_reads: Vec<(u32, u32)>,
     corrupt_sample: Option<usize>,
     pmu_returns: Vec<(u32, u8)>,
+    pmu_vpr_returns: Vec<(u8, u8)>,
     pmu_mismatches: Vec<(u32, u32)>,
     post_halt_writes: Vec<(u32, u32)>,
     // Raw selector 0/1 data at HALT, at PMC return and after list restoration.
@@ -1812,6 +1813,10 @@ impl Io for ScrubSim {
 
     fn pmu_wpr_restored(&mut self, echo: u32, position: u8) {
         self.pmu_returns.push((echo, position));
+    }
+
+    fn pmu_vpr_restored(&mut self, observed: u8, position: u8) {
+        self.pmu_vpr_returns.push((observed, position));
     }
 
     fn nvdec_observe(&self) -> bool {
@@ -2154,6 +2159,93 @@ fn pmu_cursor_requires_matching_unload_and_full_passive_return_before_drain() {
             assert_eq!(io.inner.writes.len(), 14);
         }
         assert_eq!(io.pmu_returns.len(), 1);
+    }
+}
+
+#[test]
+fn pmu_return_realigns_run_e8plnpmu_wpr2_vpr1_passively_and_rejects_other_vpr_shifts() {
+    use crate::gpu::gp104_fecs_lifecycle::retained::PmuRelease;
+    use crate::mmu::gp10x_reservations::CaptureId;
+
+    let id = CaptureId {
+        gpu_id: 0x100,
+        generation: core::num::NonZeroU64::MIN,
+    };
+    // Case 0: [2, 1] from [0, 3] succeeds passively with zero extra writes.
+    // Case 1: [2, 0] refused.
+    // Case 2: [2, 2] refused.
+    // Case 3: [2, 1] with mutated vpr_info refused.
+    // Case 4: [2, 1] with mutated wpr2 refused.
+    // Case 5: [2, 1] without PMU release (verify_quiescent) refused.
+    // Case 6: [2, 1] succeeds, then second vpr = 1 drift before give_back refused.
+    for case in 0..7 {
+        let mut io = ScrubSim::initial_boot(None);
+        io.halted = true;
+        io.vpr_info = 0x2a;
+        io.released_bounds = Some([[0x00ff_0000, 1]; 3]);
+        io.wpr2 = [0x1fff_fe04, 5];
+        io.inner.vpr = 3;
+        let mut slot = Model::storage();
+        slot.prepare(&mut io).unwrap();
+        let token = slot.cache.owner();
+        let cache = slot.cache.published(token).unwrap();
+        let cycle = handoff::protection_cycle(&mut io).unwrap();
+        let mut parked =
+            handoff::Parked::transfer(&mut io, &cache, &mut slot.scratch, &slot.topology, cycle)
+                .unwrap();
+        io.post_halt_reads.clear();
+        io.inner.wpr = 2;
+        io.inner.vpr = match case {
+            1 => 0,
+            2 => 2,
+            _ => 1,
+        };
+        if case == 5 {
+            assert_eq!(parked.verify_quiescent(&mut io, token), Err(-116));
+            assert!(io.pmu_vpr_returns.is_empty());
+            assert_eq!(io.inner.scheduler, 0x7f);
+            continue;
+        }
+        io.acr_wpr1 = [0x00ff_fe02, 3];
+        io.inner.pmu_cpu = 0x10;
+        io.inner.pmu_dma = 1;
+        let mut receipt = PmuRelease::for_test(id, io.acr_wpr1, [0x10, 1]);
+        receipt.wpr_echo = 0x00ff_fe02;
+        if case == 3 {
+            io.vpr_info ^= 1;
+        } else if case == 4 {
+            io.wpr2[0] ^= 0x100;
+        }
+        let writes_before = io.inner.writes.len();
+        let rc = parked
+            .expect_pmu_release(id, receipt)
+            .unwrap()
+            .verify(&mut io, token);
+        if matches!(case, 1..=4) {
+            assert_eq!(rc, Err(-116), "case {case}");
+            assert!(io.pmu_returns.is_empty(), "case {case}");
+            assert!(io.pmu_vpr_returns.is_empty(), "case {case}");
+            assert_eq!(io.inner.writes.len(), writes_before, "case {case}");
+            assert_eq!(io.inner.scheduler, 0x7f, "case {case}");
+            continue;
+        }
+        rc.unwrap();
+        assert_eq!(io.inner.wpr, 0, "case {case}");
+        assert_eq!(io.inner.vpr, 3, "case {case}");
+        assert_eq!(io.inner.writes.len(), writes_before, "case {case}");
+        assert_eq!(io.pmu_returns, [(0x00ff_fe02, 0)], "case {case}");
+        assert_eq!(io.pmu_vpr_returns, [(1, 3)], "case {case}");
+        if case == 6 {
+            io.inner.vpr = 1;
+        }
+        let result = parked.give_back(&mut io, token, &mut slot.scratch, &slot.topology);
+        if case == 6 {
+            assert_eq!(result, Err(-116));
+            assert_eq!(io.inner.scheduler, 0x7f);
+        } else {
+            result.unwrap();
+            assert_eq!(io.inner.scheduler, 0);
+        }
     }
 }
 

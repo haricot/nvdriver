@@ -369,15 +369,19 @@ impl Parked {
         if current == self.protection {
             return io.owned();
         }
-        // tfp4XxN4 measured position 2 at the parked comparison, but
-        // did not record the pre-selection echo. Require it independently
-        // and reject any other difference before moving the cursor.
+        // tfp4XxN4 measured position 2 at the parked comparison, and
+        // The hardware returned [2, 1] after SM61 execution. Require the
+        // pre-selection WPR echo independently and reject any other
+        // difference before moving either cursor passively.
         let mut shifted = self.protection;
         shifted.positions[0] = 2;
+        let mut vpr_shifted_cycle = shifted;
+        vpr_shifted_cycle.positions[1] = 1;
+        let vpr_shifted = self.protection.positions[1] == 3 && current == vpr_shifted_cycle;
         if self.protection.positions[0] != 0
             || first != 0x00ff_fe02
             || self.protection.snapshot.wpr1 != [first, 3]
-            || current != shifted
+            || (current != shifted && !vpr_shifted)
         {
             report_protection_changes(io, &self.protection, &current);
             return Err(-116);
@@ -386,8 +390,16 @@ impl Parked {
         if head != self.protection.permissions[0] {
             return Err(-116);
         }
+        let vpr_head = if vpr_shifted {
+            Some(saved.restore_pmu_vpr(io)?)
+        } else {
+            None
+        };
         self.compare_protection(io)?;
         io.pmu_wpr_restored(first, (head & 15) as u8);
+        if let Some(vh) = vpr_head {
+            io.pmu_vpr_restored(1, (vh & 3) as u8);
+        }
         Ok(())
     }
 

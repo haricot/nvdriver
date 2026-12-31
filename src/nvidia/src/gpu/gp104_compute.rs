@@ -419,6 +419,22 @@ impl Buffers {
         saved: (u32, u32),
         image: PrivateImage,
     ) -> Result<(), Failure> {
+        self.check_private_image_stats(io, ring, saved, image)
+            .map(|_| ())
+    }
+
+    /// Return `(group_nonzero, group_diff_words)` after validating MAIN,
+    /// the group context buffer, instance bindings, and all PTEs. Only
+    /// `PrivateImage::ExecutedSm61` permits FECS-saved differences in the
+    /// channel's private group copy while still verifying MAIN bit-for-bit.
+    #[inline(never)]
+    pub fn check_private_image_stats(
+        &self,
+        io: &impl GrReadback,
+        ring: u64,
+        saved: (u32, u32),
+        image: PrivateImage,
+    ) -> Result<(u32, u32), Failure> {
         let link = io.gr_link().ok_or(Failure::metadata(Area::Link))?;
         let page = Bar1::PAGE;
         if link.copy != self.group.1.start
@@ -444,7 +460,8 @@ impl Buffers {
                 end: ring,
             },
         };
-        let (nonzero, hash) = gr.group_copy_signature(io)?;
+        let (nonzero, hash, group_nonzero, group_diff) =
+            gr.group_copy_signature(io, image == PrivateImage::ExecutedSm61)?;
         Failure::word(Area::Nonzero, 0, 0, saved.0, Some(nonzero))?;
         Failure::word(Area::Hash, 0, 0, saved.1, Some(hash))?;
         gr.check_resident_image(io, image)?;
@@ -453,16 +470,24 @@ impl Buffers {
             .gpfifo
             .checked_add(page)
             .ok_or(Failure::metadata(Area::Layout))?;
-        gr.check_page(io, Area::RingPte, page as u32, second, ring + page)
+        gr.check_page(io, Area::RingPte, page as u32, second, ring + page)?;
+        Ok((group_nonzero, group_diff))
     }
 }
 
 impl ResidentGr {
     /// Validate the promoted copy once before scheduling. A context save
-    /// can subsequently change it, so do not equate it with static MAIN
-    /// on the running channel. Never touch the last page's padding.
-    fn group_copy_signature(&self, io: &impl GrReadback) -> Result<(u32, u32), Failure> {
+    /// after SM61 execution can legitimately update `buffers.group`, so
+    /// `allow_saved_group` keeps MAIN bit-for-bit verified while checking
+    /// readability and minimum population of the saved group buffer.
+    fn group_copy_signature(
+        &self,
+        io: &impl GrReadback,
+        allow_saved_group: bool,
+    ) -> Result<(u32, u32, u32, u32), Failure> {
         let mut nonzero = 0;
+        let mut group_nonzero = 0;
+        let mut group_diff = 0;
         let mut hash = gr::MAIN_HASH_INIT;
         let mut offset = 0;
         while offset < self.link.bytes {
@@ -471,7 +496,22 @@ impl ResidentGr {
                 .gr_word(main)
                 .ok_or_else(|| Failure::missing_main(offset as u32, main))?;
             let copy = self.link.copy + offset;
-            Failure::word(Area::GroupCopy, offset as u32, copy, word, io.gr_word(copy))?;
+            let observed = io.gr_word(copy);
+            if allow_saved_group {
+                let got = observed.ok_or(Failure {
+                    area: Area::GroupCopy,
+                    kind: image::Kind::Unreadable,
+                    offset: offset as u32,
+                    address: copy,
+                    expected: u64::from(word),
+                    observed: 0,
+                })?;
+                group_nonzero += u32::from(got != 0);
+                group_diff += u32::from(got != word);
+            } else {
+                Failure::word(Area::GroupCopy, offset as u32, copy, word, observed)?;
+                group_nonzero += u32::from(word != 0);
+            }
             nonzero += u32::from(word != 0);
             hash = gr::main_hash_word(hash, word);
             offset += 4;
@@ -485,7 +525,16 @@ impl ResidentGr {
                 Some(nonzero),
             )?;
         }
-        Ok((nonzero, hash))
+        if allow_saved_group && group_nonzero < gr::GOLDEN_MIN_NONZERO_DWORDS {
+            Failure::word(
+                Area::GroupCopy,
+                0,
+                self.link.copy,
+                gr::GOLDEN_MIN_NONZERO_DWORDS,
+                Some(group_nonzero),
+            )?;
+        }
+        Ok((nonzero, hash, group_nonzero, group_diff))
     }
 
     fn check_page(
@@ -891,7 +940,7 @@ impl<S: BorrowMut<residency::Residency>, D: BorrowMut<DeviceState>> Owner<S, D> 
             link,
             tables,
         };
-        if gr.group_copy_signature(io).is_err() || gr.check_resident_gr(io).is_err() {
+        if gr.group_copy_signature(io, false).is_err() || gr.check_resident_gr(io).is_err() {
             return Err(Error::Context);
         }
         fifo.gr = Some(gr);

@@ -131,6 +131,18 @@ int nv_rs_pci_gp104_private_put(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_private_progress(struct nv_rs_pci *pci, u32 sample[3]);
 int nv_rs_pci_gp104_private_suspended(struct nv_rs_pci *pci, u32 sample[3]);
 int nv_rs_pci_gp104_private_withdrawn(struct nv_rs_pci *pci, u32 sample[3]);
+/* Private SM61 coherent sysmem DMA helpers (initial_mode == 61 only).
+ * Strict single-window lifecycle: alloc -> write -> enable MASTER (only
+ * after 0x100c10 verified) -> disable MASTER + TRPND drain -> read -> free. */
+struct nv_rs_dma_context;
+int nv_rs_pci_gp104_private_dma_bind(struct nv_rs_pci *, struct nv_rs_dma_context *);
+int nv_rs_pci_gp104_private_dma_alloc(struct nv_rs_pci *pci, u64 addrs[3]);
+int nv_rs_pci_gp104_private_dma_write(struct nv_rs_pci *pci, u32 slot,
+                                      u32 start_word, const u32 *words, u32 count);
+int nv_rs_pci_gp104_private_dma_read(struct nv_rs_pci *pci, u32 slot,
+                                     u32 start_word, u32 *words, u32 count);
+int nv_rs_pci_gp104_private_dma_master(struct nv_rs_pci *pci, bool enable);
+int nv_rs_pci_gp104_private_dma_free(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_runtime_drain(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_runtime_end(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_bootfb_owned(struct nv_rs_pci *pci, u64 bar3,

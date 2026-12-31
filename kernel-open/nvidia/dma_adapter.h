@@ -31,6 +31,8 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *);
  * device can no longer reach system memory (bus mastering off, or removed);
  * otherwise the device writes into freed pages. Stores the number freed. */
 int nv_rs_dma_context_force_close(struct nv_rs_dma_context *, unsigned int *freed);
+/* Empty 32-bit context belonging to the caller's exclusive PCI lease. */
+bool nv_rs_dma_gp104_prepared(struct nv_rs_dma_context *, struct nv_rs_pci *);
 /* Allocations the context still holds. */
 unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *);
 /* Reports a context whose owner let go of it without closing it. Nothing is

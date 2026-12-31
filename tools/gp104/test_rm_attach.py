@@ -279,7 +279,8 @@ class RmAttach(unittest.TestCase):
             for name, wrong in (("gp104_rm_attach_check", "N"), ("gp104_rm_reserve_compute", "Y"),
                                 ("gp104_rm_test_extension", "Y"), ("gp104_rm_hold_gr", "Y"), ("gp104_rm_pfifo", "Y"),
                                 ("gp104_rm_execute", "Y"), ("gp104_rm_shared_ce", "Y"), ("gp104_rm_userd_l2", "Y"),
-                                ("gp104_rm_resident_end", "Y"), ("gp104_rm_ce_copy", "Y")):
+                                ("gp104_rm_resident_end", "Y"), ("gp104_rm_ce_copy", "Y"),
+                                ("gp104_rm_sm61_compute", "Y"), ("gp104_rm_sm61_dma", "Y")):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                     rm.measure()
 

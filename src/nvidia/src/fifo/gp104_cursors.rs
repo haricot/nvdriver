@@ -217,6 +217,28 @@ impl Cursors {
         Ok(head)
     }
 
+    /// SD-34. The caller has already checked the complete
+    /// protection sample, the independent post-unload WPR echo and that only
+    /// WPR (0 -> 2) and VPR (3 -> 1) cursors moved. Advance VPR purely by
+    /// reading the two measured words (1, 2), then verify a full turn at 3.
+    #[inline(never)]
+    pub(super) fn restore_pmu_vpr(&self, io: &mut impl Io) -> Result<u32, i32> {
+        if !self.full_cycles() || self.positions()[1] != 1 {
+            return Err(-116);
+        }
+        io.owned()?;
+        let skip = self.vpr.period - 2;
+        for &word in &self.vpr.words[..skip] {
+            expect(io, VPR_INDEX, word)?;
+        }
+        let head = self.vpr.verify_from(io, VPR_INDEX, &mut [], skip)?;
+        if head & INDEXED_VPR_SELECTOR_MASK != 3 {
+            return Err(-116);
+        }
+        io.owned()?;
+        Ok(head)
+    }
+
     pub(super) fn full_cycles(&self) -> bool {
         self.wpr.period == self.wpr.words.len() && self.vpr.period == self.vpr.words.len()
     }

@@ -725,6 +725,26 @@ impl<'a, 'b> Runtime<'a, 'b> {
         let words = saved.words();
         let mut drain = None;
         probe.execute = core::mem::take(&mut self.execute);
+        #[cfg(not(test))]
+        let dma = if probe.sm61_dma_enabled() {
+            if !probe.execute || !lease.matches_pci(engine.pci) {
+                return Err(-116);
+            }
+            // SAFETY: this closing worker holds the operation guard, the
+            // sole published execution ticket and the pinned registration.
+            let mut dma = unsafe { lease.take_gp104_dma() }?;
+            // SAFETY: bind retains the empty loan only on success.
+            if let Err(rc) = unsafe { dma.bind_gp104(lease.pci_token()) } {
+                // SAFETY: no pages were allocated and no pointer retained.
+                unsafe { lease.return_gp104_dma(dma) }?;
+                return Err(rc);
+            }
+            Some(dma)
+        } else {
+            None
+        };
+        // Once bound, a failed cycle deliberately leaves ProbeDma::Loaned.
+        // LinuxDma::drop retains the context, device and any mapped pages.
         let observed = crate::rmapi_engine::gp104_private::cycle(
             engine,
             &buffers,
@@ -758,6 +778,12 @@ impl<'a, 'b> Runtime<'a, 'b> {
                 current(lease)
             },
         )?;
+        #[cfg(not(test))]
+        if let Some(dma) = dma {
+            // SAFETY: successful DMA retirement verified the PCI drain,
+            // erased the translations and returned an empty context.
+            unsafe { lease.return_gp104_dma(dma) }?;
+        }
         probe.step = Step::Generation;
         self.generation()?;
         probe.step = Step::EraseGr;

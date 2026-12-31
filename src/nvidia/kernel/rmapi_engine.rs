@@ -11339,6 +11339,18 @@ pub(crate) fn pci_write32_checked(pci: *mut c_void, offset: u64, val: u32) -> Re
     Ok(())
 }
 
+impl LiveEngine {
+    pub(crate) fn read_pri_raw(&self, reg: u32) -> Result<u32, Option<u32>> {
+        let Some(value) = self.read_pci_checked(u64::from(reg)) else {
+            return Err(None);
+        };
+        if value == u32::MAX || value >> 20 == 0xbad {
+            return Err(Some(value));
+        }
+        Ok(value)
+    }
+}
+
 /// Multi-GPU dispatcher routing `rmapi::channel::Engine` calls by `gpu_id` to per-GPU
 /// `LiveEngine` instances.
 pub struct LiveEnginePool {

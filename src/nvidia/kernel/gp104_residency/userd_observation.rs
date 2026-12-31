@@ -319,8 +319,7 @@ impl Observation {
                 .as_ref()
                 .and_then(|s| s.resident(end))
                 .ok_or(-116)?;
-            if !self.suspended.split(end)
-                || !super::pbdma_observation::same_identity(&id, &parked)
+            if !self.suspended.split(end) || !super::pbdma_observation::same_identity(&id, &parked)
             {
                 return Err(-116);
             }

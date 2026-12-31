@@ -2344,6 +2344,82 @@ RM_RESIDENT_KEYS = range(0x728, 0x733)
 RM_TARGET_KEYS = tuple(range(0x733, 0x738))
 RM_TARGET_FIELDS = ("SUSPENDU", "APRES_PREEMPTION", "APRES_EVICTION", "AVANT_DRAINAGE", "APRES_DRAINAGE")
 RM_CE_COPY_KEYS = tuple(range(0x740, 0x74c))
+RM_CE_INIT_KEYS = tuple(range(0x74c, 0x750))
+RM_SM61_KEYS = tuple(range(0x750, 0x760))
+RM_SM61_DMA_TAIL_KEYS = tuple(range(0x76a, 0x76e))
+RM_SM61_DMA_KEYS = (*RM_SM61_KEYS, *RM_SM61_DMA_TAIL_KEYS)
+RM_SM61_DIAG_KEYS = tuple(range(0x760, 0x764))
+RM_MMU_FAULT_KEYS = tuple(range(0x764, 0x76a))
+RM_MMU_FAULT_TYPES = (
+    "PDE", "PDE_SIZE", "PTE", "LIMIT", "UNBOUND_INST_BLOCK", "PRIV_VIOLATION",
+    "RO_VIOLATION", "PITCH_MASK_VIOLATION", "WORK_CREATION", "UNSUPPORTED_APERTURE",
+    "COMPRESSION_FAILURE", "UNSUPPORTED_KIND", "REGION_VIOLATION", "POISONED",
+    "ATOMIC_VIOLATION", "UNKNOWN_15",
+)
+RM_SM61_THREADS = 257
+RM_SM61_LEAD_GUARD = 64
+RM_SM61_ACTIVE_END = RM_SM61_LEAD_GUARD + RM_SM61_THREADS
+RM_SM61_GUARD_WORDS = 1024 - RM_SM61_THREADS
+RM_SM61_END_LOW = 0x004082e8
+RM_CE_INIT_FIELDS = ("PCE_MAP_LU", "PCE2LCE_LU", "GRCE_LU", "MAPPING_APPLIQUE_LU")
+RM_CE_PCE2LCE_DEFAULT = 0x77777321
+
+
+def _ce_expected_pce2lce(pce_map):
+    mask = 0
+    for i in range(8):
+        if (pce_map >> i) & 1:
+            mask |= 0x7 << (4 * i)
+    return RM_CE_PCE2LCE_DEFAULT & mask
+RM_CE_GRCE_DEFAULT = 0x00000009
+
+
+def _rotl32(value, shift):
+    return ((value << shift) | (value >> (32 - shift))) & 0xffffffff
+
+
+def _rotr32(value, shift):
+    return ((value >> shift) | (value << (32 - shift))) & 0xffffffff
+
+
+def _ce_copy_expected_checksums(token):
+    """Independent FNV-1a-32 digests matching gp104_residency::execute pattern_a/pattern_b."""
+    h0 = h1 = 0x811c9dc5
+    t_a = _rotl32(token, 7)
+    t_b = _rotr32(token, 5)
+    for idx in range(1024):
+        a = (t_a ^ ((idx * 0x9e3779b1) & 0xffffffff) ^ 0x51a73c9d) & 0xffffffff
+        b = (t_b ^ ((idx * 0x85ebca6b) & 0xffffffff) ^ 0xc2b2ae35) & 0xffffffff
+        if b == a:
+            b ^= 1
+        for byte in a.to_bytes(4, "little"):
+            h0 = ((h0 ^ byte) * 0x01000193) & 0xffffffff
+        for byte in b.to_bytes(4, "little"):
+            h1 = ((h1 ^ byte) * 0x01000193) & 0xffffffff
+    return h0, h1
+def _sm61_expected_values(token):
+    """Independent FNV-1a-32 digests matching gp104_residency::compute::pascal_sm61."""
+    delta = (_rotr32(token, 9) ^ 0x80000001) | 1
+    qmd_payload = ((token ^ 0x5a3c96a4) & 0x7ffffffe) | 2
+    t_in = _rotl32(token, 5)
+    h_in = h_act = h_grd = 0x811c9dc5
+    for idx in range(1024):
+        inp = (t_in ^ ((idx * 0x9e3779b1) & 0xffffffff) ^ 0x243f6a88) & 0xffffffff
+        s = (inp + delta) & 0xffffffff
+        g = (_rotl32(inp, 13) ^ 0xa5a55a5a) & 0xffffffff
+        if g == s:
+            g ^= 1
+        for byte in inp.to_bytes(4, "little"):
+            h_in = ((h_in ^ byte) * 0x01000193) & 0xffffffff
+        if RM_SM61_LEAD_GUARD <= idx < RM_SM61_ACTIVE_END:
+            for byte in s.to_bytes(4, "little"):
+                h_act = ((h_act ^ byte) * 0x01000193) & 0xffffffff
+        else:
+            for byte in g.to_bytes(4, "little"):
+                h_grd = ((h_grd ^ byte) * 0x01000193) & 0xffffffff
+    return delta, qmd_payload, h_act, h_grd, h_in
+
+
 RM_USERD_END = (1, 1, 0x00402030, 0x00402030)
 RM_RESIDENT_VIEWS = ((0, 1, 0, 0), RM_USERD_END, (0, 1, 0, 0))
 RM_COUNTERS_END = (RM_USERD_END[0], *RM_USERD_END[2:])
@@ -2351,18 +2427,21 @@ RM_CE_COPY_END_LOW = 0x0040209c
 RM_CE_COPY_USERD_END = (1, 1, RM_CE_COPY_END_LOW, RM_CE_COPY_END_LOW)
 RM_CE_COPY_RESIDENT_VIEWS = ((0, 1, 0, 0), RM_CE_COPY_USERD_END, (0, 1, 0, 0))
 RM_CE_COPY_COUNTERS_END = (RM_CE_COPY_USERD_END[0], *RM_CE_COPY_USERD_END[2:])
+RM_SM61_USERD_END = (1, 1, RM_SM61_END_LOW, RM_SM61_END_LOW)
+RM_SM61_RESIDENT_VIEWS = ((0, 1, 0, 0), RM_SM61_USERD_END, (0, 1, 0, 0))
+RM_SM61_COUNTERS_END = (RM_SM61_USERD_END[0], *RM_SM61_USERD_END[2:])
 
 
-def rm_userd_end(ce_copy=False):
-    return RM_CE_COPY_USERD_END if ce_copy else RM_USERD_END
+def rm_userd_end(ce_copy=False, sm61=False):
+    return RM_SM61_USERD_END if sm61 else RM_CE_COPY_USERD_END if ce_copy else RM_USERD_END
 
 
-def rm_resident_views(ce_copy=False):
-    return RM_CE_COPY_RESIDENT_VIEWS if ce_copy else RM_RESIDENT_VIEWS
+def rm_resident_views(ce_copy=False, sm61=False):
+    return RM_SM61_RESIDENT_VIEWS if sm61 else RM_CE_COPY_RESIDENT_VIEWS if ce_copy else RM_RESIDENT_VIEWS
 
 
-def rm_counters_end(ce_copy=False):
-    return RM_CE_COPY_COUNTERS_END if ce_copy else RM_COUNTERS_END
+def rm_counters_end(ce_copy=False, sm61=False):
+    return RM_SM61_COUNTERS_END if sm61 else RM_CE_COPY_COUNTERS_END if ce_copy else RM_COUNTERS_END
 RM_L2_STEPS = ("NON_TENTEE", "VERIFICATION_TRADUCTION", "BARRIERE", "TOPOLOGIE",
                "NETTOYAGE", "INVALIDATION", "RELECTURE_TRADUCTION", "TERMINEE")
 RM_USERD_FIELDS = (
@@ -2516,7 +2595,7 @@ def rm_bar1_observations(values, stage, *, resident=False):
                 RM_PFIFO_PRAMIN_FENETRE_DERNIERE=word(window), RM_PFIFO_USERD_DIVERGENCE=state)
 
 
-def rm_l2_observations(values, stage, *, resident=False, ce_copy=False):
+def rm_l2_observations(values, stage, *, resident=False, ce_copy=False, sm61=False):
     """A completed L2 operation still needs a fresh, independent USERD comparison."""
     poll, phase, ltc = (values[k] for k in RM_L2_KEYS)
     if phase >= len(RM_L2_STEPS) or bool(poll) != bool(phase) or ltc != (8 if phase >= 4 else 0):
@@ -2539,7 +2618,7 @@ def rm_l2_observations(values, stage, *, resident=False, ce_copy=False):
         if phase < 7 and (stage not in (48, 49, 55) or last != poll):
             return None
         # Preserve evidence of a pointer regression on a later refusal.
-        end_low = RM_CE_COPY_END_LOW if ce_copy else 0x00402030
+        end_low = RM_SM61_END_LOW if sm61 else RM_CE_COPY_END_LOW if ce_copy else 0x00402030
         if (stage is None or last == poll) and (get != end_low or put != get):
             return None
         if last == poll and (stage is None or (before, via_bar1, after) != (0, 1, 0)
@@ -2574,7 +2653,7 @@ def rm_userd_bracket(fields, phase, views):
     return True
 
 
-def rm_retirement_observations(values, stage, fields, *, ce_copy=False):
+def rm_retirement_observations(values, stage, fields, *, ce_copy=False, sm61=False):
     """A complete parked image cannot promote an expired wait or prove withdrawal."""
     token, park, first, last, eligible, retired, signal, *words = (values[k] for k in RM_RETIRE_KEYS)
     if (token & 0x80000001 != 1 or values.get(0x663, token) != token
@@ -2606,7 +2685,7 @@ def rm_retirement_observations(values, stage, fields, *, ce_copy=False):
         if not rm_userd_bracket(fields, "RETIRE", views):
             return False
         # The final signal is sampled only after all three views match.
-        if retired >= 3 and views != (rm_userd_end(ce_copy),) * 3:
+        if retired >= 3 and views != (rm_userd_end(ce_copy, sm61),) * 3:
             return False
         if retired == 4 and signal != token:
             return False
@@ -2672,10 +2751,10 @@ def rm_internal_observations(fields, phase, values, keys, views):
     return True
 
 
-def rm_resident_observations(values, stage, fields, *, ce_copy=False):
+def rm_resident_observations(values, stage, fields, *, ce_copy=False, sm61=False):
     """Authorize only the dedicated two-sample path, with separate RAMFC readbacks."""
-    userd_end = rm_userd_end(ce_copy)
-    counters_end = rm_counters_end(ce_copy)
+    userd_end = rm_userd_end(ce_copy, sm61)
+    counters_end = rm_counters_end(ce_copy, sm61)
     poll, timestamp, token, evicted, *rest = (values[k] for k in RM_RESIDENT_KEYS)
     eviction, drained, final = tuple(rest[:3]), rest[3], tuple(rest[4:])
     samples, last, signal, pramin, bar1, elapsed, _, _, _, transitions = (values[k] for k in RM_USERD_KEYS)
@@ -2747,7 +2826,7 @@ def rm_resident_observations(values, stage, fields, *, ce_copy=False):
     return True
 
 
-def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, internal, *, resident=False, ce_copy=False):
+def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, internal, *, resident=False, ce_copy=False, sm61=False):
     """Keep the post-suspension observation separate from every in-budget witness."""
     gaps, transitions, *words = (values[k] for k in RM_VIEW_KEYS)
     active = tuple(tuple(words[i:i+4]) for i in (0, 4, 8))
@@ -2766,7 +2845,7 @@ def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, intern
         return None
     # A timeout can still be followed by a diagnostic read. If suspension
     # itself fails, a read was only possible after in-budget agreement.
-    target = rm_resident_views(ce_copy) if resident else (rm_userd_end(ce_copy),) * 3
+    target = rm_resident_views(ce_copy, sm61) if resident else (rm_userd_end(ce_copy, sm61),) * 3
     if stage == 49 and started and active != target:
         return None
     # Keep both brackets bound to the same mode through preemption.
@@ -2793,7 +2872,7 @@ def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, intern
                   RM_PFIFO_USERD_SUSPENSION=("NON_TENTEE", "TERMINEE", "LECTURE_REFUSEE")[state])
     if (not rm_userd_bracket(fields, "ACTIF", active)
             or (state == 1 and not rm_userd_bracket(fields, "SUSPENDU", suspended))
-            or (has_retirement and not rm_retirement_observations(values, stage, fields, ce_copy=ce_copy))):
+            or (has_retirement and not rm_retirement_observations(values, stage, fields, ce_copy=ce_copy, sm61=sm61))):
         return None
     # Old refusals may predate the internal observations. A new record
     # must cover exactly the USERD brackets that were read completely.
@@ -2804,12 +2883,12 @@ def rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, intern
                 or (state == 1 and not rm_internal_observations(
                     fields, "SUSPENDU", values, RM_INTERNAL_SUSPENDED, suspended))):
             return None
-    if resident and (active != target or not rm_resident_observations(values, stage, fields, ce_copy=ce_copy)):
+    if resident and (active != target or not rm_resident_observations(values, stage, fields, ce_copy=ce_copy, sm61=sm61)):
         return None
     return fields
 
 
-def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
+def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size, ce_copy=False):
     """One indivisible record following the engine prefix, after the first complete comparison."""
     if not keys and stage is not None:
         # Legacy refusals, or a failure before any complete BAR1 sample.
@@ -2819,9 +2898,21 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
     # Newer modules append the five raw RAMFC_TARGET readings only once
     # erasure has completed. They never substitute for the resident proof
     # or the separate check of the final image at INSTANCE + 0xac.
-    ce_copy = internal[-len(RM_CE_COPY_KEYS):] == RM_CE_COPY_KEYS
-    if ce_copy:
+    # The DMA page record is legal once, only after the complete SM61
+    # record. A malformed tail must never fall back to the VRAM verdict.
+    has_sm61_dma_stats = internal[-len(RM_SM61_DMA_KEYS):] == RM_SM61_DMA_KEYS
+    if has_sm61_dma_stats:
+        internal = internal[:-len(RM_SM61_DMA_TAIL_KEYS)]
+    if any(k in RM_SM61_DMA_TAIL_KEYS for k in (*keys, *internal)):
+        return None
+    has_sm61_stats = internal[-len(RM_SM61_KEYS):] == RM_SM61_KEYS
+    if has_sm61_stats:
+        internal = internal[:-len(RM_SM61_KEYS)]
+    has_ce_stats = not has_sm61_stats and internal[-len(RM_CE_COPY_KEYS):] == RM_CE_COPY_KEYS
+    if has_ce_stats:
         internal = internal[:-len(RM_CE_COPY_KEYS)]
+    ce_mode = ce_copy or has_ce_stats
+    sm61_mode = has_sm61_stats
     target = internal[-len(RM_TARGET_KEYS):] == RM_TARGET_KEYS
     if target:
         internal = internal[:-len(RM_TARGET_KEYS)]
@@ -2834,14 +2925,42 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
     with_views = (*with_l2, *RM_VIEW_KEYS)
     has_retirement = keys == (*with_views, *RM_RETIRE_KEYS)
     has_views = has_retirement or (stage is not None and keys == with_views)
-    if ce_copy and (not target or not resident or not has_retirement
-                    or (values[0x740] & 1) == 0
-                    or _pri_bad(values[0x740]) or _pri_bad(values[0x741]) or _pri_bad(values[0x742])
-                    or values[0x743] not in (0, 1)
-                    or values[0x744] != 1024 or values[0x746] != 1024
-                    or values[0x748] != 0 or values[0x749] != 0
-                    or values[0x74a] != 0 or values[0x74b] != 0):
-        return None
+    if has_sm61_dma_stats:
+        pfns = (values[0x76a], values[0x76b], values[0x76c])
+        saved_flush = values[0x76d]
+        if (any(not 1 <= pfn <= 0xfffff for pfn in pfns)
+                or len(set(pfns)) != 3
+                or _pri_bad(saved_flush)):
+            return None
+    if has_sm61_stats:
+        if (resident != target or not has_retirement or has_ce_stats
+                or values[0x750] != RM_SM61_THREADS
+                or values[0x753] != RM_SM61_THREADS
+                or values[0x755] != RM_SM61_GUARD_WORDS
+                or values[0x759] not in (0, 1)
+                or _pri_bad(values[0x758]) or _pri_bad(values[0x75a]) or _pri_bad(values[0x75f])
+                or (values[0x75a] & 0x80000000) != 0
+                or (values[0x75f] & 0x80000000) != 0
+                or values[0x75b] != 0 or values[0x75c] != 0
+                or values[0x75d] < 64):
+            return None
+        exp_delta, exp_payload, exp_act, exp_grd, exp_in = _sm61_expected_values(values[0x6d1])
+        if (values[0x751] != exp_delta or values[0x752] != exp_payload
+                or values[0x754] != exp_act or values[0x756] != exp_grd
+                or values[0x757] != exp_in):
+            return None
+    if has_ce_stats:
+        if (resident != target or not has_retirement
+                or (values[0x740] & 1) == 0 or (values[0x740] & ~0xff) != 0
+                or _pri_bad(values[0x740]) or _pri_bad(values[0x741]) or _pri_bad(values[0x742])
+                or values[0x743] != int((values[0x741], values[0x742]) != (_ce_expected_pce2lce(values[0x740]), RM_CE_GRCE_DEFAULT))
+                or values[0x744] != 1024 or values[0x746] != 1024
+                or values[0x748] != 0 or values[0x749] != 0
+                or values[0x74a] != 0 or values[0x74b] != 0):
+            return None
+        expected_crc0, expected_crc1 = _ce_copy_expected_checksums(values[0x6d1])
+        if values[0x745] != expected_crc0 or values[0x747] != expected_crc1:
+            return None
     if target and (not resident or not has_retirement or (stage is not None and not 35 <= stage <= 42)
                    or any(values[k] == 0xffffffff for k in RM_TARGET_KEYS)):
         return None
@@ -2882,20 +3001,47 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
             return None
         fields.update(detail)
     if keys == with_l2 or has_views:
-        detail = rm_l2_observations(values, wait_stage, resident=resident, ce_copy=ce_copy)
+        detail = rm_l2_observations(values, wait_stage, resident=resident, ce_copy=ce_mode, sm61=sm61_mode)
         if detail is None:
             return None
         fields.update(detail)
     if has_views:
         detail = rm_userd_views(values, stage, fifo_size, engine_size, has_retirement, internal,
-                                resident=resident, ce_copy=ce_copy)
+                                resident=resident, ce_copy=ce_mode, sm61=sm61_mode)
         if detail is None:
             return None
         fields.update(detail)
     if target:
         fields.update((f"RM_PFIFO_TARGET_{name}", f"{values[k]:08x}")
                       for name, k in zip(RM_TARGET_FIELDS, RM_TARGET_KEYS))
-    if ce_copy:
+    if has_sm61_stats:
+        fields.update(
+            RM_SM61_COMPUTE="PASS",
+            RM_SM61_THREADS=int(values[0x750]),
+            RM_SM61_DELTA=f"{values[0x751]:08x}",
+            RM_SM61_QMD_PAYLOAD=f"{values[0x752]:08x}",
+            RM_SM61_ACTIVE_MOTS=int(values[0x753]),
+            RM_SM61_ACTIVE_CHECKSUM=f"{values[0x754]:08x}",
+            RM_SM61_GUARD_MOTS=int(values[0x755]),
+            RM_SM61_GUARD_CHECKSUM=f"{values[0x756]:08x}",
+            RM_SM61_INPUT_CHECKSUM=f"{values[0x757]:08x}",
+            RM_SM61_GR_CUR_CTX_PREEMPT=f"{values[0x758]:08x}",
+            RM_SM61_GR_FECS_UNLOAD=int(values[0x759]),
+            RM_SM61_GR_CUR_CTX_FINAL=f"{values[0x75a]:08x}",
+            RM_SM61_GR_INTR_FINAL=f"{values[0x75b]:08x}",
+            RM_SM61_GR_EXC_FINAL=f"{values[0x75c]:08x}",
+            RM_SM61_GROUP_NON_NULS=int(values[0x75d]),
+            RM_SM61_GROUP_DIFF_MOTS=int(values[0x75e]),
+            RM_SM61_GR_CUR_CTX_STOP=f"{values[0x75f]:08x}",
+        )
+    if has_sm61_dma_stats:
+        fields.update(
+            RM_SM61_DMA_FLUSH_PFN=f"{values[0x76a]:#x}",
+            RM_SM61_DMA_INPUT_PFN=f"{values[0x76b]:#x}",
+            RM_SM61_DMA_OUTPUT_PFN=f"{values[0x76c]:#x}",
+            RM_SM61_DMA_FLUSH_SAVED=f"{values[0x76d]:08x}",
+        )
+    if has_ce_stats:
         fields.update(
             RM_CE_COPY="PASS",
             RM_CE_PCE_MAP=f"{values[0x740]:08x}",
@@ -2914,6 +3060,35 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size):
 
 def rm_fifo_observations(values, keys, *, stage=None):
     """The engine prefix follows the last complete FIFO group on refusal."""
+    ce_init_keys = ()
+    sm61_diag_keys = ()
+    mmu_fault_keys = ()
+    if 0x764 in keys:
+        if stage is None:
+            return None
+        cut = keys.index(0x764)
+        keys, mmu_fault_keys = keys[:cut], keys[cut:]
+        if mmu_fault_keys != RM_MMU_FAULT_KEYS:
+            return None
+    if 0x760 in keys:
+        if stage is None:
+            return None
+        cut = keys.index(0x760)
+        keys, sm61_diag_keys = keys[:cut], keys[cut:]
+        if (not 1 <= len(sm61_diag_keys) <= len(RM_SM61_DIAG_KEYS)
+                or sm61_diag_keys != RM_SM61_DIAG_KEYS[:len(sm61_diag_keys)]
+                or any(_pri_bad(values[k]) for k in sm61_diag_keys)):
+            return None
+    if 0x74c in keys:
+        if stage is None:
+            return None
+        cut = keys.index(0x74c)
+        keys, ce_init_keys = keys[:cut], keys[cut:]
+        if (not 1 <= len(ce_init_keys) <= len(RM_CE_INIT_KEYS)
+                or ce_init_keys != RM_CE_INIT_KEYS[:len(ce_init_keys)]
+                or any(_pri_bad(values[k]) for k in ce_init_keys)
+                or (0x74f in ce_init_keys and values[0x74f] not in (0, 1))):
+            return None
     split = keys.index(0x6a1) if 0x6a1 in keys else len(keys)
     keys, comparisons = keys[:split], keys[split:]
     split = keys.index(0x691) if 0x691 in keys else len(keys)
@@ -2975,16 +3150,58 @@ def rm_fifo_observations(values, keys, *, stage=None):
     if shared is None:
         return None
     comparison = rm_userd_observations(values, comparisons, stage=stage, fifo_size=size,
-                                       engine_size=len(engines))
+                                       engine_size=len(engines), ce_copy=bool(ce_init_keys))
     if comparison is None:
         return None
     fields.update(shared)
     fields.update(comparison)
+    for k, name in zip(ce_init_keys, RM_CE_INIT_FIELDS):
+        fields["RM_CE_" + name] = int(values[k]) if k == 0x74f else f"{values[k]:08x}"
+    for i, k in enumerate(sm61_diag_keys):
+        fields[f"RM_SM61_DIAG_{i}"] = f"{values[k]:08x}"
+    if mmu_fault_keys:
+        intr, fid, inst, va_lo, va_hi, info = (values[k] for k in mmu_fault_keys)
+        fields.update(
+            RM_PFIFO_MMU_INTR=f"{intr:08x}",
+            RM_PFIFO_MMU_FAULT_ID=f"{fid:08x}",
+            RM_PFIFO_MMU_FAULT_INST=f"{inst:08x}",
+            RM_PFIFO_MMU_FAULT_VA=f"{((va_hi & 0xff) << 32) | va_lo:010x}",
+            RM_PFIFO_MMU_FAULT_INFO=f"{info:08x}",
+        )
+        if fid:
+            fault_type = info & 0xf
+            # RM 580.196.11 _nv028115rm + FIFO_MMU_EXCEPTION_DATA:
+            # bit 6 == 1 -> HUB (bGpc = bit6 ^ 1); bit 7 == 1 -> WRITE (accessType = bit7).
+            client_type = "HUB" if ((info >> 6) & 1) != 0 else "GPC"
+            access = "WRITE" if ((info >> 7) & 1) != 0 else "READ"
+            client_id = (info >> 8) & 0x3f
+            fields.update(
+                RM_PFIFO_MMU_FAULT_TYPE=RM_MMU_FAULT_TYPES[fault_type],
+                RM_PFIFO_MMU_FAULT_ACCES=access,
+                RM_PFIFO_MMU_FAULT_CLIENT_TYPE=client_type,
+                RM_PFIFO_MMU_FAULT_CLIENT_ID=f"{client_id:02x}",
+            )
     return fields
+
+
+RM_SHARED_ENGINE_REGS = (
+    0x200, 0x2630, 0x2678, 0x2680,
+    0x40108, 0x42108, 0x40148, 0x42148,
+    0x104028, 0x10402c, 0x104034,
+    0x10440c, 0x10448c, 0x104410, 0x104490,
+    0x104414, 0x104494, 0x104418, 0x104498,
+    0x400100, 0x400108, 0x40013c, 0x40060c, 0x400700, 0x409b00,
+)
 
 
 def rm_pfifo_sample(stage, reg, value, rc, *, execute, shared):
     """Only decode an actual PRI observation from this failing operation."""
+    if execute and stage in (53, 54, 57, 58) and reg in RM_SHARED_ENGINE_REGS:
+        if rc == -5:
+            return _pri_bad(value)
+        if rc == -16:
+            return reg in (0x2678, 0x2680) and not _pri_bad(value) and bool(value & 0x8000e000)
+        return rc == -116 and not _pri_bad(value)
     if _pri_bad(value):
         return False
     # verify_vacant_slot rejects the first nonzero read before bind or
@@ -2994,15 +3211,19 @@ def rm_pfifo_sample(stage, reg, value, rc, *, execute, shared):
     # unbind_slot returns EIO for an interrupt pending before unbind.
     if stage == 31 and reg == 0x2100:
         return rc == -5 and value != 0
+    # Command::running records PFIFO_INTR_0 (0x2100) on refusal when non-zero.
+    if execute and stage in (47, 48, 55) and reg == 0x2100:
+        return rc == -116 and value != 0
     if rc != -116:
         return False
     if reg in (0x800000, 0x800004):
         return stage in (18, 19, 23, 25, 30, 31, 36)
     # parked() runs once more after enabling the CEs, and again
     # immediately before issuing the command on the loaded list.
-    return ((stage in (7, 16, 19, 20, 22, 25, 26, 28, 30, 32, 36, 39)
-             or (stage == 17 and shared) or (stage == 23 and execute))
-            and reg in (0x200, 0x2100, 0x2630, 0x2a00, 0x400700, 0x40060c, 0x409b00))
+    return (((stage in (7, 16, 19, 20, 22, 25, 26, 28, 30, 32, 36, 39)
+              or (stage == 17 and shared) or (stage == 23 and execute))
+             and reg in (0x200, 0x2100, 0x2630, 0x2a00, 0x400700, 0x40060c, 0x409b00))
+            or (stage == 25 and execute and reg in (0x2640, 0x400100, 0x400108)))
 
 
 def rm_image_error(values):
@@ -3165,12 +3386,20 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
     if resident:
         observations = (*observations, *RM_RESIDENT_KEYS)
         position += len(RM_RESIDENT_KEYS)
-        if len(rows) > position and rows[position].startswith("bringup note 4c520733 "):
-            observations = (*observations, *RM_TARGET_KEYS)
-            position += len(RM_TARGET_KEYS)
-            if len(rows) > position and rows[position].startswith("bringup note 4c520740 "):
-                observations = (*observations, *RM_CE_COPY_KEYS)
-    ce_copy = resident and (0x740 in observations)
+    target = resident and len(rows) > position and rows[position].startswith("bringup note 4c520733 ")
+    if target:
+        observations = (*observations, *RM_TARGET_KEYS)
+        position += len(RM_TARGET_KEYS)
+    if execute and (not resident or target) and len(rows) > position:
+        if rows[position].startswith("bringup note 4c520740 "):
+            observations = (*observations, *RM_CE_COPY_KEYS)
+        elif rows[position].startswith("bringup note 4c520750 "):
+            tail_pos = position + len(RM_SM61_KEYS)
+            dma = len(rows) > tail_pos and rows[tail_pos].startswith("bringup note 4c52076a ")
+            observations = (*observations, *(RM_SM61_DMA_KEYS if dma else RM_SM61_KEYS))
+    ce_copy = execute and (0x740 in observations)
+    sm61 = execute and (0x750 in observations)
+    sm61_dma = sm61 and (0x76a in observations)
     execution = (*RM_EXEC_KEYS, *observations) if execute else ()
     keys = (*before_save, *channel, *execution, *after_save)
     words = {}
@@ -3208,7 +3437,11 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
             # A single submission with a fresh VRAM signal, checked while
             # list 0 alone runs and again after withdrawal and PCI drain.
             token = words[0x655]
-            push_page, signal_page = (0x1fe216, 0x1fe217) if ce_copy else (0x1fe21a, 0x1fe21b)
+            push_page, signal_page = (
+                (0x1fe214, 0x1fe215) if sm61
+                else (0x1fe216, 0x1fe217) if ce_copy
+                else (0x1fe21a, 0x1fe21b)
+            )
             expected = (push_page, signal_page, 0, 0, 0, token, 1, 0x7e, 0 if resident else 1, token, 0x7f, token)
             if token & 0x80000001 != 1 or tuple(words[k] for k in RM_EXEC_KEYS) != expected:
                 return None
@@ -3232,7 +3465,9 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
                   RM_GR_ATTRIB_PHYS=f"{attrib << 12:#x}", RM_GR_INSTANCE_PHYS=f"{instance << 12:#x}",
                   RM_GR_CUR_CTX_AVANT=f"{before:08x}", RM_GR_CUR_CTX_APRES=f"{after:08x}",
                   RM_GR_PMC_AVANT=f"{pmc_before:08x}", RM_GR_PMC_APRES=f"{pmc_after:08x}",
-                  RM_CE=("COPIE_VRAM_PUIS_ARRETES" if ce_copy
+                  RM_CE=("SM61_DMA_PUIS_RETIREE" if sm61_dma
+                         else "SM61_VRAM_PUIS_RETIREE" if sm61
+                         else "COPIE_VRAM_PUIS_ARRETES" if ce_copy
                          else "ACTIVES_SANS_COPIE_PUIS_ARRETES" if execute
                          else "DESACTIVE_LISTES_VIDES"),
                   RM_GR_CUR_CTX_RETRAIT=f"{retired:08x}", RM_GR_MAIN_NON_NULS=count,
@@ -3304,6 +3539,7 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
 
     start = [*PROBE, "gp104 rm initial admission rc=0", RM_ARMED, step(0), step(1)]
     wpr_pair = [step(0x500, 0x00fffe02), step(0x501)]
+    vpr_pair = [step(0x504, 1), step(0x505, 3)]
     sequence = []
     window = []
     has_wpr = False
@@ -3319,6 +3555,8 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
             continue
         msg = match[1]
         if sequence and sequence[-1] == wpr_pair[0] and msg != wpr_pair[1]:
+            return result, False
+        if sequence and sequence[-1] == vpr_pair[0] and msg != vpr_pair[1]:
             return result, False
         if sequence and sequence[-1].startswith("bringup note 4c520502 ") and not msg.startswith("bringup note 4c520503 "):
             return result, False
@@ -3441,6 +3679,9 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
             return result, False
         wpr_return.update(RM_WPR_ECHO_DECHARGEMENT="00fffe02", RM_WPR_POSITION_RESTITUEE_FIN=0)
         tail = tail[2:]
+        if tail[:2] == vpr_pair:
+            wpr_return.update(RM_VPR_POSITION_DECHARGEMENT=1, RM_VPR_POSITION_RESTITUEE_FIN=3)
+            tail = tail[2:]
     if tail != [*after, step(7), RM_STOP]:
         if result.get("RM_VPR_REVALIDATION") == "CONFIRMEE":
             passed = None
@@ -3452,6 +3693,11 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
                     consumed = rm_extension_error(tail, 0x61f, "APRES_RM", result)
                     tail = tail[consumed:]
             rm_quarantined_stop(tail, context, result, wpr_return=wpr_return, extension_passed=passed)
+            if result.get("RM_DESACTIVATION") == "CONFIRMEE" and gr:
+                result.update({
+                    k: v for k, v in gr.items()
+                    if k.startswith(("RM_SM61_", "RM_CE_")) or k == "RM_PFIFO_JETON"
+                })
         return result, False
     markers = {"identity": "verified", "rm-closed": "verified", "rm-apertures": "runtime",
                "claims": "0 1 3", "detached": BDF, "fb.aperture": f"3 {0xc1000000} {0xc17e8fff}"}

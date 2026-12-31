@@ -82,7 +82,7 @@ rm_probe_arguments() {
     probe_args+=("gp104_rm_reserve_compute=$reserve" "gp104_rm_test_extension=$extension"
                  "gp104_rm_hold_gr=$hold_gr" "gp104_rm_pfifo=$pfifo"
                  "gp104_rm_execute=$execute" "gp104_rm_shared_ce=$execute" "gp104_rm_userd_l2=$execute"
-                 gp104_rm_resident_end=0 gp104_rm_ce_copy=0)
+                 gp104_rm_resident_end=0 gp104_rm_ce_copy=0 gp104_rm_sm61_compute=0 gp104_rm_sm61_dma=0)
 }
 
 verify_acr_images() {
@@ -107,7 +107,7 @@ verify_rm_inputs() {
     params=$(modinfo -F parm "$1") || fail "Module RM illisible"
     for flag in gp104_rm_attach_check gp104_rm_reserve_compute gp104_rm_test_extension \
                 gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute gp104_rm_shared_ce gp104_rm_userd_l2 \
-                gp104_rm_resident_end gp104_rm_ce_copy; do
+                gp104_rm_resident_end gp104_rm_ce_copy gp104_rm_sm61_compute gp104_rm_sm61_dma; do
         grep -q "^$flag:" <<<"$params" || fail "Module sans $flag"
     done
     if [[ $mode == gp104-rm-attach ]]; then return 0; fi
@@ -216,7 +216,7 @@ verify_module_parameters() {
         gp104_protection_diagnostic:$diagnostic gp104_cold_topology:N enable_resizable_bar:N live_pci_irq:N \
         gp104_rm_test_extension:$extension gp104_rm_hold_gr:$hold_gr gp104_rm_pfifo:$pfifo \
         gp104_rm_execute:$execute gp104_rm_shared_ce:$execute gp104_rm_userd_l2:$execute \
-        gp104_rm_resident_end:N gp104_rm_ce_copy:N; do
+        gp104_rm_resident_end:N gp104_rm_ce_copy:N gp104_rm_sm61_compute:N gp104_rm_sm61_dma:N; do
         [[ $(<"$directory/${pair%%:*}") == "${pair#*:}" ]] || fail "Parameter $pair"
     done
     if [[ ${2:-} == pmu-observe ]]; then expected=Y; fi

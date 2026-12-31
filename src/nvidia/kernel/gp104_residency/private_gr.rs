@@ -29,7 +29,12 @@ use nv_rs_core::{
 };
 
 #[path = "execute.rs"]
+#[cfg(not(test))]
 mod execute;
+#[cfg(test)]
+pub(crate) mod execute;
+#[cfg(test)]
+pub(crate) use execute::ce_copy_checksums;
 #[path = "fifo_observation.rs"]
 mod fifo_observation;
 #[path = "pbdma_observation.rs"]
@@ -256,7 +261,12 @@ pub(super) fn map_channel(
     }
     rm_ok(e.map_rm_default_vram(FIFO_VA, fifo, bytes, 0))?;
     probe.step = Step::Channel;
-    alloc_channel(e, table, &|a, b| handles.alloc(a, b), probe.ce_copy_enabled())?;
+    alloc_channel(
+        e,
+        table,
+        &|a, b| handles.alloc(a, b),
+        probe.ce_copy_enabled(),
+    )?;
     probe.step = Step::Promotion;
     promote(e, table, buffers)
 }
@@ -332,6 +342,101 @@ fn clear(e: &mut LiveEngine, start: u64, end: u64, root: Option<u64>) -> Result<
 }
 
 #[inline(never)]
+fn retire_sm61_gr(e: &LiveEngine, instance: u64, probe: &mut Probe) -> Result<(), i32> {
+    struct LocalGrIo<'a>(&'a LiveEngine);
+    impl gr::Io for LocalGrIo<'_> {
+        fn read32(&mut self, offset: u32) -> u32 {
+            self.0.read_pri_register(offset).unwrap_or(u32::MAX)
+        }
+        fn write32(&mut self, offset: u32, value: u32) {
+            let _ = self.0.write_pascal_register(u64::from(offset), value);
+        }
+        fn delay_us(&mut self, microseconds: u32) {
+            unsafe extern "C" {
+                fn nv_rs_os_busy_us(us: u32);
+            }
+            // SAFETY: bounded microsecond delay helper from stock OS layer.
+            unsafe { nv_rs_os_busy_us(microseconds) };
+        }
+    }
+
+    let intr = e.read_pri_register(shared_engines::GR_INTR).ok_or(-5)?;
+    let exc = e
+        .read_pri_register(shared_engines::GR_EXCEPTION)
+        .ok_or(-5)?;
+    if intr != 0 {
+        probe.sample = Some((shared_engines::GR_INTR, intr));
+        return Err(-116);
+    }
+    if exc != 0 {
+        probe.sample = Some((shared_engines::GR_EXCEPTION, exc));
+        return Err(-116);
+    }
+    let st = e.read_pri_register(gr::GR_STATUS).ok_or(-5)?;
+    if st != 0 {
+        probe.sample = Some((gr::GR_STATUS, st));
+        return Err(-116);
+    }
+    let pending = e.read_pri_register(gr::GR_ACTIVITY_PENDING).ok_or(-5)?;
+    if pending & 1 != 0 {
+        probe.sample = Some((gr::GR_ACTIVITY_PENDING, pending));
+        return Err(-116);
+    }
+    let eng0 = e
+        .read_pri_register(nv_rs_core::fifo::load::ENGINE_STATUS)
+        .ok_or(-5)?;
+    // Before unloading a resident context, require only BUSY=0 and FAULTED=0.
+    // CTX_STATUS=VALID is expected if GR still holds our channel context.
+    if eng0 & 0xc000_0000 != 0 {
+        probe.sample = Some((nv_rs_core::fifo::load::ENGINE_STATUS, eng0));
+        return Err(-116);
+    }
+    let cur = e.read_pri_register(gr::GR_CUR_CTX).ok_or(-5)?;
+    let (unloaded, final_cur) = if gr::context_retired(cur) {
+        (0u32, cur)
+    } else if gr::bound_video_instance(cur, instance) {
+        let mut io = LocalGrIo(e);
+        if gr::fecs_unload_ctx(&mut io, instance) != NvStatus::OK
+            || gr::wait_gr_idle(&mut io) != NvStatus::OK
+        {
+            probe.sample = Some((gr::GR_CUR_CTX, cur));
+            return Err(-116);
+        }
+        let after = e.read_pri_register(gr::GR_CUR_CTX).ok_or(-5)?;
+        if !gr::context_retired(after) {
+            probe.sample = Some((gr::GR_CUR_CTX, after));
+            return Err(-116);
+        }
+        (1u32, after)
+    } else {
+        probe.sample = Some((gr::GR_CUR_CTX, cur));
+        return Err(-116);
+    };
+    let eng0_after = e
+        .read_pri_register(nv_rs_core::fifo::load::ENGINE_STATUS)
+        .ok_or(-5)?;
+    if eng0_after & 0xc000_e000 != 0 {
+        probe.sample = Some((nv_rs_core::fifo::load::ENGINE_STATUS, eng0_after));
+        return Err(-116);
+    }
+    let mut stats = [0u32; 16];
+    stats[8] = cur;
+    stats[9] = unloaded;
+    stats[10] = final_cur;
+    stats[11] = intr;
+    stats[12] = exc;
+    stats[15] = final_cur;
+    if probe.sm61_dma_enabled() {
+        let mut dma_stats = [0u32; 20];
+        dma_stats[..16].copy_from_slice(&stats);
+        probe.mode_stats = Some(pfifo_probe::ModeStats::Sm61Dma(dma_stats));
+    } else {
+        probe.mode_stats = Some(pfifo_probe::ModeStats::Sm61(stats));
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn verify_image(
     e: &LiveEngine,
     t: &Channels,
@@ -342,6 +447,8 @@ fn verify_image(
     probe: &mut Probe,
 ) -> Result<RunlistChannel, i32> {
     let exec_pages = probe.exec_pages();
+    let ce_copy = probe.ce_copy_enabled();
+    let sm61 = probe.sm61_compute_enabled();
     // Publish only the terminal post-execution observation. In particular,
     // a failed read is never retried and an absent value is not a zero.
     let mut stale = |failure| {
@@ -386,23 +493,69 @@ fn verify_image(
     let instance = c.instance.address;
     let [lo, hi] = fifo::userd_words(c.userd, c.userd_aperture).map_err(|_| -22)?;
     // Only the second verification, after Command::finish, can use saved
-    // RAMFC state. Requesting execution does not change admission.
-    let image = if executed {
-        PrivateImage::Executed
-    } else {
+    // RAMFC state. Requesting execution does not change admission. CE-only
+    // words require both 4 KiB copies verified with zero LAUNCHERR/INTR_FINAL.
+    let ce_verified = ce_copy
+        && matches!(
+            &probe.mode_stats,
+            Some(pfifo_probe::ModeStats::Ce(s))
+                if s[4] == 1024 && s[6] == 1024 && s[8] == 0 && s[9] == 0 && s[10] == 0 && s[11] == 0
+        );
+    let sm61_verified = sm61
+        && match &probe.mode_stats {
+            Some(pfifo_probe::ModeStats::Sm61(s)) => {
+                s[0] == crate::gp104_residency::compute::pascal_sm61::SM61_THREADS
+                    && s[3] == crate::gp104_residency::compute::pascal_sm61::SM61_THREADS
+                    && s[5] == crate::gp104_residency::compute::pascal_sm61::SM61_GUARD_WORDS
+                    && s[11] == 0
+                    && s[12] == 0
+                    && gr::context_retired(s[10])
+            }
+            Some(pfifo_probe::ModeStats::Sm61Dma(s)) => {
+                s[0] == crate::gp104_residency::compute::pascal_sm61::SM61_THREADS
+                    && s[3] == crate::gp104_residency::compute::pascal_sm61::SM61_THREADS
+                    && s[5] == crate::gp104_residency::compute::pascal_sm61::SM61_GUARD_WORDS
+                    && s[11] == 0
+                    && s[12] == 0
+                    && gr::context_retired(s[10])
+            }
+            _ => false,
+        };
+    let image = if !executed {
         PrivateImage::Initial
+    } else if sm61_verified {
+        PrivateImage::ExecutedSm61
+    } else if ce_verified {
+        PrivateImage::ExecutedCe
+    } else {
+        PrivateImage::Executed
     };
-    b.check_private_image(&view(e, t), ring, saved, image)
+    let (group_nonzero, group_diff) = b
+        .check_private_image_stats(&view(e, t), ring, saved, image)
         .map_err(&mut stale)?;
+    if executed && sm61_verified {
+        match &mut probe.mode_stats {
+            Some(pfifo_probe::ModeStats::Sm61(stats)) => {
+                stats[13] = group_nonzero;
+                stats[14] = group_diff;
+            }
+            Some(pfifo_probe::ModeStats::Sm61Dma(stats)) => {
+                stats[13] = group_nonzero;
+                stats[14] = group_diff;
+            }
+            _ => {}
+        }
+    }
     let mut check_word = |area, off, address, expected| {
-        image.check_word(
-            area,
-            off,
-            address,
-            expected,
-            e.pramin_read32_checked(address),
-        )
-        .map_err(&mut stale)
+        image
+            .check_word(
+                area,
+                off,
+                address,
+                expected,
+                e.pramin_read32_checked(address),
+            )
+            .map_err(&mut stale)
     };
     let slots = nv_rs_core::rmapi::channel_image::gp104_ramfc_slots(
         FIFO_VA,
@@ -683,6 +836,9 @@ fn publish_parked(
     probe.step = Step::Preempt;
     probe.checked(e.uvm_disable_preempt_ce_channel(tsg, chid))?;
     probe.step = Step::AfterPreempt;
+    if probe.sm61_compute_enabled() {
+        retire_sm61_gr(e, m.instance_address, probe)?;
+    }
     parked(e, probe)?;
     let mut disabled = slot::verify_slot(
         e,
@@ -695,12 +851,9 @@ fn publish_parked(
     let resident = probe.userd.resident.token != 0;
     if resident {
         let cmd = command.ok_or(-116)?.0;
-        probe.target.observe(
-            e,
-            cmd.start,
-            cmd.pages,
-            pfifo_probe::TargetPoint::Preempted,
-        )?;
+        probe
+            .target
+            .observe(e, cmd.start, cmd.pages, pfifo_probe::TargetPoint::Preempted)?;
     }
     let (empty, second) = switch(e, loaded, None, probe)?;
     probe.step = Step::IdlePbdma;
@@ -739,7 +892,8 @@ fn publish_parked(
     }
     parked(e, probe)?;
     empty.confirm(e, 3)?;
-    if command.is_some() {
+    if let Some((cmd, _, _)) = command {
+        cmd.disable_dma_master(e)?;
         shared_engines::Window::stop(e, probe)?;
         probe.step = Step::VacantAfter;
         parked(e, probe)?;
@@ -969,6 +1123,9 @@ fn with_table(
     parked(e, probe)?;
     verify(e, Boundary::Cleared)?;
     obs.lists.empty.confirm(e, 4)?;
+    if let Some(cmd) = &command {
+        cmd.retire_dma(e)?;
+    }
     // Both flips have completed, the private slot is vacant and every
     // TSG and translation belongs to this single never-exported table.
     probe.step = Step::AllocatorFinal;

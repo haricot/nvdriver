@@ -15,7 +15,7 @@ import gates
 RM_ACTIVE = ("gp104-rm-runtime", "gp104-rm-reserve", "gp104-rm-extension", "gp104-rm-gr", "gp104-rm-pfifo", "gp104-rm-execute")
 RM_FLAGS = ("gp104_rm_reserve_compute", "gp104_rm_test_extension", "gp104_rm_hold_gr",
             "gp104_rm_pfifo", "gp104_rm_execute", "gp104_rm_shared_ce", "gp104_rm_userd_l2",
-            "gp104_rm_resident_end", "gp104_rm_ce_copy")
+            "gp104_rm_resident_end", "gp104_rm_ce_copy", "gp104_rm_sm61_compute", "gp104_rm_sm61_dma")
 PBDMA_CONSENT = "COMPARER PBDMA ET RAMFC"
 
 
@@ -102,7 +102,8 @@ class Session(unittest.TestCase):
                           gp104_cold_topology="N", enable_resizable_bar="N", live_pci_irq="N",
                           gp104_rm_test_extension="N", gp104_rm_hold_gr="N", gp104_rm_pfifo="N",
                           gp104_rm_execute="N", gp104_rm_shared_ce="N", gp104_rm_userd_l2="N",
-                          gp104_rm_resident_end="N", gp104_rm_ce_copy="N")
+                          gp104_rm_resident_end="N", gp104_rm_ce_copy="N", gp104_rm_sm61_compute="N",
+                          gp104_rm_sm61_dma="N")
         for name, value in parameters.items():
             (self.root / name).write_text(value + "\n")
         command = f'bdf={gates.BDF}; fail() {{ exit 1; }}; verify_module_parameters .'
@@ -177,6 +178,8 @@ class Session(unittest.TestCase):
                 self.assertEqual(settings.pop(key), "1" if mode == "gp104-rm-execute" else "0")
             self.assertEqual(settings.pop("gp104_rm_resident_end"), "0")
             self.assertEqual(settings.pop("gp104_rm_ce_copy"), "0")
+            self.assertEqual(settings.pop("gp104_rm_sm61_compute"), "0")
+            self.assertEqual(settings.pop("gp104_rm_sm61_dma"), "0")
             self.assertEqual(settings.pop("hardware_inventory"), "0")
             self.assertEqual(settings.pop("driver_version"), rm_attach.VERSION)
             self.assertEqual(settings.pop("strict_version_check"), "1")
@@ -273,7 +276,7 @@ class Session(unittest.TestCase):
             fail() { exit 17; }
             modinfo() {
                 printf '%s:\\n' gp104_rm_attach_check gp104_rm_reserve_compute gp104_rm_test_extension
-                printf '%s:\\n' gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute gp104_rm_shared_ce gp104_rm_userd_l2 gp104_rm_resident_end gp104_rm_ce_copy
+                printf '%s:\\n' gp104_rm_hold_gr gp104_rm_pfifo gp104_rm_execute gp104_rm_shared_ce gp104_rm_userd_l2 gp104_rm_resident_end gp104_rm_ce_copy gp104_rm_sm61_compute gp104_rm_sm61_dma
                 printf '%s:\\n' gp104_rm_initial gp104_rm_runtime gp104_nvdec_scrub gp104_display_handoff runtime_engines
             }
             python3() { echo "$*"; [[ "$*" != *"$bad"* ]]; }
@@ -305,7 +308,8 @@ class Session(unittest.TestCase):
                           gp104_dma_observe="Y", gp104_pmu_observe="N", hardware_inventory="N",
                           gp104_rm_test_extension="N", gp104_rm_hold_gr="N", gp104_rm_pfifo="N",
                           gp104_rm_execute="N", gp104_rm_shared_ce="N", gp104_rm_userd_l2="N",
-                          gp104_rm_resident_end="N", gp104_rm_ce_copy="N")
+                          gp104_rm_resident_end="N", gp104_rm_ce_copy="N", gp104_rm_sm61_compute="N",
+                          gp104_rm_sm61_dma="N")
         for name, value in parameters.items():
             (self.root / name).write_text(value + "\n")
         cmd = f'bdf={gates.BDF}; fail() {{ exit 1; }}; verify_module_parameters . '

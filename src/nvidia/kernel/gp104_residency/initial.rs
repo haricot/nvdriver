@@ -429,6 +429,28 @@ pub(super) fn take_pending() -> Option<&'static mut Slot> {
     unsafe { PENDING.swap(ptr::null_mut(), Ordering::AcqRel).as_mut() }
 }
 
+// Only a complete mode 29 can carry the extra PCI DMA request. Keep
+// the same initial layout and all execution requirements. The separate
+// one-shot grant stays with the PCI owner and is checked at submission.
+fn initial_profile(mode: u32) -> Option<u32> {
+    match mode {
+        0 | 1 | 3 | 5 | 13 | 29 => Some(mode),
+        61 => Some(29),
+        _ => None,
+    }
+}
+
+#[test]
+fn gp104_sm61_dma_initial_admission_requires_the_full_execution_profile() {
+    for mode in 0..32 {
+        let valid = matches!(mode, 0 | 1 | 3 | 5 | 13 | 29);
+        assert_eq!(initial_profile(mode), valid.then_some(mode));
+        assert_eq!(initial_profile(mode | 32), (mode == 29).then_some(29));
+        assert_eq!(initial_profile(mode | 64), None);
+    }
+    assert_eq!(initial_profile(u32::MAX), None);
+}
+
 /// # Safety
 /// The selected private PCI probe only. No DRM/RM predecessor, registered
 /// GPU, concurrent binding or access to the boot arena. Never use as a
@@ -446,10 +468,13 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
     if pci.is_null() || pdev.is_null() || records.is_null() || scrubber.is_null() {
         return -19;
     }
-    let arena = match reserve_compute {
-        0 => InitialArena::Control,
-        1 | 3 | 5 | 13 | 29 => InitialArena::ReserveCompute,
-        _ => return -22,
+    let Some(reserve_compute) = initial_profile(reserve_compute) else {
+        return -22;
+    };
+    let arena = if reserve_compute == 0 {
+        InitialArena::Control
+    } else {
+        InitialArena::ReserveCompute
     };
     if ISSUED.swap(true, Ordering::AcqRel) {
         return -16;

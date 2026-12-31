@@ -224,6 +224,14 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
     context_destroy(ctx);
     return 0;
 }
+/* Caller holds the exclusive KernelGpu context loan and PCI access.
+ * The PCI identity and DMA mask are immutable for the life of the loan. */
+bool nv_rs_dma_gp104_prepared(struct nv_rs_dma_context *ctx, struct nv_rs_pci *pci)
+{
+    return ctx && pci && ctx->pci == pci && ctx->mask == DMA_BIT_MASK(32) &&
+           !context_removed(ctx) && !nv_rs_dma_context_live(ctx);
+}
+
 unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *ctx)
 {
     unsigned int i, count = 0;

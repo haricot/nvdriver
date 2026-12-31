@@ -181,9 +181,16 @@ def target_observations(*words):
     return [restore_note(0x733 + j, value) for j, value in enumerate(words)]
 
 
-def ce_copy_observations(pce_map=0x0000000f, pce2lce=0x77777210, grce=0x00000000, applied=1,
-                         dst0_words=1024, dst0_crc=0x12345678, dst1_words=1024, dst1_crc=0x87654321,
+def ce_copy_observations(token=0x513da229, pce_map=0x00000007, pce2lce=0x00000210, grce=0x00000000,
+                         applied=None, dst0_words=1024, dst0_crc=None, dst1_words=1024, dst1_crc=None,
                          launcherr=(0, 0), intr=(0, 0)):
+    exp0, exp1 = report._ce_copy_expected_checksums(token)
+    if applied is None:
+        applied = int((pce2lce, grce) != (report._ce_expected_pce2lce(pce_map), 0x00000009))
+    if dst0_crc is None:
+        dst0_crc = exp0
+    if dst1_crc is None:
+        dst1_crc = exp1
     words = (pce_map, pce2lce, grce, applied, dst0_words, dst0_crc, dst1_words, dst1_crc,
              launcherr[0], launcherr[1], intr[0], intr[1])
     return [restore_note(0x740 + j, value) for j, value in enumerate(words)]
@@ -844,6 +851,8 @@ class RuntimeReport(unittest.TestCase):
 
     def test_ce_copy_report_accepts_dual_4k_and_rejects_bad_fields(self):
         token = 0x513da229
+        exp0, exp1 = report._ce_copy_expected_checksums(token)
+        self.assertEqual((exp0, exp1), (0x898756fb, 0x34919f58))
         ce_end = (1, 1, 0x0040209c, 0x0040209c)
         ce_counters = (1, 0x0040209c, 0x0040209c)
         ce_views = ((0, 1, 0, 0), ce_end, (0, 1, 0, 0))
@@ -864,61 +873,199 @@ class RuntimeReport(unittest.TestCase):
             *target_observations(0, 0x03000000, 0x03000000, 0x03000000, 0x03000000),
         ]
 
-        def build(ce_notes, *, push=0x1fe216, signal=0x1fe217, body=samples):
+        def build(ce_notes, *, push=0x1fe216, signal=0x1fe217, body=samples, resident=True):
             lines = self.pfifo_log(0)
             i = lines.index(restore_note(0x624, 0x801fe221))
-            execution = [push, signal, 0, 0, 0, token, 1, 0x7e, 0, token, 0x7f, token]
+            execution = [push, signal, 0, 0, 0, token, 1, 0x7e, 0 if resident else 1, token, 0x7f, token]
             lines[i:i] = [*body, *ce_notes]
             lines[i:i] = [restore_note(0x650 + j, value) for j, value in enumerate(execution)]
             return lines
 
-        for applied in (0, 1):
-            ce_notes = ce_copy_observations(applied=applied)
+        for pce_map, pce2lce, grce, applied in (
+            (0x00000007, 0x00000321, 0x00000009, 0),
+            (0x00000007, 0x00000210, 0x00000000, 1),
+            (0x0000000f, 0x00007321, 0x00000009, 0),
+            (0x000000ff, 0x77777321, 0x00000009, 0),
+        ):
+            ce_notes = ce_copy_observations(token=token, pce_map=pce_map, pce2lce=pce2lce, grce=grce, applied=applied)
             result, ok = self.pfifo_verdict(build(ce_notes), execute=True)
             self.assertTrue(ok)
             self.assertEqual(result["RM_CE"], "COPIE_VRAM_PUIS_ARRETES")
             self.assertEqual(result["RM_CE_COPY"], "PASS")
-            self.assertEqual(result["RM_CE_PCE_MAP"], "0000000f")
-            self.assertEqual(result["RM_CE_PCE2LCE_INITIAL"], "77777210")
-            self.assertEqual(result["RM_CE_GRCE_INITIAL"], "00000000")
+            self.assertEqual(result["RM_CE_PCE_MAP"], f"{pce_map:08x}")
+            self.assertEqual(result["RM_CE_PCE2LCE_INITIAL"], f"{pce2lce:08x}")
+            self.assertEqual(result["RM_CE_GRCE_INITIAL"], f"{grce:08x}")
             self.assertEqual(result["RM_CE_MAPPING_APPLIQUE"], applied)
             self.assertEqual(result["RM_CE_COPY_DST0_MOTS"], 1024)
-            self.assertEqual(result["RM_CE_COPY_DST0_CHECKSUM"], "12345678")
+            self.assertEqual(result["RM_CE_COPY_DST0_CHECKSUM"], f"{exp0:08x}")
             self.assertEqual(result["RM_CE_COPY_DST1_MOTS"], 1024)
-            self.assertEqual(result["RM_CE_COPY_DST1_CHECKSUM"], "87654321")
+            self.assertEqual(result["RM_CE_COPY_DST1_CHECKSUM"], f"{exp1:08x}")
             self.assertEqual(result["RM_CE_LAUNCHERR"], "00000000 00000000")
             self.assertEqual(result["RM_CE_INTR_FINAL"], "00000000 00000000")
 
-        # Negative field checks.
+        # Immediate GP_GET=1 convergence path (no resident proof, no target trace).
+        immediate = [
+            *fifo_observations(count=17, elapsed=10101), *engine_observations(),
+            *userd_observations(6, 17, 10101, 10101, 10101, 10101, 1, 1, 1, 0),
+            *bar1_observations(get=0x0040209c, put=0x0040209c), *l2_observations(),
+            *userd_views(active=(ce_end,) * 3, suspended=(ce_end,) * 3),
+            *retirement_observations(token, views=(ce_end,) * 3),
+            *internal_observations(17, lane0=ce_counters),
+            *internal_observations(17, base=0x714, lane0=ce_counters),
+        ]
+        for pce2lce, grce, applied in ((0x00000321, 0x00000009, 0), (0x00000210, 0x00000000, 1)):
+            ce_notes = ce_copy_observations(token=token, pce_map=0x00000007, pce2lce=pce2lce, grce=grce, applied=applied)
+            result, ok = self.pfifo_verdict(build(ce_notes, body=immediate, resident=False), execute=True)
+            self.assertTrue(ok)
+            self.assertEqual(result["RM_CE"], "COPIE_VRAM_PUIS_ARRETES")
+            self.assertEqual(result["RM_CE_COPY"], "PASS")
+            self.assertNotIn("RM_PFIFO_MODE_PREEMPTION", result)
+            self.assertNotIn("RM_PFIFO_TARGET_SUSPENDU", result)
+            self.assertEqual(result["RM_CE_MAPPING_APPLIQUE"], applied)
+            self.assertEqual(result["RM_CE_COPY_DST0_CHECKSUM"], f"{exp0:08x}")
+            self.assertEqual(result["RM_CE_COPY_DST1_CHECKSUM"], f"{exp1:08x}")
+
+        # Negative field checks including 1-bit checksum flips, swapped digests, and routing incoherence.
         bad_ce = (
-            ce_copy_observations(pce_map=0x0000000e),
-            ce_copy_observations(pce_map=0xbadf1201),
-            ce_copy_observations(pce2lce=0xffffffff),
-            ce_copy_observations(grce=0xbadf0000),
-            ce_copy_observations(applied=2),
-            ce_copy_observations(dst0_words=1023),
-            ce_copy_observations(dst1_words=1025),
-            ce_copy_observations(launcherr=(1, 0)),
-            ce_copy_observations(launcherr=(0, 2)),
-            ce_copy_observations(intr=(1, 0)),
-            ce_copy_observations(intr=(0, 4)),
-            ce_copy_observations()[:-1],
-            ce_copy_observations() + [restore_note(0x74c, 0)],
+            ce_copy_observations(token=token, pce_map=0x0000000e),
+            ce_copy_observations(token=token, pce_map=0x00000107),
+            ce_copy_observations(token=token, pce_map=0xbadf1201),
+            ce_copy_observations(token=token, pce2lce=0xffffffff),
+            ce_copy_observations(token=token, grce=0xbadf0000),
+            ce_copy_observations(token=token, applied=2),
+            ce_copy_observations(token=token, pce_map=0x07, pce2lce=0x00000210, grce=0x00000000, applied=0),
+            ce_copy_observations(token=token, pce_map=0x07, pce2lce=0x00000321, grce=0x00000009, applied=1),
+            ce_copy_observations(token=token, pce_map=0x07, pce2lce=0x77777321, grce=0x00000009, applied=0),
+            ce_copy_observations(token=token, pce_map=0x07, pce2lce=0x00000321, grce=0x00000000, applied=0),
+            ce_copy_observations(token=token, dst0_words=1023),
+            ce_copy_observations(token=token, dst1_words=1025),
+            ce_copy_observations(token=token, dst0_crc=exp0 ^ 1),
+            ce_copy_observations(token=token, dst1_crc=exp1 ^ 1),
+            ce_copy_observations(token=token, dst0_crc=exp1, dst1_crc=exp0),
+            ce_copy_observations(token=token, launcherr=(1, 0)),
+            ce_copy_observations(token=token, launcherr=(0, 2)),
+            ce_copy_observations(token=token, intr=(1, 0)),
+            ce_copy_observations(token=token, intr=(0, 4)),
+            ce_copy_observations(token=token)[:-1],
+            ce_copy_observations(token=token) + [restore_note(0x74c, 0)],
         )
         for bad in bad_ce:
             with self.subTest(bad=bad):
                 self.assertFalse(self.pfifo_verdict(build(bad), execute=True)[1])
+                self.assertFalse(self.pfifo_verdict(build(bad, body=immediate, resident=False), execute=True)[1])
 
         # Reject pairing ce_copy notes with non-ce_copy push/signal pages or 0x00402030 end offset.
-        self.assertFalse(self.pfifo_verdict(build(ce_copy_observations(), push=0x1fe21a, signal=0x1fe21b), execute=True)[1])
-        self.assertFalse(self.pfifo_verdict(build(ce_copy_observations(), push=0x1fe21a), execute=True)[1])
-        self.assertFalse(self.pfifo_verdict(build(ce_copy_observations(), signal=0x1fe21b), execute=True)[1])
+        valid_ce = ce_copy_observations(token=token)
+        self.assertFalse(self.pfifo_verdict(build(valid_ce, push=0x1fe21a, signal=0x1fe21b), execute=True)[1])
+        self.assertFalse(self.pfifo_verdict(build(valid_ce, push=0x1fe21a), execute=True)[1])
+        self.assertFalse(self.pfifo_verdict(build(valid_ce, signal=0x1fe21b), execute=True)[1])
         old_body = resident_samples(token) + resident_observations(token) + target_observations(0, 0, 0, 0, 0)
-        self.assertFalse(self.pfifo_verdict(build(ce_copy_observations(), body=old_body), execute=True)[1])
-        # Reject ce_copy without the target trace (0x733..0x737).
-        self.assertFalse(self.pfifo_verdict(build(ce_copy_observations(), body=samples[:-5]), execute=True)[1])
-        # Reject 0x0040209c / 0x1fe216 without ce_copy notes.
+        self.assertFalse(self.pfifo_verdict(build(valid_ce, body=old_body), execute=True)[1])
+        # Reject half-states: resident without target, or target without resident.
+        self.assertFalse(self.pfifo_verdict(build(valid_ce, body=samples[:-5]), execute=True)[1])
+        target_only = [*immediate, *target_observations(0, 0, 0, 0, 0)]
+        self.assertFalse(self.pfifo_verdict(build(valid_ce, body=target_only, resident=False), execute=True)[1])
+        # Reject 0x0040209c / 0x1fe216 without ce_copy notes on either path.
         self.assertFalse(self.pfifo_verdict(build([]), execute=True)[1])
+        self.assertFalse(self.pfifo_verdict(build([], body=immediate, resident=False), execute=True)[1])
+
+    def test_ce_copy_phase60_refusal_and_post_put_stages_decode_completely(self):
+        # 1. CE refusal sequence (stage=48, L2=1, rc=-16).
+        phase60_notes = [
+            (0x660, 0x00000000), (0x661, 0x00000001), (0x662, 0x2ed096a7), (0x663, 0x2ed096a7),
+            (0x670, 0xb000000c), (0x671, 0x00000000), (0x672, 0x0000007f), (0x673, 0x10000200),
+            (0x674, 0x11000001), (0x675, 0x00000000), (0x676, 0x08040480), (0x677, 0x10001180),
+            (0x678, 0x00000002), (0x679, 0x00000003), (0x67a, 0x10003000), (0x67b, 0x08040480),
+            (0x67c, 0x10001180), (0x67d, 0x00000002),
+            (0x691, 0x40007121), (0x692, 0x400071e1), (0x693, 0x00000000), (0x694, 0x00000000),
+            (0x695, 0x00000000), (0x696, 0x00000000),
+            (0x6a1, 0x00000002), (0x6a2, 0x00000002), (0x6a3, 0x0000ea9f), (0x6a4, 0xffffffff),
+            (0x6a5, 0x0006f88e), (0x6a6, 0x001701d5), (0x6a7, 0x00000000), (0x6a8, 0x00000001),
+            (0x6a9, 0x00000000), (0x6aa, 0x00000000), (0x6ab, 0x0040209c), (0x6ac, 0x0040209c),
+            (0x6ad, 0x00000002), (0x6ae, 0x000b9e26), (0x6af, 0xffffffff), (0x6b0, 0x00000000),
+            (0x6b1, 0x00000200), (0x6b2, 0x00000200), (0x6b3, 0x00000002), (0x6b4, 0x00000001),
+            (0x6b5, 0x00000000), (0x6b6, 0x0000000d), (0x6b7, 0x00000000),
+            (0x6b8, 0x00000000), (0x6b9, 0x00000001), (0x6ba, 0x00000000), (0x6bb, 0x00000000),
+            (0x6bc, 0x00000001), (0x6bd, 0x00000001), (0x6be, 0x0040209c), (0x6bf, 0x0040209c),
+            (0x6c0, 0x00000000), (0x6c1, 0x00000001), (0x6c2, 0x00000000), (0x6c3, 0x00000000),
+            (0x6c4, 0x00000000), (0x6c5, 0x00000000), (0x6c6, 0x00000000), (0x6c7, 0x00000000),
+            (0x6c8, 0x00000000), (0x6c9, 0x00000000), (0x6ca, 0x00000000), (0x6cb, 0x00000000),
+            (0x6cc, 0x00000000), (0x6cd, 0x00000000), (0x6ce, 0x00000000), (0x6cf, 0x00000000),
+            (0x6d0, 0x00000000),
+            (0x700, 0x00000002), (0x701, 0x801fe21c), (0x702, 0x10003000), (0x703, 0x00002000),
+            (0x704, 0x08040480), (0x705, 0x00000000), (0x706, 0x00000001), (0x707, 0x0040209c),
+            (0x708, 0x0040209c), (0x709, 0x08000000), (0x70a, 0x00c00000), (0x70b, 0x01002100),
+            (0x70c, 0x00000000), (0x70d, 0x00000000), (0x70e, 0x00000000), (0x70f, 0x801fe21c),
+            (0x710, 0x10003000), (0x711, 0x00002000), (0x712, 0x08040480), (0x713, 0x00000000),
+            (0x74c, 0x00000007), (0x74d, 0x00000321), (0x74e, 0x00000009), (0x74f, 0x00000000),
+        ]
+        res60 = self.fifo_refusal([restore_note(k, v) for k, v in phase60_notes], stage=48, rc=-16)
+        for key, value in {
+            "RM_ETAPE": "FERMETURE_PFIFO",
+            "RM_PFIFO_ETAPE": "EXEC_ATTENTE",
+            "RM_PFIFO_RC": -16,
+            "RM_PFIFO_L2_ETAPE": "VERIFICATION_TRADUCTION",
+            "RM_PFIFO_BAR1_GET": "0040209c",
+            "RM_PFIFO_BAR1_PUT": "0040209c",
+            "RM_PFIFO_JETON": "2ed096a7",
+            "RM_CE_PCE_MAP_LU": "00000007",
+            "RM_CE_PCE2LCE_LU": "00000321",
+            "RM_CE_GRCE_LU": "00000009",
+            "RM_CE_MAPPING_APPLIQUE_LU": 0,
+            "RM_QUARANTAINE": "OUI",
+        }.items():
+            self.assertEqual(res60[key], value, key)
+        self.assertNotIn("RM_CE_COPY", res60)
+
+        # 2. EXEC_SUSPENSION (stage=49) and EXEC_RELECTURE (stage=50) refusals in CE-copy mode.
+        token = 0x513da229
+        ce_end = 0x0040209c
+        ce_userd = (1, 1, ce_end, ce_end)
+        ce_counters = (1, ce_end, ce_end)
+        ce_views = ((0, 1, 0, 0), ce_userd, (0, 1, 0, 0))
+        ce_init = [restore_note(0x74c + i, w) for i, w in enumerate((7, 0x321, 9, 0))]
+
+        fifo = fifo_observations(count=8, elapsed=380000)
+        for offset in (9, 14):
+            for i, word in enumerate((3, LANE0[1], LANE0[3])):
+                fifo[offset + i] = restore_note(0x670 + offset + i, word)
+
+        susp = [
+            restore_note(0x660, 0), restore_note(0x661, 1),
+            restore_note(0x662, token), restore_note(0x663, token),
+            *fifo, *engine_observations()[:8],
+            *userd_observations(4, 8, 60000, -1, 92000, 373000, 0, 1, 0, 0),
+            *bar1_observations(get=ce_end, put=ce_end, gaps=4, first=120000, first_window=0),
+            *l2_observations(2, 7, 8),
+            *userd_views(gaps=0xd, active=ce_views, state=0, suspended=None),
+            *retirement_observations(token, park=2, eligible=0, retired=0),
+            *internal_observations(8, lane0=ce_counters),
+            *resident_observations(token, eviction=None, final=None),
+            *ce_init,
+        ]
+        res49 = self.fifo_refusal(susp, stage=49, rc=-116)
+        self.assertEqual(res49["RM_PFIFO_ETAPE"], "EXEC_SUSPENSION")
+        self.assertEqual(res49["RM_PFIFO_BAR1_GET"], "0040209c")
+        self.assertEqual(res49["RM_CE_PCE_MAP_LU"], "00000007")
+        self.assertNotIn("RM_CE_COPY", res49)
+
+        relect = [
+            *fifo, *engine_observations()[:16],
+            *userd_observations(4, 8, 60000, -1, 92000, 373000, 0, 1, 0, 0),
+            *bar1_observations(get=ce_end, put=ce_end, gaps=4, first=120000, first_window=0),
+            *l2_observations(2, 7, 8),
+            *userd_views(gaps=0xd, active=ce_views, state=1, suspended=ce_views),
+            *retirement_observations(token, park=4, eligible=1, retired=2, views=(ce_userd,) * 3),
+            *internal_observations(8, lane0=ce_counters),
+            *internal_observations(8, base=0x714, lane0=ce_counters, lane1=(0x33, 0x22, 0x11)),
+            *resident_observations(token, eviction=ce_counters, final=ce_counters),
+            *ce_init,
+        ]
+        res50 = self.fifo_refusal(relect, stage=50, rc=-116)
+        self.assertEqual(res50["RM_PFIFO_ETAPE"], "EXEC_RELECTURE")
+        self.assertEqual(res50["RM_PFIFO_BAR1_GET"], "0040209c")
+        self.assertEqual(res50["RM_CE_PCE_MAP_LU"], "00000007")
+        self.assertNotIn("RM_CE_COPY", res50)
 
     def test_private_image_first_failure_is_separate_from_the_verified_packet(self):
         token = 0x513da229
@@ -1677,6 +1824,55 @@ class RuntimeReport(unittest.TestCase):
             result = self.fifo_refusal(notes + fifo[:4] + engines[:2], stage=stage, rc=-116)
             self.assertEqual(result["RM_PFIFO_REGISTRE"], "00000200")
             self.assertEqual(result["RM_PFIFO_VALEUR"], "40007121")
+        # Phase 59: shared engine PRI sample telemetry (including bad PRI on rc=-5).
+        for stage, n, reg, raw, rc in (
+            (54, 1, 0x104418, 0xbadf1000, -5),
+            (54, 1, 0x104028, 0xffffffff, -5),
+            (57, 10, 0x104498, 0xbadf1000, -5),
+            (54, 1, 0x104418, 0x00000001, -116),
+            (54, 1, 0x2678, 0x80000000, -16),
+        ):
+            size = 4 if stage == 54 else 33
+            notes = [restore_note(0x644, reg), restore_note(0x645, raw)] + fifo[:size] + engines[:n]
+            result = self.fifo_refusal(notes, stage=stage, rc=rc)
+            self.assertEqual(result["RM_PFIFO_REGISTRE"], f"{reg:08x}")
+            self.assertEqual(result["RM_PFIFO_VALEUR"], f"{raw:08x}")
+            self.assertEqual(result["RM_PFIFO_RC"], rc)
+            self.assertEqual(result["RM_QUARANTAINE"], "OUI")
+        for stage, n, reg, raw, rc in (
+            (54, 1, 0x104418, 0x00000000, -5),
+            (54, 1, 0x104418, 0xbadf1000, -116),
+            (54, 1, 0x106000, 0xbadf1000, -5),
+            (54, 1, 0x104418, 0x00000001, -16),
+        ):
+            notes = [restore_note(0x644, reg), restore_note(0x645, raw)] + fifo[:4] + engines[:n]
+            result = self.fifo_refusal(notes, stage=stage, rc=rc)
+            self.assertNotIn("RM_PFIFO_ETAPE", result)
+        # Phase 60: early CE routing prefix (0x74c..=0x74f) preserved on refusal.
+        for prefix, expected in (
+            ([(0x74c, 0x7)], {"RM_CE_PCE_MAP_LU": "00000007"}),
+            ([(0x74c, 0x7), (0x74d, 0x210), (0x74e, 0)],
+             {"RM_CE_PCE_MAP_LU": "00000007", "RM_CE_PCE2LCE_LU": "00000210", "RM_CE_GRCE_LU": "00000000"}),
+            ([(0x74c, 0x7), (0x74d, 0x210), (0x74e, 0), (0x74f, 1)],
+             {"RM_CE_PCE_MAP_LU": "00000007", "RM_CE_PCE2LCE_LU": "00000210",
+              "RM_CE_GRCE_LU": "00000000", "RM_CE_MAPPING_APPLIQUE_LU": 1}),
+        ):
+            notes = [restore_note(0x644, 0x10402c), restore_note(0x645, 0x320)] + fifo[:4] + engines[:1] + [
+                restore_note(k, v) for k, v in prefix
+            ]
+            result = self.fifo_refusal(notes, stage=54, rc=-116)
+            for k, v in expected.items():
+                self.assertEqual(result[k], v)
+        for bad_prefix in (
+            [(0x74d, 0x210)],
+            [(0x74c, 0x7), (0x74e, 0)],
+            [(0x74c, 0xbadf1000)],
+            [(0x74c, 0x7), (0x74d, 0x210), (0x74e, 0), (0x74f, 2)],
+        ):
+            notes = [restore_note(0x644, 0x10402c), restore_note(0x645, 0x320)] + fifo[:4] + engines[:1] + [
+                restore_note(k, v) for k, v in bad_prefix
+            ]
+            self.assertNotIn("RM_PFIFO_ETAPE", self.fifo_refusal(notes, stage=54, rc=-116))
         # Compare the initial list again after powering the CEs and
         # the empty list again after stopping them.
         log = self.gr_log()
@@ -2732,6 +2928,33 @@ class RuntimeReport(unittest.TestCase):
             if stage == 10:
                 self.assertEqual(result["RM_ECART_WPR_POSITION"], "00000000 00000002")
 
+    def test_vpr_cursor_realignment_accepts_paired_notes_and_rejects_orphans(self):
+        lines = teardown_failure()
+        wpr = [restore_note(0x500, 0x00fffe02), restore_note(0x501, 0)]
+        vpr = [restore_note(0x504, 1), restore_note(0x505, 3)]
+        success = lines[:-2] + transcript()[-2:]
+        previous, ok = self.verdict(success, live=True)
+        self.assertTrue(ok)
+        aligned = success[:-2] + wpr + vpr + success[-2:]
+        result, ok = self.verdict(aligned, live=True)
+        self.assertTrue(ok)
+        self.assertEqual(result, dict(
+            previous,
+            RM_WPR_ECHO_DECHARGEMENT="00fffe02",
+            RM_WPR_POSITION_RESTITUEE_FIN=0,
+            RM_VPR_POSITION_DECHARGEMENT=1,
+            RM_VPR_POSITION_RESTITUEE_FIN=3,
+        ))
+        for bad in (
+            vpr,
+            [*wpr, vpr[0]],
+            [*wpr, vpr[1], vpr[0]],
+            [*wpr, restore_note(0x504, 2), vpr[1]],
+            [*wpr, vpr[0], restore_note(0x505, 2)],
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(self.verdict(success[:-2] + bad + success[-2:], live=True)[1])
+
     def test_wpr_realignment_rejects_malformed_or_misplaced_notes(self):
         lines = teardown_failure()
         echo, pos = restore_note(0x500, 0x00fffe02), restore_note(0x501, 0)
@@ -2919,3 +3142,212 @@ class RuntimeReport(unittest.TestCase):
         self.assertFalse(self.verdict(lines, **{"rm-attach.json": "{}"})[1])
         self.data["workers"][2][0]["pid"] += 1
         self.assertFalse(self.verdict(lines, **{"rm-runtime.json": json.dumps(self.data)})[1])
+
+    def test_sm61_compute_report_accepts_verified_and_rejects_bad_fields(self):
+        token = 0x513da229
+        delta, qmd_payload, act_crc, grd_crc, in_crc = report._sm61_expected_values(token)
+        sm_end = (1, 1, report.RM_SM61_END_LOW, report.RM_SM61_END_LOW)
+        sm_counters = (1, report.RM_SM61_END_LOW, report.RM_SM61_END_LOW)
+        sm_views = ((0, 1, 0, 0), sm_end, (0, 1, 0, 0))
+        fifo = fifo_observations(count=8, elapsed=380000)
+        for offset in (9, 14):
+            for i, word in enumerate((3, LANE0[1], LANE0[3])):
+                fifo[offset + i] = restore_note(0x670 + offset + i, word)
+        samples = [
+            *fifo, *engine_observations(),
+            *userd_observations(4, 8, 60000, -1, 92000, 373000, 0, 1, 0, 0),
+            *bar1_observations(get=report.RM_SM61_END_LOW, put=report.RM_SM61_END_LOW, gaps=4, first=120000, first_window=0),
+            *l2_observations(2, 7, 8),
+            *userd_views(gaps=0xd, active=sm_views, state=1, suspended=sm_views),
+            *retirement_observations(token, views=(sm_end,) * 3),
+            *internal_observations(8, lane0=sm_counters),
+            *internal_observations(8, base=0x714, lane0=sm_counters),
+            *resident_observations(token, final=sm_counters),
+            *target_observations(0, 0x03000000, 0x03000000, 0x03000000, 0x03000000),
+        ]
+
+        def sm_notes(**overrides):
+            words = [
+                257, delta, qmd_payload, 257, act_crc, 767, grd_crc, in_crc,
+                overrides.get("preempt", 0x001fe21c),
+                overrides.get("unload", 0),
+                overrides.get("final", 0x001fe21c),
+                overrides.get("gr_intr", 0),
+                overrides.get("gr_exc", 0),
+                overrides.get("group_nz", 13755),
+                overrides.get("group_diff", 4),
+                overrides.get("stop", 0x001fe21c),
+            ]
+            for idx, key in ((0, "threads"), (1, "delta"), (2, "payload"), (3, "act_n"),
+                             (4, "act_crc"), (5, "grd_n"), (6, "grd_crc"), (7, "in_crc")):
+                if key in overrides:
+                    words[idx] = overrides[key]
+            return [restore_note(0x750 + i, w) for i, w in enumerate(words)]
+
+        def build(notes, *, push=0x1fe214, signal=0x1fe215):
+            lines = self.pfifo_log(0)
+            i = lines.index(restore_note(0x624, 0x801fe221))
+            execution = [push, signal, 0, 0, 0, token, 1, 0x7e, 0, token, 0x7f, token]
+            lines[i:i] = [*samples, *notes]
+            lines[i:i] = [restore_note(0x650 + j, value) for j, value in enumerate(execution)]
+            return lines
+
+        for preempt, unload in ((0x001fe21c, 0), (0x801fe21c, 1)):
+            result, ok = self.pfifo_verdict(build(sm_notes(preempt=preempt, unload=unload)), execute=True)
+            self.assertTrue(ok)
+            self.assertEqual(result["RM_CE"], "SM61_VRAM_PUIS_RETIREE")
+            self.assertFalse(any(k.startswith("RM_SM61_DMA_") for k in result))
+            self.assertEqual(result["RM_SM61_COMPUTE"], "PASS")
+            self.assertEqual(result["RM_SM61_GR_FECS_UNLOAD"], unload)
+            self.assertEqual(result["RM_SM61_ACTIVE_CHECKSUM"], f"{act_crc:08x}")
+            self.assertEqual(result["RM_SM61_GUARD_CHECKSUM"], f"{grd_crc:08x}")
+            self.assertEqual(result["RM_SM61_INPUT_CHECKSUM"], f"{in_crc:08x}")
+
+        for bad in (
+            sm_notes(threads=256),
+            sm_notes(delta=delta ^ 1),
+            sm_notes(payload=qmd_payload ^ 2),
+            sm_notes(act_crc=act_crc ^ 1),
+            sm_notes(grd_crc=grd_crc ^ 1),
+            sm_notes(in_crc=in_crc ^ 1),
+            sm_notes(gr_intr=1),
+            sm_notes(gr_exc=2),
+            sm_notes(final=0x801fe21c),
+            sm_notes(stop=0x801fe21c),
+            sm_notes(unload=2),
+            sm_notes(group_nz=63),
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(self.pfifo_verdict(build(bad), execute=True)[1])
+        self.assertFalse(self.pfifo_verdict(build(sm_notes(), push=0x1fe216, signal=0x1fe217), execute=True)[1])
+        # Reproduce quarantine at LISTES_SUSPENDUES after RM_DESACTIVATION=CONFIRMEE:
+        # SM61 telemetry must be preserved while verdict stays False and LISTES_RESTITUEES absent.
+        full = build(sm_notes())
+        stage6 = full.index(restore_note(6, 0)) + 1
+        teardown = [
+            restore_note(0x20c, 0), restore_note(0x30c, 2),
+            restore_note(0x20d, 3), restore_note(0x30d, 1),
+            restore_note(0x107, -116),
+            *teardown_failure()[-2:],
+        ]
+        q_result, q_ok = self.pfifo_verdict(full[:stage6] + teardown, execute=True)
+        self.assertFalse(q_ok)
+        self.assertEqual(q_result["RM_DESACTIVATION"], "CONFIRMEE")
+        self.assertEqual(q_result["RM_RUNTIME_ACTIVATION"], "NON_DEMONTREE")
+        self.assertEqual(q_result["RM_RESTITUTION_ETAPE"], "LISTES_SUSPENDUES")
+        self.assertEqual(q_result["RM_ECART_WPR_POSITION"], "00000000 00000002")
+        self.assertEqual(q_result["RM_ECART_VPR_POSITION"], "00000003 00000001")
+        self.assertEqual(q_result["RM_SM61_COMPUTE"], "PASS")
+        self.assertEqual(q_result["RM_SM61_THREADS"], 257)
+        self.assertEqual(q_result["RM_PFIFO_JETON"], f"{token:08x}")
+        self.assertNotIn("LISTES_RESTITUEES", q_result)
+
+        # SM61 coherent sysmem DMA report: notes 0x76a..=0x76d paired with 0x750..=0x75f.
+        dma_tail = [restore_note(0x76a + i, v) for i, v in enumerate((0x20001, 0x20002, 0x20003, 0x00012345))]
+        # Exercise both paths, including immediate convergence without resident/target notes.
+        immediate = build(sm_notes() + dma_tail)
+        start = immediate.index(restore_note(0x658, 0))
+        end = immediate.index(restore_note(0x750, 257))
+        immediate[start:end] = [
+            restore_note(0x658, 1), restore_note(0x659, token), restore_note(0x65a, 0x7f),
+            restore_note(0x65b, token), *fifo_observations(count=17, elapsed=10101), *engine_observations(),
+            *userd_observations(6, 17, 10101, 10101, 10101, 10101, 1, 1, 1, 0),
+            *bar1_observations(get=report.RM_SM61_END_LOW, put=report.RM_SM61_END_LOW), *l2_observations(),
+            *userd_views(active=(sm_end,) * 3, suspended=(sm_end,) * 3),
+            *retirement_observations(token, views=(sm_end,) * 3),
+            *internal_observations(17, lane0=sm_counters),
+            *internal_observations(17, base=0x714, lane0=sm_counters),
+        ]
+        for log in (immediate, build(sm_notes() + dma_tail)):
+            dma_res, dma_ok = self.pfifo_verdict(log, execute=True)
+            self.assertTrue(dma_ok)
+            self.assertEqual(dma_res["RM_CE"], "SM61_DMA_PUIS_RETIREE")
+            self.assertEqual(dma_res["RM_SM61_DMA_FLUSH_PFN"], "0x20001")
+            self.assertEqual(dma_res["RM_SM61_DMA_INPUT_PFN"], "0x20002")
+            self.assertEqual(dma_res["RM_SM61_DMA_OUTPUT_PFN"], "0x20003")
+            self.assertEqual(dma_res["RM_SM61_DMA_FLUSH_SAVED"], "00012345")
+            self.assertEqual(dma_res["COHERENCE_CUDA"], "NON_MESUREE")
+            self.assertEqual(dma_res["LISTES_RESTITUEES"], "7/7")
+        for bad in (sm_notes(act_crc=act_crc ^ 1), sm_notes(grd_crc=grd_crc ^ 1), sm_notes(in_crc=in_crc ^ 1)):
+            self.assertFalse(self.pfifo_verdict(build(bad + dma_tail), execute=True)[1])
+        # Quarantine after RM_DESACTIVATION=CONFIRMEE preserves RM_SM61_DMA_* without LISTES_RESTITUEES.
+        dma_full = build(sm_notes() + dma_tail)
+        dma_stage6 = dma_full.index(restore_note(6, 0)) + 1
+        dq_res, dq_ok = self.pfifo_verdict(dma_full[:dma_stage6] + teardown, execute=True)
+        self.assertFalse(dq_ok)
+        self.assertEqual(dq_res["RM_DESACTIVATION"], "CONFIRMEE")
+        self.assertEqual(dq_res["RM_SM61_DMA_OUTPUT_PFN"], "0x20003")
+        self.assertNotIn("LISTES_RESTITUEES", dq_res)
+        # Reject duplicate/zero/out-of-range PFNs, bad saved flush, and truncated/orphan tails.
+        for bad_tail in (
+            [restore_note(0x76a + i, v) for i, v in enumerate((0x20001, 0x20001, 0x20003, 0x1))],
+            [restore_note(0x76a + i, v) for i, v in enumerate((0, 0x20002, 0x20003, 0x1))],
+            [restore_note(0x76a + i, v) for i, v in enumerate((0x100000, 0x20002, 0x20003, 0x1))],
+            [restore_note(0x76a + i, v) for i, v in enumerate((0x20001, 0x20002, 0x20003, 0xffffffff))],
+            dma_tail[:3] + [restore_note(0x76d, 0xbadf1000)],
+            dma_tail[:1], dma_tail[:2], dma_tail[:3], dma_tail[1:],
+            dma_tail[::-1], dma_tail * 2, dma_tail[:1] + dma_tail,
+        ):
+            with self.subTest(bad_tail=bad_tail):
+                self.assertFalse(self.pfifo_verdict(build(sm_notes() + bad_tail), execute=True)[1])
+        self.assertFalse(self.pfifo_verdict(build(dma_tail), execute=True)[1])
+
+    def test_sm61_gr_sample_refusals_decode_cleanly(self):
+        for stage, reg, value, rc in (
+            (54, 0x400100, 0x00000010, -116),
+            (57, 0x409b00, 0x801fe21c, -116),
+            (25, 0x400100, 0x00000001, -116),
+            (25, 0x2640, 0x00002000, -116),
+            (47, 0x2100, 0x10000000, -116),
+            (48, 0x2100, 0x10000000, -116),
+        ):
+            with self.subTest(stage=stage, reg=hex(reg)):
+                self.assertTrue(report.rm_pfifo_sample(stage, reg, value, rc, execute=True, shared=True))
+        for stage, reg, value, rc in (
+            (25, 0x400100, 0x00000001, -5),
+            (25, 0x400100, 0x00000001, -116),
+        ):
+            with self.subTest(bad=(stage, hex(reg), rc)):
+                self.assertFalse(report.rm_pfifo_sample(stage, reg, value, rc, execute=False, shared=True))
+        self.assertFalse(report.rm_pfifo_sample(54, 0x400100, 0xbadf1000, -116, execute=True, shared=True))
+        self.assertTrue(report.rm_pfifo_sample(54, 0x400100, 0xbadf1000, -5, execute=True, shared=True))
+
+    def test_mmu_fault_notes_decode_read_only_snapshot(self):
+        keys = (*report.RM_FIFO_OBSERVATIONS[:9], *report.RM_ENGINE_KEYS[:6], *report.RM_MMU_FAULT_KEYS)
+        vals = {k: 0 for k in keys}
+        vals[0x670], vals[0x671], vals[0x672], vals[0x673] = 0xb000000c, 0, 0x7f, 0x10000200
+        vals[0x677] = 0xd0003000
+        vals[0x691], vals[0x692] = 0x40007121, 0x400071e1
+        # bit 6 == 1 -> HUB (bGpc = bit6 ^ 1), bit 7 == 1 -> WRITE, fault_type == 6 (RO_VIOLATION), client == 0x01
+        vals[0x764] = 0x10000000
+        vals[0x765] = 0x00000001
+        vals[0x766] = 0x801fe21c
+        vals[0x767] = 0x004060c8
+        vals[0x768] = 0x00000002
+        vals[0x769] = 0x000001c6
+        fields = report.rm_fifo_observations(vals, keys, stage=48)
+        self.assertIsNotNone(fields)
+        self.assertEqual(fields["RM_PFIFO_MMU_INTR"], "10000000")
+        self.assertEqual(fields["RM_PFIFO_MMU_FAULT_ID"], "00000001")
+        self.assertEqual(fields["RM_PFIFO_MMU_FAULT_INST"], "801fe21c")
+        self.assertEqual(fields["RM_PFIFO_MMU_FAULT_VA"], "02004060c8")
+        self.assertEqual(fields["RM_PFIFO_MMU_FAULT_INFO"], "000001c6")
+        self.assertEqual(fields["RM_PFIFO_MMU_FAULT_TYPE"], "RO_VIOLATION")
+        self.assertEqual(fields["RM_PFIFO_MMU_FAULT_ACCES"], "WRITE")
+        self.assertEqual(fields["RM_PFIFO_MMU_FAULT_CLIENT_TYPE"], "HUB")
+        self.assertEqual(fields["RM_PFIFO_MMU_FAULT_CLIENT_ID"], "01")
+        # Truncated MMU fault snapshot must be rejected.
+        self.assertIsNone(report.rm_fifo_observations(vals, keys[:-1], stage=48))
+        # Independent coverage of bit 6 == 0 (GPC) and bit 7 == 0 (READ).
+        vals[0x769] = 0x00000106
+        fields_rd_ro = report.rm_fifo_observations(vals, keys, stage=48)
+        self.assertEqual(fields_rd_ro["RM_PFIFO_MMU_FAULT_TYPE"], "RO_VIOLATION")
+        self.assertEqual(fields_rd_ro["RM_PFIFO_MMU_FAULT_ACCES"], "READ")
+        self.assertEqual(fields_rd_ro["RM_PFIFO_MMU_FAULT_CLIENT_TYPE"], "GPC")
+        self.assertEqual(fields_rd_ro["RM_PFIFO_MMU_FAULT_CLIENT_ID"], "01")
+        vals[0x769] = 0x00000202
+        fields_rd = report.rm_fifo_observations(vals, keys, stage=48)
+        self.assertEqual(fields_rd["RM_PFIFO_MMU_FAULT_TYPE"], "PTE")
+        self.assertEqual(fields_rd["RM_PFIFO_MMU_FAULT_ACCES"], "READ")
+        self.assertEqual(fields_rd["RM_PFIFO_MMU_FAULT_CLIENT_TYPE"], "GPC")
+        self.assertEqual(fields_rd["RM_PFIFO_MMU_FAULT_CLIENT_ID"], "02")
