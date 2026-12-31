@@ -8848,7 +8848,7 @@ impl LiveEngine {
     ) -> Result<(), i32> {
         let gp104 = profile.id == ChipId::Gp104;
         if gp104 {
-            if !self.available() {
+            if !self.available() || self.client_gr_busy() {
                 return Err(-16);
             }
             if main_ctx_size == 0 || !layout.admits_chip(profile.id) {
@@ -8862,6 +8862,12 @@ impl LiveEngine {
             self.active = false;
             self.pci = core::ptr::null_mut();
             return Err(-16);
+        }
+        // A new arena cannot inherit retired GP104 span addresses from
+        // the previous PCI generation, even if its bounds happen to match.
+        if gp104 {
+            self.client_images.clear_and_free();
+            self.client_members.clear_and_free();
         }
         self.gpu_id = gpu_id;
         self.pci = pci;

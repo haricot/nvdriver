@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! GP104 external VA spaces. _nv041197rm -> _nv041075rm allocates
 //! MAIN and PATCH per graphics context. _nv041132rm leaves VA placement
 //! to UVM. Neither a golden copy nor a WFI pointer belongs in this path.
@@ -147,6 +148,9 @@ impl LiveEngine {
             || obj.space == 0
             || obj.instance.aperture != Aperture::Video
             || obj.instance.address == 0
+            || !obj.instance.address.is_multiple_of(PAGE)
+            || obj.instance.address < self.vram_cursor
+            || obj.instance.address >= self.vram_cursor_init
             || !self
                 .raw_method_bufs
                 .iter()

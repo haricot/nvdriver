@@ -12031,6 +12031,57 @@ mod tests {
     }
 
     #[test]
+    fn gp104_client_gr_maps_full_main_and_patch_as_privileged_pages() {
+        let _tlb = TlbInvalidateGuard::completes();
+        let trees = PageTreesTestGuard::lock();
+        let mut tree = tree_with_root(0x100);
+        let token = tree.token;
+        tree.gp104_client_gr = true;
+        trees.push(tree);
+        let mut backend = KernelUvmBackend::default();
+        let mut info = ChannelInfo {
+            token: 0,
+            runlist_id: 1,
+            tsg: None,
+            resources: [ChannelResource::default(); nv_rs_core::uvm::va_space::MAX_CHANNEL_RESOURCES],
+            resource_count: 0,
+        };
+        let base = 0x1_f900_0000;
+        gp104_gr_descriptors(&mut info, 42, 7, [(base, 0xec000), (base + 0xec000, PAGE_4K)]);
+        assert_eq!((info.token, info.runlist_id, info.tsg, info.resource_count), (42, 0, Some(7), 2));
+        let va = 0x4_001e_0000;
+        for i in [0, 1] {
+            let resource = info.resources[i];
+            assert_eq!(resource.id, [0, 2][i]);
+            let addr = va + [0, 0xec000][i];
+            let short = ChannelResource { size: resource.size - 1, ..resource };
+            assert_eq!(backend.map_channel_resource(token, &short, addr), Ok(status::INVALID_ADDRESS));
+            assert_eq!(backend.map_channel_resource(token, &resource, addr), Ok(status::OK));
+        }
+        assert_eq!(backend.flush_channel_resources(token), Ok(status::OK));
+        let tree = find_tree(token).unwrap();
+        assert!(!tree.channel_tlb_dirty && !tree.globals_mapped);
+        for i in 0..237 {
+            let pte = read_pte(tree, va + i * PAGE_4K);
+            assert_eq!(pte, mmu_v2::channel_resource_pte(if i < 236 { 0 } else { 2 }, base + i * PAGE_4K, true));
+            assert_ne!(pte & mmu_v2::PTE_PRIVILEGE_TRUE, 0);
+        }
+        backend.unmap_channel_resource(token, va + 0xec000, PAGE_4K).unwrap();
+        backend.unmap_channel_resource(token, va, 0xec000).unwrap();
+        assert!(find_tree(token).unwrap().channel_tlb_dirty);
+        {
+            let _fail = TlbInvalidateGuard::fails();
+            assert_eq!(backend.flush_channel_resources(token), Ok(nv_rs_core::rmapi::status::TIMEOUT));
+            assert!(find_tree(token).unwrap().channel_tlb_dirty);
+        }
+        assert_eq!(backend.flush_channel_resources(token), Ok(status::OK));
+        let tree = find_tree(token).unwrap();
+        for i in 0..237 {
+            assert_eq!(read_pte(tree, va + i * PAGE_4K), 0);
+        }
+    }
+
+    #[test]
     fn channel_resource_maps_batch_one_tlb_flush_before_bind() {
         const TOKEN: u64 = 0x55a0_0001;
         let _tlb_ok = TlbInvalidateGuard::completes();
