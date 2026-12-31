@@ -139,10 +139,42 @@ const PFB_NISO_FLUSH_SYSMEM_ADDR: u32 = 0x0010_0c10;
 
 #[derive(Clone, Copy)]
 struct Sm61Dma {
+    // The pinned private PDB captured while switching the two DMA PTEs.
+    root: u64,
     flush_dma: u64,
     input_dma: u64,
     output_dma: u64,
     saved_flush: u32,
+}
+
+impl Sm61Dma {
+    #[inline(never)]
+    fn invalidate_parked(&self, e: &mut LiveEngine) -> Result<u32, i32> {
+        use nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot;
+
+        let expected = (self.flush_dma >> 8) as u32;
+        if !e.gp104_private_execute
+            || !e.uses_gp104_ramfc(e.gpu_id)
+            || !e.is_default_pdb(self.root)
+            || self.root & (PAGE - 1) != 0
+            || e.read_pri_register(PFB_NISO_FLUSH_SYSMEM_ADDR) != Some(expected)
+        {
+            return Err(-116);
+        }
+        // Borrow the worker's engine. Do not re-enter LIVE_ENGINES or
+        // acquire the RM lock from another task. The same checked helper
+        // is used by UVM. ALL_PDB, FIFO_EMPTY and both bus-flush bits are
+        // required for this GP104 private video root.
+        let root = UvmPageDirectoryRoot { phys: self.root, vidmem: true };
+        e.flush_tlb_for_root_checked(root).map_err(|st| {
+            if st == nv_rs_core::rmapi::status::TIMEOUT { -110 } else { -5 }
+        })?;
+        let word = e.read_pri_register(PFB_NISO_FLUSH_SYSMEM_ADDR).ok_or(-5)?;
+        if word != expected {
+            return Err(-116);
+        }
+        Ok(word)
+    }
 }
 
 #[cfg(not(test))]
@@ -248,6 +280,8 @@ pub(crate) mod mock_dma {
         pub(crate) fail_alloc: Option<i32>,
         pub(crate) fail_master_on: Option<i32>,
         pub(crate) fail_master_off: Option<i32>,
+        pub(crate) post_preempt_ctrl: Option<u32>,
+        pub(crate) post_preempt_flush: Option<u32>,
         pub(crate) fail_free: Option<i32>,
         pub(crate) enable_calls: u32,
         pub(crate) disable_calls: u32,
@@ -265,6 +299,8 @@ pub(crate) mod mock_dma {
                 fail_alloc: None,
                 fail_master_on: None,
                 fail_master_off: None,
+                post_preempt_ctrl: None,
+                post_preempt_flush: None,
                 fail_free: None,
                 enable_calls: 0,
                 disable_calls: 0,
@@ -503,6 +539,7 @@ impl Command {
             }
             let saved_flush = e.read_pri_register(PFB_NISO_FLUSH_SYSMEM_ADDR).ok_or(-5)?;
             Some(Sm61Dma {
+                root: e.rm_default_pdb,
                 flush_dma: addrs[0],
                 input_dma: addrs[1],
                 output_dma: addrs[2],
@@ -631,10 +668,24 @@ impl Command {
         Ok(cmd)
     }
 
-    pub(super) fn disable_dma_master(&self, e: &LiveEngine) -> Result<(), i32> {
-        if self.dma.is_some() {
-            dma_master(e.pci, false)?;
-        }
+    /// Called only on the owning PCI worker after preemption, channel
+    /// withdrawal and verification of the empty, suspended runlist.
+    /// The earlier invalidate during PTE installation predates MASTER
+    /// and the final one during cleanup follows the drain. Neither can
+    /// establish completion with the live DMA flush page installed.
+    #[inline(never)]
+    pub(super) fn retire_dma_translations(
+        &self,
+        e: &mut LiveEngine,
+        probe: &mut Probe,
+    ) -> Result<(), i32> {
+        let Some(d) = self.dma else { return Ok(()) };
+        let observed = d.invalidate_parked(e);
+        // Even a refused/ambiguous invalidate must attempt containment.
+        // Never retire the pages on either error. The PCI owner checks
+        // MASTER, the parked mask and zero entries again, then drains.
+        dma_master(e.pci, false)?;
+        probe.dma_flush_after_ack = Some(observed?);
         Ok(())
     }
 

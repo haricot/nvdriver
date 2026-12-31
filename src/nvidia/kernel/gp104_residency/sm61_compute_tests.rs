@@ -537,6 +537,14 @@ fn sm61_dma_effect(io: &mut MockPramin, reg: u64, value: u32) {
         io.vram.insert(RESIDENT_INSTANCE + 0xac, 0x0300_0000);
         io.vram.insert(RESIDENT_INSTANCE + 0x84, 0x6040_0000);
         io.vram.insert(RESIDENT_INSTANCE + 0xe4, 0x0000_0010);
+        gp104_private::execute::mock_dma::STATE.with(|s| {
+            let st = s.borrow();
+            assert!(st.master_active && st.allocated);
+            io.mmu_ctrl_post_trigger_val = st.post_preempt_ctrl;
+            if let Some(word) = st.post_preempt_flush {
+                io.sysmem_flush_addr = word;
+            }
+        });
         if save_group {
             for off in (0..16u64).step_by(4) {
                 let prev = io.vram.get(&(group_start + off)).copied().unwrap_or(0);
@@ -659,11 +667,11 @@ fn gp104_sm61_dma_happy_path_and_strict_teardown() {
     let (p, writes) = sm61_dma_cycle(true, true, |_| {}, |_, _| {}, None);
     let mut notes = Vec::new();
     p.report_fifo(|k, v| {
-        if (0x750..=0x75f).contains(&k) || (0x76a..=0x76d).contains(&k) {
+        if (0x750..=0x75f).contains(&k) || (0x76a..=0x76e).contains(&k) {
             notes.push((k, v));
         }
     });
-    assert_eq!(notes.len(), 20);
+    assert_eq!(notes.len(), 21);
     assert_eq!(notes[0], (0x750, 257));
     assert_eq!(notes[3], (0x753, 257));
     assert_eq!(notes[5], (0x755, 767));
@@ -671,6 +679,7 @@ fn gp104_sm61_dma_happy_path_and_strict_teardown() {
     assert_eq!(notes[17], (0x76b, 0x20002));
     assert_eq!(notes[18], (0x76c, 0x20003));
     assert_eq!(notes[19], (0x76d, SM61_DMA_ORIG_FLUSH));
+    assert_eq!(notes[20], (0x76e, 0x0020_0010));
     assert!(writes.contains(&(0x10_0c10, 0x0020_0010)));
     assert!(writes.contains(&(0x10_0c10, SM61_DMA_ORIG_FLUSH)));
     gp104_private::execute::mock_dma::STATE.with(|s| {
@@ -680,6 +689,37 @@ fn gp104_sm61_dma_happy_path_and_strict_teardown() {
         assert_eq!(st.free_calls, 1);
         assert!(!st.allocated && !st.master_active && st.master_used);
     });
+}
+
+#[test]
+fn gp104_sm61_dma_ack_failure_still_attempts_drain_and_pins_the_page() {
+    // Faults start at preemption, not during the initial tables' invalidation.
+    for (ctrl, drift, stop, rc) in [
+        (Some(0x0001_0000), None, None, -110),
+        (Some(0xbadf_8000), None, None, -5),
+        (None, Some(0x1234), None, -116),
+        (Some(0x0001_0000), None, Some(-16), -16),
+    ] {
+        let (p, writes) = sm61_dma_cycle(
+            true,
+            true,
+            |s| {
+                s.post_preempt_ctrl = ctrl;
+                s.post_preempt_flush = drift;
+                s.fail_master_off = stop;
+            },
+            |_, _| unreachable!(),
+            Some((32, rc)),
+        );
+        assert!(p.dma_flush_after_ack.is_none());
+        assert!(!writes.contains(&(0x10_0c10, SM61_DMA_ORIG_FLUSH)));
+        gp104_private::execute::mock_dma::STATE.with(|s| {
+            let st = s.borrow();
+            assert_eq!((st.enable_calls, st.disable_calls, st.free_calls), (1, 1, 0));
+            assert!(st.allocated);
+            assert_eq!(st.master_active, stop.is_some());
+        });
+    }
 }
 
 #[test]

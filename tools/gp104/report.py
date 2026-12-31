@@ -2900,7 +2900,14 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size, ce_cop
     # or the separate check of the final image at INSTANCE + 0xac.
     # The DMA page record is legal once, only after the complete SM61
     # record. A malformed tail must never fall back to the VRAM verdict.
+    # A legacy DMA capture says nothing about an invalidate with MASTER
+    # enabled. The optional readback is valid only on the complete record.
+    has_dma_ack = internal[-1:] == (0x76e,)
+    if has_dma_ack:
+        internal = internal[:-1]
     has_sm61_dma_stats = internal[-len(RM_SM61_DMA_KEYS):] == RM_SM61_DMA_KEYS
+    if 0x76e in keys or 0x76e in internal or (has_dma_ack and not has_sm61_dma_stats):
+        return None
     if has_sm61_dma_stats:
         internal = internal[:-len(RM_SM61_DMA_TAIL_KEYS)]
     if any(k in RM_SM61_DMA_TAIL_KEYS for k in (*keys, *internal)):
@@ -2928,6 +2935,8 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size, ce_cop
     if has_sm61_dma_stats:
         pfns = (values[0x76a], values[0x76b], values[0x76c])
         saved_flush = values[0x76d]
+        if has_dma_ack and values[0x76e] != pfns[0] << 4:
+            return None
         if (any(not 1 <= pfn <= 0xfffff for pfn in pfns)
                 or len(set(pfns)) != 3
                 or _pri_bad(saved_flush)):
@@ -3040,6 +3049,7 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size, ce_cop
             RM_SM61_DMA_INPUT_PFN=f"{values[0x76b]:#x}",
             RM_SM61_DMA_OUTPUT_PFN=f"{values[0x76c]:#x}",
             RM_SM61_DMA_FLUSH_SAVED=f"{values[0x76d]:08x}",
+            RM_SM61_DMA_TLB="ACQUITTE_SOUS_MASTER" if has_dma_ack else "NON_MESURE",
         )
     if has_ce_stats:
         fields.update(
@@ -3397,6 +3407,9 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
             tail_pos = position + len(RM_SM61_KEYS)
             dma = len(rows) > tail_pos and rows[tail_pos].startswith("bringup note 4c52076a ")
             observations = (*observations, *(RM_SM61_DMA_KEYS if dma else RM_SM61_KEYS))
+            ack_pos = tail_pos + len(RM_SM61_DMA_TAIL_KEYS)
+            if dma and len(rows) > ack_pos and rows[ack_pos].startswith("bringup note 4c52076e "):
+                observations = (*observations, 0x76e)
     ce_copy = execute and (0x740 in observations)
     sm61 = execute and (0x750 in observations)
     sm61_dma = sm61 and (0x76a in observations)

@@ -897,7 +897,7 @@ fn publish_parked(
     parked(e, probe)?;
     empty.confirm(e, 3)?;
     if let Some((cmd, _, _)) = command {
-        cmd.disable_dma_master(e)?;
+        cmd.retire_dma_translations(e, probe)?;
         shared_engines::Window::stop(e, probe)?;
         probe.step = Step::VacantAfter;
         parked(e, probe)?;

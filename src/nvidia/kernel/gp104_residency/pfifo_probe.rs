@@ -144,6 +144,7 @@ pub(crate) struct Probe {
     pub(crate) execution: Option<[u32; 12]>,
     pub(super) mode_stats: Option<ModeStats>,
     pub(super) sm61_diag: Option<u32>,
+    pub(crate) dma_flush_after_ack: Option<u32>,
     pub(super) progress: Option<[u32; 4]>,
     pub(crate) image: Option<Failure>,
     pub(super) target: Target,
@@ -170,6 +171,7 @@ impl Probe {
             execution: None,
             mode_stats: None,
             sm61_diag: None,
+            dma_flush_after_ack: None,
             progress: None,
             image: None,
             target: Target::default(),
@@ -331,6 +333,9 @@ impl Probe {
                     }
                     for (index, &word) in stats[16..20].iter().enumerate() {
                         note(0x76a + index as u16, word);
+                    }
+                    if let Some(word) = self.dma_flush_after_ack {
+                        note(0x76e, word);
                     }
                 }
                 Some(ModeStats::MmuFault(_)) | None => {}

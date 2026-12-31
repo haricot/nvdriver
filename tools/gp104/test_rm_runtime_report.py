@@ -3268,6 +3268,16 @@ class RuntimeReport(unittest.TestCase):
             self.assertEqual(dma_res["RM_SM61_DMA_FLUSH_SAVED"], "00012345")
             self.assertEqual(dma_res["COHERENCE_CUDA"], "NON_MESUREE")
             self.assertEqual(dma_res["LISTES_RESTITUEES"], "7/7")
+            self.assertEqual(dma_res["RM_SM61_DMA_TLB"], "NON_MESURE")
+        ack = [restore_note(0x76e, 0x200010)]
+        observed, ok = self.pfifo_verdict(build(sm_notes() + dma_tail + ack), execute=True)
+        self.assertTrue(ok)
+        self.assertEqual(observed["RM_SM61_DMA_TLB"], "ACQUITTE_SOUS_MASTER")
+        self.assertEqual(observed["COHERENCE_CUDA"], "NON_MESUREE")
+        for tail in (ack, dma_tail[:-1] + ack, ack + dma_tail, dma_tail + ack + ack,
+                     dma_tail + [restore_note(0x76e, 0)], dma_tail + [restore_note(0x76e, 0x200020)]):
+            with self.subTest(dma_ack=tail):
+                self.assertFalse(self.pfifo_verdict(build(sm_notes() + tail), execute=True)[1])
         for bad in (sm_notes(act_crc=act_crc ^ 1), sm_notes(grd_crc=grd_crc ^ 1), sm_notes(in_crc=in_crc ^ 1)):
             self.assertFalse(self.pfifo_verdict(build(bad + dma_tail), execute=True)[1])
         # Quarantine after RM_DESACTIVATION=CONFIRMEE preserves RM_SM61_DMA_* without LISTES_RESTITUEES.
