@@ -149,6 +149,151 @@ fn private_fixture() -> (
 }
 
 #[test]
+fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
+    use nv_rs_core::rmapi::{channel, vaspace::VaSpace};
+
+    // Both 580 libraries submitted these 20 bytes for A06C after four
+    // external mappings in TCG. Only the space handle is needed here.
+    // The test owns no UVM page directory and never schedules a channel.
+    const PARAMS: [u8; channel::GROUP_PARAMS] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0x5c, 1, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    const SPACE: u32 = 0x5c00_0005;
+    struct ExplicitSpace;
+    impl channel::Resolver for ExplicitSpace {
+        fn space(&self, client: u32, handle: u32) -> Result<channel::SpaceInfo, NvStatus> {
+            if (client, handle) != (CLIENT, SPACE) {
+                return Err(status::OBJECT_NOT_FOUND);
+            }
+            Ok(channel::SpaceInfo {
+                handle,
+                space: VaSpace {
+                    externally_owned: true,
+                    ..VaSpace::DEVICE_DEFAULT
+                },
+                directory: None,
+            })
+        }
+
+        fn memory(&self, _: u32, _: u32) -> Option<channel::MemoryInfo> {
+            None
+        }
+    }
+
+    let (mut m, b, floor, saved) = private_fixture();
+    let e = &mut m.engine;
+    let table = &mut m.channels;
+    let request = channel::GroupRequest {
+        client: CLIENT,
+        handle: TSG,
+        gpu: e.gpu_id,
+        va_mode: 2,
+        params: &PARAMS,
+        internal: &|parent, class| {
+            assert_eq!(parent, TSG);
+            match class {
+                channel::CLASS_GROUP_CONTEXT => Some(0x101),
+                channel::CLASS_GRAPHICS_CONTEXT => Some(0x102),
+                _ => None,
+            }
+        },
+    };
+    // Space resolution precedes the missing-engine refusal.
+    let mut missing = channel::NoEngine;
+    assert_eq!(table.group_alloc(&mut missing, &DefaultSpace, &request), status::OBJECT_NOT_FOUND);
+    assert_eq!(table.group_alloc(&mut missing, &ExplicitSpace, &request), status::NOT_SUPPORTED);
+    assert!(table.group(CLIENT, TSG).is_none());
+
+    e.gp104_globals = b
+        .saved_global_mappings(e.gr_ctx_vram, e.gr_ctx_sizes[0].size, floor)
+        .unwrap();
+    let pages = [b.methods.start, b.methods.start + Bar1::PAGE];
+    assert_eq!(pages[1] + Bar1::PAGE, b.methods.end);
+    e.vram_cursor = b.methods.end;
+    // If only the first method page fits it must be returned to the pool.
+    e.vram_floor = pages[1];
+    assert_eq!(table.group_alloc(e, &ExplicitSpace, &request), status::NO_MEMORY);
+    assert!(table.group(CLIENT, TSG).is_none());
+    assert_eq!(e.free_blocks.as_slice(), &[pages[1]]);
+    assert!(e.raw_method_bufs.is_empty());
+
+    e.vram_floor = floor;
+    for _ in 0..2 {
+        m.mock.with(|io| {
+            for addr in (b.methods.start..b.methods.end).step_by(4) {
+                io.vram.insert(addr, 0x1234_5678);
+            }
+        });
+        assert_eq!(table.group_alloc(e, &ExplicitSpace, &request), status::OK);
+        let group = table.group(CLIENT, TSG).unwrap();
+        assert_eq!(group.space, Some(SPACE));
+        assert_eq!(group.engine_param, channel::ENGINE_GR0);
+        assert_eq!((group.context, group.graphics_context), (0x101, 0x102));
+        let mut allocated = group.method_buffers;
+        allocated.sort_unstable();
+        assert_eq!(allocated, pages);
+        assert!(e.free_blocks.is_empty());
+        m.mock.with(|io| {
+            assert!(io.vram.range(b.methods.start..b.methods.end).all(|(_, w)| *w == 0));
+        });
+        let (phys, size) = e.gr_context_buffer_for_group(group.id, table).unwrap();
+        assert_eq!((phys, size), (b.group.1.start, u64::from(MAIN)));
+        assert_eq!(saved_main_signature(&m.mock, phys), saved);
+        assert_eq!(e.vram_cursor, phys);
+        table.group_free(e, CLIENT, TSG);
+        assert!(table.group(CLIENT, TSG).is_none());
+        assert!(e.raw_method_bufs.is_empty());
+        assert_eq!(e.free_blocks.len(), 2);
+        assert!(e.tsg_gr_ctxs.iter().all(|slot| !slot.active));
+    }
+
+    // Repeat through the same engine registry used by UVM and RM. The
+    // mock owns the MMIO and backing store. No TLB result is injected.
+    let _lock = crate::rmapi_node::lock_test_engine_pool();
+    struct Restore<'a>(&'a mut LiveEngine);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            // SAFETY: the test lock outlives this guard, including on panic.
+            unsafe {
+                let pool = &mut *crate::rmapi_node::test_engine_pool();
+                core::mem::swap(self.0, &mut pool.engines[0]);
+            }
+        }
+    }
+    // SAFETY: serialized by the host-only lock. End the borrow before UVM.
+    unsafe {
+        let pool = &mut *crate::rmapi_node::test_engine_pool();
+        assert!(pool.engines[0].available() && !pool.retains_gpu(request.gpu));
+        core::mem::swap(e, &mut pool.engines[0]);
+    }
+    let guard = Restore(e);
+    let triggers = || m.mock.with(|io| {
+        io.reg_writes.iter().filter(|&&(reg, _)| reg == 0x100cbc).count()
+    });
+    let before = triggers();
+    crate::uvm_node::with_gp104_test_prefix(request.gpu, || {
+        assert_eq!(triggers(), before + 4);
+        // SAFETY: held under the fixture's RM lock with no tree operation in flight.
+        unsafe {
+            crate::rmapi_node::with_live_engines_locked(|pool| {
+                assert_eq!(table.group_alloc(pool, &ExplicitSpace, &request), status::OK);
+                let group = table.group(CLIENT, TSG).unwrap();
+                let engine = pool.by_gpu_mut(request.gpu).unwrap();
+                let (phys, size) = engine.gr_context_buffer_for_group(group.id, table).unwrap();
+                assert_eq!((phys, size), (b.group.1.start, u64::from(MAIN)));
+                assert_eq!(saved_main_signature(&m.mock, phys), saved);
+                table.group_free(pool, CLIENT, TSG);
+                assert!(table.group(CLIENT, TSG).is_none());
+            });
+        }
+    });
+    assert_eq!(triggers(), before + 8);
+    drop(guard);
+    assert!(e.raw_method_bufs.is_empty());
+    assert_eq!(e.free_blocks.len(), 2);
+}
+
+#[test]
 fn gp104_saved_globals_are_scoped_to_the_verified_channel() {
     for fail in [false, true] {
         let (mut m, b, floor, saved) = private_fixture();

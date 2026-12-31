@@ -6223,6 +6223,9 @@ fn retire_page_trees(
     }
 }
 
+#[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+pub(crate) use tests::with_gp104_test_prefix;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8368,6 +8371,52 @@ mod tests {
         tree.active = true;
         tree.destroy(&mut pools);
         pools.pools.clear_and_free();
+    }
+
+    /// Host test only. The caller serializes the RM engine pool. Exercise
+    /// the video leaf, commit and teardown paths with no TLB result hook.
+    /// The physical prefix and fourth VA are test inputs, not grants.
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    pub(crate) fn with_gp104_test_prefix(gpu: u32, run: impl FnOnce()) {
+        let _trees = PageTreesTestGuard::lock();
+        let mut tree = tree_with_root(gpu);
+        let root = tree.tlb_root();
+        assert!(!root.vidmem && root.phys != 0);
+        let addresses = [0x2_0000_0000, 0x101_0000_0000, 0x101_0200_0000, 0x7f00_0000_0000];
+        let entries = core::array::from_fn::<_, 4, _>(|i| {
+            mmu_v2::make_pte_4k_kind(
+                0x1_fda0_0000 + i as u64 * PAGE_2M, true,
+                Protection::ReadWriteAtomic, false, mmu_v2::PTE_KIND_PITCH,
+            )
+        });
+        let leaf = |tree: &SysmemPageTree, va| {
+            let (page, slot) = tree.pde0_of(va).unwrap();
+            tree.read64(page, u32::from(slot) * 16).unwrap()
+        };
+        // SAFETY: host harness holds the engine and page-tree test locks.
+        unsafe {
+            with_rmapi_lock(|| {
+                assert_eq!(tlb_invalidate_result(), None);
+                for (va, pte) in addresses.into_iter().zip(entries) {
+                    assert_eq!(tree.write_pte_2m(va, pte), HugeMapResult::Mapped);
+                    let status = finish_or_rollback_external_map(&mut tree, va, PAGE_2M, None);
+                    assert_eq!(status, nv_rs_core::rmapi::status::OK);
+                    assert_eq!(leaf(&tree, va), pte);
+                }
+                run();
+                assert_eq!(tlb_invalidate_result(), None);
+                assert_eq!(tree.tlb_root(), root);
+                for i in [1, 2, 3, 0] {
+                    let va = addresses[i];
+                    assert_eq!(leaf(&tree, va), entries[i]);
+                    assert!(tree.unmap_range(va, PAGE_2M));
+                    tree.flush_tlb_checked().unwrap();
+                    assert_eq!(leaf(&tree, va), 0);
+                }
+                assert!(!tree.tlb_rollback_pending);
+                tree.destroy(&mut SemaphorePoolTable::new());
+            });
+        }
     }
 
     #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
