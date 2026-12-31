@@ -27,6 +27,10 @@ const END: u64 = 0x1_fe83_9000;
 const CURRENT: u32 = 0x801f_e221;
 
 fn arena(generation: u64, bytes: u64) -> (Layout, Projection) {
+    partition(generation, bytes, USER_GRANULE)
+}
+
+fn partition(generation: u64, bytes: u64, user_bytes: u64) -> (Layout, Projection) {
     let id = CaptureId {
         gpu_id: 0x100,
         generation: NonZeroU64::new(generation).unwrap(),
@@ -76,8 +80,8 @@ fn arena(generation: u64, bytes: u64) -> (Layout, Projection) {
     };
     let request = GeometryRequest {
         alignment: USER_GRANULE,
-        internal_bytes: bytes - USER_GRANULE,
-        min_user_bytes: USER_GRANULE,
+        internal_bytes: bytes - user_bytes,
+        min_user_bytes: user_bytes,
     };
     let geometry =
         plan_from_protection_evidence(owner, capacity, snapshot, evidence, request).unwrap();
@@ -299,12 +303,34 @@ fn maxq_control_frame_is_inside_resident_attrib_and_cannot_back_a_2m_video_reque
         memory::video_sorted(&mut block, &frame, &[]),
         Err(status::NO_MEMORY)
     );
-    let empty = memory::VideoRegion {
-        base: 0,
-        last: memory::PAGE_2M - 1,
+    // A separate synthetic inventory, preserving the original private
+    // floor, the 64 KiB guard, BAR1 metadata and all resident GR buffers.
+    // Count the guard as occupied even though it falls in the projection.
+    let (candidate, heap) = partition(2, 15 << 20, memory::PAGE_2M + USER_GRANULE);
+    let region = heap.user_region();
+    let guard = memory::Extent {
+        base: verified.user_base(),
+        last: verified.user_last(),
     };
-    let grant = memory::video_sorted(&mut block, &empty, &[]).unwrap();
-    assert_eq!((grant.offset, grant.size), (0, memory::PAGE_2M));
+    assert_eq!(region.base, 0x1_fe00_0000);
+    assert_eq!(region.last, guard.last);
+    assert_eq!(guard.last + 1, heap.internal().start);
+    assert_eq!(candidate.tables(), t.layout.tables());
+    assert_eq!(candidate.userd(), t.layout.userd());
+    assert_eq!(candidate.grant_range().end, t.layout.grant_range().end);
+    assert_eq!(region.base + memory::PAGE_2M, t.layout.grant_range().start);
+    // One occupied page prevents this contiguous request from fitting.
+    let used = memory::Extent { base: region.base, last: region.base + 4095 };
+    assert_eq!(
+        memory::video_sorted(&mut block, &region, &[used, guard]),
+        Err(status::NO_MEMORY)
+    );
+    let grant = memory::video_sorted(&mut block, &region, &[guard]).unwrap();
+    assert_eq!((grant.offset, grant.size), (region.base, memory::PAGE_2M));
+    assert_eq!(grant.offset + grant.size, guard.base);
+    // A successful placement in the model does not authorize the live profile.
+    assert_eq!(retained::Firmware::fresh().preflight_transfer(&candidate), Err(-116));
+    assert!(table.video_held(gpu));
     t.retire().unwrap();
 }
 
