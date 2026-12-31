@@ -32,6 +32,8 @@ use crate::{
 };
 use core::{borrow::BorrowMut, cell::Cell};
 
+mod context_prefix;
+pub use context_prefix::ContextPrefix;
 pub mod image;
 pub mod roundtrip;
 
@@ -165,12 +167,17 @@ impl Layout {
     /// object free of out-of-line aggregate copies.
     #[inline(never)]
     pub fn retain_control(&self, destination: &mut Option<Self>) {
-        *destination = Some(Self {
+        *destination = Some(self.control_projection());
+    }
+
+    #[inline(always)]
+    pub fn control_projection(&self) -> Self {
+        Self {
             heap: core::hint::black_box(self.heap),
             binding: core::hint::black_box(self.binding),
             userd: self.userd,
             tables: self.tables,
-        });
+        }
     }
 
     pub const fn binding(self) -> Binding {
@@ -247,7 +254,6 @@ impl Layout {
         resident: &Self,
         regions: &crate::mmu::placement::RegionTable<N>,
     ) -> Option<Range> {
-        use crate::mmu::placement::{gp104_initial_region, Region};
         use crate::rmapi::memory::PAGE_2M;
 
         let grant = self.grant_range();
@@ -268,28 +274,8 @@ impl Layout {
             return None;
         }
 
-        // Initial PCI survey: one inclusive descriptor must contain the
-        // entire grant (_nv044000rm). Both external intervals stay sealed.
-        let [below, free, above] = regions.regions() else {
-            return None;
-        };
-        let initial = gp104_initial_region(free.performance, self.heap.capacity().raw()).ok()?;
-        let sealed = |base: u64, limit: u64| Region {
-            base,
-            limit,
-            reserved: true,
-            reserved_bytes: limit + 1 - base,
-            ..initial
-        };
-        let expected = Region {
-            base: grant.start,
-            limit: grant.end - 1,
-            ..initial
-        };
-        (*below == sealed(0, grant.start - 1)
-            && *free == expected
-            && *above == sealed(grant.end, initial.limit))
-        .then_some(user)
+        context_prefix::descriptor(self.heap.capacity().raw(), grant, regions, false)?;
+        Some(user)
     }
 
     /// Keep the full claim private. The RM control engine receives the

@@ -917,6 +917,112 @@ mod maxq_context {
         assert_eq!(plan(8 * PAGE_2M), Err(Error::Protection));
     }
 
+    fn install(mut original: RegionTable) -> RegionTable {
+        let middle = original.regions()[1];
+        original
+            .insert(Region {
+                reserved_bytes: middle.limit - middle.base + 1,
+                reserved: true,
+                ..middle
+            })
+            .unwrap();
+        original
+    }
+
+    #[test]
+    fn maxq_context_pages_need_one_held_21_mib_grant() {
+        let resident = plan(0).unwrap();
+        for count in 1..=7 {
+            let extended = plan(count * PAGE_2M).unwrap();
+            let original = survey(extended.grant_range());
+            let held = install(original);
+            let result = ContextPrefix::plan(&extended, &resident, &original);
+            if count != 4 {
+                assert_eq!(result.unwrap_err(), Error::AllocationMismatch);
+                continue;
+            }
+            let mut prefix = result.unwrap();
+            assert!(core::mem::size_of::<ContextPrefix>() <= 32);
+            assert_eq!(prefix.grant_range(), extended.grant_range());
+            assert_eq!(prefix.span().start, 0x1_fda0_0000);
+            assert_eq!(prefix.span().end, 0x1_fe20_0000);
+            assert_eq!(
+                prefix.span().end + USER_GRANULE,
+                extended.heap.internal().start
+            );
+            assert_eq!(prefix.page(0), None);
+            assert!(prefix.matches_open(&resident, &original));
+            assert!(!prefix.matches(&resident, &original));
+            assert!(!prefix.matches_open(&resident, &held));
+            assert!(prefix.matches(&resident, &held));
+            assert_eq!(prefix.page(0), None);
+            assert!(ContextPrefix::plan(&extended, &resident, &held).is_err());
+            prefix.revalidate(&resident, &held).unwrap();
+            let mut cursor = prefix.span().start;
+            for index in 0..4 {
+                let page = prefix.page(index).unwrap();
+                assert_eq!(page.start, cursor);
+                cursor += PAGE_2M;
+                assert_eq!(page.end, cursor);
+            }
+            assert_eq!(cursor, resident.grant_range().start);
+            assert_eq!(prefix.page(4), None);
+            assert_eq!(prefix.page(usize::MAX), None);
+            prefix.revalidate(&resident, &held).unwrap();
+            prefix.revoke();
+            prefix.revoke();
+            assert_eq!(prefix.page(0), None);
+            assert!(!prefix.matches(&resident, &held));
+            assert!(!prefix.matches_open(&resident, &original));
+            assert_eq!(prefix.revalidate(&resident, &held), Err(Error::Grants));
+        }
+    }
+
+    #[test]
+    fn maxq_context_grant_loss_is_sticky_for_every_descriptor() {
+        let mut resident = plan(0).unwrap();
+        let extended = plan(ContextPrefix::BYTES).unwrap();
+        let original = survey(extended.grant_range());
+        let held = install(original);
+        for index in 0..3 {
+            for field in 0..10 {
+                let mut prefix = ContextPrefix::plan(&extended, &resident, &original).unwrap();
+                prefix.revalidate(&resident, &held).unwrap();
+                let mut rows = [Region::default(); 3];
+                rows.copy_from_slice(held.regions());
+                let row = &mut rows[index];
+                match field {
+                    0 => row.base += 1,
+                    1 => row.limit -= 1,
+                    2 => row.reserved_bytes -= 1,
+                    3 => row.reserved = false,
+                    4 => row.performance -= 1,
+                    5 => row.iso = false,
+                    6 => row.compressed = false,
+                    7 => row.protected = true,
+                    8 => row.internal_heap = true,
+                    _ => row.lost_on_suspend = true,
+                }
+                let changed = RegionTable::<3>::from_regions(&rows).unwrap();
+                assert_eq!(prefix.revalidate(&resident, &changed), Err(Error::Grants));
+                assert_eq!(prefix.page(3), None);
+                assert_eq!(prefix.revalidate(&resident, &held), Err(Error::Grants));
+            }
+        }
+        let mut prefix = ContextPrefix::plan(&extended, &resident, &original).unwrap();
+        let mut rows = [Region::default(); 3];
+        rows.copy_from_slice(held.regions());
+        // A self-consistent full table from a different LTC survey.
+        for row in &mut rows {
+            row.performance = 7;
+        }
+        assert!(!prefix.matches(&resident, &RegionTable::<3>::from_regions(&rows).unwrap()));
+        assert!(!prefix.matches(&resident, &install(survey(resident.grant_range()))));
+        resident.binding.id.generation = 2.try_into().unwrap();
+        assert_eq!(prefix.revalidate(&resident, &held), Err(Error::Grants));
+        assert_eq!(prefix.page(0), None);
+    }
+
     #[test]
     fn maxq_context_prefix_rejects_split_stale_or_partial_grants() {
         let mut resident = plan(0).unwrap();

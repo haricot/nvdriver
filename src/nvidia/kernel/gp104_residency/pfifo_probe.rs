@@ -145,6 +145,8 @@ pub(crate) struct Probe {
     pub(super) mode_stats: Option<ModeStats>,
     pub(super) sm61_diag: Option<u32>,
     pub(crate) dma_flush_after_ack: Option<u32>,
+    pub(crate) context_base: Option<u64>,
+    pub(crate) context_steps: u32,
     pub(super) progress: Option<[u32; 4]>,
     pub(crate) image: Option<Failure>,
     pub(super) target: Target,
@@ -172,6 +174,8 @@ impl Probe {
             mode_stats: None,
             sm61_diag: None,
             dma_flush_after_ack: None,
+            context_base: None,
+            context_steps: 0,
             progress: None,
             image: None,
             target: Target::default(),
@@ -336,6 +340,11 @@ impl Probe {
                     }
                     if let Some(word) = self.dma_flush_after_ack {
                         note(0x76e, word);
+                        if let Some(base) = self.context_base {
+                            note(0x76f, (base >> 12) as u32);
+                            note(0x770, ((base + (8 << 20)) >> 12) as u32);
+                            note(0x771, self.context_steps);
+                        }
                     }
                 }
                 Some(ModeStats::MmuFault(_)) | None => {}

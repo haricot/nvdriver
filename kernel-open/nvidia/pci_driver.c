@@ -143,6 +143,11 @@ module_param(gp104_rm_sm61_dma, bool, 0400);
 MODULE_PARM_DESC(gp104_rm_sm61_dma,
     "Laboratory only, execute add_sm61 with coherent sysmem INPUT/OUTPUT DMA on 0xc1c0 and strict IOMMU");
 
+static bool gp104_rm_context_prefix;
+module_param(gp104_rm_context_prefix, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_context_prefix,
+    "Laboratory only, reserve an extra private 8 MiB below the 13 MiB arena with gp104_rm_sm61_dma");
+
 static bool gp104_display_handoff;
 module_param(gp104_display_handoff, bool, 0400);
 MODULE_PARM_DESC(gp104_display_handoff,
@@ -994,7 +999,7 @@ static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
 
 static bool gp104_competing_paths(struct pci_dev *pdev)
 {
-    return gp104_rm_sm61_dma || gp104_rm_sm61_compute || gp104_rm_ce_copy ||
+    return gp104_rm_context_prefix || gp104_rm_sm61_dma || gp104_rm_sm61_compute || gp104_rm_ce_copy ||
            gp104_rm_resident_end || gp104_rm_userd_l2 || gp104_rm_shared_ce ||
            gp104_rm_execute || gp104_rm_pfifo || gp104_rm_hold_gr ||
            gp104_rm_test_extension || gp104_rm_reserve_compute ||
@@ -1009,7 +1014,8 @@ static unsigned int gp104_initial_mode(void)
            (gp104_rm_hold_gr ? 4u : 0u) |
            (gp104_rm_pfifo ? 8u : 0u) |
            (gp104_rm_execute ? 16u : 0u) |
-           (gp104_rm_sm61_dma ? 32u : 0u);
+           (gp104_rm_sm61_dma ? 32u : 0u) |
+           (gp104_rm_context_prefix ? 64u : 0u);
 }
 #endif
 
@@ -1059,6 +1065,11 @@ bool nv_rs_gp104_rm_sm61_dma(void)
 #endif
 }
 
+bool nv_rs_gp104_rm_context_prefix(void)
+{
+    return gp104_rm_context_prefix && nv_rs_gp104_rm_sm61_dma();
+}
+
 #include "gp104_compute_probe.h"
 
 #ifndef NV_RS_PCI_TEST_EDU
@@ -1078,7 +1089,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     error = nv_rs_probe_admitted(pdev);
     if (error) return error;
-    if ((gp104_rm_sm61_dma && !nv_rs_gp104_rm_sm61_dma()) ||
+    if ((gp104_rm_context_prefix && !nv_rs_gp104_rm_context_prefix()) ||
+        (gp104_rm_sm61_dma && !nv_rs_gp104_rm_sm61_dma()) ||
         (gp104_rm_sm61_compute && !nv_rs_gp104_rm_sm61_compute()) ||
         (gp104_rm_ce_copy && !nv_rs_gp104_rm_ce_copy()) ||
         (gp104_rm_resident_end && !nv_rs_gp104_rm_resident_end()) ||

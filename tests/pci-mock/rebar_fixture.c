@@ -651,6 +651,10 @@ static void check_gp104_runtime(struct pci_dev *p)
     CHECK(nv_rs_pci_gp104_private_put(NULL) == -EINVAL);
     CHECK(nv_rs_pci_open_gp104_runtime(p, &lease, 16) == -EINVAL && !lease);
     CHECK(nv_rs_pci_open_gp104_runtime(p, &lease, 31) == -EINVAL && !lease);
+    for (unsigned int mode = 64; mode < 256; ++mode) {
+        if (mode != 125)
+            CHECK(nv_rs_pci_open_gp104_runtime(p, &lease, mode) == -EINVAL && !lease);
+    }
     CHECK(nv_rs_pci_open_gp104_runtime(p, &lease, 0) == -ENODEV && !lease);
     rebar_vga_default = p;
     retained_pci = &retained;
@@ -684,6 +688,15 @@ static void check_gp104_runtime(struct pci_dev *p)
     nv_rs_gp104_release_private(lease);
     CHECK(handoffs == initial && !acquired && !p->region && !p->enables);
     CHECK(p->master_clears == clears && (rebar_pci_cmd & PCI_COMMAND_MASTER));
+    for (unsigned int mode = 61; mode <= 125; mode += 64) {
+        CHECK(!nv_rs_pci_open_gp104_runtime(p, &lease, mode));
+        CHECK(lease->gp104_context_prefix == (mode == 125));
+        CHECK(lease->gp104_execute && lease->gp104_dma_allowed);
+        CHECK(!lease->gp104_dma_master_active && !lease->gp104_dma_master_used);
+        CHECK(nv_rs_pci_gp104_private_context_check(lease) == -EOPNOTSUPP);
+        nv_rs_gp104_release_private(lease);
+        CHECK(!p->region && !p->enables && !acquired && !mock_pm_pins);
+    }
 #ifdef NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY
     CHECK(!nv_rs_pci_open_gp104_exclusive(p, &lease));
     CHECK(nv_rs_pci_gp104_runtime_handoff(lease) == -EINVAL && handoffs == initial);

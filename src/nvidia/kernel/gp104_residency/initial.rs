@@ -19,11 +19,19 @@ pub(super) use window::InitialArena;
 // Stock divergence SD-34. The initial issuer has no departing client.
 // Seal a single range before general allocation. The one frame of heap
 // geometry is private, even if the outer reservation is larger than boot.
+fn resident(arena: InitialArena) -> InitialArena {
+    match arena {
+        InitialArena::ContextPrefix => InitialArena::ReserveCompute,
+        other => other,
+    }
+}
+
 fn request(arena: InitialArena) -> GeometryRequest {
+    let private = resident(arena).bytes();
     GeometryRequest {
         alignment: USER_GRANULE,
-        internal_bytes: arena.bytes() - USER_GRANULE,
-        min_user_bytes: USER_GRANULE,
+        internal_bytes: private - USER_GRANULE,
+        min_user_bytes: USER_GRANULE + (arena.bytes() - private),
     }
 }
 
@@ -35,6 +43,7 @@ pub(super) struct Survey {
     vpr: Range,
     firmware: [Range; 2],
     withheld: [Range; 2],
+    private_withheld: [Range; 2],
 }
 
 impl Survey {
@@ -150,7 +159,49 @@ impl Survey {
             vpr,
             firmware,
             withheld,
+            private_withheld: [
+                withheld[0],
+                Range {
+                    start: fwsec.end,
+                    end: resident(arena).span().start,
+                },
+            ],
         }))
+    }
+
+    // The full descriptor stays with PCI. ACR and the engine allocator
+    // must independently derive the original bounds, even after parking.
+    #[inline(always)]
+    pub(super) fn private_input<'a>(
+        &'a self,
+        input: &'a Inventory<'_>,
+    ) -> Result<(&'a [Range], GeometryRequest), i32> {
+        self.check(input)?;
+        if input.snapshot.inventory.existing_allocations != Some(&self.withheld[..])
+            || self.private_withheld[0] != self.withheld[0]
+            || self.private_withheld[1].start != self.withheld[1].start
+            || self.private_withheld[1].end != resident(self.arena).span().start
+            || self.withheld[1].end != self.arena.span().start
+        {
+            return Err(-116);
+        }
+        Ok((&self.private_withheld, request(resident(self.arena))))
+    }
+
+    // Only the occupied interval changes between the two projections.
+    // Keep the six slice descriptors separate from the capture header.
+    #[inline(always)]
+    pub(super) fn narrow<'a>(
+        input: &'a Inventory<'_>,
+        withheld: &'a [Range],
+    ) -> ReservationSnapshot<'a> {
+        ReservationSnapshot {
+            inventory: ReservationInventory {
+                existing_allocations: Some(withheld),
+                ..input.snapshot.inventory
+            },
+            ..input.snapshot
+        }
     }
 
     fn id(&self) -> CaptureId {
@@ -429,13 +480,12 @@ pub(super) fn take_pending() -> Option<&'static mut Slot> {
     unsafe { PENDING.swap(ptr::null_mut(), Ordering::AcqRel).as_mut() }
 }
 
-// Only a complete mode 29 can carry the extra PCI DMA request. Keep
-// the same initial layout and all execution requirements. The separate
-// one-shot grant stays with the PCI owner and is checked at submission.
+// Both DMA profiles require the complete execution path. Only 125
+// selects the wider inventory and the additional parked translation check.
 fn initial_profile(mode: u32) -> Option<u32> {
     match mode {
         0 | 1 | 3 | 5 | 13 | 29 => Some(mode),
-        61 => Some(29),
+        61 | 125 => Some(29),
         _ => None,
     }
 }
@@ -447,6 +497,8 @@ fn gp104_sm61_dma_initial_admission_requires_the_full_execution_profile() {
         assert_eq!(initial_profile(mode), valid.then_some(mode));
         assert_eq!(initial_profile(mode | 32), (mode == 29).then_some(29));
         assert_eq!(initial_profile(mode | 64), None);
+        assert_eq!(initial_profile(mode | 96), (mode == 29).then_some(29));
+        assert_eq!(initial_profile(mode | 128), None);
     }
     assert_eq!(initial_profile(u32::MAX), None);
 }
@@ -468,10 +520,13 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
     if pci.is_null() || pdev.is_null() || records.is_null() || scrubber.is_null() {
         return -19;
     }
+    let context = reserve_compute == 125;
     let Some(reserve_compute) = initial_profile(reserve_compute) else {
         return -22;
     };
-    let arena = if reserve_compute == 0 {
+    let arena = if context {
+        InitialArena::ContextPrefix
+    } else if reserve_compute == 0 {
         InitialArena::Control
     } else {
         InitialArena::ReserveCompute
@@ -560,12 +615,16 @@ pub(in super::super) fn exercise_initial(
     owner.pci = pci;
     owner.stage()?;
     let layout = owner.layout.as_ref().unwrap();
-    assert_eq!(layout.grant_range(), arena.span());
+    assert_eq!(layout.grant_range(), resident(arena).span());
+    assert_eq!(
+        owner.context.is_some(),
+        arena == InitialArena::ContextPrefix
+    );
     let mut real = MaybeUninit::uninit();
     let check = firmware::MaxqFirmware::init(&mut real);
     match arena {
         InitialArena::Control => check.preflight(layout.binding())?,
-        InitialArena::ReserveCompute => {
+        InitialArena::ReserveCompute | InitialArena::ContextPrefix => {
             assert_eq!(check.preflight(layout.binding()), Err(-116));
             check.preflight_transfer(layout)?;
         }
@@ -582,10 +641,10 @@ pub(in super::super) fn exercise_initial(
         let range = slot.extension_range(claim, held, false);
         match arena {
             InitialArena::Control => assert!(range.is_err()),
-            InitialArena::ReserveCompute => assert_eq!(
+            InitialArena::ReserveCompute | InitialArena::ContextPrefix => assert_eq!(
                 range.unwrap(),
                 Range {
-                    start: arena.span().start + USER_GRANULE,
+                    start: resident(arena).span().start + USER_GRANULE,
                     end: InitialArena::Control.span().start,
                 }
             ),

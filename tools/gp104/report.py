@@ -2347,6 +2347,7 @@ RM_CE_COPY_KEYS = tuple(range(0x740, 0x74c))
 RM_CE_INIT_KEYS = tuple(range(0x74c, 0x750))
 RM_SM61_KEYS = tuple(range(0x750, 0x760))
 RM_SM61_DMA_TAIL_KEYS = tuple(range(0x76a, 0x76e))
+RM_CONTEXT_PREFIX_KEYS = (0x76f, 0x770, 0x771)
 RM_SM61_DMA_KEYS = (*RM_SM61_KEYS, *RM_SM61_DMA_TAIL_KEYS)
 RM_SM61_DIAG_KEYS = tuple(range(0x760, 0x764))
 RM_MMU_FAULT_KEYS = tuple(range(0x764, 0x76a))
@@ -2902,7 +2903,16 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size, ce_cop
     # record. A malformed tail must never fall back to the VRAM verdict.
     # A legacy DMA capture says nothing about an invalidate with MASTER
     # enabled. The optional readback is valid only on the complete record.
+    has_prefix = internal[-len(RM_CONTEXT_PREFIX_KEYS):] == RM_CONTEXT_PREFIX_KEYS
+    if has_prefix:
+        internal = internal[:-len(RM_CONTEXT_PREFIX_KEYS)]
+        if tuple(values[k] for k in RM_CONTEXT_PREFIX_KEYS) != (0x1fda00, 0x1fe200, 8):
+            return None
+    if any(k in RM_CONTEXT_PREFIX_KEYS for k in (*keys, *internal)):
+        return None
     has_dma_ack = internal[-1:] == (0x76e,)
+    if has_prefix and not has_dma_ack:
+        return None
     if has_dma_ack:
         internal = internal[:-1]
     has_sm61_dma_stats = internal[-len(RM_SM61_DMA_KEYS):] == RM_SM61_DMA_KEYS
@@ -3050,6 +3060,12 @@ def rm_userd_observations(values, keys, *, stage, fifo_size, engine_size, ce_cop
             RM_SM61_DMA_OUTPUT_PFN=f"{values[0x76c]:#x}",
             RM_SM61_DMA_FLUSH_SAVED=f"{values[0x76d]:08x}",
             RM_SM61_DMA_TLB="ACQUITTE_SOUS_MASTER" if has_dma_ack else "NON_MESURE",
+        )
+    if has_prefix:
+        fields.update(
+            RM_PREFIXE_PRIVE_DEBUT=f"{values[0x76f] << 12:#x}",
+            RM_PREFIXE_PRIVE_FIN_EXCLUE=f"{values[0x770] << 12:#x}",
+            RM_PREFIXE_PRIVE_INVALIDATIONS="8/8",
         )
     if has_ce_stats:
         fields.update(
@@ -3410,6 +3426,8 @@ def rm_gr_cycle(rows, context, result, *, pfifo=False, execute=False):
             ack_pos = tail_pos + len(RM_SM61_DMA_TAIL_KEYS)
             if dma and len(rows) > ack_pos and rows[ack_pos].startswith("bringup note 4c52076e "):
                 observations = (*observations, 0x76e)
+                if len(rows) > ack_pos + 1 and rows[ack_pos+1].startswith("bringup note 4c52076f "):
+                    observations = (*observations, *RM_CONTEXT_PREFIX_KEYS)
     ce_copy = execute and (0x740 in observations)
     sm61 = execute and (0x750 in observations)
     sm61_dma = sm61 and (0x76a in observations)
@@ -3724,6 +3742,10 @@ def rm_runtime_verdict(read, lines, *, live=False, reserve_compute=False, test_e
     except ValueError:
         return result, False
     if reserve_compute:
+        if gr and gr.get("RM_PREFIXE_PRIVE_INVALIDATIONS") == "8/8":
+            if gr.get("RM_PREFIXE_PRIVE_FIN_EXCLUE") != f"{base:#x}":
+                return result, False
+            result["RM_RESERVATION_21MIO"] = "PASS"
         result.update(RM_RESERVATION_13MIO="PASS", RM_RESERVATION_DEBUT=f"{base:#x}",
                       RM_RESERVATION_FIN_EXCLUE=f"{end:#x}")
     if test_extension:

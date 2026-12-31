@@ -3274,6 +3274,23 @@ class RuntimeReport(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(observed["RM_SM61_DMA_TLB"], "ACQUITTE_SOUS_MASTER")
         self.assertEqual(observed["COHERENCE_CUDA"], "NON_MESUREE")
+        self.assertNotIn("RM_RESERVATION_21MIO", observed)
+        prefix = [restore_note(0x76f, 0x1fda00), restore_note(0x770, 0x1fe200),
+                  restore_note(0x771, 8)]
+        full = sm_notes() + dma_tail + ack
+        ctx, ok = self.pfifo_verdict(build(full + prefix), execute=True)
+        self.assertTrue(ok)
+        self.assertEqual(ctx["RM_RESERVATION_21MIO"], "PASS")
+        self.assertEqual(ctx["RM_PREFIXE_PRIVE_INVALIDATIONS"], "8/8")
+        self.assertEqual(ctx["RM_PREFIXE_PRIVE_DEBUT"], "0x1fda00000")
+        self.assertEqual(ctx["RM_PREFIXE_PRIVE_FIN_EXCLUE"], ctx["RM_RESERVATION_DEBUT"])
+        self.assertEqual(ctx["COHERENCE_CUDA"], "NON_MESUREE")
+        for bad in (prefix[:1], prefix[1:], prefix[::-1], prefix + prefix,
+                    [restore_note(0x76f, 0x1fda01)] + prefix[1:],
+                    [prefix[0], restore_note(0x770, 0x1fe201), prefix[2]],
+                    prefix[:2] + [restore_note(0x771, 7)]):
+            self.assertFalse(self.pfifo_verdict(build(full + bad), execute=True)[1])
+        self.assertFalse(self.pfifo_verdict(build(full[:-1] + prefix), execute=True)[1])
         for tail in (ack, dma_tail[:-1] + ack, ack + dma_tail, dma_tail + ack + ack,
                      dma_tail + [restore_note(0x76e, 0)], dma_tail + [restore_note(0x76e, 0x200020)]):
             with self.subTest(dma_ack=tail):

@@ -270,6 +270,7 @@ struct nv_rs_pci {
     bool gp104_execute;
     bool gp104_shared_active;
     bool gp104_dma_allowed;
+    bool gp104_context_prefix;
     bool gp104_dma_allocated;
     bool gp104_dma_master_active;
     bool gp104_dma_master_used;
@@ -2421,7 +2422,7 @@ int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out,
      * to a global parameter consulted by a later call. */
     if (initial_mode != 0 && initial_mode != 1 && initial_mode != 3 &&
         initial_mode != 5 && initial_mode != 13 && initial_mode != 29 &&
-        initial_mode != 61)
+        initial_mode != 61 && initial_mode != 125)
         return -EINVAL;
     if (!pdev || !gp104_pci_active(pdev) || !nv_rs_pci_is_primary_display(pdev))
         return -ENODEV;
@@ -2431,8 +2432,9 @@ int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out,
     error = gp104_config_bars_current(pdev) && !nv_rs_dma_pci_sample(pdev, &sample) ?
             nv_rs_pci_open_mode(pdev, out, NV_RS_GP104_RUNTIME) : -ESTALE;
     if (!error) {
-        (*out)->gp104_execute = (initial_mode == 29 || initial_mode == 61);
-        (*out)->gp104_dma_allowed = (initial_mode == 61);
+        (*out)->gp104_context_prefix = (initial_mode == 125);
+        (*out)->gp104_dma_allowed = (initial_mode == 61 || initial_mode == 125);
+        (*out)->gp104_execute = (initial_mode == 29 || (*out)->gp104_dma_allowed);
     }
     pci_cfg_access_unlock(pdev);
     return error;
@@ -3128,6 +3130,51 @@ int nv_rs_pci_gp104_private_dma_master(struct nv_rs_pci *p, bool enable)
         if (error)
             gp104_compute_finish_locked(p, false);
     }
+out:
+    mutex_unlock(&p->access);
+    return error;
+#endif
+}
+
+/* SD-34. The prefix belongs only to the initial 125 lease. The closing
+ * worker checks this boundary on both sides of each page-tree update.
+ * The existing drain is still required on failure. Never issue a PUT,
+ * enable MASTER or reopen a ticket here. */
+int nv_rs_pci_gp104_private_context_check(struct nv_rs_pci *p)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p;
+    return -EOPNOTSUPP;
+#else
+    int error = -EACCES;
+
+    if (!p)
+        return -EINVAL;
+    if (!mutex_trylock(&p->access))
+        return -EBUSY;
+    if (!p->gp104_context_prefix || !p->gp104_dma_allowed || !p->gp104_shared_active ||
+        !p->gp104_dma_context || !p->gp104_dma_allocated || !p->dma_module_pin ||
+        !p->gp104_dma_master_used || !p->gp104_dma_master_active ||
+        !gp104_execution_ticket_locked(p, true))
+        goto out;
+    /* Recheck task, actual PCI MASTER state, power, BARs and USERD. */
+    error = gp104_compute_boundary_locked(p);
+    if (error)
+        goto out;
+    if (!p->gp104_dma_domain || !gp104_dma_strict(p) ||
+        !p->gp104_dma_cpu[0] || !p->gp104_dma_addr[0] ||
+        (p->gp104_dma_addr[0] & 4095) || p->gp104_dma_addr[0] > U32_MAX ||
+        p->length < 0x800008 || !gp104_private_preempt_done(p) ||
+        readl(p->bar0 + 0x2630) != 0x7f || readl(p->bar0 + 0x2284) ||
+        readl(p->bar0 + 0x200) != 0x400071e1 ||
+        readl(p->bar0 + 0x2254) != 0x10000200 ||
+        readl(p->bar0 + 0x800000) || readl(p->bar0 + 0x800004) ||
+        readl(p->bar0 + 0x100c10) != (u32)(p->gp104_dma_addr[0] >> 8) ||
+        !gp104_private_preempt_done(p)) {
+        error = -ESTALE;
+        goto out;
+    }
+    error = gp104_compute_boundary_locked(p);
 out:
     mutex_unlock(&p->access);
     return error;

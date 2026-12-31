@@ -14,6 +14,9 @@ use nv_rs_core::{
     mmu::{v2_map::encode_v2_pte, vram::Range},
 };
 
+#[path = "context_prefix.rs"]
+mod context_prefix;
+
 const PUSH: u64 = FIFO_VA + RING_BYTES;
 pub(super) const END_LOW: u32 = (PUSH + 48) as u32;
 pub(super) const CE_COPY_END_LOW: u32 =
@@ -139,6 +142,7 @@ const PFB_NISO_FLUSH_SYSMEM_ADDR: u32 = 0x0010_0c10;
 
 #[derive(Clone, Copy)]
 struct Sm61Dma {
+    prefix_path: Option<[u64; 4]>,
     // The pinned private PDB captured while switching the two DMA PTEs.
     root: u64,
     flush_dma: u64,
@@ -280,6 +284,10 @@ pub(crate) mod mock_dma {
         pub(crate) fail_alloc: Option<i32>,
         pub(crate) fail_master_on: Option<i32>,
         pub(crate) fail_master_off: Option<i32>,
+        pub(crate) context: bool,
+        pub(crate) context_collision: bool,
+        pub(crate) context_checks: u32,
+        pub(crate) fail_context_check: u32,
         pub(crate) post_preempt_ctrl: Option<u32>,
         pub(crate) post_preempt_flush: Option<u32>,
         pub(crate) fail_free: Option<i32>,
@@ -299,6 +307,10 @@ pub(crate) mod mock_dma {
                 fail_alloc: None,
                 fail_master_on: None,
                 fail_master_off: None,
+                context: false,
+                context_collision: false,
+                context_checks: 0,
+                fail_context_check: 0,
                 post_preempt_ctrl: None,
                 post_preempt_flush: None,
                 fail_free: None,
@@ -539,6 +551,7 @@ impl Command {
             }
             let saved_flush = e.read_pri_register(PFB_NISO_FLUSH_SYSMEM_ADDR).ok_or(-5)?;
             Some(Sm61Dma {
+                prefix_path: p.context_base.map(|_| context_prefix::path(e)).transpose()?,
                 root: e.rm_default_pdb,
                 flush_dma: addrs[0],
                 input_dma: addrs[1],
@@ -680,7 +693,10 @@ impl Command {
         probe: &mut Probe,
     ) -> Result<(), i32> {
         let Some(d) = self.dma else { return Ok(()) };
-        let observed = d.invalidate_parked(e);
+        let observed = match probe.context_base {
+            Some(base) => context_prefix::exercise(e, &d, base, &mut probe.context_steps),
+            None => d.invalidate_parked(e),
+        };
         // Even a refused/ambiguous invalidate must attempt containment.
         // Never retire the pages on either error. The PCI owner checks
         // MASTER, the parked mask and zero entries again, then drains.

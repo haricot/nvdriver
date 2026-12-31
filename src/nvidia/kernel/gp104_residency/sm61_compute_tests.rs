@@ -541,6 +541,17 @@ fn sm61_dma_effect(io: &mut MockPramin, reg: u64, value: u32) {
             let st = s.borrow();
             assert!(st.master_active && st.allocated);
             io.mmu_ctrl_post_trigger_val = st.post_preempt_ctrl;
+            if st.context_collision {
+                // A late small-page alias in the fourth target slot.
+                let (slot, _) = LiveEngine::walk_v2_pte4k_with_slot_using(
+                    0x1_fe22_9000,
+                    gp104_private::FIFO_VA,
+                    |p| Ok(io.read64(p)),
+                )
+                .unwrap()
+                .unwrap();
+                io.write64(slot + 4 * 16, 2);
+            }
             if let Some(word) = st.post_preempt_flush {
                 io.sysmem_flush_addr = word;
             }
@@ -571,6 +582,9 @@ fn sm61_dma_cycle(
     p.execute = true;
     p.resident_end = true;
     p.sm61_dma = true;
+    if gp104_private::execute::mock_dma::STATE.with(|s| s.borrow().context) {
+        p.context_base = Some(0x1_fda0_0000);
+    }
     m.mock.with(|io| {
         sm61_init_regs(io);
         // MockPramin handles this register separately from the PFIFO callbacks.
@@ -652,6 +666,39 @@ fn sm61_dma_cycle(
             let st = s.borrow();
             assert!(st.allocated || st.fail_alloc.is_some());
             assert_eq!(st.free_calls, u32::from(cleared && st.fail_free.is_some()));
+            if st.context {
+                // Interrupt each boundary. Decode the actual words left in
+                // the pinned tree independently of the driver's PTE encoder.
+                // All four pages must coexist, then retire in order 2,3,4,1.
+                let masks = [0u32, 1, 3, 7, 15, 13, 9, 1, 0];
+                let idx = st.fail_context_check.saturating_sub(1) as usize / 2;
+                m.mock.with(|io| {
+                    let (slot, _) = LiveEngine::walk_v2_pte4k_with_slot_using(
+                        0x1_fe22_9000,
+                        gp104_private::FIFO_VA,
+                        |p| Ok(io.read64(p)),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    for i in 0..4 {
+                        let address = slot + (i + 1) * 16;
+                        let pte = io.read64(address - 8);
+                        let expected = 0x1fda_00c9 + i * 0x2_0000;
+                        assert_eq!(
+                            pte,
+                            if masks[idx] & (1 << i) != 0 {
+                                expected
+                            } else {
+                                0
+                            }
+                        );
+                        assert_eq!(
+                            io.read64(address),
+                            if st.context_collision && i == 3 { 2 } else { 0 }
+                        );
+                    }
+                });
+            }
         });
     }
     if failure.is_none() {
@@ -660,6 +707,73 @@ fn sm61_dma_cycle(
     }
     let writes = m.mock.with(|io| io.reg_writes.clone());
     (p, writes)
+}
+
+#[test]
+fn gp104_sm61_dma_context_prefix_only_when_parked() {
+    let (p, _) = sm61_dma_cycle(
+        true,
+        true,
+        |st| st.context = true,
+        |io, st| {
+            assert_eq!(st.context_checks, 17);
+            let (slot, _) = LiveEngine::walk_v2_pte4k_with_slot_using(
+                0x1_fe22_9000,
+                gp104_private::FIFO_VA,
+                |p| Ok(io.read64(p)),
+            )
+            .unwrap()
+            .unwrap();
+            for i in 1..=4 {
+                assert_eq!(io.read64(slot + i * 16 - 8), 0);
+                assert_eq!(io.read64(slot + i * 16), 0);
+            }
+            assert!(io.tlb_commands.len() >= 9);
+            for cmd in io.tlb_commands.iter().rev().take(9) {
+                assert_eq!(cmd.2, 0x8000_00c3);
+            }
+        },
+        None,
+    );
+    let mut notes = Vec::new();
+    p.report_fifo(|k, v| {
+        if (0x76e..=0x771).contains(&k) {
+            notes.push((k, v));
+        }
+    });
+    assert_eq!(
+        notes,
+        [
+            (0x76e, 0x200010),
+            (0x76f, 0x1fda00),
+            (0x770, 0x1fe200),
+            (0x771, 8)
+        ]
+    );
+}
+
+#[test]
+fn gp104_sm61_dma_context_prefix_pins_on_collision_or_lost_lease() {
+    for fail in 0..=17 {
+        let (p, _) = sm61_dma_cycle(
+            true,
+            true,
+            |st| {
+                st.context = true;
+                st.context_collision = fail == 0;
+                st.fail_context_check = fail;
+            },
+            |_, _| unreachable!(),
+            Some((32, -116)),
+        );
+        assert_eq!(p.context_steps, fail.saturating_sub(2) / 2);
+        assert!(p.dma_flush_after_ack.is_none());
+        gp104_private::execute::mock_dma::STATE.with(|s| {
+            let st = s.borrow();
+            assert!(st.allocated && !st.master_active);
+            assert_eq!((st.disable_calls, st.free_calls), (1, 0));
+        });
+    }
 }
 
 #[test]

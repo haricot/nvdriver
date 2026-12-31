@@ -88,19 +88,19 @@ impl Inventory<'_> {
     #[inline(never)]
     fn check_regions(&self) -> Result<Layout, i32> {
         let capacity = self.snapshot.capacity;
-        let layout = Layout::from_inventory(
+        let pending = Layout::from_inventory(
             capacity,
             self.owner,
             self.snapshot,
             self.protections,
             self.registers,
             self.request,
-        )
-        .map_err(|_| -22)?;
+        );
+        let layout = pending.as_ref().map_err(|_| -22)?;
         require_clear_wpr(&self.snapshot, self.protections)?;
         validate_regions(self.regions, &self.snapshot, capacity.addressable_bytes())?;
         self.verify_allocations()?;
-        Ok(layout)
+        Ok(layout.control_projection())
     }
 
     // Keep the projection in the caller's frame throughout the transaction.

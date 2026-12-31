@@ -26,6 +26,8 @@ use crate::{
 pub enum InitialArena {
     Control,
     ReserveCompute,
+    /// Separate cold reservation for a parked translation probe.
+    ContextPrefix,
 }
 
 impl InitialArena {
@@ -33,6 +35,7 @@ impl InitialArena {
         match self {
             Self::Control => MaxqAcrReservation::BOOT_BYTES,
             Self::ReserveCompute => Layout::RESIDENT_BYTES,
+            Self::ContextPrefix => Layout::RESIDENT_BYTES + (8 << 20),
         }
     }
 
@@ -381,8 +384,11 @@ mod tests {
         for (arena, limit) in [
             (InitialArena::Control, 0x1e14),
             (InitialArena::ReserveCompute, 0x1e0f),
+            (InitialArena::ContextPrefix, 0x1e07),
         ] {
-            for size in [0x1e00, 0x1e0e, 0x1e0f, 0x1e10, 0x1e13, 0x1e14, 0x1e15] {
+            for size in [
+                0x1e00, 0x1e06, 0x1e07, 0x1e08, 0x1e0e, 0x1e0f, 0x1e10, 0x1e13, 0x1e14, 0x1e15,
+            ] {
                 let mut inv = BootInventory::default();
                 inv.observe_surfaces(SURFACES).unwrap();
                 let mut snap = snapshot();

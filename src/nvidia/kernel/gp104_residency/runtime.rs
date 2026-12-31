@@ -25,6 +25,7 @@ use core::{
     ptr,
     sync::atomic::{AtomicBool, AtomicPtr, Ordering},
 };
+use nv_rs_core::gpu::gp104_compute::ContextPrefix;
 use nv_rs_core::gpu::gp104_fecs_lifecycle::retained::PmuRelease;
 use nv_rs_core::{
     fifo::load::gp104::window::handoff,
@@ -122,6 +123,7 @@ pub(crate) struct Runtime<'a, 'b> {
     pci: *mut c_void,
     transferred: Option<posted::Posted>,
     layout: Option<Layout>,
+    context: Option<ContextPrefix>,
     token: Option<Owner>,
     pin: Option<GpuLease>,
     parked: Option<handoff::Parked>,
@@ -155,6 +157,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             pci: ptr::null_mut(),
             transferred: None,
             layout: None,
+            context: None,
             token: None,
             pin: None,
             parked: None,
@@ -219,6 +222,10 @@ impl<'a, 'b> Runtime<'a, 'b> {
             Origin::Initial(survey) if survey.arena == initial::InitialArena::Control => {
                 self.firmware.preflight(layout.binding())?
             }
+            Origin::Initial(survey) if survey.arena == initial::InitialArena::ContextPrefix => {
+                self.stage_context(survey, layout)?;
+                return self.recheck_offer();
+            }
             // Same physical placement requirements. The cold issuer proves
             // its range under the scrub lease, never through an SD-33 loan.
             Origin::Initial(_) | Origin::Transfer(..) => {
@@ -229,6 +236,35 @@ impl<'a, 'b> Runtime<'a, 'b> {
         self.recheck_offer()
     }
 
+    // Keep the 21 MiB descriptor in the inventory. Project an independent
+    // resident view withholding the entire user prefix for ACR, GR and RM.
+    #[inline(never)]
+    fn stage_context(&mut self, survey: &initial::Survey, outer: &Layout) -> Result<(), i32> {
+        if self.context.is_some() || self.layout.is_some() || self.parked.is_some() {
+            return Err(-116);
+        }
+        let input = &*self.loan.inventory;
+        let (withheld, request) = survey.private_input(input)?;
+        let snapshot = initial::Survey::narrow(input, withheld);
+        let pending = Layout::from_inventory(
+            snapshot.capacity,
+            input.owner,
+            snapshot,
+            input.protections,
+            input.registers,
+            request,
+        );
+        let resident = pending.as_ref().map_err(|_| -116)?;
+        let pages = ContextPrefix::plan(outer, resident, input.regions).map_err(|_| -116)?;
+        if !pages.matches(resident, input.scratch) {
+            return Err(-116);
+        }
+        self.firmware.preflight_transfer(resident)?;
+        resident.retain_control(&mut self.layout);
+        self.context = Some(pages);
+        Ok(())
+    }
+
     fn generation(&self) -> Result<(), i32> {
         let layout = self.layout.as_ref().ok_or(-116)?;
         let id = self.loan.inventory.owner.id;
@@ -236,8 +272,26 @@ impl<'a, 'b> Runtime<'a, 'b> {
             Origin::Transfer(sender, _) => sender.check(id)?,
             Origin::Initial(survey) => survey.check(self.loan.inventory)?,
         };
-        if id != layout.binding().id || range != layout.grant_range() {
+        if id != layout.binding().id {
             return Err(-116);
+        }
+        match (&self.context, &self.loan.origin) {
+            (Some(pages), Origin::Initial(survey))
+                if survey.arena == initial::InitialArena::ContextPrefix =>
+            {
+                let i = &*self.loan.inventory;
+                // During the final handback the lists may have returned
+                // while the allocation table is still exclusively held.
+                let open =
+                    pages.matches_open(layout, i.regions) && pages.matches(layout, i.scratch);
+                let sealed =
+                    pages.matches(layout, i.regions) && pages.matches_open(layout, i.scratch);
+                if range != pages.grant_range() || !(sealed || (open && self.parked.is_none())) {
+                    return Err(-116);
+                }
+            }
+            (None, _) if range == layout.grant_range() => {}
+            _ => return Err(-116),
         }
         // While parked the mutable table holds the entire grant, including
         // the lower extension. The secure slot covers only its upper tail.
@@ -260,7 +314,17 @@ impl<'a, 'b> Runtime<'a, 'b> {
         if let Origin::Transfer(_, records) = self.loan.origin {
             records.verify(self.loan.inventory)?;
         }
-        if Some(self.loan.inventory.check_regions()?) != self.layout {
+        let pending = self.loan.inventory.check_regions();
+        let outer = pending.as_ref().map_err(|rc| *rc)?;
+        if let Some(pages) = &self.context {
+            let layout = self.layout.as_ref().ok_or(-116)?;
+            if !pages.matches_open(layout, self.loan.inventory.regions)
+                || outer.maxq_context_user_span(layout, self.loan.inventory.regions)
+                    != Some(pages.span())
+            {
+                return Err(-116);
+            }
+        } else if Some(outer) != self.layout.as_ref() {
             return Err(-116);
         }
         Ok(())
@@ -308,6 +372,11 @@ impl<'a, 'b> Runtime<'a, 'b> {
         // Keep both the whole grant and its original region table through
         // engine teardown. The secure claim uses the SAME residency slot.
         input.regions.exchange_regions(input.scratch);
+        if let Some(pages) = &mut self.context {
+            pages
+                .revalidate(self.layout.as_ref().ok_or(-116)?, input.regions)
+                .map_err(|_| -116)?;
+        }
         Ok(())
     }
 
@@ -393,6 +462,15 @@ impl<'a, 'b> Runtime<'a, 'b> {
         self.park_lists(lease, &mut guard)?;
         self.generation()?;
         let input = &*self.loan.inventory;
+        let private;
+        let (snapshot, request) = match self.loan.origin {
+            Origin::Initial(s) if self.context.is_some() => {
+                let (withheld, request) = s.private_input(input)?;
+                private = initial::Survey::narrow(input, withheld);
+                (&private, request)
+            }
+            _ => (&input.snapshot, input.request),
+        };
         // SAFETY: the exclusive table is installed and all seven lists
         // have been surrendered and physically parked under this guard.
         unsafe {
@@ -401,9 +479,9 @@ impl<'a, 'b> Runtime<'a, 'b> {
                 lease,
                 &mut guard,
                 input.owner,
-                &input.snapshot,
+                snapshot,
                 input.protections,
-                input.request,
+                request,
             )?
         };
         let layout = self.layout.as_ref().ok_or(-116)?;
@@ -415,7 +493,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
         if !layout.matches_claim(claim) {
             return Err(-116);
         }
-        if matches!(self.loan.origin, Origin::Initial(s) if s.arena == initial::InitialArena::ReserveCompute)
+        if matches!(self.loan.origin, Origin::Initial(s) if s.arena != initial::InitialArena::Control)
         {
             // SD-34. Only after parking and installing the exact claim.
             // Report half-open physical page bounds, never a DMA verdict.
@@ -623,7 +701,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
         probe: &mut Probe,
     ) -> Result<(), i32> {
         use crate::adapter_start::gp104_rm_note;
-        if !matches!(self.loan.origin, Origin::Initial(s) if s.arena == initial::InitialArena::ReserveCompute)
+        if !matches!(self.loan.origin, Origin::Initial(s) if s.arena != initial::InitialArena::Control)
             || self.extension.is_some()
             || !self.hold_gr
         {
@@ -726,6 +804,34 @@ impl<'a, 'b> Runtime<'a, 'b> {
         let mut drain = None;
         probe.execute = core::mem::take(&mut self.execute);
         #[cfg(not(test))]
+        {
+            unsafe extern "C" {
+                fn nv_rs_gp104_rm_context_prefix() -> bool;
+            }
+            // SAFETY: immutable module policy. The PCI ticket itself is
+            // checked under the adapter lock on both sides of each change.
+            if unsafe { nv_rs_gp104_rm_context_prefix() } != self.context.is_some() {
+                return Err(-116);
+            }
+        }
+        if let Some(pages) = self.context.as_mut() {
+            if !probe.execute || !probe.sm61_dma_enabled() || !lease.matches_pci(engine.pci) {
+                return Err(-116);
+            }
+            pages
+                .revalidate(held, self.loan.inventory.regions)
+                .map_err(|_| -116)?;
+            for i in 0..ContextPrefix::PAGES {
+                let page = pages.page(i).ok_or(-116)?;
+                if page.start != pages.span().start + (i as u64) * (2 << 20)
+                    || page.end != page.start + (2 << 20)
+                {
+                    return Err(-116);
+                }
+            }
+            probe.context_base = Some(pages.span().start);
+        }
+        #[cfg(not(test))]
         let dma = if probe.sm61_dma_enabled() {
             if !probe.execute || !lease.matches_pci(engine.pci) {
                 return Err(-116);
@@ -786,6 +892,11 @@ impl<'a, 'b> Runtime<'a, 'b> {
         }
         probe.step = Step::Generation;
         self.generation()?;
+        if self.context.is_some()
+            && (probe.context_steps != 8 || probe.dma_flush_after_ack.is_none())
+        {
+            return Err(-116);
+        }
         probe.step = Step::EraseGr;
         self.firmware
             .gr_firmware()
@@ -919,6 +1030,9 @@ impl<'a, 'b> Runtime<'a, 'b> {
             let input = &mut *self.loan.inventory;
             input.regions.exchange_regions(input.scratch);
             return Err(rc);
+        }
+        if let Some(pages) = &mut self.context {
+            pages.revoke();
         }
         self.secure = None;
         self.pin = None;
