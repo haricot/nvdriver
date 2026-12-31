@@ -376,30 +376,64 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                 nv_rs_test_userd_file(request.gpu, 0, 1);
                 assert!(!pool.userd_block_available(request.gpu, 0, 2));
                 assert!(!pool.userd_block_available(request.gpu, 1, 1));
-                let rc = table.channel_alloc(
-                    pool,
-                    &mut nv_rs_core::rmapi::memory::NoOs,
-                    &linked,
-                    &|_| Some(1),
-                    &mut channel::ChannelRequest {
-                        class: channel::CLASS_CHANNEL_PASCAL,
-                        client: CLIENT,
-                        handle: CHANNEL,
-                        parent: TSG,
-                        parent_is_group: true,
-                        va_mode: 2,
-                        gpu: request.gpu,
-                        admin: false,
-                        allow_sysmem_userd: false,
-                        owner: channel::IsolationId(1),
-                        userd_owner: channel::UserdFileOwner(1),
-                        params: &mut params,
-                        internal: &|_, _| {
-                            next.set(next.get() + 1);
-                            Some(next.get())
+                let alloc = |table: &mut gp104_private::Channels, pool: &mut LiveEnginePool| {
+                    let mut params = params;
+                    table.channel_alloc(
+                        pool,
+                        &mut nv_rs_core::rmapi::memory::NoOs,
+                        &linked,
+                        &|_| Some(1),
+                        &mut channel::ChannelRequest {
+                            class: channel::CLASS_CHANNEL_PASCAL,
+                            client: CLIENT,
+                            handle: CHANNEL,
+                            parent: TSG,
+                            parent_is_group: true,
+                            va_mode: 2,
+                            gpu: request.gpu,
+                            admin: false,
+                            allow_sysmem_userd: false,
+                            owner: channel::IsolationId(1),
+                            userd_owner: channel::UserdFileOwner(1),
+                            params: &mut params,
+                            internal: &|_, _| {
+                                next.set(next.get() + 1);
+                                Some(next.get())
+                            },
                         },
-                    },
-                );
+                    )
+                };
+                let addr = pool.by_gpu_mut(request.gpu).unwrap().vram_cursor - Bar1::PAGE;
+                for half in 0..2 {
+                    m.mock.with(|io| {
+                        // Skip both zeros from the initial instance clear.
+                        io.fail_write_phys = Some(addr + 0x208);
+                        io.skip_fail_write_hits = 2 + half;
+                    });
+                    let rc = alloc(table, pool);
+                    assert_eq!(rc, status::INVALID_STATE, "RAMIN limit half {half}");
+                    assert!(table.channel(CLIENT, CHANNEL).is_none());
+                    let engine = pool.by_gpu_mut(request.gpu).unwrap();
+                    assert_eq!(engine.free_blocks.as_slice(), &[addr]);
+                    m.mock.with(|io| {
+                        io.fail_write_phys = None;
+                        assert_eq!(io.skip_fail_write_hits, 0);
+                        assert_eq!(io.read64(addr + 0x200), 0);
+                    });
+                }
+                // Each barrier, including the final USERD unmap, must fail
+                // the allocation independently of the preceding writes.
+                for completed in 0..7 {
+                    m.mock.with(|io| io.fail_bus_flush_after = Some(io.bus_flushes + completed));
+                    let rc = alloc(table, pool);
+                    assert_eq!(rc, status::INVALID_STATE, "barrier {completed}");
+                    assert!(table.channel(CLIENT, CHANNEL).is_none());
+                    let engine = pool.by_gpu_mut(request.gpu).unwrap();
+                    assert_eq!(engine.pramin_depth, 0);
+                    assert_eq!(engine.free_blocks.as_slice(), &[addr]);
+                    m.mock.with(|io| io.fail_bus_flush_after = None);
+                }
+                let rc = alloc(table, pool);
                 assert_eq!(rc, status::OK);
                 let ch = table.channel(CLIENT, CHANNEL).unwrap();
                 assert_eq!((ch.space, ch.gpfifo, ch.entries), (SPACE, 0x2_0020_0000, 1024));
@@ -408,6 +442,8 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                 assert!(!ch.bound && !ch.enabled && !ch.on_runlist);
                 m.mock.with(|io| {
                     // Same UVM root and coherent sysmem target in the RAMIN image.
+                    assert_eq!(ch.instance.address, addr);
+                    assert_eq!(io.read64(addr + 0x208), VaSpace::DEVICE_DEFAULT.limit | 0xfff);
                     let pdb = io.read64(ch.instance.address + 0x200);
                     assert_eq!(pdb & !0xfff, root);
                     assert_eq!(pdb & 7, 6);

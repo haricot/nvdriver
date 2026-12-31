@@ -10657,18 +10657,38 @@ impl Engine for LiveEngine {
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
         if self.pramin_depth == 0 {
-            self.saved_pramin = self.rd32(PRAMIN_WIN_REG);
+            self.saved_pramin = if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+                let Some(saved) = self.read_pri_register(PRAMIN_WIN_REG as u32) else {
+                    return status::INVALID_STATE;
+                };
+                saved
+            } else {
+                self.rd32(PRAMIN_WIN_REG)
+            };
         }
         self.pramin_depth += 1;
         status::OK
     }
 
-    fn instance_end(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) {
-        self.flush_bus();
+    fn instance_end(&mut self, gpu: u32, instance: Instance, phase: Phase) {
+        let _ = self.instance_end_checked(gpu, instance, phase);
+    }
+
+    fn instance_end_checked(&mut self, gpu: u32, instance: Instance, _phase: Phase) -> NvStatus {
+        let rc = self.instance_flush_checked(gpu, instance);
         self.pramin_depth = self.pramin_depth.saturating_sub(1);
         if self.pramin_depth == 0 {
-            self.wr32(PRAMIN_WIN_REG, self.saved_pramin);
+            // Restore the outer window even if the barrier failed.
+            if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+                let restore = self.select_pramin_checked(self.saved_pramin);
+                if rc == status::OK {
+                    return restore.err().unwrap_or(status::OK);
+                }
+            } else {
+                self.wr32(PRAMIN_WIN_REG, self.saved_pramin);
+            }
         }
+        rc
     }
 
     fn instance_zero(
@@ -10710,6 +10730,18 @@ impl Engine for LiveEngine {
         offset: u32,
         value: u64,
     ) -> NvStatus {
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+            // RAMIN_ADR_LIMIT precedes both directory words. Do not install
+            // the PDB if either half of the limit failed to reach VRAM.
+            if offset > 0x1000 - 8 || !offset.is_multiple_of(4) {
+                return status::INVALID_ADDRESS;
+            }
+            return self.instance_write(
+                _gpu,
+                instance,
+                &[(offset, value as u32), (offset + 4, (value >> 32) as u32)],
+            );
+        }
         let base = instance.address + u64::from(offset);
         self.pramin_write32(base, value as u32);
         self.pramin_write32(base + 4, (value >> 32) as u32);
@@ -10718,6 +10750,15 @@ impl Engine for LiveEngine {
 
     fn instance_flush(&mut self, _gpu: u32, _instance: Instance) {
         self.flush_bus();
+    }
+
+    fn instance_flush_checked(&mut self, gpu: u32, instance: Instance) -> NvStatus {
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+            self.flush_bus_checked().err().unwrap_or(status::OK)
+        } else {
+            self.instance_flush(gpu, instance);
+            status::OK
+        }
     }
 
     fn instance_modify(
@@ -13480,6 +13521,13 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn instance_end_checked(&mut self, gpu: u32, instance: Instance, phase: Phase) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.instance_end_checked(gpu, instance, phase),
+            None => status::INVALID_STATE,
+        }
+    }
+
     fn instance_zero(&mut self, gpu: u32, instance: Instance, offset: u32, bytes: u32) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_zero(gpu, instance, offset, bytes),
@@ -13510,6 +13558,13 @@ impl Engine for LiveEnginePool {
     fn instance_flush(&mut self, gpu: u32, instance: Instance) {
         if let Some(e) = self.by_gpu_mut(gpu) {
             e.instance_flush(gpu, instance);
+        }
+    }
+
+    fn instance_flush_checked(&mut self, gpu: u32, instance: Instance) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.instance_flush_checked(gpu, instance),
+            None => status::INVALID_STATE,
         }
     }
 

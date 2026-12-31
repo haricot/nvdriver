@@ -392,6 +392,13 @@ pub trait Engine {
     /// End of a phase: the BAR2 unmap (and the flush the original ends the phase with).
     fn instance_end(&mut self, gpu: u32, instance: Instance, phase: Phase);
 
+    /// Always unmap, including on an earlier write failure. Providers with
+    /// fallible barriers or aperture restoration can report their status.
+    fn instance_end_checked(&mut self, gpu: u32, instance: Instance, phase: Phase) -> NvStatus {
+        self.instance_end(gpu, instance, phase);
+        status::OK
+    }
+
     /// Zeroes `bytes` bytes at `offset` of the mapped instance block (the first 0x200
     /// bytes before the RAMFC slots, `_nv028300rm`). Level 4.
     fn instance_zero(&mut self, gpu: u32, instance: Instance, offset: u32, bytes: u32) -> NvStatus;
@@ -413,6 +420,11 @@ pub trait Engine {
     /// block's aperture): once after the base directory words and once after each of the
     /// 64 subcontext entries. Level 4.
     fn instance_flush(&mut self, gpu: u32, instance: Instance);
+
+    fn instance_flush_checked(&mut self, gpu: u32, instance: Instance) -> NvStatus {
+        self.instance_flush(gpu, instance);
+        status::OK
+    }
 
     /// Read-modify-write of one word of the mapped instance block: `(word & !clear) |
     /// set`. Used for the VEID field of RAMFC word 0x218 (`_nv028017rm`), which lies
@@ -3434,9 +3446,12 @@ impl<A: RmAlloc> Table<A> {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }
-        engine.instance_end(gpu, instance, Phase::Directory);
+        let end = engine.instance_end_checked(gpu, instance, Phase::Directory);
         if result != status::OK {
             return Err(result);
+        }
+        if end != status::OK {
+            return Err(end);
         }
         // `_nv028300rm`.
         let policy = engine.ramfc_policy(gpu);
@@ -3465,9 +3480,12 @@ impl<A: RmAlloc> Table<A> {
                 apply(engine, gpu, instance, op)
             });
         }
-        engine.instance_end(gpu, instance, Phase::Ramfc);
+        let end = engine.instance_end_checked(gpu, instance, Phase::Ramfc);
         if result != status::OK {
             return Err(result);
+        }
+        if end != status::OK {
+            return Err(end);
         }
         // `_nv040419rm`: never skipped for USERD in video memory; integrated sysmem USERD has no
         // BAR2 window so zero its slot via the kernel mapping before scheduling.
@@ -3503,9 +3521,12 @@ impl<A: RmAlloc> Table<A> {
                 (0x0c, physical.userd_words[1]),
             ],
         );
-        engine.instance_end(gpu, instance, Phase::Userd);
+        let end = engine.instance_end_checked(gpu, instance, Phase::Userd);
         if result != status::OK {
             return Err(result);
+        }
+        if end != status::OK {
+            return Err(end);
         }
         if roots.is_empty() {
             Ok(None)
@@ -6004,10 +6025,7 @@ fn apply(engine: &mut dyn Engine, gpu: u32, instance: Instance, op: Op) -> NvSta
     match op {
         Op::Write(words) => engine.instance_write(gpu, instance, words),
         Op::Write64 { offset, value } => engine.instance_write64(gpu, instance, offset, value),
-        Op::Flush => {
-            engine.instance_flush(gpu, instance);
-            status::OK
-        }
+        Op::Flush => engine.instance_flush_checked(gpu, instance),
         Op::Modify { offset, clear, set } => {
             engine.instance_modify(gpu, instance, offset, clear, set)
         }
