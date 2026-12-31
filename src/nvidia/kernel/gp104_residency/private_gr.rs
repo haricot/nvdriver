@@ -252,13 +252,17 @@ pub(super) fn map_channel(
     handles: &Handles,
     probe: &mut Probe,
 ) -> Result<(), NvStatus> {
-    for &(va, span) in buffers
-        .globals
-        .iter()
-        .chain(core::iter::once(&buffers.group))
-    {
-        rm_ok(e.map_rm_default_vram(va, span.start, span.end - span.start, 0))?;
+    let globals = e.global_ctx_buffers_phys();
+    for (&(va, start, size), &(expected, span)) in globals.iter().zip(&buffers.globals) {
+        if va != expected || start != span.start || start.checked_add(size) != Some(span.end) {
+            return Err(status::INVALID_STATE);
+        }
     }
+    for (va, start, size) in globals {
+        rm_ok(e.map_rm_default_vram(va, start, size, 0))?;
+    }
+    let (va, span) = buffers.group;
+    rm_ok(e.map_rm_default_vram(va, span.start, span.end - span.start, 0))?;
     rm_ok(e.map_rm_default_vram(FIFO_VA, fifo, bytes, 0))?;
     probe.step = Step::Channel;
     alloc_channel(
@@ -964,7 +968,7 @@ pub(crate) fn cycle(
 ) -> Result<Observation, i32> {
     // Keep ownership and drop of the complete RM table in their own
     // stack frame. Only this call can borrow it and no handle escapes.
-    if e.gp104_private_execute {
+    if e.gp104_private_execute || e.gp104_globals != [(0, 0, 0); 3] {
         return Err(-116);
     }
     let mut table = Channels::new_in();
@@ -972,6 +976,9 @@ pub(crate) fn cycle(
     // The suspended-list profile and all later clients keep their own policy.
     e.gp104_private_execute = probe.execute;
     let result = with_table(e, &mut table, b, floor, saved, probe, &mut verify);
+    // Withdraw visibility even when the owner must retain the buffers
+    // in quarantine. No allocation is returned by clearing this metadata.
+    e.gp104_globals = [(0, 0, 0); 3];
     e.gp104_private_execute = false;
     result
 }
@@ -1022,6 +1029,11 @@ fn with_table(
     slot::check_parked_routes(e)?;
     // No writes below the internal floor. MAIN and globals are already
     // occupied by the saved FECS image and will be erased by its owner.
+    // The owner has just matched SavedGr to the live claim. Use those
+    // exact addresses for the whole TSG lifetime, including withdrawal.
+    e.gp104_globals = b
+        .saved_global_mappings(e.gr_ctx_vram, e.gr_ctx_sizes[0].size, floor)
+        .ok_or(-116)?;
     e.vram_floor = floor;
     e.vram_cursor = start;
     let handles = Handles::new();

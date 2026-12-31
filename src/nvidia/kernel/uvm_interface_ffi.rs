@@ -332,7 +332,7 @@ impl PageDirectoryBacking {
             recovery.retry(
                 |directory| update_rm_directory(client, handle, directory),
                 || if running {
-                    unsafe { rm::flush_gpu_tlb_checked(gpu, root.phys) }
+                    unsafe { rm::flush_gpu_tlb_for_root_checked(gpu, root) }
                 } else {
                     Ok(())
                 },
@@ -341,7 +341,7 @@ impl PageDirectoryBacking {
             if unsafe { rm::uvm_rm_space_handle(space_id, |_, _| true) }.is_some() {
                 return Err(status::INVALID_STATE);
             }
-            unsafe { rm::flush_gpu_tlb_checked(gpu, root.phys) }?;
+            unsafe { rm::flush_gpu_tlb_for_root_checked(gpu, root) }?;
         }
         Self::finish_gsp_recovery(space_id);
         Ok(())
@@ -1712,7 +1712,7 @@ unsafe fn set_duplicated_page_directory(
         );
         let st = if gsp {
             let (st, recovery) = GspRootRecovery::after_set(update, previous, || {
-                rmapi_node::flush_gpu_tlb_checked(gpu_id, root.phys)
+                rmapi_node::flush_gpu_tlb_for_root_checked(gpu_id, root)
             });
             if let Some(recovery) = recovery {
                 PageDirectoryBacking::defer_gsp_recovery(rm_space_id, root, recovery);
@@ -1722,7 +1722,7 @@ unsafe fn set_duplicated_page_directory(
         } else {
             let st = update.status();
             if st == NvStatus::OK && gpu_id != 0 {
-                if let Err(st) = rmapi_node::flush_gpu_tlb_checked(gpu_id, root.phys) {
+                if let Err(st) = rmapi_node::flush_gpu_tlb_for_root_checked(gpu_id, root) {
                     let _ = update_rm_directory(client, handle, previous);
                     return Err(st);
                 }

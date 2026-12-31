@@ -149,6 +149,58 @@ fn private_fixture() -> (
 }
 
 #[test]
+fn gp104_saved_globals_are_scoped_to_the_verified_channel() {
+    for fail in [false, true] {
+        let (mut m, b, floor, saved) = private_fixture();
+        let zero = [(0, 0, 0); 3];
+        let expected = b.globals.map(|(va, r)| (va, r.start, r.end - r.start));
+        assert_eq!(expected.map(|g| g.2), [0x3000, 0x20000, 0x410000]);
+        assert_eq!(m.engine.global_ctx_buffers_phys(), zero);
+        assert_eq!(m.engine.uvm_global_ctx_buffers_phys(), Err(status::INVALID_STATE));
+        let mut prepared = false;
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |e, point| {
+            if point == gp104_private::Boundary::Prepared {
+                prepared = true;
+                assert_eq!(e.global_ctx_buffers_phys(), expected);
+                assert_eq!(e.uvm_global_ctx_buffers_phys(), Err(status::INVALID_STATE));
+                if fail {
+                    return Err(-116);
+                }
+            }
+            if point == gp104_private::Boundary::Withdrawn {
+                assert_eq!(e.global_ctx_buffers_phys(), expected);
+            }
+            Ok(())
+        });
+        assert!(prepared);
+        assert_eq!(result.err(), fail.then_some(-116));
+        assert_eq!(m.engine.global_ctx_buffers_phys(), zero);
+    }
+}
+
+#[test]
+fn gp104_rejects_mismatched_global_handoff_before_group_allocation() {
+    for case in 0..6 {
+        let (mut m, mut b, floor, saved) = private_fixture();
+        let cursor = m.engine.vram_cursor;
+        match case {
+            0 => b.globals[0].0 += 4096,
+            1 => b.globals[1].1.start -= 4096,
+            2 => b.globals[2].1.end += 4096,
+            3 => b.globals[2].1.start = b.globals[2].1.end,
+            4 => b.group.1.start += 4096,
+            _ => b.methods.end -= 4096,
+        }
+        let mut probe = PrivateProbe::new();
+        let result = private_cycle(&mut m.engine, &b, floor, saved, &mut probe, |_, _| Ok(()));
+        assert_eq!(result.err(), Some(-116));
+        assert_eq!(m.engine.vram_cursor, cursor);
+        assert_eq!(m.engine.global_ctx_buffers_phys(), [(0, 0, 0); 3]);
+    }
+}
+
+#[test]
 fn gp104_resident_private_cycle() {
     let (mut m, b, floor, saved) = private_fixture();
     let old = m.engine.vram_cursor;

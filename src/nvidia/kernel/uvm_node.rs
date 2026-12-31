@@ -11,6 +11,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::gpu_slots::GpuSlots;
+use nv_rs_core::uvm::interface_dispatch::UvmPageDirectoryRoot;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Split2m, Unmap4k, Write2m, Write4k};
 use nv_rs_core::uvm::range_cursor::RangeCursor;
@@ -733,6 +734,15 @@ impl SysmemPageTree {
 
     fn root_vid(&self) -> bool {
         self.pages.as_slice().first().is_some_and(PtPage::vid)
+    }
+
+    /// The root allocation determines its aperture even if lower tables fell
+    /// back to system memory or the mapped data lives in a different aperture.
+    fn tlb_root(&self) -> UvmPageDirectoryRoot {
+        UvmPageDirectoryRoot {
+            phys: self.root_phys,
+            vidmem: self.root_vid(),
+        }
     }
 
     /// The GPU VA space's name in `uvm_r620`'s instance table: the root's address and aperture.
@@ -2256,11 +2266,11 @@ impl SysmemPageTree {
                 .with(core::cell::Cell::get)
                 .or_else(tests::tlb_invalidate_result)
                 .unwrap_or_else(|| unsafe {
-                    rmapi_node::flush_gpu_tlb_completed(self.gpu_id, self.root_phys)
+                    rmapi_node::flush_gpu_tlb_completed(self.gpu_id, self.tlb_root())
                 })
         };
         #[cfg(not(test))]
-        let ok = unsafe { rmapi_node::flush_gpu_tlb_completed(self.gpu_id, self.root_phys) };
+        let ok = unsafe { rmapi_node::flush_gpu_tlb_completed(self.gpu_id, self.tlb_root()) };
         if ok {
             self.clear_all_pending_splits();
             self.tlb_rollback_pending = false;
@@ -2284,17 +2294,21 @@ impl SysmemPageTree {
     }
 
     fn flush_tlb_checked(&mut self) -> Result<(), NvStatus> {
+        // SAFETY: the tree update and any rollback run under the RM API lock.
+        let invalidate = || unsafe {
+            rmapi_node::flush_gpu_tlb_for_root_checked(self.gpu_id, self.tlb_root())
+        };
         #[cfg(test)]
         let res = {
             tests::run_tlb_invalidate_hook();
             match tests::tlb_invalidate_result() {
                 Some(true) => Ok(()),
                 Some(false) => Err(nv_rs_core::rmapi::status::TIMEOUT),
-                None => unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) },
+                None => invalidate(),
             }
         };
         #[cfg(not(test))]
-        let res = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
+        let res = invalidate();
         if res.is_ok() {
             self.clear_all_pending_splits();
             self.tlb_rollback_pending = false;
@@ -3003,6 +3017,37 @@ fn map_peer_bar1(
 /// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
 /// On OOM, unmaps every page mapped during this attempt and returns `false` so
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry.
+// Do not promote the instance until the MMU has acknowledged the root
+// containing these mappings. On timeout, remove this batch and require
+// a confirmed rollback invalidate before admitting any further operation.
+#[inline(never)]
+fn install_global_ctx_buffers(
+    tree: &mut SysmemPageTree,
+    globals: &[(u64, u64, u64); 3],
+) -> Result<(), NvStatus> {
+    if !map_global_ctx_buffers(tree, globals) {
+        if tree.flush_tlb_checked().is_err() {
+            tree.tlb_rollback_pending = true;
+        }
+        return Err(status::NO_MEMORY);
+    }
+    if let Err(st) = tree.flush_tlb_checked() {
+        for &(va, phys, size) in globals {
+            if va != 0 && phys != 0 {
+                for page in 0..size / PAGE_4K {
+                    tree.unmap_page_4k(va + page * PAGE_4K);
+                }
+            }
+        }
+        if tree.flush_tlb_checked().is_err() {
+            tree.tlb_rollback_pending = true;
+        }
+        return Err(st);
+    }
+    tree.globals_mapped = true;
+    Ok(())
+}
+
 #[inline(never)]
 fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
@@ -4296,7 +4341,9 @@ impl Backend for KernelUvmBackend {
                     for j in 0..i {
                         tree.unmap_page_4k(va + j * PAGE_4K);
                     }
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    if tree.flush_tlb_checked().is_err() {
+                        tree.tlb_rollback_pending = true;
+                    }
                 }
                 return Ok(status::NO_MEMORY);
             }
@@ -4379,18 +4426,18 @@ impl Backend for KernelUvmBackend {
             // promoting the channel context so OOM leaves channel state untouched and
             // fails the current bind while preserving retry on a later bind.
             if !resources.is_empty() && !tree.globals_mapped {
-                let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-                if !map_global_ctx_buffers(tree, &globals) {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-                    return Ok(status::NO_MEMORY);
+                let globals = match unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) } {
+                    Ok(globals) => globals,
+                    Err(st) => return Ok(st),
+                };
+                if let Err(st) = install_global_ctx_buffers(tree, &globals) {
+                    return Ok(st);
                 }
-                tree.globals_mapped = true;
             }
         }
-        let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
-        if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-        }
+        // Channel resources have their own checked flush before bind.
+        // No new PTEs are installed by the instance block promotion.
+        let (st, _) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
         Ok(st)
     }
 
@@ -7230,6 +7277,31 @@ mod tests {
     }
 
     #[test]
+    fn tlb_root_keeps_the_allocation_aperture_for_overlapping_addresses() {
+        const GPU: u32 = 7;
+        let mut pools = SemaphorePoolTable::new();
+        let mut sys = tree_with_root(GPU);
+        let _vid = fake_vid_mem::install(GPU, 1, 8);
+        let mut vid = tree_with_root(GPU);
+        // Model a DMA address numerically equal to the FB address. The host
+        // allocator needs its original address back before the table is freed.
+        let dma = sys.root_phys;
+        let phys = vid.root_phys;
+        sys.root_phys = phys;
+        sys.pages.as_mut_slice()[0].phys = phys;
+        assert_eq!(sys.tlb_root(), UvmPageDirectoryRoot { phys, vidmem: false });
+        assert_eq!(vid.tlb_root(), UvmPageDirectoryRoot { phys, vidmem: true });
+        sys.pages.as_mut_slice()[0].phys = dma;
+        sys.root_phys = dma;
+        unsafe {
+            with_rmapi_lock(|| {
+                sys.destroy(&mut pools);
+                vid.destroy(&mut pools);
+            })
+        };
+    }
+
+    #[test]
     fn video_memory_page_tables_fall_back_to_system_memory_at_half_the_area() {
         const GPU: u32 = 7;
         let _vid = fake_vid_mem::install(GPU, 1, 8);
@@ -7243,6 +7315,7 @@ mod tests {
         // Root and the next three tables fill half the area; the PTE table is the fallback.
         let vid: std::vec::Vec<bool> = tree.pages.iter().map(PtPage::vid).collect();
         assert_eq!(vid, [true, true, true, true, false]);
+        assert_eq!(tree.tlb_root(), UvmPageDirectoryRoot { phys: fake_vid_mem::BASE, vidmem: true });
         let mut links = 0;
         for parent in 0..tree.pages.len() {
             for (slot, &child) in tree.children(parent).iter().enumerate().filter(|(_, child)| **child != 0) {
@@ -8295,6 +8368,36 @@ mod tests {
         tree.active = true;
         tree.destroy(&mut pools);
         pools.pools.clear_and_free();
+    }
+
+    #[cfg(all(feature = "host", not(nv_rs_edu_guest)))]
+    #[test]
+    fn external_map_without_engine_rolls_back_and_blocks_tree_reuse() {
+        let _engines = rmapi_node::lock_test_engine_pool();
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(0x100);
+        let va = PAGE_4K;
+        assert_eq!(tlb_invalidate_result(), None);
+        let missing = nv_rs_core::rmapi::status::INVALID_STATE;
+        unsafe {
+            with_rmapi_lock(|| {
+                assert!(tree.map_page_4k(va, 0x40_0000, false, Protection::ReadWriteAtomic, false));
+                assert_ne!(read_pte(&tree, va), 0);
+                let root = tree.tlb_root();
+                assert!(!root.vidmem);
+                assert_ne!(root.phys, 0);
+                // Both the commit and rollback use the real, empty engine pool.
+                let st = finish_or_rollback_external_map(&mut tree, va, PAGE_4K, None);
+                assert_eq!(st, missing);
+                assert_eq!(read_pte(&tree, va), 0);
+                assert_eq!(tree.tlb_root(), root);
+                assert!(tree.tlb_rollback_pending);
+                assert!(!tree.invalidate_for_split());
+                assert_eq!(tree.ensure_ready(), Err(missing));
+                assert!(tree.is_quarantined());
+                tree.destroy(&mut pools);
+            })
+        };
     }
 
     #[test]
@@ -11726,6 +11829,34 @@ mod tests {
         assert_eq!(tree.deferred_external_pins.len(), 32);
         assert_eq!(tree.deferred_external_pins.cap(), cap);
         tree.deferred_external_pins.clear_and_free();
+    }
+
+    #[test]
+    fn global_ctx_requires_completion_before_promotion_and_after_rollback() {
+        use nv_rs_core::rmapi::status::TIMEOUT;
+        let mut tree = tree_with_root(7);
+        let mut pools = SemaphorePoolTable::new();
+        let globals = [
+            (0x1000_0000, 0x2000_0000, PAGE_4K),
+            (0x1000_1000, 0x2000_1000, PAGE_4K),
+            (0x1000_2000, 0x2000_2000, PAGE_4K),
+        ];
+        {
+            let _fail = TlbInvalidateGuard::fails();
+            assert_eq!(install_global_ctx_buffers(&mut tree, &globals), Err(TIMEOUT));
+            assert!(!tree.globals_mapped);
+            for (va, _, _) in globals {
+                assert_eq!(read_pte(&tree, va), 0);
+            }
+            assert!(tree.tlb_rollback_pending);
+            assert_eq!(tree.ensure_ready(), Err(TIMEOUT));
+        }
+        let _ok = TlbInvalidateGuard::completes();
+        assert_eq!(tree.ensure_ready(), Ok(()));
+        assert_eq!(install_global_ctx_buffers(&mut tree, &globals), Ok(()));
+        assert!(tree.globals_mapped);
+        assert!(!tree.tlb_rollback_pending);
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
 
     #[test]

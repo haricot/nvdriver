@@ -7559,3 +7559,122 @@ fn rm_group_id_allocation_skips_reserved_tsg_range() {
     assert_eq!(allocated[(BASE + 1) as usize], END + 1);
     assert!(allocated.iter().all(|id| !(BASE..END).contains(id)));
 }
+
+// CPU-only. Exercise the GP104 channel object graph with the project's
+// RecordingEngine. Only the topology/order are from the filtered record.
+// Addresses, handles, engine selectors and binding inputs are test vectors.
+#[test]
+fn gp104_context_lifecycle() {
+    use crate::rmapi::providers::class_db::DisplayFuse;
+    use crate::rmapi::providers::kernel_ce::CeMapping;
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1be0_10de, 0x1bf0_1043, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    facts.swept = true;
+    facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 0 });
+    facts.ce = gpu::CeState::Loaded(CeMapping::default_for_arch([0x130, 4, 0xa1]).unwrap());
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    let client = world.client;
+    world.populate(client);
+    let obj = |n: u32| 0x5c00_0100 + n;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut children = Vec::new();
+    world.compute_group(TSG, SHARE);
+    for i in 0..8 {
+        let ch = obj(3 + i * 3);
+        let mut p = ChannelParams::workload(i as u64, NOTIFIER, SHARE);
+        p.userd = 0;
+        p.userd_offset = 0;
+        assert_eq!(
+            world
+                .alloc(TSG, ch, channel::CLASS_CHANNEL_PASCAL, &p.bytes())
+                .0,
+            0
+        );
+        assert!(ids.insert(world.id(ch)));
+        assert_eq!(
+            world
+                .alloc(ch, ch + 1, channel::CLASS_COMPUTE_PASCAL_B, &[0; 16])
+                .0,
+            0
+        );
+        assert_eq!(
+            world
+                .alloc(ch, ch + 2, channel::CLASS_COPY_PASCAL_A, &copy_params(0, 0))
+                .0,
+            0
+        );
+        children.push(ch);
+    }
+    // Same prerequisite as schedule_needs_bound_graphics_channels. The
+    // test double supplies binding state, never a FECS execution result.
+    assert_eq!(
+        world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INVALID_STATE.0
+    );
+    for &ch in &children {
+        assert!(world
+            .node
+            .classes
+            .channels
+            .set_context_bound(client, ch, true));
+    }
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    for batch in 0..2 {
+        let mut direct = Vec::new();
+        for j in 0..4 {
+            let n = batch * 4 + j;
+            let ch = obj(27 + 2 * n);
+            let mut p = ChannelParams::workload(8 + n as u64, NOTIFIER, 0);
+            p.space = SPACE;
+            p.userd = 0;
+            p.userd_offset = 0;
+            assert_eq!(
+                world
+                    .alloc(DEVICE, ch, channel::CLASS_CHANNEL_PASCAL, &p.bytes())
+                    .0,
+                0
+            );
+            assert!(ids.insert(world.id(ch)));
+            assert_eq!(
+                world
+                    .alloc(
+                        ch,
+                        ch + 1,
+                        channel::CLASS_COPY_PASCAL_A,
+                        &copy_params(0, 2 + batch)
+                    )
+                    .0,
+                0
+            );
+            direct.push(ch);
+        }
+        for ch in direct {
+            assert_eq!(
+                world
+                    .control(ch, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
+                    .0,
+                0
+            );
+        }
+    }
+    assert_eq!(ids.len(), 16);
+    for ch in children {
+        for handle in [ch + 1, ch + 2, ch] {
+            assert_eq!(world.free(handle), 0);
+        }
+    }
+    assert_eq!(world.free(SHARE), 0);
+    assert_eq!(world.free(TSG), 0);
+    for n in 0..8 {
+        let ch = obj(27 + 2 * n);
+        assert_eq!(world.free(ch + 1), 0);
+        assert_eq!(world.free(ch), 0);
+    }
+    let table = &world.node.classes.channels;
+    assert!(table.group(client, TSG).is_none());
+    for id in 3..=42 {
+        assert!(table.channel(client, obj(id)).is_none());
+        assert!(table.object(client, obj(id)).is_none());
+    }
+}

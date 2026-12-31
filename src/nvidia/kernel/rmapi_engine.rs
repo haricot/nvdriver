@@ -1624,6 +1624,8 @@ pub struct LiveEngine {
     gp104_vpr: Option<gp104_vpr::State>,
     // Scoped to the exclusive closing worker's single, never-exported RM table.
     gp104_private_execute: bool,
+    // Visible only between a checked FECS save and withdrawal of its channel.
+    gp104_globals: [(u64, u64, u64); 3],
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
@@ -1908,6 +1910,7 @@ impl LiveEngine {
             pascal_userd_bar1: None,
             gp104_vpr: None,
             gp104_private_execute: false,
+            gp104_globals: [(0, 0, 0); 3],
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_cursor_init: 0x7_fd00_0000,
@@ -6029,7 +6032,7 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || pde3 == 0 {
             return Err(status::INVALID_STATE);
         }
-        let globals = self.global_ctx_buffers_phys();
+        let globals = self.uvm_global_ctx_buffers_phys()?;
         let ranges = globals.map(|(va, phys, size)| (va, if phys == 0 { 0 } else { size / mmu_v2::PAGE_4K }));
         let pages = ranges.iter().map(|&(_, count)| count).sum::<u64>() as usize;
         if pages == 0 {
@@ -7482,7 +7485,20 @@ impl LiveEngine {
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
-    pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
+    pub(crate) fn uvm_global_ctx_buffers_phys(&self) -> Result<[(u64, u64, u64); 3], NvStatus> {
+        // The only GP104 GR grant is private. Neither an empty set nor
+        // the control channel's saved image is a UVM allocation. In
+        // particular the FECS byte count does not own its last full page.
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(self.global_ctx_buffers_phys())
+    }
+
+    fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
+            return if self.active { self.gp104_globals } else { [(0, 0, 0); 3] };
+        }
         let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
         [
             (
@@ -7612,6 +7628,7 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn deactivate(&mut self) -> bool {
+        self.gp104_globals = [(0, 0, 0); 3];
         self.gp104_vpr = None;
         self.gp104_runlist_base = 0;
         if self.active {
@@ -8060,7 +8077,7 @@ impl LiveEngine {
     }
 
     #[inline(never)]
-    fn flush_tlb_for_root_checked(&mut self, pdb: UvmPageDirectoryRoot) -> Result<(), NvStatus> {
+    pub(crate) fn flush_tlb_for_root_checked(&mut self, pdb: UvmPageDirectoryRoot) -> Result<(), NvStatus> {
         let pdb_phys = pdb.phys;
         if !self.active || self.pci.is_null() || pdb_phys == 0 {
             return Err(status::INVALID_STATE);
@@ -8934,6 +8951,7 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_count = 2;
+        self.gp104_globals = [(0, 0, 0); 3];
         self.gr_ctx_vram = 0;
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;

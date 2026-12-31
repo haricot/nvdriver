@@ -391,6 +391,51 @@ struct ResidentGr {
 }
 
 impl Buffers {
+    /// Reconstruct the global mappings carried by the saved GP104 image.
+    /// The caller holds the FECS claim. A MAIN reservation alone says nothing
+    /// about which buffers were programmed, or whether the image was saved.
+    #[inline(never)]
+    pub fn saved_global_mappings(
+        &self,
+        main: u64,
+        main_bytes: u64,
+        floor: u64,
+    ) -> Option<[(u64, u64, u64); 3]> {
+        let [(bundle_va, bundle), (pool_va, pool), (attrib_va, attrib)] = self.globals;
+        let page = Bar1::PAGE;
+        let attr_size = attrib.end.checked_sub(attrib.start)?;
+        let rounded = main_bytes.checked_add(page - 1)? & !(page - 1);
+        if floor == 0
+            || self.group.0 != gr::GOLDEN_CTX_VA
+            || bundle_va != gr::GOLDEN_BUNDLE_VA
+            || pool_va != gr::GOLDEN_PAGEPOOL_VA
+            || attrib_va != gr::GOLDEN_ATTRIB_VA
+            || rounded == 0
+            || rounded > bundle_va - self.group.0
+            || self.group.1.start < floor
+            || self.group.1.end.checked_sub(self.group.1.start)? != rounded
+            || self.group.1.end != self.methods.start
+            || self.methods.end.checked_sub(self.methods.start)?
+                != crate::rmapi::channel::RUNQUEUES as u64 * page
+            || self.methods.end != attrib.start
+            || attr_size == 0
+            || attr_size > gr::GOLDEN_MAX_ATTRIB_ALLOC
+            || attrib.end != pool.start
+            || pool.end.checked_sub(pool.start)? != u64::from(gr::GOLDEN_PAGEPOOL_BYTES)
+            || pool.end != bundle.start
+            || bundle.end.checked_sub(bundle.start)? != u64::from(gr::GOLDEN_BUNDLE_BYTES)
+            || bundle.end != main
+            || (main | attrib.start | floor) & (page - 1) != 0
+        {
+            return None;
+        }
+        Some([
+            (bundle_va, bundle.start, bundle.end - bundle.start),
+            (pool_va, pool.start, pool.end - pool.start),
+            (attrib_va, attrib.start, attr_size),
+        ])
+    }
+
     /// Private control has no launch queue. Verify the copied image, its
     /// four bindings and an empty two-page Pascal GPFIFO in the internal heap.
     /// The caller checks the exact allocation order under the live lock.

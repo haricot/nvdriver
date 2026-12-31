@@ -661,6 +661,9 @@ impl<'op, 'slot, 'io> Model<'op, 'slot, 'io> {
         let table = &mut self.channels;
         let mut probe = gp104_private::Probe::new();
         let handles = gp104_private::Handles::new();
+        e.gp104_globals = buffers
+            .saved_global_mappings(e.gr_ctx_vram, e.gr_ctx_sizes[0].size, e.vram_floor)
+            .ok_or(status::INVALID_STATE)?;
         let (phys, size) = gp104_private::create_group(e, table, &buffers, &handles)?;
         let group = table.group(CLIENT, TSG).unwrap();
         assert_eq!((phys, size), (buffers.group.1.start, u64::from(MAIN)));

@@ -252,6 +252,63 @@ impl Trial {
 }
 
 #[test]
+fn maxq_control_frame_is_inside_resident_attrib_and_cannot_back_a_2m_video_request() {
+    use crate::rmapi::{memory, status};
+
+    let mut t = Trial::start();
+    t.bind().unwrap();
+    let fecs = t.fw.discovery().unwrap();
+    let verified = t.claim.legacy_layout().unwrap();
+    let control = t
+        .layout
+        .maxq_control_layout(verified, fecs.allocations())
+        .unwrap();
+    let buffers = t
+        .layout
+        .control_buffers(fecs, t.fw.live_attrib_bytes().unwrap())
+        .unwrap();
+    let attrib = buffers.globals[2].1;
+    let frame = memory::VideoRegion {
+        base: control.user_base(),
+        last: control.user_last(),
+    };
+    // The boot projection moves the held frame up into the live GR allocation.
+    assert_eq!(verified.user_base(), 0x1_fe20_0000);
+    assert_eq!(frame.base, 0x1_fe70_0000);
+    assert_eq!(frame.last - frame.base + 1, 64 << 10);
+    assert_eq!(attrib.start, ATTRIB);
+    assert!(attrib.start <= frame.base && frame.last < attrib.end);
+
+    // Class 0x40, 2 MiB size and alignment, noncontiguous fallback allowed.
+    let mut block = [0u8; memory::PARAMS];
+    block[..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    block[8..12].copy_from_slice(&0x1_c101u32.to_le_bytes());
+    block[24..28].copy_from_slice(&0x1800_0000u32.to_le_bytes());
+    block[64..72].copy_from_slice(&memory::PAGE_2M.to_le_bytes());
+    block[72..80].copy_from_slice(&memory::PAGE_2M.to_le_bytes());
+    let gpu = fecs.id().gpu_id;
+    let mut table: memory::Table = memory::Table::new();
+    assert!(table.hold_video(gpu));
+    assert_eq!(
+        table.video_alloc(gpu, &mut block, &frame),
+        Err(status::INSUFFICIENT_RESOURCES)
+    );
+    // Check geometry independently of the hold, without lifting it. The same
+    // request fits an empty, aligned 2 MiB region in the allocator model.
+    assert_eq!(
+        memory::video_sorted(&mut block, &frame, &[]),
+        Err(status::NO_MEMORY)
+    );
+    let empty = memory::VideoRegion {
+        base: 0,
+        last: memory::PAGE_2M - 1,
+    };
+    let grant = memory::video_sorted(&mut block, &empty, &[]).unwrap();
+    assert_eq!((grant.offset, grant.size), (0, memory::PAGE_2M));
+    t.retire().unwrap();
+}
+
+#[test]
 fn live_gr_spans_the_client_and_retires_before_the_firmware() {
     let mut t = Trial::start();
     t.io.sim.bar0_window = 0x8400_0042;

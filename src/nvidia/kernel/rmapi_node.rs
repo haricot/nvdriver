@@ -2699,8 +2699,12 @@ pub(crate) unsafe fn lookup_channel(
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
         let (ctx_vram, ctx_size) = if info.runlist == 0 {
+            if node.classes.memory.video_held(info.gpu) {
+                return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+            }
             match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
                 Some(eng) => {
+                    eng.uvm_global_ctx_buffers_phys()?;
                     eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
                 }
                 None => (0, 0),
@@ -2755,11 +2759,13 @@ pub(crate) unsafe fn uvm_unpin_channel(retained: u64) {
 /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
 /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3] {
+pub(crate) unsafe fn global_ctx_buffers_phys(
+    gpu_id: u32,
+) -> Result<[(u64, u64, u64); 3], nv_rs_abi::NvStatus> {
     unsafe {
         (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
-            .map_or([(0, 0, 0); 3], |eng| eng.global_ctx_buffers_phys())
+            .map_or(Ok([(0, 0, 0); 3]), |eng| eng.uvm_global_ctx_buffers_phys())
     }
 }
 
@@ -2797,10 +2803,13 @@ pub(crate) unsafe fn bind_channel_context(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return (nv_rs_core::rmapi::status::INVALID_CHANNEL, 0);
         };
-        node.classes
-            .channels
-            .set_context_bound(client, handle, true);
+        if info.runlist == 0 && node.classes.memory.video_held(info.gpu) {
+            return (nv_rs_core::rmapi::status::INVALID_STATE, info.gpu);
+        }
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
+            if info.runlist == 0 && let Err(st) = eng.uvm_global_ctx_buffers_phys() {
+                return (st, info.gpu);
+            }
             if eng.active && !resources.is_empty() {
                 use nv_rs_core::rmapi::channel::{Engine, PromoteEntry};
                 let mut entries = [PromoteEntry {
@@ -2825,9 +2834,12 @@ pub(crate) unsafe fn bind_channel_context(
                     info.instance,
                     &entries[..count],
                 );
-                return (st, info.gpu);
+                if st != nv_rs_core::rmapi::status::OK {
+                    return (st, info.gpu);
+                }
             }
         }
+        node.classes.channels.set_context_bound(client, handle, true);
         (nv_rs_core::rmapi::status::OK, info.gpu)
     }
 }
@@ -4540,6 +4552,27 @@ pub(crate) unsafe fn flush_gpu_tlb_checked(
     }
 }
 
+/// Checked invalidate for an owned page tree. Preserve the root aperture even when
+/// a system DMA address lies in the same numeric range as a VRAM page. Caller
+/// holds `nv_rs_rmapi_lock` with no active borrow of `LIVE_ENGINES`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn flush_gpu_tlb_for_root_checked(
+    gpu_id: u32,
+    root: UvmPageDirectoryRoot,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    use nv_rs_core::rmapi::status;
+
+    match crate::gsp_route::ga10x_flush(gpu_id) {
+        Some(true) => Ok(()),
+        Some(false) => Err(status::TIMEOUT),
+        None => unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) }
+            .by_gpu_mut(gpu_id)
+            .ok_or(status::INVALID_STATE)?
+            .flush_tlb_for_root_checked(root),
+    }
+}
+
 /// Evicts GPU L2 system-memory lines for a pre-GSP GPU (`gpu_id`) before mapping GPU-cacheable
 /// external system memory (`nvUvmInterfaceGetExternalAllocPtes` -> `_nv046777rm` -> `_nv041642rm`
 /// -> `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_EVICT)` on Maxwell–Volta). Returns `Ok(())`
@@ -4571,19 +4604,15 @@ pub(crate) unsafe fn evict_sysmem_from_l2(_gpu_id: u32) -> Result<(), nv_rs_abi:
 /// (`gsp_route::ga10x_flush` gives `Some(false)`, `LiveEnginePool::flush_gpu_tlb_completed` `(true, false)`), or when
 /// no GPU it drives matched `gpu_id`. Caller must hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool {
+pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, root: UvmPageDirectoryRoot) -> bool {
     unsafe {
-        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         if gpu_id == 0 {
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let (gsp_issued, gsp_completed) = crate::gsp_route::ga10x_flush_all();
-            let (issued, completed) = engines.flush_gpu_tlb_completed(0, pdb_phys);
+            let (issued, completed) = engines.flush_gpu_tlb_completed(0, root.phys);
             return (gsp_issued || issued) && gsp_completed && completed;
         }
-        if let Some(completed) = crate::gsp_route::ga10x_flush(gpu_id) {
-            return completed;
-        }
-        let (issued, completed) = engines.flush_gpu_tlb_completed(gpu_id, pdb_phys);
-        issued && completed
+        flush_gpu_tlb_for_root_checked(gpu_id, root).is_ok()
     }
 }
 
