@@ -15,6 +15,8 @@ static inline bool gp104_session_enabled(void)
 int nv_rs_gp104_session_attach_locked(void);
 int nv_rs_gp104_session_put_locked(void);
 bool nv_rs_gp104_session_current(void);
+struct device;
+bool nv_rs_gp104_dma_device(u32 gpu_id, struct device *dev);
 
 /* Native 580 context setup and rollback only. nv_rs_plan checks the
  * direction and magic before the RM copy, and UVM checks its own sizes. */
@@ -47,7 +49,7 @@ static inline bool gp104_session_uvm(u32 cmd)
     case 0x30000001:
     case 0x4b: case 0x27: case 0x25: case 0x37: case 0x17:
     case 0x19: case 0x49: case 0x21: case 0x1b: case 0x1c:
-    case 0x22: case 0x1a:
+    case 0x22: case 0x1a: case 0x44: /* UVM_ALLOC_SEMAPHORE_POOL */
         return true;
     default:
         return false;
@@ -147,5 +149,12 @@ static inline bool gp104_session_top(bool control, u32 escape, const u8 *top)
 }
 #else
 static inline bool gp104_session_enabled(void) { return false; }
+struct device;
+static inline bool nv_rs_gp104_dma_device(unsigned int gpu_id, struct device *dev)
+{
+    (void)gpu_id;
+    (void)dev;
+    return false;
+}
 #endif
 #endif

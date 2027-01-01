@@ -939,6 +939,8 @@ impl SysmemPageTree {
             *mapping = Some(SemaphoreMapping {
                 pool: pool_idx,
                 ptes_cleared: false,
+                gp104_template: 0,
+                gp104_written: 0,
             });
             pool.tree_refs += 1;
         }
@@ -956,16 +958,24 @@ impl SysmemPageTree {
         let Some(slot) = self.semaphore_mapping_index(pool_idx) else {
             return Ok(());
         };
-        if self.semaphore_pools.as_slice()[slot].is_some_and(|mapping| !mapping.ptes_cleared) {
-            for offset in 0..pool.pages.len() as u64 {
-                self.unmap_page_4k(pool.base + offset * PAGE_4K);
+        let mapping = self.semaphore_pools.as_slice()[slot].ok_or(status::INVALID_STATE)?;
+        if mapping.gp104_template != 0 {
+            self.gp104_remove_pool_pages(
+                pool, pool.base, mapping.gp104_template, mapping.gp104_written,
+            )?;
+        } else {
+            if !mapping.ptes_cleared {
+                for offset in 0..pool.pages.len() as u64 {
+                    if !self.unmap_page_4k(pool.base + offset * PAGE_4K) {
+                        return Err(status::INVALID_STATE);
+                    }
+                }
+                self.semaphore_pools.as_mut_slice()[slot] = Some(SemaphoreMapping {
+                    ptes_cleared: true, ..mapping
+                });
             }
-            self.semaphore_pools.as_mut_slice()[slot] = Some(SemaphoreMapping {
-                pool: pool_idx,
-                ptes_cleared: true,
-            });
+            invalidate(self.gpu_id, self.root_phys)?;
         }
-        invalidate(self.gpu_id, self.root_phys)?;
         self.semaphore_pools.as_mut_slice()[slot] = None;
         pool.tree_refs -= 1;
         Ok(())
@@ -2936,6 +2946,9 @@ fn flush_small_batch(
     true
 }
 
+#[path = "gp104_residency/client_visibility.rs"]
+mod client_visibility;
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn map_external_sysmem_runs(
@@ -2949,6 +2962,14 @@ fn map_external_sysmem_runs(
     cached: bool,
     kind: u64,
 ) -> Result<(), ExternalHostMapFailure> {
+    let verify = client_visibility::application();
+    if verify && !tree.gp104_external_owner() {
+        return Err(ExternalHostMapFailure {
+            status: status::INVALID_STATE,
+            stage: c"host-owner",
+            mapped_bytes: 0,
+        });
+    }
     let dma_buf = unsafe { &mut *ptr::addr_of_mut!(PT_DMA_SCRATCH) };
     map_external_sysmem_runs_into(
         tree,
@@ -2962,7 +2983,19 @@ fn map_external_sysmem_runs(
         |page, out| unsafe {
             nv_rs_rmapi_os_page_dma_batch(gpu_id, token, page, out.len() as u64, out.as_mut_ptr())
         },
-    )
+    )?;
+    if verify {
+        let template = tree.sysmem_pte_template(prot, cached, kind);
+        // Full-range rollback and checked invalidation on any mismatched
+        // directory, DMA address or cache/protection bit.
+        tree.gp104_verify_external(base, length, token, start_page, template)
+            .map_err(|status| ExternalHostMapFailure {
+                status,
+                stage: c"host-readback",
+                mapped_bytes: length,
+            })?;
+    }
+    Ok(())
 }
 
 /// UVM peer mapping into a GA10x pair's BAR1 window: system-memory-aperture PTEs to the owner's BAR1 bus address,
@@ -3148,13 +3181,22 @@ fn retry_tree_removal(
 struct SemaphoreMapping {
     pool: usize,
     ptes_cleared: bool,
+    gp104_template: u64,
+    gp104_written: usize,
 }
+
+include!("uvm_node/gp104_pool.rs");
 
 struct SemPool {
     owner: usize,
     base: u64,
     tree_refs: usize,
     pages: KernelVec<*mut c_void>,
+    // A nonzero VA keeps the backing alive independently of user PTEs.
+    kernel_va: u64,
+    kernel_ready: bool,
+    kernel_written: usize,
+    iovas: KernelVec<u64>,
 }
 
 impl SemPool {
@@ -3164,6 +3206,10 @@ impl SemPool {
             base: 0,
             tree_refs: 0,
             pages: KernelVec::new(),
+            kernel_va: 0,
+            kernel_ready: false,
+            kernel_written: 0,
+            iovas: KernelVec::new(),
         }
     }
 
@@ -3176,7 +3222,7 @@ impl SemPool {
     }
 
     fn free_if_unmapped(&mut self) {
-        if self.owner == KEPT_OWNER && self.tree_refs == 0 {
+        if self.owner == KEPT_OWNER && self.tree_refs == 0 && self.kernel_va == 0 {
             self.free_pages();
         }
     }
@@ -3184,12 +3230,16 @@ impl SemPool {
 
 struct SemaphorePoolTable {
     pools: KernelVec<SemPool>,
+    // One exclusive GP104 loan. Keep the kernel tree out of the user
+    // VA-space registry, where owner-wide mappings would overwrite it.
+    gp104_root: KernelVec<SysmemPageTree>,
 }
 
 impl SemaphorePoolTable {
     const fn new() -> Self {
         Self {
             pools: KernelVec::new(),
+            gp104_root: KernelVec::new(),
         }
     }
 
@@ -3257,6 +3307,7 @@ impl SemaphorePoolTable {
             }
         }
         result?;
+        self.gp104_retire_pool(index)?;
         let pool = &mut self.pools.as_mut_slice()[index];
         pool.owner = KEPT_OWNER;
         pool.free_if_unmapped();
@@ -3264,9 +3315,20 @@ impl SemaphorePoolTable {
     }
 
     fn release_file_pools(&mut self, owner: usize) {
-        for pool in self.pools.iter_mut().filter(|pool| pool.owner == owner) {
-            pool.owner = KEPT_OWNER;
-            pool.free_if_unmapped();
+        for index in 0..self.pools.len() {
+            if self.pools.as_slice()[index].owner == owner {
+                // A failed invalidate keeps both the kernel VA and the DMA
+                // pages until PCI retirement, even after the file goes away.
+                let _ = self.gp104_retire_pool(index);
+                let pool = &mut self.pools.as_mut_slice()[index];
+                pool.owner = KEPT_OWNER;
+                pool.free_if_unmapped();
+            }
+        }
+        if let Some(tree) = self.gp104_root.as_mut_slice().first_mut()
+            && tree.owner == owner
+        {
+            tree.owner = KEPT_OWNER;
         }
     }
 }
@@ -3316,6 +3378,7 @@ pub(crate) unsafe fn check_gpu_vacancy(
         let trees = &*ptr::addr_of!(PAGE_TREES);
         let parents = &*ptr::addr_of!(PARENT_GPU_SLOTS);
         trees.iter().any(|t| t.active && t.gpu_id == gpu)
+            || (*ptr::addr_of!(SEM_POOLS)).gp104_root.iter().any(|t| t.active && t.gpu_id == gpu)
             || parents.retained_uuids().any(|uuid| {
                 // A registration left behind after PCI removal can no
                 // longer be assigned to a different GPU with certainty.
@@ -3402,7 +3465,7 @@ fn finish_or_rollback_external_map_with(
         },
     };
     if mapped_bytes > 0 {
-        let unmapped = tree.unmap_range(base, mapped_bytes);
+        let unmapped = tree.gp104_unmap_external(base, mapped_bytes);
         if flush(tree).is_err() || !unmapped {
             tree.tlb_rollback_pending = true;
         }
@@ -4304,7 +4367,7 @@ impl Backend for KernelUvmBackend {
             // Every PTE clear must succeed before returning `Ok` and allowing VaSpace to unpin
             // backing memory; if any VRAM write or PDE0 read was refused, latch rollback and report
             // `PostUnmapUnconfirmed` so the pin stays held and the VA space is quarantined.
-            let unmapped = tree.unmap_range(base, length);
+            let unmapped = tree.gp104_unmap_external(base, length);
             let flushed = tree.flush_tlb_checked();
             if !unmapped {
                 tree.tlb_rollback_pending = true;
@@ -4661,7 +4724,14 @@ impl Backend for KernelUvmBackend {
         Ok(table.alloc(owner, base, length))
     }
 
-    fn semaphore_pool_map_kernel(&mut self, _base: u64, _gpu: u8) -> Result<NvStatus, Unavailable> {
+    #[inline(never)]
+    fn semaphore_pool_map_kernel(&mut self, base: u64, gpu: u8) -> Result<NvStatus, Unavailable> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if client_visibility::application() {
+            let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+            let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
+            return Ok(table.gp104_map_kernel(owner, base, gpu).err().unwrap_or(status::OK));
+        }
         Ok(status::OK)
     }
 
@@ -4687,6 +4757,10 @@ impl Backend for KernelUvmBackend {
         let pool_len = (table.pools.as_slice()[pool_idx].pages.len() as u64) * PAGE_4K;
         if has_pending_unmap_overlap(tree.owner, base, pool_len) {
             return Ok(status::BUSY_RETRY);
+        }
+        if client_visibility::application() || table.pools.as_slice()[pool_idx].kernel_va != 0 {
+            return Ok(table.gp104_map_user(tree, pool_idx, protection, cached)
+                .err().unwrap_or(status::OK));
         }
         let Some(mapping_slot) = tree.semaphore_pool_slot(pool_idx) else {
             return Ok(status::NO_MEMORY);
@@ -6335,6 +6409,9 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_page_trees(dev: *mut c_void) {
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         retire_page_trees(trees.as_mut_slice(), pools, |tree| tree.dev == dev);
+        if pools.gp104_root.iter().any(|tree| tree.dev == dev) {
+            pools.gp104_retire_root();
+        }
     }
 }
 
@@ -6392,6 +6469,7 @@ unsafe fn cleanup() {
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         retire_page_trees(trees.as_mut_slice(), pools, |_| true);
+        pools.gp104_retire_root();
         for pool in pools.pools.iter_mut() {
             pool.free_pages();
         }
@@ -6609,6 +6687,8 @@ mod tests {
             PT_ALLOC_OOM.with(|cell| cell.set(self.0));
         }
     }
+
+    include!("uvm_node/gp104_pool_tests.rs");
 
     fn add_reference(pools: &mut SemaphorePoolTable, index: usize, tree: &mut SysmemPageTree) {
         let slot = tree.semaphore_pool_slot(index).unwrap();
@@ -7446,6 +7526,8 @@ mod tests {
             })
         }
     }
+
+    include!("gp104_residency/client_visibility_tests.rs");
 
     /// A tree of `gpu` with its root made under the RM API lock.
     fn tree_with_root(gpu: u32) -> SysmemPageTree {

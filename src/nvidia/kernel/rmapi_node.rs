@@ -5121,6 +5121,17 @@ pub(crate) unsafe fn uvm_root_in_use(space_id: u64, gpu_id: u32, root: u64, sysm
         .is_none_or(|node| node.classes.root_in_use(space_id, gpu_id, root, sysmem))
 }
 
+/// Match the directory committed for this VA space. A channel using the
+/// same physical root is enough to prevent reclamation, not to prove ownership.
+/// The caller holds the RM mutex across lookup and verification.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp104_directory_matches(space_id: u64, root: u64) -> bool {
+    space_id != 0
+        && root != 0
+        && unsafe { RMAPI_NODE_PTR.as_ref() }
+            .is_some_and(|node| node.classes.page_directory_in_use(space_id, root, true))
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_rm_space_handle(
     space_id: u64,

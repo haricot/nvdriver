@@ -143,8 +143,10 @@ int main(int argc, char **argv) {
     assert(!gp104_session_wire(false,0xd6,8));
     assert(!gp104_session_wire(false,0xd5,8));
     assert(!gp104_session_uvm(0x4e520001));
-    /* UVM_ALLOC_SEMAPHORE_POOL has no confirmed exclusive DMA loan. */
-    assert(!gp104_session_uvm(0x44));
+    /* Wire format only. UVM must still validate both mappings. */
+    assert(gp104_session_uvm(0x44));
+    assert(!gp104_session_uvm(0x45));
+    assert(!gp104_session_uvm(0x10044));
     if (test("traces")) {traces(); return 0;}
     assert(!nv_rs_gp104_session_current());
     assert(uvm_open_fake()==-EACCES);
@@ -256,10 +258,9 @@ class Session(unittest.TestCase):
                         # Check wire admission, not the result of the old driver
                         # or of the subsequent RM command.
                         request = int(x['request'], 16)
-                        pool = node == 2 and request == 0x44
-                        if pool:
-                            self.assertEqual((len(raw), x['rc'], x['errno']), (0x2420, -1, 13))
-                        buf.extend(struct.pack('<IIII',node,request,len(raw),pool))
+                        if node == 2 and request == 0x44:
+                            self.assertEqual(len(raw), 0x2420)
+                        buf.extend(struct.pack('<IIII',node,request,len(raw),0))
                         buf.extend(raw)
                         n+=1
                     self.assertGreater(n,277)

@@ -2366,6 +2366,29 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_find(
     }
 }
 
+/// Match a cached DMA mapping against the page and the retained PCI device.
+/// A stale hit must not be interpreted as a miss and mapped a second time.
+///
+/// # Safety
+/// The caller holds the UVM DMA-ledger mutex and retains all arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_dma_matches(
+    cpu_ptr: *mut c_void,
+    page: *mut c_void,
+    gpu_id: u32,
+    dev: *mut c_void,
+    dma: u64,
+) -> bool {
+    if page.is_null() || dev.is_null() || dma == 0 {
+        return false;
+    }
+    let ledger = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_LEDGER) };
+    let slots = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_SLOTS) };
+    ledger
+        .lookup_record(slots.as_slice(), cpu_ptr as usize, gpu_id)
+        .is_some_and(|rec| rec.dev == dev as usize && rec.page == page as usize && rec.dma == dma)
+}
+
 /// Bounded, read-only prefix check under the C UVM DMA-ledger mutex.
 /// A negative return is a known mismatch; a short prefix requires the
 /// original mapping path. No mapping is installed or pinned here.
@@ -2732,6 +2755,15 @@ mod tests {
             }
             assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
             assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 4096);
+
+            let cpu = 0x1000usize as *mut c_void;
+            let page = 0x8000_0040usize as *mut c_void;
+            assert!(nv_rs_uvm_dma_matches(cpu, page, 1, dev_b, 0x1000));
+            assert!(!nv_rs_uvm_dma_matches(cpu, page, 1, dev_a, 0x1000));
+            assert!(!nv_rs_uvm_dma_matches(cpu, page, 2, dev_b, 0x1000));
+            assert!(!nv_rs_uvm_dma_matches(cpu, page, 1, dev_b, 0x2000));
+            assert!(!nv_rs_uvm_dma_matches(cpu, cpu, 1, dev_b, 0x1000));
+            assert!(!nv_rs_uvm_dma_matches(cpu, page, 1, dev_b, 0));
 
             // 2. Pop all transient dev_a entries leaving 2 persistent dev_b entries (e.g. uvmch staging).
             //    Slab must compact down to UVM_DMA_SHRINK_FLOOR_CAP (256) with both entries intact!

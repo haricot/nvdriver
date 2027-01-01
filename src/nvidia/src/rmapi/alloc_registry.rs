@@ -5105,6 +5105,17 @@ impl UvmCpuDmaLedger {
 
     /// Looks up an existing DMA address for `(cpu_ptr, gpu_id)` in O(1) average time.
     pub fn find(&self, slots: &[UvmCpuDmaSlot], cpu_ptr: usize, gpu_id: u32) -> Option<u64> {
+        self.lookup_record(slots, cpu_ptr, gpu_id).map(|rec| rec.dma)
+    }
+
+    /// A recycled GPU id alone cannot authenticate a cached mapping. Callers
+    /// which hold a device reference can also compare the page and device.
+    pub fn lookup_record<'a>(
+        &self,
+        slots: &'a [UvmCpuDmaSlot],
+        cpu_ptr: usize,
+        gpu_id: u32,
+    ) -> Option<&'a UvmCpuDmaRecord> {
         if cpu_ptr == 0 {
             return None;
         }
@@ -5115,7 +5126,7 @@ impl UvmCpuDmaLedger {
                 break;
             };
             if slot.occupied && slot.rec.cpu_ptr == cpu_ptr && slot.rec.gpu_id == gpu_id {
-                return Some(slot.rec.dma);
+                return Some(&slot.rec);
             }
             cur = slot.next;
         }

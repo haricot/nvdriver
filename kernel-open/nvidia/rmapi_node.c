@@ -8455,7 +8455,9 @@ retry_lookup:
     nv_rs_rmapi_extra_charge_need = 0;
     nv_rs_rmapi_extra_charge_user_pinned = false;
     alloc = nv_rs_rmapi_alloc_find(token);
-    if (!alloc || page_index >= alloc->count) {
+    if (!alloc || page_index >= alloc->count ||
+        (gp104_session_enabled() &&
+         (alloc->external_dma || !nv_rs_gp104_dma_device(gpu_id, dev)))) {
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (dev)
             put_device(dev);
@@ -8909,7 +8911,9 @@ u32 nv_rs_rmapi_os_page_dma_peek_batch(u32 gpu_id, u64 token, u64 start_page, u6
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
-    if (!alloc || start_page >= alloc->count || count > alloc->count - start_page) {
+    if (!alloc || start_page >= alloc->count || count > alloc->count - start_page ||
+        (gp104_session_enabled() &&
+         (alloc->external_dma || !nv_rs_gp104_dma_device(gpu_id, dev)))) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
         goto out_unlock;
     }
@@ -8984,7 +8988,9 @@ retry_lookup:
     nv_rs_rmapi_extra_charge_need = 0;
     nv_rs_rmapi_extra_charge_user_pinned = false;
     alloc = nv_rs_rmapi_alloc_find(token);
-    if (!alloc || start_page >= alloc->count || count > alloc->count - start_page) {
+    if (!alloc || start_page >= alloc->count || count > alloc->count - start_page ||
+        (gp104_session_enabled() &&
+         (alloc->external_dma || !nv_rs_gp104_dma_device(gpu_id, dev)))) {
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (dev)
             put_device(dev);
@@ -10690,6 +10696,29 @@ int nv_rs_gp104_session_put_locked(void)
     mmdrop(gp104_session.mm);
     memset(&gp104_session, 0, sizeof(gp104_session));
     return rc;
+}
+#endif
+
+#ifdef NV_RS_GP104_SESSION
+/* The caller holds a device reference and the session is retained by its
+ * files, including UVM VMAs. A deferred close need not have current->mm.
+ * Compare the PCI generation and owner under the inventory leaf lock. */
+bool nv_rs_gp104_dma_device(u32 gpu_id, struct device *dev)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned long flags;
+    bool live;
+
+    if (!dev || gpu_id != 0x100 || !gp104_session.owner ||
+        gp104_session.minor >= NV_RS_RMAPI_MAX_GPUS)
+        return false;
+    node = &nv_rs_rmapi_gpu_nodes[gp104_session.minor];
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    live = node->live && node->gpu_id == gpu_id && node->dev == dev &&
+           node->owner == gp104_session.owner &&
+           node->generation == gp104_session.generation;
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return live;
 }
 #endif
 
