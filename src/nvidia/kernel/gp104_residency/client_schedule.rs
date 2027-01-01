@@ -77,6 +77,22 @@ impl LiveEngine {
         }
     }
 
+    // Both lists share the powered PCI ticket. Only the worker handling
+    // a submission may revoke it. An unclaimed request never enters here.
+    fn abort_client_submission(&mut self) -> NvStatus {
+        self.client_transport_failed();
+        #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+        if self.active && !self.pci.is_null() && !self.gp104_private_execute {
+            unsafe extern "C" {
+                fn nv_rs_pci_gp104_client_abort(p: *mut core::ffi::c_void) -> i32;
+            }
+            // SAFETY: C checks the task and ticket under the access lock.
+            // Keep every GR and CE pin even if PCI revocation itself fails.
+            let _ = unsafe { nv_rs_pci_gp104_client_abort(self.pci) };
+        }
+        status::INVALID_STATE
+    }
+
     pub(super) fn group_quiet(&self) -> bool {
         self.gp104_source
             .as_ref()
@@ -125,16 +141,7 @@ impl LiveEngine {
             .transition_hardware(group.id, header, slots, enable)
             .is_err()
         {
-            #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-            if self.active && !self.pci.is_null() && !self.gp104_private_execute {
-                unsafe extern "C" {
-                    fn nv_rs_pci_gp104_client_abort(p: *mut core::ffi::c_void) -> i32;
-                }
-                // SAFETY: C checks the task and ticket under the access lock.
-                // Keep all pins in Unconfirmed even if revocation fails.
-                let _ = unsafe { nv_rs_pci_gp104_client_abort(self.pci) };
-            }
-            return status::INVALID_STATE;
+            return self.abort_client_submission();
         }
         let Some(source) = self.gp104_source.as_mut() else {
             return status::INVALID_STATE;

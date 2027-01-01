@@ -334,8 +334,7 @@ impl LiveEngine {
         if !ce_transaction(before, after, |step| {
             port(self, step, before, after, &old, &new)
         }) {
-            self.client_transport_failed();
-            return status::INVALID_STATE;
+            return self.abort_client_submission();
         }
         let Some(source) = self.gp104_source.as_mut() else {
             return status::INVALID_STATE;
@@ -355,6 +354,63 @@ impl LiveEngine {
 #[cfg(test)]
 mod gp104_client_ce_tests {
     use super::*;
+
+    // A provider can fail after Publish. Keep even the unscheduled
+    // sibling pinned and never let another transaction enter the port.
+    fn late_failure_holds_pins() {
+        let mut e = LiveEngine::new();
+        e.gpu_id = 0x100;
+        e.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        let mut routes = [None; 9];
+        routes[2] = Some(5);
+        e.ptop_copy = Some(routes);
+        let group = ClientGroup {
+            client: 1, handle: 2, gpu: e.gpu_id, space: Some(3), error_notifier: 0,
+            engine_param: 0, id: 0, unique_id: 1, runlist: 0, runlist_assigned: true,
+            timeslice_us: 0, interleave_level: 0, legacy: true, subcontexts: 0,
+            method_buffers: [0; 2], context: 0, graphics_context: 0,
+            legacy_shares: [0; 2], in_use: true, schedule_pending: false,
+        };
+        e.client_images.push(Image {
+            client: 1, space: 3, root: PAGE, group: 0, generation: 1,
+            base: PAGE, bytes: PAGE, retired: false, layout: Some([PAGE; 8]),
+        }).unwrap();
+        let mut ce = AutoKernelVec::new();
+        let mut slots = [Gp104CeSlot::default(); 4];
+        for i in 0..4 {
+            let pin = CePin {
+                token: 20 + i, tree: 7, instance: (30 + i) * PAGE,
+                generation: 2 + i as u32, group: 1 + i as u32, bound: i == 0, header: 0,
+            };
+            ce.0.push(pin).unwrap();
+            if i == 0 {
+                slots[0] = Gp104CeSlot {
+                    header: nv_rs_core::rmapi::channel_image::runlist_header(128, 3, 1, 1),
+                    group: 1, generation: 2, id: 8, instance: pin.instance, token: pin.token,
+                };
+            }
+        }
+        e.gp104_source = Some(Source {
+            state: GroupState::Running { image: 0, header: 0 },
+            ce, ce_mask: 0, ce_port: None,
+            #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+            power: AutoKernelVec::new(),
+            event_dma: PAGE, topology: [[1, 2, 2]; 4], words: AutoKernelVec::new(),
+        });
+        assert_eq!(e.transition_client_ce(&group, &slots, 0, 1), status::NOT_SUPPORTED);
+        assert!(e.primary_running(&group));
+        e.gp104_source.as_mut().unwrap().ce_port =
+            Some(|_, step, _, _, _, _| step != CeStep::Confirm);
+        assert_eq!(e.transition_client_ce(&group, &slots, 0, 1), status::INVALID_STATE);
+        let s = e.gp104_source.as_mut().unwrap();
+        assert!(s.state == GroupState::Unconfirmed && s.ce_mask == 0);
+        s.ce_port = Some(|_, _, _, _, _, _| panic!("retry after lost confirmation"));
+        assert!(!e.release_client_ce(21, 7));
+        assert!(e.is_ce_pin(20, 30 * PAGE) && e.is_ce_pin(21, 31 * PAGE));
+        assert_eq!(e.transition_client_ce(&group, &slots, 0, 1), status::INVALID_STATE);
+        e.client_images.clear_and_free();
+    }
+
     #[test]
     fn gp104_client_ce_join_and_stop_require_every_ack() {
         use CeStep::*;
@@ -388,6 +444,7 @@ mod gp104_client_ce_tests {
             }
         }
         assert!(!ce_transaction(0, 16, |_| panic!("out of range")));
+        late_failure_holds_pins();
     }
 
     #[test]
