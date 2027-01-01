@@ -952,6 +952,8 @@ mod maxq_context {
             );
             assert_eq!(prefix.page(0), None);
             assert!(prefix.matches_open(&resident, &original));
+            assert!(prefix.matches_projection(&extended, &resident, &original));
+            assert!(!prefix.matches_projection(&extended, &resident, &held));
             assert!(!prefix.matches(&resident, &original));
             assert!(!prefix.matches_open(&resident, &held));
             assert!(prefix.matches(&resident, &held));
@@ -1000,6 +1002,8 @@ mod maxq_context {
         assert!(ContextPrefix::plan_client(&extended, &resident, &held).is_err());
         let mut prefix = ContextPrefix::plan_client(&extended, &resident, &original).unwrap();
         assert!(prefix.matches_open(&resident, &original));
+        assert!(prefix.matches_projection(&extended, &resident, &original));
+        assert!(!prefix.matches_projection(&extended, &resident, &held));
         assert!(prefix.matches(&resident, &held));
         assert_eq!(prefix.grant_range(), grant);
         assert_eq!(prefix.client_heap(), None);
@@ -1023,6 +1027,7 @@ mod maxq_context {
             extended.heap.internal().start
         );
         prefix.revoke();
+        assert!(!prefix.matches_projection(&extended, &resident, &original));
         assert_eq!(prefix.client_heap(), None);
         assert_eq!(prefix.page(0), None);
     }
@@ -1044,6 +1049,8 @@ mod maxq_context {
             assert!(ContextPrefix::plan_client(&other, &resident, &replacement).is_err());
             assert!(ContextPrefix::plan_client(&full, &resident, &replacement).is_err());
             let mut prefix = ContextPrefix::plan_client(&full, &resident, &original).unwrap();
+            assert!(!prefix.matches_projection(&other, &resident, &original));
+            assert!(!prefix.matches_projection(&other, &resident, &replacement));
             prefix.revalidate(&resident, &held).unwrap();
             assert_eq!(
                 prefix.revalidate(&resident, &install(replacement)),

@@ -328,10 +328,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
         let outer = pending.as_ref().map_err(|rc| *rc)?;
         if let Some(pages) = &self.context {
             let layout = self.layout.as_ref().ok_or(-116)?;
-            if !pages.matches_open(layout, self.loan.inventory.regions)
-                || outer.maxq_context_user_span(layout, self.loan.inventory.regions)
-                    != Some(pages.span())
-            {
+            if !pages.matches_projection(outer, layout, self.loan.inventory.regions) {
                 return Err(-116);
             }
         } else if Some(outer) != self.layout.as_ref() {

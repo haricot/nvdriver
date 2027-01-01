@@ -98,12 +98,12 @@ impl ContextPrefix {
         Self::project(extended, resident, original, true)
     }
 
-    fn project<const N: usize>(
+    fn checked_span<const N: usize>(
         extended: &Layout,
         resident: &Layout,
         original: &RegionTable<N>,
         client_group: bool,
-    ) -> Result<Self, Error> {
+    ) -> Result<Range, Error> {
         let kernel_bytes = if client_group {
             Self::CLIENT_HEAP_BYTES
         } else {
@@ -119,6 +119,16 @@ impl ContextPrefix {
         {
             return Err(Error::AllocationMismatch);
         }
+        Ok(span)
+    }
+
+    fn project<const N: usize>(
+        extended: &Layout,
+        resident: &Layout,
+        original: &RegionTable<N>,
+        client_group: bool,
+    ) -> Result<Self, Error> {
+        let span = Self::checked_span(extended, resident, original, client_group)?;
         Self::place_pages(span)?;
         Ok(Self {
             id: resident.binding.id,
@@ -212,6 +222,18 @@ impl ContextPrefix {
         original: &RegionTable<N>,
     ) -> bool {
         self.same_survey(resident, original, false)
+    }
+
+    /// Repeat the cold offer check before parking. The original owner
+    /// selects the geometry. A fresh projection cannot switch profiles.
+    pub fn matches_projection<const N: usize>(
+        &self,
+        extended: &Layout,
+        resident: &Layout,
+        original: &RegionTable<N>,
+    ) -> bool {
+        self.matches_open(resident, original)
+            && Self::checked_span(extended, resident, original, self.client_group).is_ok()
     }
 
     /// Compare all three reserved descriptors without admitting access.
