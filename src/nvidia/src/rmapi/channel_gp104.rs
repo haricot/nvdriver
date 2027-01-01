@@ -276,13 +276,16 @@ impl<A: RmAlloc> Table<A> {
         let root = (address, true);
         if address == 0 || tree == 0 || target.rm_group == 0 || !(8..12).contains(&target.id)
             || primary.space != Some(target.space) || primary.handle == target.group
-            || self.members(client, primary.handle).any(|c| {
-                c.gpu != gpu || c.space != target.space || c.group_id != primary.id
-                    || !c.bound || !c.enabled || !c.on_runlist || !c.enable_staged
-                    || !self.gp104_ce_pinned(c, tree, root)
-            })
         {
             return status::INVALID_STATE;
+        }
+        for c in self.members(client, primary.handle) {
+            if c.gpu != gpu || c.space != target.space || c.group_id != primary.id
+                || !c.bound || !c.enabled || !c.on_runlist || !c.enable_staged
+                || !self.gp104_ce_pinned(c, tree, root)
+            {
+                return status::INVALID_STATE;
+            }
         }
         let bit = 1u8 << (target.id - 8);
         let mut before = 0u8;
@@ -302,10 +305,13 @@ impl<A: RmAlloc> Table<A> {
                 || !self.gp104_ce_pinned(ch, tree, root)
                 || slots.iter().any(|slot| slot.instance == ch.instance.address
                     || (slot.token != 0 && (slot.id == ch.id || slot.group == g.id)))
-                || self.members(client, primary.handle)
-                    .any(|c| c.id == ch.id || c.instance.address == ch.instance.address)
             {
                 return status::INVALID_STATE;
+            }
+            for c in self.members(client, primary.handle) {
+                if c.id == ch.id || c.instance.address == ch.instance.address {
+                    return status::INVALID_STATE;
+                }
             }
             let index = (ch.id - 8) as usize;
             if g.in_use {
