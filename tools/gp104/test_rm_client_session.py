@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: MIT
+"""Compile the offline Max-Q admission and production C lifecycle with a fake owner."""
+from pathlib import Path
+import json
+import os
+import runpy
+import struct
+import subprocess
+import tempfile
+import unittest
+
+HOME = Path(__file__).resolve().parent
+BASE = runpy.run_path(str(HOME / "test_rm_runtime_open.py"))
+N = BASE["INCLUDE"]
+function = BASE["function"]
+
+MOCK = r"""
+#include <stdio.h>
+#include "ioctl_policy.h"
+
+struct mm_struct { int refs; } first_mm, second_mm;
+struct pid { int refs; } first_pid, second_pid;
+struct task_struct {
+    struct mm_struct *mm;
+    struct pid *tgid;
+} leader = {&first_mm, &first_pid};
+#define current (&leader)
+#define get_pid(p) ((p)->refs++, (p))
+#define put_pid(p) assert(--(p)->refs == 0)
+#define task_tgid(t) ((t)->tgid)
+#define mmgrab(p) assert(++(p)->refs == 1)
+#define mmdrop(p) assert(--(p)->refs == 0)
+#define WARN_ON_ONCE(x) (x)
+#define READ_ONCE(v) (v)
+#define WRITE_ONCE(v,x) ((v)=(x))
+#define U32_MAX UINT32_MAX
+static bool admin = true, profile = true;
+#define capable(c) admin
+static inline void *memchr_inv(const void *p, int c, size_t n) {
+    const u8 *b = p;
+    for (size_t i=0; i<n; ++i)
+        if (b[i] != c) return (void *)(b+i);
+    return NULL;
+}
+#define NV_RS_PCI_DRIVER_H
+static bool nv_rs_gp104_rm_client_gr(void) { return profile; }
+#include "gp104_rm_session.h"
+static int gp104_session_get_locked(bool control);
+#define compat_chardev_major 1
+#define imajor(i) 0
+#define NV_RS_NV_MAJOR 195
+#define smp_load_acquire(p) true
+"""
+
+CHECK = r"""
+static int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o) {
+    assert(!locks && o == &owner && gpu0.runtime_start_users == 1);
+    assert(gp104_session.starting && !nv_rs_gp104_session_current());
+    starts++;
+    return test("start-error") ? -EIO : 0;
+}
+static int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) {
+    assert(!locks && o == &owner && gpu0.runtime_start_users == 1);
+    struct file other = {0};
+    assert(nv_rs_rmapi_open(NULL,&other) == (gp104_session.files ? -EACCES : -EBUSY));
+    stops++;
+    return test("stop-error") ? -EIO : 0;
+}
+static int uvm_open_fake(void) {
+    nv_rs_rmapi_lock_acquire();
+    int rc = nv_rs_gp104_session_attach_locked();
+    mutex_unlock(NULL);
+    return rc;
+}
+static int uvm_close_fake(void) {
+    nv_rs_rmapi_lock_acquire();
+    int rc = nv_rs_gp104_session_put_locked();
+    mutex_unlock(NULL);
+    return rc;
+}
+static void traces(void) {
+    u32 h[3];
+    u8 top[16384];
+    struct nv_rs_request req;
+    while (fread(h,sizeof h,1,stdin)==1) {
+        assert(h[2]<=sizeof top && fread(top,1,h[2],stdin)==h[2]);
+        if (h[0]==2) {
+            assert(gp104_session_uvm(h[1]));
+        } else {
+            assert(!nv_rs_plan(h[1],1,NULL,&req));
+            assert(req.size==h[2]);
+            assert(gp104_session_wire(h[0],req.command,req.size));
+            assert(!gp104_session_wire(h[0],req.command,req.size+1));
+            assert(gp104_session_top(h[0],req.command,top));
+            if (req.command==0x2a || req.command==0x2b) {
+                top[req.command==0x2a?12:24]=1;
+                assert(!gp104_session_top(h[0],req.command,top));
+            }
+        }
+    }
+}
+int main(int argc, char **argv) {
+    struct file ctl={0}, other={0}, aux={0};
+    assert(argc==2);
+    scenario=argv[1];
+    assert(!gp104_session_enabled());
+    trial=true;
+    profile=false;
+    assert(!gp104_session_enabled());
+    profile=true;
+    assert(gp104_session_enabled());
+    assert(!gp104_session_wire(true,0xc9,4));
+    assert(!gp104_session_wire(false,0xd6,8));
+    assert(!gp104_session_wire(false,0xd5,8));
+    assert(!gp104_session_uvm(0x4e520001));
+    if (test("traces")) {traces(); return 0;}
+    assert(!nv_rs_gp104_session_current());
+    assert(uvm_open_fake()==-EACCES);
+    assert(nv_rs_rmapi_gpu_open_index(0,NULL,&fd)==-EACCES);
+    admin=false;
+    assert(nv_rs_rmapi_open(NULL,&ctl)==-EACCES);
+    admin=true;
+    gpu0.live=false;
+    assert(nv_rs_rmapi_open(NULL,&ctl)==-ENODEV);
+    gpu0.live=true;
+    assert(!nv_rs_rmapi_open(NULL,&ctl));
+    assert(nv_rs_gp104_session_current());
+    assert(!nv_rs_rmapi_release(NULL,&ctl) && !gp104_rm_trial_used);
+    ctl.private_data=NULL;
+    assert(!nv_rs_rmapi_open(NULL,&ctl));
+    assert(!uvm_open_fake());
+    assert(gp104_session.files==2);
+    current->tgid=&second_pid;
+    assert(!nv_rs_gp104_session_current());
+    assert(nv_rs_rmapi_open(NULL,&other)==-EACCES);
+    assert(nv_rs_rmapi_gpu_open_index(0,NULL,&fd)==-EACCES);
+    current->tgid=&first_pid;
+    current->mm=&second_mm;
+    assert(!nv_rs_gp104_session_current() && uvm_open_fake()==-EACCES);
+    current->mm=&first_mm;
+    assert(gp104_session.files==2 && !starts);
+    int rc=nv_rs_rmapi_gpu_open_index(0,NULL,&fd);
+    assert(starts==1);
+    if (rc) {
+        assert(rc==(test("start-error")?-EIO:-ENOMEM));
+        assert(uvm_open_fake()==-EACCES);
+        assert(!uvm_close_fake() && !nv_rs_rmapi_release(NULL,&ctl));
+        assert(stops==test("open-error"));
+    } else {
+        assert(!nv_rs_rmapi_gpu_open_index(0,NULL,&aux));
+        assert(gp104_session.files==4 && starts==1 && opened==2 && !stops);
+        if (test("removed")) gpu0.generation++;
+        if (test("replaced")) gpu0.owner=&replacement;
+        bool lost=test("removed")||test("replaced");
+        assert(nv_rs_gp104_session_current()!=lost);
+        assert(!nv_rs_rmapi_release(NULL,&fd) && !stops);
+        int expected=lost?-ENODEV:test("stop-error")?-EIO:0;
+        if (test("uvm-last")) {
+            assert(!nv_rs_rmapi_release(NULL,&aux));
+            assert(!nv_rs_rmapi_release(NULL,&ctl) && !stops);
+            assert(uvm_close_fake()==expected);
+        } else if (test("gpu-last")) {
+            assert(!nv_rs_rmapi_release(NULL,&ctl));
+            assert(!uvm_close_fake() && !stops);
+            assert(nv_rs_rmapi_release(NULL,&aux)==expected);
+        } else {
+            assert(!uvm_close_fake());
+            assert(!nv_rs_rmapi_release(NULL,&aux) && !stops);
+            assert(nv_rs_rmapi_release(NULL,&ctl)==expected);
+        }
+        assert(stops==!lost && starts==1);
+    }
+    assert(!gp104_session.files && !first_pid.refs && !first_mm.refs && !locks);
+    assert(nv_rs_rmapi_open(NULL,&other)==-EBUSY);
+    return 0;
+}
+"""
+
+
+class Session(unittest.TestCase):
+    def test_application(self):
+        src = (N / 'rmapi_node.c').read_text()
+        fixture = BASE["FIXTURE"].replace(
+            'assert(!file->private_data && gpu == 0);\n    return calloc(1, sizeof(struct nv_rs_rmapi_file));',
+            'assert(!file->private_data); struct nv_rs_rmapi_file *p=calloc(1,sizeof *p); p->gpu=gpu;return p;')
+        c = fixture + MOCK
+        c += function(src, 'static int nv_rs_rmapi_open(struct inode')
+        c += function(src, 'static noinline int gp104_rm_trial_stop_locked(')
+        c += src[src.index('/* Offline application admission.'):src.index('#endif',src.index('/* Offline application admission.'))]
+        c += function(src, 'static int nv_rs_rmapi_open_minor_locked(')
+        c += function(src, 'static int gp104_session_gpu_locked(')
+        c += function(src, 'static int nv_rs_rmapi_gpu_open_index(')
+        c += function(src, 'static int nv_rs_rmapi_release(')
+        with tempfile.TemporaryDirectory() as work:
+            exe = Path(work)/'session'
+            cc = ['cc','-std=c11','-Wall','-Wextra','-Werror','-I',str(N),'-x','c','-']
+            subprocess.run([*cc,'-DNV_RS_GP104_CLIENT_OFFLINE','-o',exe],
+                           input=c+CHECK,text=True,check=True,timeout=20)
+            for case in ('control-last','gpu-last','uvm-last','start-error','stop-error',
+                         'open-error','removed','replaced'):
+                with self.subTest(case=case):
+                    subprocess.run([exe,case],check=True,timeout=5)
+            for flags in ([], ['-DNV_RS_GP104_CLIENT_OFFLINE','-DNV_RS_PCI_TEST_EDU']):
+                subprocess.run([*cc,*flags,'-fsyntax-only'],check=True,text=True,timeout=10,
+                               input='#include "gp104_rm_session.h"\n#ifdef NV_RS_GP104_SESSION\n#error bad gate\n#endif\n')
+            if where := os.environ.get('GP104_CLIENT_TRACES'):
+                for tag in ('178','196'):
+                    p=Path(where)/f'walk64-context{tag}trace.txt'
+                    buf=bytearray()
+                    n=0
+                    for line in p.read_text().splitlines():
+                        if not line.startswith('{'):
+                            continue
+                        x=json.loads(line)
+                        node={'/dev/nvidiactl':1,'/dev/nvidia0':0,'/dev/nvidia-rs-uvm':2}[x['dev']]
+                        raw=bytes.fromhex(x['in'])
+                        buf.extend(struct.pack('<III',node,int(x['request'],16),len(raw)))
+                        buf.extend(raw)
+                        n+=1
+                    self.assertGreater(n,277)
+                    subprocess.run([exe,'traces'],input=buf,check=True,timeout=5)
+                    print(f'LIBCUDA_{tag} REQUESTS={n} FORMAT_CHECK=PASS GPU=NONE')
+
+
+if __name__ == '__main__':
+    unittest.main()

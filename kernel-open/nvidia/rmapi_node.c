@@ -79,6 +79,9 @@
 #include "acpi_power_adapter.h"
 #include "dmabuf_p2p.h"
 #include "gpu_owner.h"
+#ifdef NV_RS_GP104_CLIENT_OFFLINE
+#include "gp104_rm_session.h"
+#endif
 #include "gp104_rm_attach.h"
 #include "ioctl_policy.h"
 #include "nv_rs_wq.h"
@@ -10472,6 +10475,10 @@ void nv_rs_rmapi_os_release_cap(u64 token)
 #endif
 }
 
+#ifdef NV_RS_GP104_SESSION
+static int gp104_session_get_locked(bool control);
+#endif
+
 static int nv_rs_rmapi_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context;
@@ -10485,6 +10492,19 @@ static int nv_rs_rmapi_open(struct inode *inode, struct file *file)
     context = nv_rs_rmapi_context(file, -1);
     if (!context)
         return -ENOMEM;
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled()) {
+        int error;
+
+        nv_rs_rmapi_lock_acquire();
+        error = gp104_session_get_locked(true);
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (error) {
+            kfree(context);
+            return error;
+        }
+    }
+#endif
     file->private_data = context;
     return nonseekable_open(inode, file);
 }
@@ -10566,6 +10586,101 @@ static noinline int gp104_rm_trial_stop_locked(struct nv_rs_rmapi_gpu_node *node
     return result;
 }
 
+#ifdef NV_RS_GP104_SESSION
+/* Offline application admission. All file types participate, including
+ * references kept by VMAs and REGISTER_FD. No fput order is assumed.
+ * The RM node mutex serializes changes. Never take that mutex under
+ * mmap_lock: a live file pins the immutable PID, mm and generation. */
+static struct {
+    struct pid *tgid;
+    struct mm_struct *mm;
+    struct nv_rs_gpu_owner *owner; /* identity only, revalidate under RM */
+    u32 files, minor, generation;
+    bool starting, started, failed;
+} gp104_session;
+
+bool nv_rs_gp104_session_current(void)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned long flags;
+    bool live;
+
+    if (!current->mm || current->mm != gp104_session.mm ||
+        task_tgid(current) != gp104_session.tgid ||
+        READ_ONCE(gp104_session.starting) || READ_ONCE(gp104_session.failed))
+        return false;
+    /* The Rust GPU slot ledger is accessible only under the RM mutex.
+     * Here GET/PUT, ioctl and mmap share the C inventory's leaf lock. */
+    node = &nv_rs_rmapi_gpu_nodes[gp104_session.minor];
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    live = node->live && node->generation == gp104_session.generation &&
+           node->owner == gp104_session.owner;
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return live;
+}
+
+/* The control file is the only permitted first open. Hold a PID object
+ * and an mm_count reference, never mm_users (which would pin open VMAs). */
+static int gp104_session_get_locked(bool control)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned int i;
+
+    if (!gp104_session.files) {
+        if (!control || !current->mm || !capable(CAP_SYS_ADMIN))
+            return -EACCES;
+        if (gp104_rm_trial_used)
+            return -EBUSY;
+        for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+            node = &nv_rs_rmapi_gpu_nodes[i];
+            if (node->live && node->gpu_id == 0x100)
+                break;
+        }
+        if (i == NV_RS_RMAPI_MAX_GPUS || !node->owner || !node->pdev ||
+            node->device_id != 0x1be0 || node->boot0 != 0x134000a1 ||
+            !nv_rs_gpu_slot_is_live_gen(i, node->generation))
+            return -ENODEV;
+        gp104_session.minor = i;
+        gp104_session.generation = node->generation;
+        gp104_session.owner = node->owner;
+        gp104_session.tgid = get_pid(task_tgid(current));
+        gp104_session.mm = current->mm;
+        mmgrab(current->mm);
+    } else {
+        if (!nv_rs_gp104_session_current())
+            return -EACCES;
+        if (gp104_session.files == U32_MAX)
+            return -EMFILE;
+    }
+    gp104_session.files++;
+    return 0;
+}
+
+int nv_rs_gp104_session_attach_locked(void)
+{
+    return gp104_session_get_locked(false);
+}
+
+int nv_rs_gp104_session_put_locked(void)
+{
+    int rc = 0;
+
+    if (WARN_ON_ONCE(!gp104_session.files))
+        return -EINVAL;
+    if (--gp104_session.files)
+        return 0;
+    /* The trial bit was consumed before startup. A new opener cannot
+     * enter when the join temporarily drops the RM node mutex. */
+    if (gp104_session.started)
+        rc = gp104_rm_trial_stop_locked(&nv_rs_rmapi_gpu_nodes[gp104_session.minor],
+                                         gp104_session.generation, gp104_session.owner);
+    put_pid(gp104_session.tgid);
+    mmdrop(gp104_session.mm);
+    memset(&gp104_session, 0, sizeof(gp104_session));
+    return rc;
+}
+#endif
+
 /* Device node. The open succeeds without engine initialization and attaches the GPU: it is
  * then listed as attached and device objects can be made on it, but only the controls that
  * need no engine state answer (see the implementation notes). The original runs the whole
@@ -10642,6 +10757,33 @@ static int nv_rs_rmapi_open_minor_locked(struct nv_rs_rmapi_gpu_node *node,
     return result;
 }
 
+#ifdef NV_RS_GP104_SESSION
+static int gp104_session_gpu_locked(struct nv_rs_rmapi_gpu_node *node, u32 minor)
+{
+    int rc = gp104_session_get_locked(false);
+
+    if (rc)
+        return rc;
+    if (minor != gp104_session.minor) {
+        rc = -ENODEV;
+    } else if (gp104_session.started) {
+        /* Do not repeat runtime_start or touch the ordinary attach cache. */
+        rc = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, minor);
+    } else {
+        WRITE_ONCE(gp104_session.starting, true);
+        rc = nv_rs_rmapi_open_minor_locked(node, minor, false, false);
+        if (rc)
+            WRITE_ONCE(gp104_session.failed, true);
+        else
+            gp104_session.started = true;
+        WRITE_ONCE(gp104_session.starting, false);
+    }
+    if (rc)
+        nv_rs_gp104_session_put_locked();
+    return rc;
+}
+#endif
+
 static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_gpu_node *node;
@@ -10658,10 +10800,17 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     if (!context)
         return -ENOMEM;
     nv_rs_rmapi_lock_acquire();
-    result = nv_rs_rmapi_open_minor_locked(node, (u32)gpu, false, false);
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled()) {
+        result = gp104_session_gpu_locked(node, gpu);
+    } else
+#endif
+    {
+        result = nv_rs_rmapi_open_minor_locked(node, (u32)gpu, false, false);
+        if (!result && nv_rs_gp104_rm_runtime())
+            context->gp104_trial_owner = node->owner;
+    }
     context->generation = node->generation;
-    if (!result && nv_rs_gp104_rm_runtime())
-        context->gp104_trial_owner = node->owner;
     mutex_unlock(&nv_rs_rmapi_lock);
     if (result) {
         kfree(context);
@@ -10718,6 +10867,10 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
         else
             nv_rs_rmapi_alloc_put(removed.alloc_ptr);
     }
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled())
+        stop_err = nv_rs_gp104_session_put_locked();
+#endif
     if (gpu_live && context->gp104_trial_owner)
         stop_err = gp104_rm_trial_stop_locked(&nv_rs_rmapi_gpu_nodes[context->gpu],
                                              context->generation, context->gp104_trial_owner);
@@ -10805,7 +10958,7 @@ static int nv_rs_rmapi_register(struct file *file, const u8 *top, size_t size)
                                      target == file);
     mutex_unlock(&nv_rs_rmapi_userd_lock);
     if (!status) {
-        context->control = target;
+        smp_store_release(&context->control, target);
         target = NULL;
     }
     mutex_unlock(&nv_rs_rmapi_lock);
@@ -11436,6 +11589,16 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, taken) != 29);
 
     result = nv_rs_plan(command, argument, NULL, &request);
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled()) {
+        if (result || !nv_rs_gp104_session_current() ||
+            !gp104_session_wire(control_node, request.command, request.size) ||
+            (!control_node && request.command != NV_RS_ESC_REGISTER_FD &&
+             !smp_load_acquire(&context->control)))
+            return -EOPNOTSUPP;
+        trial = false; /* The separate native setup policy applies below. */
+    }
+#endif
     /* SD-33. In particular a positive plan result would require XFER.
      * Reject before dereferencing even the outer transfer pointer. */
     if (trial && (result || !gp104_rm_runtime_wire(control_node, request.command, request.size)))
@@ -11461,6 +11624,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         result = -EFAULT;
         goto out;
     }
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled() && !gp104_session_top(control_node, request.command, top)) {
+        result = -EOPNOTSUPP;
+        goto out;
+    }
+#endif
     if (trial && !gp104_rm_runtime_top(request.command, top)) {
         result = -EOPNOTSUPP;
         goto out;
@@ -12560,12 +12729,27 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     bool has_map;
     int dyn_rc;
 
-    if (nv_rs_gp104_rm_runtime())
-        return -EOPNOTSUPP;
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled()) {
+        if (!nv_rs_gp104_session_current() || (vma->vm_flags & VM_EXEC))
+            return -EACCES;
+        nv_rs_vm_flags_set(vma, VM_DONTCOPY);
+        nv_rs_vm_flags_clear(vma, VM_MAYEXEC);
+    } else
+#endif
+    {
+        if (nv_rs_gp104_rm_runtime())
+            return -EOPNOTSUPP;
+    }
     if (vma->vm_pgoff != 0 || !(vma->vm_flags & VM_SHARED))
         return -EINVAL;
 
-    dyn_rc = nv_rs_rmapi_dyn_bar1_mmap_setup(context, vma);
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled())
+        dyn_rc = 1; /* Only USERD and ordinary allocation mappings below. */
+    else
+#endif
+        dyn_rc = nv_rs_rmapi_dyn_bar1_mmap_setup(context, vma);
     if (dyn_rc <= 0)
         return dyn_rc;
 
@@ -12594,6 +12778,10 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     mutex_unlock(&nv_rs_rmapi_userd_lock);
     if (!has_map)
         return -EINVAL;
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled() && mapping.is_io)
+        return -EACCES;
+#endif
     if (mapping.is_io) {
         unsigned long size = vma->vm_end - vma->vm_start;
         struct nv_rs_pci *pci = NULL;

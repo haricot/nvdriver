@@ -21,6 +21,9 @@
 #endif
 #include "gpu_bridge.h"
 #include "gpu_owner.h"
+#ifdef NV_RS_GP104_CLIENT_OFFLINE
+#include "gp104_rm_session.h"
+#endif
 #include "dmabuf_p2p.h"
 #include "nv_rs_wq.h"
 #include "rmapi_node.h"
@@ -788,8 +791,12 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     struct nv_rs_uvm_handle *handle;
     int err;
     (void)inode;
+#ifdef NV_RS_GP104_SESSION
+    if (nv_rs_gp104_rm_runtime() && !gp104_session_enabled())
+#else
     /* SD-33. No UVM handle, including on the compat path. */
     if (nv_rs_gp104_rm_runtime())
+#endif
         return -EOPNOTSUPP;
     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_uvm_file_size() > 4 * 1024 * 1024)
@@ -804,6 +811,16 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     }
     nv_rs_rmapi_node_lock();
     err = nv_rs_uvm_file_init(handle->state);
+#ifdef NV_RS_GP104_SESSION
+    if (!err && gp104_session_enabled()) {
+        err = nv_rs_gp104_session_attach_locked();
+        if (err) {
+            mutex_lock(&nv_rs_uvm_lock);
+            nv_rs_uvm_file_release(handle->state);
+            mutex_unlock(&nv_rs_uvm_lock);
+        }
+    }
+#endif
     nv_rs_rmapi_node_unlock();
     if (err) {
         kvfree(handle->state);
@@ -824,6 +841,10 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled())
+        nv_rs_gp104_session_put_locked();
+#endif
     nv_rs_rmapi_node_unlock();
     kvfree(handle->state);
     kfree(handle);
@@ -951,6 +972,11 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
 
     if (!handle)
         return -EBADFD;
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled() &&
+        (!nv_rs_gp104_session_current() || !gp104_session_uvm(cmd)))
+        return -EACCES;
+#endif
     if (cmd == NV_RS_UVM_EXPORT_DMABUF)
         return nv_rs_uvm_export_dmabuf(handle, arg);
     route = nv_rs_uvm_file_route_size(handle->state, cmd, &size);
@@ -1041,6 +1067,10 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
 #ifdef CONFIG_COMPAT
 static long nv_rs_uvm_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled())
+        return -EOPNOTSUPP;
+#endif
     return nv_rs_uvm_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
 }
 #endif
@@ -1070,6 +1100,11 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 
     if (!handle)
         return -EBADFD;
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled() &&
+        (!nv_rs_gp104_session_current() || (vma->vm_flags & VM_EXEC)))
+        return -EACCES;
+#endif
     shared_rw = (vma->vm_flags & (VM_SHARED | VM_READ | VM_WRITE)) ==
                 (VM_SHARED | VM_READ | VM_WRITE);
 #if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
