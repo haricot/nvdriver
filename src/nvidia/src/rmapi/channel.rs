@@ -289,6 +289,14 @@ pub struct ContextBuffer {
 ///
 /// Unless a method says otherwise a failure status is returned to the client as it is.
 pub trait Engine {
+    /// A one-shot GP104 owner cannot participate in generic per-member recovery.
+    fn exclusive_gp104(&mut self, _gpu: u32) -> bool { false }
+    fn gp104_stopped(&mut self, _gpu: u32) -> bool { false }
+    fn gp104_transition(
+        &mut self, _group: &Group, _header: [u32; 4],
+        _members: &[(u32,u64); 8], _enable: bool,
+    ) -> NvStatus { status::NOT_SUPPORTED }
+
     /// Per-GPU GP104 MemorySystem. An absent provider must not emulate
     /// an empty reservation or touch another engine's selector.
     fn gp104_vpr(
@@ -2716,6 +2724,12 @@ impl<A: RmAlloc> Table<A> {
 
     /// `kchangrpapiDestruct_IMPL` after its channels are gone: `kchangrpDestroy`.
     pub fn group_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) {
+        if let Some(g) = self.group(client, handle) {
+            if engine.exclusive_gp104(g.gpu)
+                && (g.in_use || g.schedule_pending || !engine.gp104_stopped(g.gpu)) {
+                return;
+            }
+        }
         let Some(slot) = self.groups.iter_mut().find(|slot| {
             slot.is_some_and(|group| group.client == client && group.handle == handle)
         }) else {
@@ -4392,6 +4406,12 @@ impl<A: RmAlloc> Table<A> {
                 let _ = self.set_runlist(client, channel.handle, runlist);
             }
         }
+        if engine.exclusive_gp104(group.gpu) {
+            if runlist != 0 || params[1] != 0 || params[2] != 0 || (group.in_use && params[0] != 0) {
+                return status::NOT_SUPPORTED;
+            }
+            return self.exclusive_group(engine, &group, params[0] != 0);
+        }
         self.reap_retired_channels(engine, group.gpu, runlist);
         let (enable, skip_submit, skip_enable) = (params[0] != 0, params[1] != 0, params[2] != 0);
         // `_nv028267rm` entry: both skips with an enable are refused.
@@ -5896,6 +5916,9 @@ impl<A: RmAlloc> Table<A> {
         }) else {
             return;
         };
+        if !self.stop_exclusive_gp104(engine, client, handle) {
+            return;
+        }
         // Engine objects the resource server did not free first leave with the channel.
         for slot in self.objects.iter_mut() {
             if slot.is_some_and(|object| object.client == client && object.channel == handle) {
@@ -8152,3 +8175,5 @@ mod unit_tests {
         assert_eq!(remaining, [true, false]);
     }
 }
+
+include!("channel_gp104.rs");

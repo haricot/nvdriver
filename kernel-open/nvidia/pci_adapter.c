@@ -41,6 +41,7 @@
 #endif
 #endif
 #include "pci_adapter.h"
+#include "pci_driver.h"
 
 /* Linux resource index of GPU BAR `bar`: 0 is BAR0 (registers), 1 is BAR1 (the video memory
  * aperture), 2 is BAR3 (the instance memory window). A 64-bit BAR takes two resource slots, so the
@@ -271,6 +272,7 @@ struct nv_rs_pci {
     bool gp104_shared_active;
     bool gp104_dma_allowed;
     bool gp104_context_prefix;
+    bool gp104_client_gr;
     bool gp104_dma_allocated;
     bool gp104_dma_master_active;
     bool gp104_dma_master_used;
@@ -2422,7 +2424,8 @@ int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out,
      * to a global parameter consulted by a later call. */
     if (initial_mode != 0 && initial_mode != 1 && initial_mode != 3 &&
         initial_mode != 5 && initial_mode != 13 && initial_mode != 29 &&
-        initial_mode != 61 && initial_mode != 125)
+        initial_mode != 61 && initial_mode != 125 &&
+        (initial_mode != 133 || !nv_rs_gp104_rm_client_gr()))
         return -EINVAL;
     if (!pdev || !gp104_pci_active(pdev) || !nv_rs_pci_is_primary_display(pdev))
         return -ENODEV;
@@ -2432,6 +2435,7 @@ int nv_rs_pci_open_gp104_runtime(struct pci_dev *pdev, struct nv_rs_pci **out,
     error = gp104_config_bars_current(pdev) && !nv_rs_dma_pci_sample(pdev, &sample) ?
             nv_rs_pci_open_mode(pdev, out, NV_RS_GP104_RUNTIME) : -ESTALE;
     if (!error) {
+        (*out)->gp104_client_gr = (initial_mode == 133);
         (*out)->gp104_context_prefix = (initial_mode == 125);
         (*out)->gp104_dma_allowed = (initial_mode == 61 || initial_mode == 125);
         (*out)->gp104_execute = (initial_mode == 29 || (*out)->gp104_dma_allowed);
@@ -2688,6 +2692,26 @@ int nv_rs_pci_gp104_compute_abandon(struct nv_rs_pci *p, u64 token)
 int nv_rs_pci_gp104_runtime_current(struct nv_rs_pci *p)
 {
     return gp104_compute_call(p, p ? p->gp104_ticket : 0, GP104_CHECK, true);
+}
+
+/* Distinguish the exclusive image lease from a DMA-capable execution
+ * lease. No private three-page ticket may authorize a client root. */
+int nv_rs_pci_gp104_client_current(struct nv_rs_pci *p, bool scheduling)
+{
+    int error = -ESTALE;
+
+    if (!p || !mutex_trylock(&p->access))
+        return -EBUSY;
+    if (p->gp104_client_gr && p->gp104_runtime && p->gp104_ticket &&
+        !p->gp104_context_prefix && !p->gp104_execute) {
+        error = gp104_compute_boundary_locked(p);
+        if (!error && scheduling &&
+            (!p->gp104_runtime_published || !p->gp104_shared_active ||
+             !p->gp104_dma_master_active || !p->gp104_dma_allowed))
+            error = -EACCES;
+    }
+    mutex_unlock(&p->access);
+    return error;
 }
 
 static bool gp104_execution_ticket_locked(struct nv_rs_pci *p, bool posted)

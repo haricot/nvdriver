@@ -5,6 +5,8 @@
 use super::*;
 use crate::{gpu::gp104_compute::Layout, rmapi::gp10x_layout::USER_GRANULE};
 
+const MAXQ_MAIN_BYTES: u32 = 0xeb100;
+
 /// One verified FECS image and its globals, borrowed from the original
 /// secure claim. The temporary instance and its page tables are gone.
 /// This is not a scheduler grant. Dropping it leaves shutdown blocked.
@@ -141,7 +143,7 @@ impl Firmware {
             Some((initial.main_context(), &buffers)),
         )
         .map_err(|_| -22)?;
-        if bytes != 0xeb100
+        if bytes != MAXQ_MAIN_BYTES
             || attrib != 0x40f800
             || ceiling != 0x1_fe22_c000
             || l.ctx_phys != 0x1_fe74_d000
@@ -198,7 +200,7 @@ impl Firmware {
         let l = geometry.as_ref().map_err(|&rc| rc)?;
         self.enter(Phase::Resident)?;
         let result = scoped(io, |io| {
-            let words = l.save_and_unload(io, self.report.fecs_context_bytes)?;
+            let words = l.save_and_unload(io, self.report.fecs_context_bytes, None)?;
             l.clear_retired(io, Scrub::All)?;
             Ok(words)
         })?;
@@ -216,15 +218,73 @@ impl Firmware {
         held: &Layout,
         claim: &'claim Claim,
     ) -> Result<SavedGr<'claim>, i32> {
+        self.save_gr_channel(io, held, claim, None)
+    }
+
+    /// Capture the unpromoted FECS Golden for the client constructor with
+    /// the lists still parked. The caller supplies exclusive kernel storage
+    /// for the exact MAIN size and holds the guard through finish_gr_channel.
+    /// The returned ticket describes the final, post-unload scratch image.
+    /// Its checksum can differ from the earlier Golden in `golden`.
+    #[inline(never)]
+    pub fn prepare_gr_client<'claim>(
+        &mut self,
+        io: &mut impl AcrIo,
+        held: &Layout,
+        claim: &'claim Claim,
+        golden: &mut [u32],
+    ) -> Result<(SavedGr<'claim>, [[u8; 3]; 4]), i32> {
+        let mut counts = [[0; 3]; 4];
+        match self.save_gr_channel(io, held, claim, Some((golden, &mut counts))) {
+            Ok(saved) => Ok((saved, counts)),
+            Err(rc) => {
+                // le::idx::zero takes bytes only. Keep the aligned word
+                // slice and prevent a kernel memset, including on late errors.
+                for word in golden {
+                    *word = core::hint::black_box(0);
+                }
+                Err(rc)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn save_gr_channel<'claim>(
+        &mut self,
+        io: &mut impl AcrIo,
+        held: &Layout,
+        claim: &'claim Claim,
+        client: Option<(&mut [u32], &mut [[u8; 3]; 4])>,
+    ) -> Result<SavedGr<'claim>, i32> {
         let geometry = self.resident_layout(held, claim);
         self.enter(Phase::Resident)?;
         let l = geometry.as_ref().map_err(|&rc| rc)?;
         let bytes = self.report.fecs_context_bytes;
+        let golden = if let Some((dst, counts)) = client {
+            if core::mem::size_of_val(dst) != MAXQ_MAIN_BYTES as usize {
+                return Err(-22);
+            }
+            // bind_gr already validated the disjoint masks and all per-GPC
+            // populations. Retain the native PPC order used for that bind.
+            let topo = self.topology.as_ref().ok_or(-116)?;
+            if bytes != MAXQ_MAIN_BYTES || topo.gpcs != 4 || topo.tpc_total != 20 {
+                return Err(-116);
+            }
+            let (pascal, _, _) = topo.pascal_topology().map_err(|_| -116)?;
+            if pascal.min_tpc_per_ppc != 1 || pascal.max_tpc_per_ppc != 2 {
+                return Err(-116);
+            }
+            let [a, b, c, d, ..] = pascal.ppc_tpc_counts;
+            *counts = [a, b, c, d];
+            Some(dst)
+        } else {
+            None
+        };
         if !channel_powered(io) {
             return Err(-116);
         }
         let words = scoped(io, |io| {
-            let mut words = l.save_and_unload(io, bytes)?;
+            let mut words = l.save_and_unload(io, bytes, golden)?;
             // The ordinary save (01) may legitimately update MAIN after
             // method 09. Validate the final image *before* dropping the
             // mappings, then read it back again through physical PRAMIN.
@@ -348,7 +408,12 @@ impl GoldenScratchLayout {
     }
 
     #[inline(never)]
-    fn save_and_unload(&self, io: &mut impl AcrIo, bytes: u32) -> Result<[u32; 5], i32> {
+    fn save_and_unload(
+        &self,
+        io: &mut impl AcrIo,
+        bytes: u32,
+        mut golden: Option<&mut [u32]>,
+    ) -> Result<[u32; 5], i32> {
         self.bound(io)?;
         self.verify_instance(io)?;
         let mut gr = self.guarded(io);
@@ -360,11 +425,22 @@ impl GoldenScratchLayout {
         if gr_golden::fecs_golden_save(&mut gr, self.inst_phys) != NvStatus::OK || gr.failed {
             return Err(-5);
         }
+        // _nv033210rm preserves the result of _nv013582rm(mode 2)
+        // before _nv031604rm can call _nv033702rm (ordinary save).
         let Ok(GoldenObservation::Saved { nonzero, checksum }) =
-            self.sample_main(gr.io, bytes, false)
+            self.sample_main_with(gr.io, bytes, false, |i, word| {
+                if let Some(dst) = &mut golden {
+                    dst[i] = word;
+                }
+            })
         else {
             return Err(-116);
         };
+        if golden
+            .is_some_and(|dst| dst.iter().copied().fold(MAIN_HASH_INIT, main_hash_word) != checksum)
+        {
+            return Err(-116);
+        }
         self.verify_instance(gr.io)?;
         let after = gr.io.read32(gr_golden::GR_CUR_CTX).map_err(|_| -5)?;
         if !gr_golden::context_retired(after)

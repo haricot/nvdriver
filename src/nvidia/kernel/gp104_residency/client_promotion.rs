@@ -7,6 +7,7 @@ const GOLDEN: usize = 0xeb100;
 const MAIN: usize = 0xec000;
 
 pub(super) struct Source {
+    state: GroupState,
     event_dma: u64,
     topology: [[u8; 3]; 4],
     // Immutable snapshot. Never borrow the private laboratory GR image.
@@ -55,6 +56,7 @@ impl LiveEngine {
             words.0.push(v).ok_or(status::NO_MEMORY)?;
         }
         self.gp104_source = Some(Source {
+            state: GroupState::Ready,
             event_dma,
             topology,
             words,
@@ -304,6 +306,9 @@ impl LiveEngine {
         {
             return false;
         }
+        if (!retired && !table.stop_exclusive_gp104(self, client, handle)) || !self.group_quiet() {
+            return false;
+        }
         if !retired {
             let Some(ch) = table.channel(client, handle) else {
                 return false;
@@ -328,3 +333,5 @@ impl LiveEngine {
         retired || table.mark_stopped(client, handle)
     }
 }
+
+include!("client_schedule.rs");

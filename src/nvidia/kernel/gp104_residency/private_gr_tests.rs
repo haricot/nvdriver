@@ -1511,3 +1511,5 @@ fn gp104_client_gr_shares_only_in_one_generation_and_scrubs_reuse() {
     engine.method_buffers_free(gpu, 0);
     assert!(!engine.client_gr_busy());
 }
+
+include!("client_stop_tests.rs");

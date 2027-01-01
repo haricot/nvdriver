@@ -375,6 +375,7 @@ pub(super) struct Slot {
     inventory: MaybeUninit<Inventory<'static>>,
     firmware: MaybeUninit<firmware::MaxqFirmware>,
     owner: MaybeUninit<Deposit>,
+    client_gr: bool,
     test_extension: bool,
     hold_gr: bool,
     pfifo: bool,
@@ -460,6 +461,11 @@ impl Slot {
         // failures leave it in place with all other device resources.
         owner.pin = Some(unsafe { self.early_pin.assume_init_read() });
         owner.pci = self.pci;
+        if self.client_gr {
+            // SAFETY: the unique initial issuer finished writing the maps
+            // before publishing SLOT. No subsequent writer exists.
+            owner.client_maps = Some(unsafe { &*(&raw const CLIENT_MAPS) });
+        }
         owner.hold_gr = self.hold_gr;
         owner.pfifo = self.pfifo;
         owner.execute = self.execute;
@@ -520,7 +526,37 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
     if pci.is_null() || pdev.is_null() || records.is_null() || scrubber.is_null() {
         return -19;
     }
-    let context = reserve_compute == 125;
+    if reserve_compute == 133 {
+        return -22;
+    }
+    // SAFETY: same initial probe, without an external client template.
+    unsafe { admit(pci, records, scrubber, reserve_compute, ptr::null()) }
+}
+
+const MAP_WORDS: usize = 0x100000 / 4;
+static mut CLIENT_MAPS: [u32; MAP_WORDS] = [0; MAP_WORDS];
+
+/// # Safety
+/// As for nv_rs_gp104_initial_admit. Additionally, maps must be an
+/// immutable pair of SHA-256 verified maps for the selected GP104 HAL.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_gp104_client_admit(
+    pdev: *mut c_void, pci: *mut c_void, records: *const u8, scrubber: *const u8,
+    maps: *const u32,
+) -> i32 {
+    if pci.is_null() || pdev.is_null() || records.is_null() || scrubber.is_null()
+        || maps.is_null() || !maps.is_aligned() {
+        return -22;
+    }
+    // SAFETY: the separate entry point always supplies the complete map pair.
+    unsafe { admit(pci, records, scrubber, 133, maps) }
+}
+
+unsafe fn admit(pci: *mut c_void, records: *const u8, scrubber: *const u8,
+    reserve_compute: u32, maps: *const u32) -> i32 {
+    let client = reserve_compute == 133;
+    let context = reserve_compute == 125 || client;
+    let reserve_compute = if client { 5 } else { reserve_compute };
     let Some(reserve_compute) = initial_profile(reserve_compute) else {
         return -22;
     };
@@ -542,6 +578,15 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_initial_admit(
         (&raw mut (*p).ledger).write(probe::Ledger::new());
         &mut *p
     };
+    slot.client_gr = client;
+    if client {
+        // SAFETY: ISSUED excludes any other writer. The PCI firmware
+        // handles need not remain live after this copy.
+        let out = unsafe { &mut *(&raw mut CLIENT_MAPS) };
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = core::hint::black_box(unsafe { maps.add(i).read() });
+        }
+    }
     slot.test_extension = reserve_compute == 3;
     slot.hold_gr = matches!(reserve_compute, 5 | 13 | 29);
     slot.pfifo = matches!(reserve_compute, 13 | 29);

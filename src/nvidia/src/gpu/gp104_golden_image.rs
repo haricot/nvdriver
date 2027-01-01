@@ -121,9 +121,23 @@ impl GoldenScratchLayout {
         size: u32,
         baseline: bool,
     ) -> Result<GoldenObservation, GoldenBorrowError> {
+        self.sample_main_with(io, size, baseline, |_, _| {})
+    }
+
+    /// Capture the very words being validated. A subsequent ordinary
+    /// save can change MAIN, even with no scheduler activity.
+    #[inline(never)]
+    pub(super) fn sample_main_with(
+        &self,
+        io: &mut impl AcrIo,
+        size: u32,
+        baseline: bool,
+        mut visit: impl FnMut(usize, u32),
+    ) -> Result<GoldenObservation, GoldenBorrowError> {
         self.check_mappings(io)?;
         let mut initial = true;
         let (nonzero, checksum) = golden_readback_ctx(io, self.ctx_phys, size, |i, w| {
+            visit(i, w);
             initial &= w == u32::from(i == 0x1c / 4);
         })
         .map_err(|_| GoldenBorrowError::Readback)?;

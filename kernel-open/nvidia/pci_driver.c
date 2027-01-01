@@ -29,6 +29,9 @@ extern int nv_rs_gp104_fifo_observe(struct nv_rs_pci *lease, void *scratch);
 extern int nv_rs_gp104_initial_admit(struct pci_dev *pdev, struct nv_rs_pci *pci,
                                      const u8 *ls_data, const u8 *scrubber_data,
                                      unsigned int initial_mode);
+extern int nv_rs_gp104_client_admit(struct pci_dev *pdev, struct nv_rs_pci *pci,
+                                    const u8 *ls_data, const u8 *scrubber_data,
+                                    const u32 *client_gr_maps);
 extern int nv_rs_gp104_runtime_admit(struct pci_dev *pdev, struct nv_rs_pci *pci);
 extern int nv_rs_gp104_scan_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
 extern int nv_rs_gp104_surface_observe(struct nv_rs_pci *lease, void *scratch, u32 pass);
@@ -148,6 +151,11 @@ module_param(gp104_rm_context_prefix, bool, 0400);
 MODULE_PARM_DESC(gp104_rm_context_prefix,
     "Laboratory only, reserve an extra private 8 MiB below the 13 MiB arena with gp104_rm_sm61_dma");
 
+static bool gp104_rm_client_gr;
+module_param(gp104_rm_client_gr, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_client_gr,
+    "Laboratory only, GP104 first RM owner with client GR images, excludes private PFIFO tests");
+
 static bool gp104_display_handoff;
 module_param(gp104_display_handoff, bool, 0400);
 MODULE_PARM_DESC(gp104_display_handoff,
@@ -236,6 +244,7 @@ struct gp104_images {
     const struct firmware *acr[GP104_ACR_FW_COUNT];
     const struct firmware *gr_nonctx;
     const struct firmware *gr_golden[GP104_GR_GOLDEN_COUNT];
+    const struct firmware *client_gr_maps;
     u8 *shadow;
 };
 
@@ -353,6 +362,36 @@ static int gp104_verify_gr_golden(const struct gp104_images *images)
             return -EBADMSG;
         sha256(f->data, f->size, digest);
         if (memcmp(digest, gp104_gr_golden_specs[i].sha256, sizeof(digest)))
+            return -EKEYREJECTED;
+    }
+    return 0;
+#else
+    return -EOPNOTSUPP;
+#endif
+}
+
+/* 580.178.04 GP104. _nv030768rm gives each map's size. _nv031196rm
+ * applies the selected policy to the first copy of _nv030785rm's base,
+ * leaving the second copy intact. Only accept that exact ordered pair. */
+static int gp104_verify_client_gr_maps(const struct firmware *maps)
+{
+#if IS_REACHABLE(CONFIG_CRYPTO_LIB_SHA256) && defined(NV_RS_RETAINED_AVAILABLE) && !defined(NV_RS_PCI_TEST_EDU)
+    static const u8 expected[2][SHA256_DIGEST_SIZE] = {
+        { 0x79,0xf7,0xa7,0x14,0x54,0x89,0xf7,0xd5,0xa7,0x09,0xe6,0x05,0xd9,0xf8,0x29,0x6b,
+          0x44,0x27,0x4b,0x94,0x3b,0x0a,0x3b,0x7a,0xd5,0xbb,0x96,0x1e,0x04,0x93,0x82,0xe7 },
+        { 0x5e,0x59,0xa1,0x64,0x58,0x03,0x30,0xef,0xd5,0x5b,0x8b,0x8f,0x49,0xfa,0xd9,0xc8,
+          0xb3,0x3b,0x83,0xe9,0x27,0xd9,0x18,0xc4,0xd8,0xc3,0x5e,0x47,0x24,0x39,0x8b,0x29 },
+    };
+    const size_t bytes = 0x80000;
+    u8 digest[SHA256_DIGEST_SIZE];
+    unsigned int i;
+
+    if (!maps || !maps->data || maps->size != ARRAY_SIZE(expected) * bytes ||
+        !IS_ALIGNED((unsigned long)maps->data, sizeof(u32)))
+        return -EBADMSG;
+    for (i = 0; i < ARRAY_SIZE(expected); i++) {
+        sha256(maps->data + i * bytes, bytes, digest);
+        if (memcmp(digest, expected[i], sizeof(digest)))
             return -EKEYREJECTED;
     }
     return 0;
@@ -594,7 +633,7 @@ static int gp104_provider_commit(struct nv_rs_retained *p, void *memory,
 {
     struct gp104_provider *provider = gp104_provider_pending(p, memory);
 
-    if (!provider || (gp104_residency_check && p->capture != provider) ||
+    if (!provider || images->client_gr_maps || (gp104_residency_check && p->capture != provider) ||
         gp104_residency_check != !!images->shadow ||
         nv_rs_gp104_provider_valid(p->lease, p, memory, images->ls->data) ||
         READ_ONCE(p->console_released))
@@ -999,7 +1038,8 @@ static bool gp104_other_paths(struct pci_dev *pdev, bool runtime)
 
 static bool gp104_competing_paths(struct pci_dev *pdev)
 {
-    return gp104_rm_context_prefix || gp104_rm_sm61_dma || gp104_rm_sm61_compute || gp104_rm_ce_copy ||
+    return gp104_rm_client_gr || gp104_rm_context_prefix ||
+           gp104_rm_sm61_dma || gp104_rm_sm61_compute || gp104_rm_ce_copy ||
            gp104_rm_resident_end || gp104_rm_userd_l2 || gp104_rm_shared_ce ||
            gp104_rm_execute || gp104_rm_pfifo || gp104_rm_hold_gr ||
            gp104_rm_test_extension || gp104_rm_reserve_compute ||
@@ -1015,24 +1055,38 @@ static unsigned int gp104_initial_mode(void)
            (gp104_rm_pfifo ? 8u : 0u) |
            (gp104_rm_execute ? 16u : 0u) |
            (gp104_rm_sm61_dma ? 32u : 0u) |
-           (gp104_rm_context_prefix ? 64u : 0u);
+           (gp104_rm_context_prefix ? 64u : 0u) |
+           (gp104_rm_client_gr ? 128u : 0u);
 }
 #endif
 
 /* Immutable parameter policy only. The caller must independently own the
  * device and validate the current private channel and drain generation. */
-bool nv_rs_gp104_rm_resident_end(void)
+static bool gp104_guarded_gr_owner(void)
 {
 #ifdef NV_RS_PCI_TEST_EDU
     return false;
 #else
-    return gp104_rm_resident_end && gp104_rm_execute && gp104_rm_shared_ce &&
-           gp104_rm_userd_l2 && gp104_rm_pfifo && gp104_rm_hold_gr &&
-           gp104_rm_reserve_compute && !gp104_rm_test_extension && gp104_rm_initial &&
+    return gp104_rm_hold_gr && gp104_rm_reserve_compute && !gp104_rm_test_extension && gp104_rm_initial &&
            nv_rs_gp104_rm_runtime() && !nv_rs_gp104_rm_attach_check() &&
            pci_target && !strcmp(pci_target, "0000:01:00.0") &&
            !nv_rs_pci_resizable_bar_enabled() && !gp104_other_parameters(true);
 #endif
+}
+
+bool nv_rs_gp104_rm_client_gr(void)
+{
+    return gp104_rm_client_gr && !gp104_rm_pfifo && !gp104_rm_execute &&
+           !gp104_rm_shared_ce && !gp104_rm_userd_l2 && !gp104_rm_resident_end &&
+           !gp104_rm_ce_copy && !gp104_rm_sm61_compute && !gp104_rm_sm61_dma &&
+           !gp104_rm_context_prefix && gp104_guarded_gr_owner();
+}
+
+bool nv_rs_gp104_rm_resident_end(void)
+{
+    return gp104_rm_resident_end && gp104_rm_execute && gp104_rm_shared_ce &&
+           gp104_rm_userd_l2 && gp104_rm_pfifo && !gp104_rm_client_gr &&
+           gp104_guarded_gr_owner();
 }
 
 bool nv_rs_gp104_rm_ce_copy(void)
@@ -1089,7 +1143,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
     error = nv_rs_probe_admitted(pdev);
     if (error) return error;
-    if ((gp104_rm_context_prefix && !nv_rs_gp104_rm_context_prefix()) ||
+    if ((gp104_rm_client_gr && !nv_rs_gp104_rm_client_gr()) ||
+        (gp104_rm_context_prefix && !nv_rs_gp104_rm_context_prefix()) ||
         (gp104_rm_sm61_dma && !nv_rs_gp104_rm_sm61_dma()) ||
         (gp104_rm_sm61_compute && !nv_rs_gp104_rm_sm61_compute()) ||
         (gp104_rm_ce_copy && !nv_rs_gp104_rm_ce_copy()) ||
@@ -1198,6 +1253,13 @@ static int gp104_probe_with_images(struct pci_dev *pdev)
         if (!error)
             error = gp104_scrubber_image(fw.scrubber);
     }
+    if (!error && gp104_rm_client_gr) {
+        error = request_firmware_direct(&fw.client_gr_maps,
+                                       "nvidia-rs/580.178.04/gp104-client-gr-maps.bin",
+                                       &pdev->dev);
+        if (!error)
+            error = gp104_verify_client_gr_maps(fw.client_gr_maps);
+    }
     if (!error && (gp104_acr_check || gp104_fecs_check)) {
         unsigned int i;
 
@@ -1243,6 +1305,7 @@ static int gp104_probe_with_images(struct pci_dev *pdev)
             return error; /* provider owns files and the power pin */
         pm_runtime_put_noidle(&pdev->dev);
     }
+    release_firmware(fw.client_gr_maps);
     gp104_release_acr_fw(&fw);
     release_firmware(fw.scrubber);
     release_firmware(fw.ls);
@@ -1259,7 +1322,8 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
     struct nv_rs_probe_info info;
     int error;
 
-    if ((gp104_nvdec_qualify || gp104_rm_initial) != !!fw)
+    if ((gp104_nvdec_qualify || gp104_rm_initial) != !!fw ||
+        gp104_rm_client_gr != (fw && fw->client_gr_maps))
         return -EINVAL;
 #ifndef NV_RS_PCI_TEST_EDU
     if (rm_runtime)
@@ -1371,10 +1435,16 @@ static int nv_rs_probe_selected(struct pci_dev *pdev, struct gp104_images *fw)
          * Neither may fall back to the other after a failed admission.
          * Initial mode 0 is control, 1 reserves 13 MiB, 3 tests the
          * extension, 5 retains GR, 13 checks the suspended PFIFO
-         * and 29 permits a single private submission at close. */
+         * and 29 permits a single private submission at close.
+         * Mode 133 takes a separate synchronous copy of the GR maps.
+         * Firmware pointers cannot escape this call. */
         error = nv_rs_pci_gp104_runtime_ready(lease);
         if (!error) {
-            if (gp104_rm_initial)
+            if (gp104_rm_client_gr)
+                error = nv_rs_gp104_client_admit(pdev, lease, fw->ls->data,
+                                                 fw->scrubber->data,
+                                                 (const u32 *)fw->client_gr_maps->data);
+            else if (gp104_rm_initial)
                 error = nv_rs_gp104_initial_admit(pdev, lease, fw->ls->data,
                                                    fw->scrubber->data, gp104_initial_mode());
             else

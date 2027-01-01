@@ -753,3 +753,7 @@ impl nv_rs_core::gpu::gp106_sec2_control::Io for Sec2Io<'_> {
         Ok(())
     }
 }
+
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[path = "gp104_residency/client_event.rs"]
+pub(crate) mod client_event;

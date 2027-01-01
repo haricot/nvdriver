@@ -30,16 +30,19 @@ class InitialProbe(unittest.TestCase):
         for flag in ("gp104_rm_reserve_compute", "gp104_rm_test_extension", "gp104_rm_hold_gr",
                      "gp104_rm_pfifo", "gp104_rm_execute", "gp104_rm_shared_ce", "gp104_rm_userd_l2",
                      "gp104_rm_resident_end", "gp104_rm_ce_copy", "gp104_rm_sm61_compute",
-                     "gp104_rm_sm61_dma", "gp104_rm_context_prefix"):
+                     "gp104_rm_sm61_dma", "gp104_rm_context_prefix", "gp104_rm_client_gr"):
             self.assertIn(f"static bool {flag};", params)
             self.assertIn(f"module_param({flag}, bool, 0400);", source)
-        admit = re.search(r"error = nv_rs_gp104_initial_admit\([^;]+\);", source)
+        admit = re.search(r"if \(gp104_rm_client_gr\)\s+error = nv_rs_gp104_client_admit\([^;]+\);"
+                          r"\s+else if \(gp104_rm_initial\)\s+error = nv_rs_gp104_initial_admit\([^;]+\);",
+                          source)
         self.assertIsNotNone(admit)
         self.assertIn("nv_rs_pci_open_gp104_runtime(pdev, &lease, gp104_initial_mode())", source)
         mode = re.search(r"^static unsigned int gp104_initial_mode\(void\)\n\{.*?^\}\n", source, re.M | re.S)
         self.assertIsNotNone(mode)
         code = FIXTURE + "\n".join(params) + "\n" + mode[0] + SELECTED.replace("INITIAL_ADMIT", admit[0])
-        for name in ("gp104_other_parameters", "gp104_other_paths", "gp104_competing_paths",
+        for name in ("gp104_verify_client_gr_maps", "gp104_other_parameters", "gp104_other_paths",
+                     "gp104_competing_paths", "gp104_guarded_gr_owner", "nv_rs_gp104_rm_client_gr",
                      "nv_rs_gp104_rm_resident_end", "nv_rs_gp104_rm_ce_copy", "nv_rs_gp104_rm_sm61_compute",
                      "nv_rs_gp104_rm_sm61_dma", "nv_rs_gp104_rm_context_prefix",
                      "gp104_probe_with_images", "nv_rs_probe"):
@@ -159,8 +162,16 @@ FIXTURE = r"""
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+#define IS_REACHABLE(x) 1
+#define NV_RS_RETAINED_AVAILABLE 1
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define IS_ALIGNED(p, n) (!((p) % (n)))
+#define SHA256_DIGEST_SIZE 32
 #define NV_RS_PM_QUARANTINE_NONE 0
 #define GP104_ACR_FW_COUNT 15
 #define GP104_GR_GOLDEN_COUNT 3
@@ -176,15 +187,20 @@ struct pci_device_id {
     int dummy;
 };
 struct firmware {
-    int data;
+    const u8 *data;
+    size_t size;
 };
-static const struct firmware f[] = {{1}, {2}, {3}};
+static const u8 images[] = {1, 2, 3};
+static const u32 maps[0x40000];
+static struct firmware f[] = {{images, 1}, {images+1, 1}, {images+2, 1},
+                              {(const u8 *)maps, sizeof(maps)}};
 static int requested, released, stage, pins, failure, called, with_images;
 static int dispatched, dispatch_error;
 static bool setup, runtime, engines, protection, rebar;
 static const char *pci_target = "0000:01:00.0";
 struct gp104_images {
     const struct firmware *hs, *ls, *scrubber, *acr[15], *gr_nonctx, *gr_golden[3];
+    const struct firmware *client_gr_maps;
     void *shadow;
 };
 static struct {
@@ -215,6 +231,22 @@ static bool nv_rs_gp104_protection_diagnostic(void) { return protection; }
 #define nv_rs_pci_gp104_handoff_allowed(x) (!rebar)
 #define gp104_dispatch(x) (++dispatched, dispatch_error)
 #ifndef NV_RS_PCI_TEST_EDU
+/* Mock only the kernel hash primitive. Exercise the driver's actual hash
+ * ordering, exact size, early rejection and synchronous firmware lifetime. */
+static void sha256(const u8 *data, size_t n, u8 *digest) {
+    const char *digests[] = {
+        "79f7a7145489f7d5a709e605d9f8296b44274b943b0a3b7ad5bb961e049382e7",
+        "5e59a164580330efd55b8b8f49fad9c8b33b83e927d918c4d8c35e4724398b29",
+    };
+    assert(!pins && !released && !called && requested == 4);
+    assert(stage == 2 || stage == 3);
+    int half = stage++ - 2;
+    assert(n == 0x80000 && data == (const u8 *)maps + n * half);
+    for (unsigned i = 0; i < SHA256_DIGEST_SIZE; ++i)
+        assert(sscanf(digests[half] + 2*i, "%2hhx", digest+i) == 1);
+    if (failure == 10 + half)
+        digest[31] ^= 1;
+}
 static bool gp104_blocked;
 #define nv_rs_pci_resizable_bar_enabled() rebar
 static void *gp104_pending;
@@ -228,20 +260,28 @@ static int request_firmware_direct(const struct firmware **out, const char *name
     assert(!gp104_loan_lock);
 #endif
     int n = requested++;
-    assert(n < 3);
+    assert(n < 4);
     assert(!strcmp(name, ((const char *[]){"nvidia-rs/580.178.04/gp104-nvdec-prod.bin",
                                            "nvidia-rs/580.178.04/gp104-lsfm.bin",
-                                           "nvidia/gp104/nvdec/scrubber.bin"})[n]));
-    if (failure == n + 1)
+                                           "nvidia/gp104/nvdec/scrubber.bin",
+                                           "nvidia-rs/580.178.04/gp104-client-gr-maps.bin"})[n]));
+    if (failure == (n == 3 ? 8 : n + 1))
         return -ENOENT;
     assert(n != 2 || stage == 1);
+    if (n == 3) {
+        assert(stage == 2 && !pins);
+        f[n].size = sizeof(maps) - (failure == 9) + (failure == 13);
+        f[n].data = (const u8 *)maps + (failure == 12);
+        if (failure == 14) f[n].data = NULL;
+    }
     *out = &f[n];
     return 0;
 }
 static void release_firmware(const struct firmware *ptr) {
     if (ptr) {
-        assert(!(released & (1 << ptr->data)));
-        released |= 1 << ptr->data;
+        int bit = 1 << (ptr - f + 1);
+        assert(!(released & bit));
+        released |= bit;
     }
 }
 static int gp104_nvdec_image(const struct gp104_images *fw) {
@@ -265,9 +305,15 @@ static int gp104_scrubber_image(const struct firmware *fw) {
 """
 
 SELECTED = r"""
-static int nv_rs_gp104_initial_admit(struct pci_dev *p, void *lease, int ls, int scrubber,
+static int nv_rs_gp104_client_admit(struct pci_dev *p, void *lease, const u8 *ls, const u8 *scrubber,
+                                    const u32 *pair) {
+    assert(p && lease && ls == f[1].data && scrubber == f[2].data);
+    assert(gp104_initial_mode() == 133 && !released && pins == 1 && stage == 4 && pair == maps);
+    return failure == 7 ? -EIO : 0;
+}
+static int nv_rs_gp104_initial_admit(struct pci_dev *p, void *lease, const u8 *ls, const u8 *scrubber,
                                      unsigned int initial_mode) {
-    assert(p && lease && ls == 2 && scrubber == 3);
+    assert(p && lease && ls == f[1].data && scrubber == f[2].data && !gp104_rm_client_gr);
     assert(gp104_rm_execute == gp104_rm_shared_ce);
     assert(gp104_rm_execute == gp104_rm_userd_l2);
     assert(initial_mode == (gp104_rm_context_prefix ? 125u : gp104_rm_sm61_dma ? 61u :
@@ -283,7 +329,7 @@ static int nv_rs_probe_selected(struct pci_dev *p, struct gp104_images *fw) {
     called++;
     with_images = !!fw;
     if (fw) {
-        assert(!released && pins == 1 && stage == 2 && fw->ls == &f[1] &&
+        assert(!released && pins == 1 && stage == (gp104_rm_client_gr ? 4 : 2) && fw->ls == &f[1] &&
                fw->scrubber == &f[2]);
     }
     if (gp104_rm_initial) {
@@ -305,6 +351,11 @@ int main(void) {
     assert(!gp104_rm_sm61_compute && !nv_rs_gp104_rm_sm61_compute());
     assert(!gp104_rm_sm61_dma && !nv_rs_gp104_rm_sm61_dma());
     assert(!gp104_rm_context_prefix && !nv_rs_gp104_rm_context_prefix());
+    assert(!gp104_rm_client_gr && !nv_rs_gp104_rm_client_gr());
+    gp104_rm_client_gr = true;
+    assert(gp104_competing_paths(&p) && !nv_rs_gp104_rm_client_gr());
+    assert(nv_rs_probe(&p, NULL) == -EINVAL && !requested && !called && !dispatched);
+    gp104_rm_client_gr = false;
     gp104_rm_context_prefix = true;
     assert(gp104_competing_paths(&p) && !nv_rs_gp104_rm_context_prefix());
     assert(nv_rs_probe(&p, NULL) == -EINVAL && !requested && !called && !dispatched);
@@ -343,7 +394,7 @@ int main(void) {
 #ifdef NV_RS_PCI_TEST_EDU
     (void)gp104_other_paths;
     (void)dispatch_error;
-    for (unsigned mode = 1; mode < 4096; mode++) {
+    for (unsigned mode = 1; mode < 8192; mode++) {
         gp104_rm_reserve_compute = !!(mode & 1);
         gp104_rm_test_extension = !!(mode & 2);
         gp104_rm_hold_gr = !!(mode & 4);
@@ -356,6 +407,7 @@ int main(void) {
         gp104_rm_sm61_compute = !!(mode & 512);
         gp104_rm_sm61_dma = !!(mode & 1024);
         gp104_rm_context_prefix = !!(mode & 2048);
+        gp104_rm_client_gr = !!(mode & 4096);
         gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = false;
         assert(nv_rs_probe(&p, NULL) == -EINVAL);
         gp104_rm_initial = runtime = engines = gp104_display_handoff = gp104_nvdec_scrub = true;
@@ -364,6 +416,7 @@ int main(void) {
         assert(!nv_rs_gp104_rm_sm61_compute());
         assert(!nv_rs_gp104_rm_sm61_dma());
         assert(!nv_rs_gp104_rm_context_prefix());
+        assert(!nv_rs_gp104_rm_client_gr());
         assert(nv_rs_probe(&p, NULL) == -EINVAL);
     }
     assert(!dispatched && !called && !requested && !pins);
@@ -375,7 +428,8 @@ int main(void) {
     const unsigned sm61_mode = resident | 65536;
     const unsigned dma_mode = resident | 131072;
     const unsigned context_mode = dma_mode | 262144;
-    for (unsigned i = 0; i < 524288; i++) {
+    const unsigned client_mode = 15 | 64 | 512 | 524288;
+    for (unsigned i = 0; i < 1048576; i++) {
         gp104_rm_initial = !(i & 256);
         gp104_rm_reserve_compute = !!(i & 64);
         gp104_rm_test_extension = !!(i & 128);
@@ -389,10 +443,11 @@ int main(void) {
         gp104_rm_sm61_compute = !!(i & 65536);
         gp104_rm_sm61_dma = !!(i & 131072);
         gp104_rm_context_prefix = !!(i & 262144);
+        gp104_rm_client_gr = !!(i & 524288);
         if (!gp104_rm_initial && !gp104_rm_reserve_compute && !gp104_rm_test_extension &&
             !gp104_rm_hold_gr && !gp104_rm_pfifo && !gp104_rm_execute && !gp104_rm_shared_ce &&
             !gp104_rm_userd_l2 && !gp104_rm_resident_end && !gp104_rm_ce_copy &&
-            !gp104_rm_sm61_compute && !gp104_rm_sm61_dma && !gp104_rm_context_prefix)
+            !gp104_rm_sm61_compute && !gp104_rm_sm61_dma && !gp104_rm_context_prefix && !gp104_rm_client_gr)
             continue;  /* Ordinary transfer, attach and lab controls follow. */
         runtime = !!(i & 1);
         gp104_nvdec_scrub = !!(i & 2);
@@ -407,9 +462,13 @@ int main(void) {
         assert(nv_rs_gp104_rm_sm61_compute() == (base == sm61_mode));
         assert(nv_rs_gp104_rm_sm61_dma() == (base == dma_mode));
         assert(nv_rs_gp104_rm_context_prefix() == (i == context_mode));
+        assert(nv_rs_gp104_rm_client_gr() == (i == client_mode));
         loan_checks = dispatched = requested = called = released = stage = 0;
         int rc = nv_rs_probe(&p, NULL);
-        if (i == 15 || i == (15 | 64) || i == (15 | 64 | 128) ||
+        if (i == client_mode) {
+            assert(!rc && called == 1 && with_images && requested == 4 && released == 30);
+            assert(!dispatched && loan_checks == 1);
+        } else if (i == 15 || i == (15 | 64) || i == (15 | 64 | 128) ||
             i == (15 | 64 | 512) || i == (15 | 64 | 512 | 1024) ||
             i == execute || i == resident || i == ce_copy || i == sm61_mode ||
             i == dma_mode || i == context_mode) {
@@ -433,12 +492,14 @@ int main(void) {
     const unsigned sm61_bit = 128;
     const unsigned dma_bit = 256;
     const unsigned prefix_bit = 512;
+    const unsigned client_bit = 1024;
     const unsigned valid_modes[] = {
         0, 1, 3, 5, 13, 29, 29 | deferred, 29 | deferred | copy_mode, 29 | deferred | sm61_bit,
-        29 | deferred | dma_bit, 29 | deferred | dma_bit | prefix_bit
+        29 | deferred | dma_bit, 29 | deferred | dma_bit | prefix_bit, 5 | client_bit
     };
     for (unsigned j = 2; j < sizeof(valid_modes) / sizeof(*valid_modes); j++) {
         unsigned mode = valid_modes[j];
+        gp104_rm_client_gr = !!(mode & client_bit);
         gp104_rm_context_prefix = !!(mode & prefix_bit);
         gp104_rm_sm61_dma = !!(mode & dma_bit);
         gp104_rm_sm61_compute = !!(mode & sm61_bit);
@@ -448,11 +509,12 @@ int main(void) {
         gp104_rm_hold_gr = !!(mode & 4);
         gp104_rm_pfifo = !!(mode & 8);
         gp104_rm_userd_l2 = gp104_rm_shared_ce = gp104_rm_execute = !!(mode & 16);
-        assert(gp104_initial_mode() == ((mode & prefix_bit) ? 125u :
+        assert(gp104_initial_mode() == ((mode & client_bit) ? 133u : (mode & prefix_bit) ? 125u :
                                         (mode & dma_bit) ? 61u : (mode & 31u)));
         loan_checks = 0;
         for (unsigned i = 0; i < sizeof(conflicts) / sizeof(*conflicts); i++) {
             *conflicts[i] = true;
+            assert(!nv_rs_gp104_rm_client_gr());
             assert(!nv_rs_gp104_rm_resident_end());
             assert(!nv_rs_gp104_rm_ce_copy());
             assert(!nv_rs_gp104_rm_sm61_dma());
@@ -460,6 +522,7 @@ int main(void) {
             *conflicts[i] = false;
         }
         pci_target = "*";
+        assert(!nv_rs_gp104_rm_client_gr());
         assert(!nv_rs_gp104_rm_resident_end());
         assert(!nv_rs_gp104_rm_ce_copy());
         assert(!nv_rs_gp104_rm_sm61_dma());
@@ -475,11 +538,13 @@ int main(void) {
     }
     gp104_rm_context_prefix = gp104_rm_sm61_dma = gp104_rm_sm61_compute = gp104_rm_ce_copy = gp104_rm_resident_end = gp104_rm_test_extension = gp104_rm_hold_gr = gp104_rm_pfifo =
         gp104_rm_execute = gp104_rm_shared_ce = gp104_rm_userd_l2 = false;
+    gp104_rm_client_gr = false;
     dispatch_error = -EBUSY;
     assert(nv_rs_probe(&p, NULL) == -EBUSY && dispatched == 1 && !called && !requested);
     dispatch_error = 0;
     for (unsigned j = 0; j < sizeof(valid_modes) / sizeof(*valid_modes); j++) {
         unsigned mode = valid_modes[j];
+        gp104_rm_client_gr = !!(mode & client_bit);
         gp104_rm_context_prefix = !!(mode & prefix_bit);
         gp104_rm_sm61_dma = !!(mode & dma_bit);
         gp104_rm_sm61_compute = !!(mode & sm61_bit);
@@ -490,15 +555,24 @@ int main(void) {
         gp104_rm_hold_gr = !!(mode & 4);
         gp104_rm_pfifo = !!(mode & 8);
         gp104_rm_userd_l2 = gp104_rm_shared_ce = gp104_rm_execute = !!(mode & 16);
-        for (failure = 1; failure <= 7; failure++) {
+        for (failure = 1; failure <= (gp104_rm_client_gr ? 14 : 7); failure++) {
             dispatched = requested = called = released = stage = 0;
             int rc = nv_rs_probe(&p, NULL);
             assert(rc < 0 && !pins && called == (failure == 7));
             assert(dispatched == !(gp104_rm_test_extension || gp104_rm_hold_gr) && !gp104_loan_lock);
-            assert(released == ((int[]){0, 0, 2, 6, 6, 14, 14, 14})[failure]);
+            if (gp104_rm_client_gr && failure >= 6) {
+                assert(requested == 4 && released == (failure == 8 ? 14 : 30));
+                if (failure == 8) assert(rc == -ENOENT);
+                if (failure == 10 || failure == 11)
+                    assert(rc == -EKEYREJECTED && stage == failure - 7);
+                if (failure == 9 || failure >= 12) assert(rc == -EBADMSG && stage == 2);
+            } else {
+                assert(released == ((int[]){0, 0, 2, 6, 6, 14, 14, 14})[failure]);
+            }
             n++;
         }
     }
+    gp104_rm_client_gr = false;
     failure = 0;
     requested = called = released = stage = 0;
     gp104_rm_context_prefix = gp104_rm_sm61_dma = gp104_rm_sm61_compute = gp104_rm_ce_copy = gp104_rm_resident_end = gp104_rm_userd_l2 = gp104_rm_shared_ce = gp104_rm_execute = gp104_rm_pfifo =

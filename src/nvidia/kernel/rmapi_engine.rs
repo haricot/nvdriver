@@ -8814,6 +8814,7 @@ impl LiveEngine {
     #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
     fn gp104_control_quiet(&self) -> bool {
         self.used_runlists == 0
+            && (self.gp104_source.is_none() || self.group_quiet())
             && !self.client_gr_busy()
             && self.tracked_channels.is_empty()
             && self.tracked_tsgs.is_empty()
@@ -8833,7 +8834,7 @@ impl LiveEngine {
     ) -> Result<(), i32> {
         self.gp104_control_identity(pci)?;
         // A lost PCI generation forbids even the USERD register reads.
-        if !current || !self.gp104_control_quiet() {
+        if !current || self.gp104_source.is_some() || !self.gp104_control_quiet() {
             self.quarantine_gp104_control();
             return Err(-116);
         }
@@ -10212,6 +10213,16 @@ impl LiveEngine {
 }
 
 impl Engine for LiveEngine {
+    fn exclusive_gp104(&mut self, gpu:u32) -> bool {
+        self.gpu_id == gpu && self.gp104_source.is_some()
+    }
+    fn gp104_stopped(&mut self, gpu:u32) -> bool {
+        self.gpu_id == gpu && self.group_quiet()
+    }
+    fn gp104_transition(&mut self, group: &nv_rs_core::rmapi::channel::Group, header: [u32;4],
+                        members: &[(u32,u64);8], enable:bool) -> NvStatus {
+        self.transition_client(group, header, members, enable)
+    }
     fn gp104_vpr(&mut self, gpu: u32, method: gp104_vpr::Query) -> Result<gp104_vpr::Range, NvStatus> {
         if !self.present(gpu) || self.pci.is_null()
             || !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp104))
@@ -11121,7 +11132,7 @@ impl Engine for LiveEngine {
             let mut io = self.scrub_ce_io(None);
             let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, runlist);
         }
-        if st == status::TIMEOUT && self.arch_mode.is_pascal() {
+        if st == status::TIMEOUT && self.arch_mode.is_pascal() && self.gp104_source.is_none() {
             let pending = self.rd32(0x2284u64 + 8 * u64::from(runlist));
             unsafe {
                 nv_rs_bringup_note(self.pci, 0x4c47_00de, runlist);
@@ -13461,6 +13472,17 @@ impl LiveEnginePool {
 }
 
 impl Engine for LiveEnginePool {
+    fn exclusive_gp104(&mut self, gpu:u32) -> bool {
+        self.gp104_client_engine_mut(gpu).is_some_and(|e| e.exclusive_gp104(gpu))
+    }
+    fn gp104_stopped(&mut self, gpu:u32) -> bool {
+        self.gp104_client_engine_mut(gpu).is_some_and(|e| e.gp104_stopped(gpu))
+    }
+    fn gp104_transition(&mut self, group: &nv_rs_core::rmapi::channel::Group, header: [u32;4],
+                        members: &[(u32,u64);8], enable:bool) -> NvStatus {
+        self.gp104_client_engine_mut(group.gpu).map_or(status::INVALID_STATE,
+            |e| e.transition_client(group,header,members,enable))
+    }
     fn gp104_vpr(&mut self, gpu: u32, method: gp104_vpr::Query) -> Result<gp104_vpr::Range, NvStatus> {
         self.by_gpu_mut(gpu).ok_or(status::INVALID_STATE)?.gp104_vpr(gpu, method)
     }
@@ -26768,3 +26790,7 @@ mod tests {
         assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
     }
 }
+
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+#[path = "gp104_residency/client_stop.rs"]
+pub(crate) mod client_stop;

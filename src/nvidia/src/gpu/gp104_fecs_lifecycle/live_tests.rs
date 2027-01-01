@@ -103,6 +103,7 @@ fn files() -> GoldenFirmwareSet<'static> {
 // stores to the aperture, including zeroes, while keeping VRAM sparse.
 struct LiveIo {
     sim: FecsSim,
+    gpc1_masks: [u8; 3],
     zeros: u64,
     ignore_selector: bool,
     drift_on_tables_clear: bool,
@@ -111,9 +112,12 @@ struct LiveIo {
 impl RegisterIo for LiveIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         match offset {
-            0x50_0c30 | 0x50_8c30 | 0x51_0c30 | 0x51_8c30 => Ok(3),
-            0x50_0c34 | 0x50_8c34 | 0x51_0c34 | 0x51_8c34 => Ok(12),
-            0x50_0c38 | 0x50_8c38 | 0x51_0c38 | 0x51_8c38 => Ok(16),
+            0x50_8c30 | 0x50_8c34 | 0x50_8c38 => Ok(u32::from(
+                self.gpc1_masks[((offset - 0x50_8c30) / 4) as usize],
+            )),
+            0x50_0c30 | 0x51_0c30 | 0x51_8c30 => Ok(3),
+            0x50_0c34 | 0x51_0c34 | 0x51_8c34 => Ok(12),
+            0x50_0c38 | 0x51_0c38 | 0x51_8c38 => Ok(16),
             _ => self.sim.read32(offset),
         }
     }
@@ -172,6 +176,10 @@ impl Trial {
     }
 
     fn with_nonctx(rows: &[u8]) -> Self {
+        Self::with_gpc1_masks(rows, [3, 12, 16])
+    }
+
+    fn with_gpc1_masks(rows: &[u8], gpc1_masks: [u8; 3]) -> Self {
         let (layout, heap) = arena(1, 13 << 20);
         let mut slot = Residency::new();
         let claim = slot.reserve(heap).unwrap();
@@ -191,6 +199,7 @@ impl Trial {
         let verified = verify_wpr_readback(placement, capacity, obs).unwrap();
         let mut io = LiveIo {
             sim,
+            gpc1_masks,
             zeros: 0,
             ignore_selector: false,
             drift_on_tables_clear: false,
@@ -439,6 +448,88 @@ fn live_gr_hands_off_the_final_image_without_sharing_the_old_root() {
     assert_eq!(4 * (t.io.zeros - before), GROUP - INSTANCE + END - ATTRIB);
     t.methods(&[3, 9, 3, 1]);
     t.fw.stop(&mut t.io).unwrap();
+}
+
+#[test]
+fn live_gr_client_takes_the_golden_before_ordinary_save_and_preserves_ppc_order() {
+    let mut rows = [0; 8];
+    rows[..4].copy_from_slice(&GPC_MMU_CONTROL.to_le_bytes());
+    let mut t = Trial::with_gpc1_masks(&rows, [1, 6, 24]);
+    t.bind().unwrap();
+    t.io.sim.golden_behavior = GoldenBehavior::SaveChangesMain;
+    t.io.sim.bar0_window = 0x8400_0042;
+    t.io.sim.vram.insert(MAIN + 0xeb100, 0xdead_beef);
+    let mut golden = std::vec![0xa5a5_5a5a; 0xeb100 / 4];
+    let (saved, counts) =
+        t.fw.prepare_gr_client(&mut t.io, &t.layout, &t.claim, &mut golden)
+            .unwrap();
+    assert!(saved.matches(&t.layout, &t.claim));
+    assert_eq!(counts, [[2, 2, 1], [1, 2, 2], [2, 2, 1], [2, 2, 1]]);
+    let mut expected = std::vec![0; golden.len()];
+    expected[0x1c / 4] = 1;
+    for (offset, word) in simulated_fecs_words(0, false) {
+        expected[offset as usize / 4] = word;
+    }
+    assert_eq!(golden, expected);
+    assert_eq!(golden[0x1000 / 4], 0);
+    assert_eq!(t.io.sim.vram.get(&(MAIN + 0x1000)), Some(&0x1234));
+    assert_eq!(t.io.sim.vram.get(&(MAIN + 0xeb100)), Some(&0xdead_beef));
+    assert_ne!(saved.words()[2], 0xff6c_5912);
+    assert!(t.io.sim.vram.range(INSTANCE..GROUP).next().is_none());
+    assert_eq!(t.io.sim.bar0_window, 0x8400_0042);
+    t.methods(&[3, 9, 3, 1]);
+    t.fw.finish_gr_channel(&mut t.io, &t.layout, &t.claim, saved)
+        .unwrap();
+    assert!(t.io.sim.vram.is_empty());
+    assert_eq!(golden, expected);
+    let writes = t.io.sim.writes;
+    assert!(t
+        .fw
+        .prepare_gr_client(&mut t.io, &t.layout, &t.claim, &mut golden)
+        .is_err());
+    assert!(golden.iter().all(|&word| word == 0));
+    assert_eq!(t.io.sim.writes, writes);
+    t.fw.stop(&mut t.io).unwrap();
+}
+
+#[test]
+fn live_gr_client_scrubs_every_rejected_capture_including_late_retirement_errors() {
+    let (stale, _) = arena(2, 13 << 20);
+    for case in [
+        "short", "padding", "stale", "sparse", "switched", "drift", "restore",
+    ] {
+        let mut t = Trial::start();
+        t.bind().unwrap();
+        let mut layout = &t.layout;
+        let mut words = 0xeb100 / 4;
+        match case {
+            "short" => words -= 1,
+            "padding" => words = 0xec000 / 4,
+            "stale" => layout = &stale,
+            "sparse" => t.io.sim.golden_sparse_readback = true,
+            "switched" => t.io.sim.golden_behavior = GoldenBehavior::SwitchedAtSave,
+            "drift" => t.io.drift_on_tables_clear = true,
+            "restore" => t.io.sim.stick_win_restore = true,
+            _ => unreachable!(),
+        }
+        let mut golden = std::vec![0xdead_beef; words];
+        let writes = t.io.sim.writes;
+        let err =
+            t.fw.prepare_gr_client(&mut t.io, layout, &t.claim, &mut golden)
+                .err();
+        let expected = match case {
+            "short" | "padding" => -22,
+            "switched" => -5,
+            _ => -116,
+        };
+        assert_eq!(err, Some(expected), "{case}");
+        assert!(golden.iter().all(|&word| word == 0), "{case}");
+        if matches!(case, "short" | "padding" | "stale") {
+            t.methods(&[3]);
+            assert_eq!(t.io.sim.writes, writes);
+        }
+        t.interrupted();
+    }
 }
 
 #[test]

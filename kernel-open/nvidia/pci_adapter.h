@@ -118,6 +118,7 @@ int nv_rs_pci_gp104_runtime_handoff(struct nv_rs_pci *pci);
  * retirement. On uncertainty after begin call nv_rs_pci_gp104_compute_revoke
  * and retain the owner. None of these calls supplies VRAM or FIFO rights. */
 int nv_rs_pci_gp104_runtime_begin(struct nv_rs_pci *pci, struct nv_rs_gp104_screen *screen);
+int nv_rs_pci_gp104_client_current(struct nv_rs_pci *pci, bool scheduling);
 int nv_rs_pci_gp104_runtime_current(struct nv_rs_pci *pci);
 /* Bracket the two shared CEs on the published execution ticket. */
 int nv_rs_pci_gp104_private_engines(struct nv_rs_pci *pci, bool start);

@@ -689,10 +689,16 @@ impl GpuLease {
     /// changing the DMA mask. This grants no permission to enable DMA.
     ///
     /// # Safety
-    /// Hold this GPU's operation mutex, exclusive PCI grant and module pin
-    /// for the entire loan. Never close or abandon the lent context. Return
-    /// it only after draining all work and freeing its mappings. Quarantine
-    /// the registration and retain its pins on any unconfirmed retirement.
+    /// Hold this GPU's operation mutex at both transitions. Keep it for
+    /// the entire loan unless the powered GP104 runtime worker parks with
+    /// the same exclusive PCI ticket, module pin and retained GPU lease.
+    /// Across that sleep the worker must retain sole ownership of LinuxDma
+    /// and revalidate the ticket under the operation mutex before return.
+    /// No reference into the cell escapes. It holds only Loaned(id), so
+    /// another borrower and final teardown both refuse the occupied slot.
+    /// Never close or abandon the lent context. Return it only after
+    /// draining all work and freeing its mappings. Quarantine the
+    /// registration and retain its pins on any unconfirmed retirement.
     pub(crate) unsafe fn take_gp104_dma(&self) -> Result<LinuxDma, i32> {
         if self.device()? != 0x1be0
             || self.identity()? != (0x13, 4)
@@ -701,7 +707,7 @@ impl GpuLease {
             return Err(-19);
         }
         // SAFETY: the live lease pins storage and the operation guard
-        // serializes access to this cell across all clones of the lease.
+        // serializes this transition across all clones of the lease.
         let slot = unsafe { &mut *(*self.raw.as_ptr()).dma.get() };
         let ProbeDma::Prepared(backend) = slot else {
             return Err(-16);
@@ -712,8 +718,10 @@ impl GpuLease {
         Ok(dma)
     }
     /// # Safety
-    /// Keep the exclusions of `take_gp104_dma` held. The original C context
-    /// must still be live and empty, with all device references retired.
+    /// Reacquire the same GPU operation mutex if the runtime worker
+    /// parked as specified in `take_gp104_dma`. Keep the PCI grant and
+    /// pins held. The original C context must still be live and empty,
+    /// with all device references retired.
     /// A failed return leaves teardown blocked and drops no PCI references.
     pub(crate) unsafe fn return_gp104_dma(&self, dma: LinuxDma) -> Result<(), i32> {
         if self.removed() {

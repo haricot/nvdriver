@@ -2,6 +2,8 @@
 //! Max-Q control engine. One non-replayable transfer from the allocator to
 //! the registered PCI lease, then to that lease's powered RM worker.
 //! No rights come from module parameters, a boot trial or measured capacity.
+#[path = "client_owner.rs"]
+mod client_owner;
 #[path = "extension.rs"]
 mod extension;
 #[path = "initial.rs"]
@@ -129,6 +131,8 @@ pub(crate) struct Runtime<'a, 'b> {
     parked: Option<handoff::Parked>,
     secure: Option<Reservation>,
     extension: Option<&'a mut extension::Probe>,
+    client_maps: Option<&'a [u32]>,
+    client_event: Option<crate::gp104_residency::client_event::Event>,
     hold_gr: bool,
     pfifo: bool,
     execute: bool,
@@ -163,6 +167,8 @@ impl<'a, 'b> Runtime<'a, 'b> {
             parked: None,
             secure: None,
             extension: None,
+            client_maps: None,
+            client_event: None,
             hold_gr: false,
             pfifo: false,
             execute: false,
@@ -623,6 +629,11 @@ impl<'a, 'b> Runtime<'a, 'b> {
         engine.set_gp104_client_geometry(self.firmware.live_attrib_bytes());
         if self.hold_gr {
             self.gr_boundary(guard, engine, GrBoundary::Bind)?;
+            if self.client_maps.is_some() {
+                // A failed handover may already have retired the temporary
+                // instance or allocated DMA. Never take the short rollback.
+                self.admit_client_gr(guard, engine).map_err(|_| -116)?;
+            }
             self.bound_control = self.token;
         }
         Ok(())
@@ -633,6 +644,9 @@ impl<'a, 'b> Runtime<'a, 'b> {
         guard: &mut LockedGpuRegisters,
         engine: &mut LiveEngine,
     ) -> Result<(), i32> {
+        if self.client_maps.is_some() {
+            return self.withdraw_client_gr(guard, engine);
+        }
         if self.pfifo {
             return self.finish_private_gr(guard, engine);
         }
