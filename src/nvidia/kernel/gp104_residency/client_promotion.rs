@@ -236,8 +236,12 @@ impl LiveEngine {
             return None;
         }
         if let Some(layout) = image.layout {
-            if layout != va {
-                return Some(status::INVALID_ADDRESS);
+            // Preserve a word-at-a-time comparison in the freestanding
+            // kernel build. Array equality lowers to a GOT call to memcmp.
+            for (expected, observed) in layout.iter().zip(&va) {
+                if core::hint::black_box(*expected) != *observed {
+                    return Some(status::INVALID_ADDRESS);
+                }
             }
         } else {
             let init = !self
