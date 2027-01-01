@@ -207,10 +207,17 @@ impl<A: RmAlloc> Table<A> {
     /// CE2 is the only independently scheduled object in this profile.
     /// The implicit group, engine object, physical channel and runlist
     /// must agree even after the channel has been scheduled.
-    pub fn gp104_ce_identity(&self, client: u32, handle: u32) -> bool {
-        let Some(ch) = self.channel(client, handle) else { return false };
-        let Some(g) = self.group(client, ch.group) else { return false };
-        self.gp104_ce_member(&g, &ch)
+    pub fn gp104_ce_group(&self, client: u32, handle: u32) -> Option<&Group> {
+        let ch = self.channels.iter().flatten()
+            .find(|c| c.client == client && c.handle == handle)?;
+        let g = self.groups.iter().flatten()
+            .find(|g| g.client == client && g.handle == ch.group)?;
+        self.gp104_ce_member(g, ch).then_some(g)
+    }
+
+    #[cfg(test)]
+    fn gp104_ce_identity(&self, client: u32, handle: u32) -> bool {
+        self.gp104_ce_group(client, handle).is_some()
     }
 
     #[inline(never)]
@@ -279,9 +286,9 @@ impl<A: RmAlloc> Table<A> {
         }
         let bit = 1u8 << (target.id - 8);
         let mut before = 0u8;
-        let mut slots: [Gp104CeSlot; 4] = core::array::from_fn(|_| {
-            core::hint::black_box(Gp104CeSlot::default())
-        });
+        // Build in place. Returning a 192-byte array from try_from_fn
+        // would introduce a memcpy relocation in the kernel.
+        let mut slots = [core::hint::black_box(Gp104CeSlot::default()); 4];
         for g in self.groups.iter().flatten().filter(|g| g.gpu == gpu) {
             if g.client != client || g.schedule_pending {
                 return status::INVALID_STATE;

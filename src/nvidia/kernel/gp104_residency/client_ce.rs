@@ -118,8 +118,9 @@ impl LiveEngine {
         let bad = status::INVALID_STATE;
         let token = (u64::from(client) << 32) | u64::from(handle);
         let info = table.channel_info(client, handle).ok_or(bad)?;
-        if !table.gp104_ce_identity(client, handle)
-            || info.context_bound
+        let g = table.gp104_ce_group(client, handle).ok_or(bad)?;
+        let (group, generation) = (g.id, g.unique_id);
+        if info.context_bound
             || self.gpu_id != info.gpu
             || self.pt_quiescence_unconfirmed()
             || !root.1
@@ -142,7 +143,6 @@ impl LiveEngine {
         {
             return Err(bad);
         }
-        let g = table.group(client, info.group).ok_or(bad)?;
         let source = self.gp104_source.as_mut().ok_or(bad)?;
         let GroupState::Running { image, .. } = source.state else {
             return Err(bad);
@@ -169,8 +169,8 @@ impl LiveEngine {
                 || pin.tree != tree
                 || pin.token != token
                 || pin.instance != info.instance.address
-                || pin.group != g.id
-                || pin.generation != g.unique_id
+                || pin.group != group
+                || pin.generation != generation
                 || table.uvm_pinned_tree(token) != Some(tree)
                 || table.uvm_pinned_instance(token) != Some((info.gpu, pin.instance, false))
                 || !table.set_context_bound(client, handle, true)
@@ -190,7 +190,7 @@ impl LiveEngine {
                 || source.ce.0.iter().any(|p| {
                     p.token != 0
                         && (p.instance == info.instance.address
-                            || p.group == g.id
+                            || p.group == group
                             || p.token == token)
                 })
             {
@@ -204,13 +204,13 @@ impl LiveEngine {
                 token,
                 tree,
                 instance: info.instance.address,
-                generation: g.unique_id,
-                group: g.id,
+                generation,
+                group,
                 bound: false,
                 header: 0,
             };
         }
-        Ok(g.id)
+        Ok(group)
     }
 
     #[inline(never)]
