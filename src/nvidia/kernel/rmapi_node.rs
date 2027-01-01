@@ -2693,6 +2693,30 @@ pub(crate) unsafe fn gp104_external_channel(client: u32, handle: u32) -> bool {
     }
 }
 
+/// A CE channel retains its instance but does not allocate GR spans.
+/// None means the request is outside this exclusive profile. A failed
+/// validation must never be retried through the generic context path.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn gp104_ce_resources(
+    bind: bool, client:u32, handle:u32, tree:u64, gpu:u32, space_id:u64, root:(u64,bool),
+) -> Option<Result<u32,nv_rs_abi::NvStatus>> {
+    use nv_rs_core::rmapi::{channel::Engine,status};
+    unsafe {
+        let node=RMAPI_NODE_PTR.as_mut()?;
+        let ch=node.classes.channels.channel_info(client,handle)?;
+        let eng=(&mut *ptr::addr_of_mut!(LIVE_ENGINES)).gp104_client_engine_mut(ch.gpu)?;
+        if !eng.exclusive_gp104(ch.gpu) || ch.runlist==0 {return None;}
+        let st=nv_rs_core::uvm::va_space::verify_channel_va_space(
+            Some((gpu,space_id)),(ch.gpu,node.classes.space_id_of(client,ch.space)));
+        if st!=status::OK {return Some(Err(st));}
+        if gpu!=ch.gpu || node.classes.memory.video_held(gpu) || ch.runlist!=5 {
+            return Some(Err(status::INVALID_STATE));
+        }
+        Some(eng.retain_client_ce(&mut node.classes.channels,client,handle,tree,root,bind))
+    }
+}
+
 /// Keep the tree, RM space, physical PDB and TSG generation from the same
 /// locked lookup. Do not recover a failed GP104 lookup from the private grant.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2750,11 +2774,17 @@ pub(crate) unsafe fn gp104_retained_tree(token: u64) -> Option<u64> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn release_gp104_gr(token: u64, tree: u64) {
+pub(crate) unsafe fn release_gp104_gr(token: u64, tree: u64) -> Option<bool> {
     unsafe {
-        if let Some(node) = RMAPI_NODE_PTR.as_mut() {
-            node.classes.channels.uvm_unpin_tree(&mut *ptr::addr_of_mut!(LIVE_ENGINES), token, tree);
-        }
+        let node = RMAPI_NODE_PTR.as_mut()?;
+        if node.classes.channels.uvm_pinned_tree(token)!=Some(tree) {return None;}
+        let (gpu,address,_)=node.classes.channels.uvm_pinned_instance(token)?;
+        let pool=&mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        let engine=pool.gp104_client_engine_mut(gpu)?;
+        let ce=engine.is_ce_pin(token,address);
+        if ce && !engine.release_client_ce(token,tree) {return None;}
+        node.classes.channels.uvm_unpin_tree(pool, token, tree);
+        Some(ce)
     }
 }
 

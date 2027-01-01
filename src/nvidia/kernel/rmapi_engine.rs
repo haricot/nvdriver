@@ -10242,6 +10242,12 @@ impl Engine for LiveEngine {
     fn gp104_stopped(&mut self, gpu:u32) -> bool {
         self.gpu_id == gpu && self.group_quiet()
     }
+    fn gp104_ce_transition(
+        &mut self, primary: &nv_rs_core::rmapi::channel::Group,
+        slots: &[nv_rs_core::rmapi::channel::Gp104CeSlot; 4], before: u8, after: u8,
+    ) -> NvStatus {
+        self.transition_client_ce(primary, slots, before, after)
+    }
     fn gp104_transition(&mut self, group: &nv_rs_core::rmapi::channel::Group, header: [u32;4],
                         members: &[(u32,u64);8], enable:bool) -> NvStatus {
         self.transition_client(group, header, members, enable)
@@ -13543,6 +13549,13 @@ impl Engine for LiveEnginePool {
     }
     fn gp104_stopped(&mut self, gpu:u32) -> bool {
         self.gp104_client_engine_mut(gpu).is_some_and(|e| e.gp104_stopped(gpu))
+    }
+    fn gp104_ce_transition(
+        &mut self, primary: &nv_rs_core::rmapi::channel::Group,
+        slots: &[nv_rs_core::rmapi::channel::Gp104CeSlot; 4], before: u8, after: u8,
+    ) -> NvStatus {
+        self.gp104_client_engine_mut(primary.gpu).map_or(status::INVALID_STATE,
+            |e| e.transition_client_ce(primary, slots, before, after))
     }
     fn gp104_transition(&mut self, group: &nv_rs_core::rmapi::channel::Group, header: [u32;4],
                         members: &[(u32,u64);8], enable:bool) -> NvStatus {

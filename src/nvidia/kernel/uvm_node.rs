@@ -4366,6 +4366,20 @@ impl Backend for KernelUvmBackend {
             // (`add_user_channel`)
             return Ok(NvStatus(st));
         }
+        // nvUvmInterfaceRetainChannel. CE2 has no GR context to map.
+        if let Some(tree) = find_tree(gpu_va_space)
+            && let Some(ce) = unsafe {
+                rmapi_node::gp104_ce_resources(false,channel.client,channel.object,
+                    gpu_va_space,tree.gpu_id,tree.rm_space_id,(tree.root_phys,!tree.root_vid()))
+            }
+        {
+            let group = match ce {Ok(g)=>g,Err(st)=>return Ok(st)};
+            out.token = (u64::from(channel.client)<<32)|u64::from(channel.object);
+            out.runlist_id=5;
+            out.tsg=Some(group);
+            out.resource_count=0;
+            return Ok(status::OK);
+        }
         // A Pascal external GR context has two local resources. Resolving
         // just MAIN via the legacy tuple could alias a private FECS image.
         if unsafe { rmapi_node::gp104_external_channel(channel.client, channel.object) } {
@@ -4542,6 +4556,17 @@ impl Backend for KernelUvmBackend {
             if let Err(st) = tree.ensure_ready() {
                 return Ok(st);
             }
+            if resources.is_empty() {
+                let ce=unsafe {
+                    rmapi_node::gp104_ce_resources(true,client,handle,token,tree.gpu_id,
+                        tree.rm_space_id,(tree.root_phys,!tree.root_vid()))
+                };
+                return Ok(match ce {
+                    Some(Ok(_)) => status::OK,
+                    Some(Err(st)) => st,
+                    None => status::INVALID_STATE,
+                });
+            }
             let mut spans = [(0, 0); 8];
             let held = unsafe {
                 rmapi_node::gp104_gr_resources(
@@ -4620,7 +4645,8 @@ impl Backend for KernelUvmBackend {
                 tree.tlb_rollback_pending = true;
                 return Err(Unavailable("GP104 channel invalidation unconfirmed"));
             }
-            unsafe { rmapi_node::release_gp104_gr(channel, token) };
+            let _ce = unsafe { rmapi_node::release_gp104_gr(channel, token) }
+                .ok_or(Unavailable("GP104 channel release unconfirmed"))?;
         }
         Ok(())
     }

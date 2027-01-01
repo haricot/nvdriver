@@ -8,6 +8,9 @@ const MAIN: usize = 0xec000;
 
 pub(super) struct Source {
     state: GroupState,
+    ce: AutoKernelVec<CePin>,
+    ce_mask: u8,
+    ce_port: Option<CePort>,
     #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
     power: AutoKernelVec<gp104_private::Probe>,
     event_dma: u64,
@@ -59,6 +62,10 @@ impl LiveEngine {
         }
         self.gp104_source = Some(Source {
             state: GroupState::Ready,
+            ce: AutoKernelVec::new(),
+            ce_mask: 0,
+            // A GR-only ticket cannot power CE2 or authorize list 5.
+            ce_port: None,
             #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
             power: AutoKernelVec::new(),
             event_dma,
@@ -310,6 +317,9 @@ impl LiveEngine {
         let Some((gpu, instance, retired)) = table.uvm_pinned_instance(token) else {
             return false;
         };
+        if self.is_ce_pin(token, instance) {
+            return self.detach_client_ce(table, client, handle, instance, retired);
+        }
         let Some(idx) = self
             .client_members
             .iter()

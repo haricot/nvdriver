@@ -98,6 +98,9 @@ impl LiveEngine {
         let Some(source) = self.gp104_source.as_ref() else {
             return status::INVALID_STATE;
         };
+        if source.ce_mask != 0 {
+            return status::INVALID_STATE;
+        }
         let state = source.state;
         let Some(image) = self.owned_image(group, slots, enable) else {
             return status::INVALID_STATE;
@@ -226,7 +229,7 @@ impl LiveEngine {
             || self
                 .gp104_source
                 .as_ref()
-                .is_none_or(|s| s.event_dma != event)
+                .is_none_or(|s| s.event_dma != event || s.ce_mask != 0 || s.ce.0.iter().any(|p| p.token != 0))
             || self.runlist_pending.iter().any(|r| r[0] || r[1])
         {
             return Err(-116);
@@ -289,3 +292,5 @@ fn client_master(e: &LiveEngine, start: bool) -> Result<(), i32> {
     let _ = (e, start);
     Ok(())
 }
+
+include!("client_ce.rs");
