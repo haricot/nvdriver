@@ -1,7 +1,64 @@
 // SPDX-License-Identifier: MIT
 // One external TSG owns list 0 for its whole lifetime. Do not mix this
 // transaction with generic retry, per-channel removal or engine recovery.
+// _nv039920rm +0x3ed..+0x476, 580.178.04. A device-parented
+// channel gets an independent A06C. Its notifier belongs to the channel.
+// The physical Max-Q profile admits no vGPU calling context.
+fn gp104_implicit_params(out: &mut [u8; GROUP_PARAMS], channel: &[u8]) {
+    put(out, 8, word(channel, 0x1c));
+    put(out, 12, word(channel, 0x80));
+}
+
 impl<A: RmAlloc> Table<A> {
+    /// A client may construct separate, unscheduled channels while its
+    /// eight-member group runs. No secondary gets authority over list 0.
+    #[inline(never)]
+    fn gp104_running_primary(
+        &self, engine: &mut dyn Engine, client: u32, gpu: u32,
+    ) -> Option<&Group> {
+        let mut active = self.groups.iter().flatten().filter(|g| g.gpu == gpu && g.in_use);
+        let primary = active.next()?;
+        if active.next().is_some()
+            || primary.client != client
+            || primary.schedule_pending
+            || primary.runlist != 0
+            || self.member_count(client, primary.handle) != 8
+            || !engine.gp104_running(primary)
+        {
+            return None;
+        }
+        Some(primary)
+    }
+
+    #[inline(never)]
+    fn gp104_direct_allowed(
+        &self, engine: &mut dyn Engine, client: u32, gpu: u32, space: u32,
+    ) -> bool {
+        let Some(primary) = self.gp104_running_primary(engine, client, gpu) else {
+            return false;
+        };
+        space != 0 && primary.space == Some(space)
+            && self.channels.iter().flatten().filter(|c| c.gpu == gpu).all(|c| {
+                !c.retire_pending && c.client == client && c.pascal_bar1_userd
+                    && c.space == space && c.physical != 0 && c.runlist_removal_state == 0
+                    && if c.group == primary.handle {
+                        c.group_id == primary.id && c.rm_group == 0 && c.bound && c.on_runlist
+                            && c.enabled && c.enable_staged && c.context_bound
+                    } else {
+                        c.rm_group != 0 && c.rm_group == c.group && !c.bound && !c.enabled
+                            && !c.enable_staged && !c.on_runlist
+                    }
+            })
+    }
+
+    fn gp104_can_release_group(&self, engine: &mut dyn Engine, g: &Group) -> bool {
+        // Never mistake an uncertain transition for an unused channel.
+        // UVM may already have retired the primary before RM_FREE.
+        engine.gp104_stopped(g.gpu)
+            || self.gp104_running_primary(engine, g.client, g.gpu)
+                .is_some_and(|p| p.handle != g.handle && p.id != g.id)
+    }
+
     /// Includes channels awaiting deferred retirement and orphaned pins.
     pub fn gp104_heap_unused(&self, gpu: u32) -> bool {
         !self.channels.iter().flatten().any(|ch| ch.gpu == gpu)
@@ -34,6 +91,7 @@ impl<A: RmAlloc> Table<A> {
             if tree.replace(pinned).is_some_and(|id| id != pinned)
                 || self.uvm_pinned_instance(token) != Some((group.gpu, ch.instance.address, false))
                 || ch.gpu != group.gpu
+                || ch.rm_group != 0
                 || ch.runlist != 0
                 || !ch.runlist_set
                 || ch.runqueue != 0
@@ -99,8 +157,19 @@ impl<A: RmAlloc> Table<A> {
             return true;
         }
         let Some(group) = self.group(client, ch.group) else {
-            return !ch.bound && !ch.enabled && !ch.on_runlist && !ch.enable_staged;
+            return false;
         };
+        if ch.rm_group != 0 {
+            return ch.rm_group == group.handle
+                && ch.group_id == group.id
+                && ch.gpu == group.gpu
+                && !group.in_use
+                && !group.schedule_pending
+                && self.member_count(client, group.handle) == 1
+                && !ch.bound && !ch.enabled && !ch.on_runlist && !ch.enable_staged
+                && ch.runlist_removal_state == 0
+                && self.gp104_can_release_group(engine, &group);
+        }
         if !group.in_use {
             return !ch.bound
                 && !ch.enabled

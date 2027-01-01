@@ -292,6 +292,8 @@ pub trait Engine {
     /// A one-shot GP104 owner cannot participate in generic per-member recovery.
     fn exclusive_gp104(&mut self, _gpu: u32) -> bool { false }
     fn gp104_stopped(&mut self, _gpu: u32) -> bool { false }
+    /// True only for the confirmed, still-running image of this generation.
+    fn gp104_running(&mut self, _primary: &Group) -> bool { false }
     fn gp104_transition(
         &mut self, _group: &Group, _header: [u32; 4],
         _members: &[(u32,u64); 8], _enable: bool,
@@ -2724,11 +2726,14 @@ impl<A: RmAlloc> Table<A> {
 
     /// `kchangrpapiDestruct_IMPL` after its channels are gone: `kchangrpDestroy`.
     pub fn group_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) {
-        if let Some(g) = self.group(client, handle) {
-            if engine.exclusive_gp104(g.gpu)
-                && (g.in_use || g.schedule_pending || !engine.gp104_stopped(g.gpu)) {
-                return;
-            }
+        if let Some(g) = self.group(client, handle)
+            && engine.exclusive_gp104(g.gpu)
+            && (g.in_use
+                || g.schedule_pending
+                || self.channels.iter().flatten().any(|c| c.gpu == g.gpu && c.group_id == g.id)
+                || !self.gp104_can_release_group(engine, &g))
+        {
+            return;
         }
         let Some(slot) = self.groups.iter_mut().find(|slot| {
             slot.is_some_and(|group| group.client == client && group.handle == handle)
@@ -2945,6 +2950,15 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_ARGUMENT;
         }
         let flag_3b0 = flags & CHANNEL_FLAG_3B0 != 0;
+        let exclusive = engine.exclusive_gp104(request.gpu);
+        if exclusive && !request.parent_is_group
+            && (request.class != CLASS_CHANNEL_PASCAL
+                || flags & (1 << 26) != 0
+                || word(request.params, 0x20) != 0
+                || !self.gp104_direct_allowed(engine, request.client, request.gpu, space_handle))
+        {
+            return status::NOT_SUPPORTED;
+        }
         let (group_handle, rm_group) = if request.parent_is_group {
             (request.parent, 0)
         } else {
@@ -2955,9 +2969,13 @@ impl<A: RmAlloc> Table<A> {
                 return status::INSUFFICIENT_RESOURCES;
             };
             let mut group_params = [0u8; GROUP_PARAMS];
-            put(&mut group_params, 0, error);
-            put(&mut group_params, 8, space_handle);
-            put(&mut group_params, 12, word(request.params, 0x16c));
+            if exclusive {
+                gp104_implicit_params(&mut group_params, request.params);
+            } else {
+                put(&mut group_params, 0, error);
+                put(&mut group_params, 8, space_handle);
+                put(&mut group_params, 12, word(request.params, 0x16c));
+            }
             let result = self.group_alloc(
                 engine,
                 resolver,
@@ -3008,16 +3026,20 @@ impl<A: RmAlloc> Table<A> {
         };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
-        // The private owner authorizes a single immutable eight-member
-        // group. Reject joins before CHID reservation, even with flag_3b0.
-        if engine.exclusive_gp104(request.gpu)
-            && (members >= 8
+        // Device-parented channels belong to distinct implicit groups.
+        // Never join a new channel to an active group, even with flag_3b0.
+        if exclusive
+            && (group.gpu != request.gpu
                 || group.in_use
                 || group.schedule_pending
-                || self.channels.iter().flatten().any(|ch| {
-                    ch.gpu == request.gpu
-                        && (ch.retire_pending || ch.client != request.client || ch.group != group_handle)
-                }))
+                || if rm_group != 0 {
+                    members != 0 || group.space != Some(space_handle)
+                } else {
+                    members >= 8 || self.channels.iter().flatten().any(|ch| {
+                        ch.gpu == request.gpu && (ch.retire_pending || ch.client != request.client
+                            || ch.group != group_handle || ch.rm_group != 0)
+                    })
+                })
         {
             cleanup_rm_group(self, engine);
             return status::NOT_SUPPORTED;
@@ -3174,6 +3196,10 @@ impl<A: RmAlloc> Table<A> {
                             Ok(Some(slot)) => {
                                 pascal_bar1_userd = true;
                                 slot
+                            }
+                            Ok(None) if exclusive => {
+                                cleanup_rm_group(self, engine);
+                                return status::INVALID_STATE;
                             }
                             Ok(None) => (slot_off, slot_off),
                             Err(error) => {
@@ -6583,6 +6609,9 @@ mod unit_tests {
     impl Engine for ScheduleRetryEngine {
         fn exclusive_gp104(&mut self, _: u32) -> bool { self.gp104 }
         fn gp104_stopped(&mut self, _: u32) -> bool { self.submits == 2 }
+        fn gp104_running(&mut self, primary: &Group) -> bool {
+            self.gp104 && self.submits == 1 && primary.id == 1 && primary.unique_id == 1
+        }
         fn gp104_transition(
             &mut self, _: &Group, header: [u32; 4], slots: &[(u32, u64); 8], enable: bool,
         ) -> NvStatus {
@@ -6595,6 +6624,14 @@ mod unit_tests {
             self.submits += 1;
             status::OK
         }
+        fn pascal_userd_slot(&self, _: u32, id: u32) -> Result<Option<(u64, u64)>, NvStatus> {
+            Ok(self.gp104.then_some((0x1000000, 0x1000000 + 512 * u64::from(id))))
+        }
+        fn clear_pascal_userd_block(&mut self, _: u32, _: u64) -> NvStatus {
+            if self.gp104 { status::OK } else { status::NOT_SUPPORTED }
+        }
+        fn uses_gp104_ramfc(&self, _: u32) -> bool { self.gp104 }
+        fn uses_pre_volta_ramfc(&self, _: u32) -> bool { self.gp104 }
         fn present(&self, _: u32) -> bool {
             true
         }
@@ -6611,7 +6648,7 @@ mod unit_tests {
         fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
             RamfcPolicy {
                 flag_3f9: false,
-                engine_mode_84c: None,
+                engine_mode_84c: self.gp104.then_some(2),
                 subdevice: 0,
             }
         }
@@ -6625,9 +6662,9 @@ mod unit_tests {
             Ok([0x2000, 0x3000])
         }
         fn method_buffers_free(&mut self, _: u32, _: u32) {}
-        fn instance_alloc(&mut self, _: u32, _: u32) -> Result<Instance, NvStatus> {
+        fn instance_alloc(&mut self, _: u32, id: u32) -> Result<Instance, NvStatus> {
             Ok(Instance {
-                address: 0x4000,
+                address: if self.gp104 { 0x4000 + 4096 * u64::from(id) } else { 0x4000 },
                 aperture: Aperture::Video,
             })
         }
@@ -6814,36 +6851,131 @@ mod unit_tests {
         });
     }
 
+    fn running_eight() -> (Table, ScheduleRetryEngine) {
+        let mut t = Table::new();
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.gp104 = true;
+        let (client, group) = (1, 2);
+        assert!(t.gp104_heap_unused(0));
+        seed_group_and_channel(&mut t, client, group, 10);
+        t.group_mut(client, group).unwrap().space = Some(5);
+        let seed = t.channel(client, 10).unwrap();
+        for id in (0..8).rev() {
+            let mut ch = seed;
+            ch.handle = 10 + id;
+            ch.id = id;
+            ch.space = 5;
+            ch.group_id = 1;
+            ch.physical = 100 + id;
+            ch.instance.address = 0x4000 + u64::from(id) * 4096;
+            ch.pascal_bar1_userd = true;
+            ch.context_bound = true;
+            if id == 0 {
+                *t.channel_mut(client, 10).unwrap() = ch;
+            } else {
+                let slot = t.channels.alloc_slot().unwrap();
+                t.channels[slot] = Some(ch);
+            }
+            let token = (u64::from(client) << 32) | u64::from(ch.handle);
+            assert_eq!(t.uvm_pin_unique(9, token, client, ch.handle), status::OK);
+        }
+        let g = t.group(client, group).unwrap();
+        assert_eq!(t.exclusive_group(&mut engine, &g, true), status::OK);
+        (t, engine)
+    }
+
+    struct AuxResolver;
+    impl Resolver for AuxResolver {
+        fn space(&self, _: u32, handle: u32) -> Result<SpaceInfo, NvStatus> {
+            assert_eq!(handle, 5);
+            Ok(SpaceInfo {
+                handle,
+                space: VaSpace { externally_owned: true, ..VaSpace::DEVICE_DEFAULT },
+                directory: Some(PageDir { address: 0x200000, entries: 512, sysmem: true }),
+            })
+        }
+        fn memory(&self, _: u32, _: u32) -> Option<MemoryInfo> { None }
+    }
+
+    fn direct(
+        t: &mut Table, e: &mut ScheduleRetryEngine, handle: u32, space: u32, count: u32,
+    ) -> NvStatus {
+        let next = core::cell::Cell::new(0x1000 * handle);
+        let mut p = [0; CHANNEL_PARAMS];
+        put(&mut p, 0, 0x5c000039);
+        put(&mut p, 8, 0x1200000);
+        put(&mut p, 12, 2);
+        put(&mut p, 16, count);
+        put(&mut p, 0x1c, space);
+        put(&mut p, 0x80, ENGINE_GR0);
+        put(&mut p, 0x16c, ENGINE_GR0 + 1);
+        t.channel_alloc(e, &mut NoOs, &AuxResolver, &|_| Some(1), &mut ChannelRequest {
+            client: 1, parent: 8, handle, parent_is_group: false, va_mode: 2,
+            class: CLASS_CHANNEL_PASCAL, gpu: 0, admin: false, allow_sysmem_userd: false,
+            owner: IsolationId(1), userd_owner: UserdFileOwner(1), params: &mut p,
+            internal: &|parent, class| {
+                if class == CLASS_GROUP || class == CLASS_PHYSICAL_CHANNEL {
+                    assert_eq!(parent, 8);
+                }
+                next.set(next.get() + 1);
+                Some(next.get())
+            },
+        })
+    }
+
+    #[test]
+    fn exclusive_gp104_direct_group_is_separate_and_released_in_either_order() {
+        for primary_first in [true, false] {
+            let (mut t, mut e) = running_eight();
+            let primary = t.group(1, 2).unwrap();
+            assert_eq!(direct(&mut t, &mut e, 20, 5, 1024), status::OK);
+            let c = t.channel(1, 20).unwrap();
+            assert_eq!((c.id, c.space, c.group), (8, 5, c.rm_group));
+            let g = t.group(1, c.group).unwrap();
+            assert_ne!(g.id, primary.id);
+            assert_eq!((g.space, g.error_notifier, g.engine_param), (Some(5), 0, ENGINE_GR0));
+            assert!(g.legacy && !g.in_use && !c.on_runlist && !c.enabled && !c.bound);
+            assert_eq!(t.exclusive_group(&mut e, &g, true), status::INVALID_STATE);
+            assert_eq!(t.member_count(1, 2), 8);
+            assert_eq!(t.group(1, 2), Some(primary));
+            t.group_free(&mut e, 1, c.group);
+            assert_eq!(t.group(1, c.group), Some(g));
+            if primary_first {
+                assert!(t.stop_exclusive_gp104(&mut e, 1, 10));
+            }
+            t.internal_free(&mut e, 1, c.physical);
+            t.channel_free(&mut e, 1, 20);
+            t.group_free(&mut e, 1, c.group);
+            assert!(t.channel(1, 20).is_none() && t.group(1, c.group).is_none());
+            assert_eq!(t.group(1, 2).unwrap().in_use, !primary_first);
+            assert_eq!(e.submits, 1 + u32::from(primary_first));
+        }
+    }
+
+    #[test]
+    fn exclusive_gp104_direct_group_rejects_foreign_or_unconfirmed_and_rolls_back() {
+        let (mut t, mut e) = running_eight();
+        assert_eq!(direct(&mut t, &mut e, 20, 9, 1024), status::NOT_SUPPORTED);
+        assert_eq!(direct(&mut t, &mut e, 20, 5, 7), status::INVALID_ARGUMENT);
+        assert_eq!(t.groups.iter().flatten().count(), 1);
+        assert_eq!(t.shares.iter().flatten().count(), 0);
+        assert_eq!(direct(&mut t, &mut e, 20, 5, 1024), status::OK);
+        let c = t.channel(1, 20).unwrap();
+        e.submits = 3; // Unconfirmed transition.
+        assert_eq!(direct(&mut t, &mut e, 21, 5, 1024), status::NOT_SUPPORTED);
+        t.internal_free(&mut e, 1, c.physical);
+        t.channel_free(&mut e, 1, 20);
+        t.group_free(&mut e, 1, c.group);
+        assert_eq!(t.channel(1, 20), Some(c));
+        assert!(t.group(1, c.group).is_some());
+        assert_eq!(t.member_count(1, 2), 8);
+    }
+
     #[test]
     fn exclusive_gp104_retires_once_in_either_close_order_and_retains_failed_stop() {
         for physical_first in [true, false] {
-            let mut t = Table::new();
-            let mut engine = ScheduleRetryEngine::new(None);
-            engine.gp104 = true;
+            let (mut t, mut engine) = running_eight();
             let (client, group) = (1, 2);
-            assert!(t.gp104_heap_unused(0));
-            seed_group_and_channel(&mut t, client, group, 10);
-            let seed = t.channel(client, 10).unwrap();
-            for id in (0..8).rev() {
-                let mut ch = seed;
-                ch.handle = 10 + id;
-                ch.id = id;
-                ch.group_id = 1;
-                ch.physical = 100 + id;
-                ch.instance.address = 0x4000 + u64::from(id) * 4096;
-                ch.pascal_bar1_userd = true;
-                ch.context_bound = true;
-                if id == 0 {
-                    *t.channel_mut(client, 10).unwrap() = ch;
-                } else {
-                    let slot = t.channels.alloc_slot().unwrap();
-                    t.channels[slot] = Some(ch);
-                }
-                let token = (u64::from(client) << 32) | u64::from(ch.handle);
-                assert_eq!(t.uvm_pin_unique(9, token, client, ch.handle), status::OK);
-            }
-            let g = t.group(client, group).unwrap();
-            assert_eq!(t.exclusive_group(&mut engine, &g, true), status::OK);
             engine.fail_submit = Some(status::TIMEOUT);
             t.internal_free(&mut engine, client, 100);
             assert_eq!(t.channel(client, 10).unwrap().physical, 100);
