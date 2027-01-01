@@ -50,6 +50,7 @@ static inline bool gp104_session_uvm(u32 cmd)
     case 0x4b: case 0x27: case 0x25: case 0x37: case 0x17:
     case 0x19: case 0x49: case 0x21: case 0x1b: case 0x1c:
     case 0x22: case 0x1a: case 0x44: /* UVM_ALLOC_SEMAPHORE_POOL */
+    case 0x48: /* UVM_VALIDATE_VA_RANGE checks the exact extent on this FD. */
         return true;
     default:
         return false;

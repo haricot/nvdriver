@@ -145,7 +145,10 @@ int main(int argc, char **argv) {
     assert(!gp104_session_uvm(0x4e520001));
     /* Wire format only. UVM must still validate both mappings. */
     assert(gp104_session_uvm(0x44));
+    assert(gp104_session_uvm(0x48));
     assert(!gp104_session_uvm(0x45));
+    assert(!gp104_session_uvm(0x47));
+    assert(!gp104_session_uvm(0x10048));
     assert(!gp104_session_uvm(0x10044));
     if (test("traces")) {traces(); return 0;}
     assert(!nv_rs_gp104_session_current());
@@ -260,6 +263,8 @@ class Session(unittest.TestCase):
                         request = int(x['request'], 16)
                         if node == 2 and request == 0x44:
                             self.assertEqual(len(raw), 0x2420)
+                        if node == 2 and request == 0x48:
+                            self.assertEqual(len(raw), 0x18)
                         buf.extend(struct.pack('<IIII',node,request,len(raw),0))
                         buf.extend(raw)
                         n+=1
