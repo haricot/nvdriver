@@ -8938,6 +8938,20 @@ u32 nv_rs_rmapi_os_page_dma_peek_batch(u32 gpu_id, u64 token, u64 start_page, u6
     dm = nv_rs_dma_reg_find(alloc, gpu_id, dev);
     if (!dm || !nv_rs_rmapi_dma_read_mapped(dm, start_page, count, dmas_out, true, &rc))
         rc = NV_RS_STATUS_OBJECT_NOT_FOUND;
+    if (!rc && gp104_session_enabled()) {
+        /* The registry and the PTE can agree on a stale or bounced IOVA.
+         * Check every constituent page while the mapping is still pinned. */
+        if (dm->needs_sync || alloc->coherent_cpu) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+            goto out_unlock;
+        }
+        for (i = 0; i < count; i++) {
+            if (!nv_rs_gp104_dma_page(dev, alloc->pages[start_page + i], dmas_out[i])) {
+                rc = NV_RS_STATUS_INVALID_ARGUMENT;
+                break;
+            }
+        }
+    }
 
 out_unlock:
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -10719,6 +10733,31 @@ bool nv_rs_gp104_dma_device(u32 gpu_id, struct device *dev)
            node->generation == gp104_session.generation;
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     return live;
+}
+
+/* The exclusive GP104 loan requires a translated, synchronous DMA domain.
+ * The caller holds the page, the device reference and the live DMA mapping.
+ * Never substitute an address from the CPU's physical address space. */
+bool nv_rs_gp104_dma_page(struct device *dev, struct page *page, u64 dma)
+{
+#ifdef CONFIG_IOMMU_API
+    struct iommu_domain *domain;
+    phys_addr_t phys;
+
+    if (!dev || !page || !dma || (dma & ~PAGE_MASK) ||
+        (u64)(dma_addr_t)dma != dma || !dev_is_dma_coherent(dev))
+        return false;
+    domain = iommu_get_domain_for_dev(dev);
+    if (!domain || domain->type != IOMMU_DOMAIN_DMA)
+        return false;
+    phys = iommu_iova_to_phys(domain, (dma_addr_t)dma);
+    return phys && phys == page_to_phys(page);
+#else
+    (void)dev;
+    (void)page;
+    (void)dma;
+    return false;
+#endif
 }
 #endif
 

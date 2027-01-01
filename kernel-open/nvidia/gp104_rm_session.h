@@ -17,6 +17,8 @@ int nv_rs_gp104_session_put_locked(void);
 bool nv_rs_gp104_session_current(void);
 struct device;
 bool nv_rs_gp104_dma_device(u32 gpu_id, struct device *dev);
+struct page;
+bool nv_rs_gp104_dma_page(struct device *dev, struct page *page, u64 dma);
 
 /* Native 580 context setup and rollback only. nv_rs_plan checks the
  * direction and magic before the RM copy, and UVM checks its own sizes. */
@@ -152,6 +154,14 @@ static inline bool gp104_session_top(bool control, u32 escape, const u8 *top)
 #else
 static inline bool gp104_session_enabled(void) { return false; }
 struct device;
+struct page;
+static inline bool nv_rs_gp104_dma_page(struct device *dev, struct page *page, unsigned long long dma)
+{
+    (void)dev;
+    (void)page;
+    (void)dma;
+    return false;
+}
 static inline bool nv_rs_gp104_dma_device(unsigned int gpu_id, struct device *dev)
 {
     (void)gpu_id;

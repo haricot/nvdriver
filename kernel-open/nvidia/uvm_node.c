@@ -514,7 +514,8 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     }
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
     if (nv_rs_uvm_dma_find(cpu_ptr, gpu_id, &existing)) {
-        if (exclusive && !nv_rs_uvm_dma_matches(cpu_ptr, page, gpu_id, dev, existing))
+        if (exclusive && (!nv_rs_uvm_dma_matches(cpu_ptr, page, gpu_id, dev, existing) ||
+                          !nv_rs_gp104_dma_page(dev, page, existing)))
             existing = 0;
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
         nv_rs_uvm_dev_put(dev);
@@ -537,13 +538,15 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
         return 0;
     }
 
-    if (exclusive && (!dma || !nv_rs_gp104_dma_device(gpu_id, dev))) {
+    if (exclusive && (!nv_rs_gp104_dma_device(gpu_id, dev) ||
+                      !nv_rs_gp104_dma_page(dev, page, (u64)dma))) {
         rc = -ENODEV;
     } else {
         mutex_lock(&nv_rs_uvm_cpu_dma_lock);
         rc = nv_rs_uvm_dma_insert(cpu_ptr, page, gpu_id, dev, (u64)dma, &existing);
         if (exclusive && rc == 1 &&
-            !nv_rs_uvm_dma_matches(cpu_ptr, page, gpu_id, dev, existing))
+            (!nv_rs_uvm_dma_matches(cpu_ptr, page, gpu_id, dev, existing) ||
+             !nv_rs_gp104_dma_page(dev, page, existing)))
             rc = -ENODEV;
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
     }
@@ -578,8 +581,11 @@ int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dm
     if (dev) {
         int i;
         for (i = 0; i < matched; i++) {
-            if (!nv_rs_uvm_dma_matches(cpu_pages[i], virt_to_page(cpu_pages[i]),
-                                       gpu_id, dev, first_dma + (u64)i * PAGE_SIZE)) {
+            struct page *page = virt_to_page(cpu_pages[i]);
+            u64 dma = first_dma + (u64)i * PAGE_SIZE;
+
+            if (!nv_rs_uvm_dma_matches(cpu_pages[i], page, gpu_id, dev, dma) ||
+                !nv_rs_gp104_dma_page(dev, page, dma)) {
                 matched = -1;
                 break;
             }
