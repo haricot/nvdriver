@@ -62,6 +62,8 @@ int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar)
 #include "gp104_pci_sample.h"
 #if !defined(NV_RS_PCI_HOST_FIXTURE)
 #include "sriov_reveal.h"
+#include "gpu_owner.h"
+#include "gp104_rm_session.h"
 #endif
 
 static void nv_rs_pci_restore_cleared_bar_metadata(struct pci_dev *pdev, int bar,
@@ -288,6 +290,11 @@ struct nv_rs_pci {
     struct iommu_domain *gp104_dma_domain;
     struct nv_rs_dma_backing gp104_client_backing;
     struct nv_rs_dma_mapping gp104_client_mapping;
+    /* All fields below are protected by access. No pointers to Rust storage. */
+    u64 gp104_ce_ticket;
+    u32 gp104_ce_buffers[7][2], gp104_ce_page[7];
+    u32 gp104_ce_mask[2], gp104_ce_pending, gp104_ce_target;
+    bool gp104_ce_flip[2];
     struct nv_rs_dma_backing gp104_dma_backing[3];
     struct nv_rs_dma_mapping gp104_dma_mapping[3];
     void *gp104_dma_cpu[3];
@@ -2773,6 +2780,84 @@ static bool gp104_client_lists(struct nv_rs_pci *p, bool powered, bool running)
     return true;
 }
 
+/* Mode 133, dedicated CE2/3 only. The parked GR window keeps its original
+ * checks. Rust programs hardware. PCI witnesses both sides of each serialized
+ * change independently, including the bases of lists it did not lend.
+ * _nv027760rm decodes the four PBDMA routes. _nv028277rm uses one scheduler
+ * inhibit per list. _nv028203rm submits VRAM page numbers and 8-byte entries
+ * (_nv040406rm), and _nv028191rm polls the status at 0x2284 + 8 * list.
+ * In this profile each active CE channel has its own one-member TSG. */
+static bool gp104_client_routes(struct nv_rs_pci *p)
+{
+    return p->length >= 0x2638 + sizeof(u32) && (readl(p->bar0 + 0x2004) & 0xff) == 4 &&
+           readl(p->bar0 + 0x2390) == 1 && readl(p->bar0 + 0x2394) == 1 &&
+           readl(p->bar0 + 0x2398) == 0x26 && readl(p->bar0 + 0x239c) == 0x58 &&
+           !readl(p->bar0 + 0x2638);
+}
+
+/* replacement == 7 checks an unchanged image. For a publication, compare
+ * exactly one proposed replacement before committing any software state. */
+static bool gp104_client_ce_image(struct nv_rs_pci *p, bool running, u32 replacement)
+{
+    unsigned int i;
+    u32 parked = running ? 0x7e : 0x7f;
+
+    if ((replacement && (replacement < 5 || replacement > 7)) ||
+        !gp104_session_enabled() || p->gp104_ce_ticket != p->gp104_ticket ||
+        p->gp104_ce_pending != (replacement == 7 ? 0 : replacement) ||
+        !gp104_client_routes(p) ||
+        readl(p->bar0 + 0x200) != 0x406071e1)
+        return false;
+    for (i = 0; i < 7; ++i) {
+        u32 length = !i && running ? 9 : 0;
+        u32 page = p->gp104_ce_page[i];
+
+        if (i == replacement) {
+            u32 index = !i ? !running : p->gp104_ce_flip[i - 5];
+
+            page = p->gp104_ce_buffers[i][index];
+            if (page == p->gp104_ce_page[i])
+                return false;
+        }
+        if (i >= 5) {
+            u32 mask = i == replacement ? p->gp104_ce_target : p->gp104_ce_mask[i - 5];
+
+            if (mask > 15 || (mask && !running))
+                return false;
+            if (mask)
+                parked &= ~(1u << i);
+            while (mask) {
+                mask &= mask - 1;
+                length += 2;
+            }
+        }
+        if (readl(p->bar0 + 0x2280 + i * 8) != page ||
+            readl(p->bar0 + 0x2284 + i * 8) != length)
+            return false;
+    }
+    return readl(p->bar0 + 0x2630) == parked && !readl(p->bar0 + 0x2638);
+}
+
+static bool gp104_client_ce_empty(struct nv_rs_pci *p)
+{
+    return !p->gp104_ce_pending && !p->gp104_ce_mask[0] && !p->gp104_ce_mask[1];
+}
+
+/* Both GR changes precede or follow all CE transactions. Never derive
+ * idleness from a disappearing list after unconfirmed retirement. */
+static bool gp104_client_gr_image(struct nv_rs_pci *p, bool running, bool change)
+{
+    if (gp104_session_enabled() != !!p->gp104_ce_ticket || !gp104_client_ce_empty(p))
+        return false;
+    if (!p->gp104_ce_ticket)
+        return gp104_client_lists(p, true, running);
+    if (!gp104_client_ce_image(p, running, change ? 0 : 7))
+        return false;
+    if (change)
+        p->gp104_ce_page[0] = p->gp104_ce_buffers[0][running ? 0 : 1];
+    return true;
+}
+
 /* Serialize revocation with every phase transition. A rejected request
  * from a different task cannot revoke the real worker's ticket. */
 static int gp104_client_enter(struct nv_rs_pci *p)
@@ -2805,6 +2890,98 @@ static int gp104_client_leave(struct nv_rs_pci *p, int error)
     return error;
 }
 #endif
+
+/* One-shot capture before dedicated engines are enabled. The native
+ * Max-Q layout reserves [main.end, dummy.start) = [1fe839000,1fec39000)
+ * for the original legacy list allocations. bind_fifo and Stop::reserve
+ * replace them with 14 requests, each rounded to a 64 KiB granule by
+ * InternalHeap::allocate, descending from top in first-engine order.
+ * The 14 distinct aligned bases must exactly cover those grants. */
+int nv_rs_pci_gp104_client_ce_prepare(struct nv_rs_pci *p, const u64 *pairs)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p; (void)pairs;
+    return -EOPNOTSUPP;
+#else
+    unsigned int i;
+    u32 seen = 0;
+    int error = gp104_client_enter(p);
+
+    if (error)
+        return error;
+    if (!gp104_session_enabled() || !pairs || p->gp104_ce_ticket ||
+        !p->gp104_runtime_published || !p->gp104_shared_active ||
+        p->gp104_dma_master_active || p->gp104_dma_master_used ||
+        p->gp104_client_phase != GP104_CLIENT_ENGINES ||
+        !gp104_client_mapped(p) || !gp104_client_ce_empty(p) ||
+        !gp104_client_lists(p, true, false) || !gp104_client_routes(p))
+        return gp104_client_leave(p, -ESTALE);
+    for (i = 0; i < 14; ++i) {
+        u64 base = pairs[i];
+        u32 slot;
+
+        if (base < 0x1feb50000ULL || base > 0x1fec20000ULL || (base & 0xffff))
+            return gp104_client_leave(p, -ESTALE);
+        slot = 1u << ((base - 0x1feb50000ULL) >> 16);
+        if (seen & slot)
+            return gp104_client_leave(p, -ESTALE);
+        seen |= slot;
+        p->gp104_ce_buffers[i / 2][i % 2] = base >> 12;
+    }
+    for (i = 0; i < 7; ++i) {
+        u32 page = readl(p->bar0 + 0x2280 + 8 * i);
+
+        if (page == U32_MAX || ((!i || i >= 5) && page == p->gp104_ce_buffers[i][0]))
+            return gp104_client_leave(p, -ESTALE);
+        p->gp104_ce_page[i] = page;
+    }
+    p->gp104_ce_ticket = p->gp104_ticket;
+    return gp104_client_leave(p, 0);
+#endif
+}
+
+/* Worker-only, paired at Verify and Confirm. Acknowledgements for another
+ * list, a different channel or an old buffer never commit the transition.
+ * A failed worker must use client_abort even if it did not reach Confirm. */
+int nv_rs_pci_gp104_client_ce(struct nv_rs_pci *p, u32 list, u32 before, u32 after,
+                              u64 base, bool complete)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p; (void)list; (void)before; (void)after; (void)base; (void)complete;
+    return -EOPNOTSUPP;
+#else
+    u32 diff = before ^ after;
+    int error = gp104_client_enter(p);
+
+    if (error)
+        return error;
+    if (!gp104_session_enabled() || p->gp104_ce_ticket != p->gp104_ticket ||
+        !p->gp104_runtime_published || !p->gp104_shared_active ||
+        !p->gp104_dma_master_active || !p->gp104_dma_master_used ||
+        p->gp104_client_phase != GP104_CLIENT_RUNNING || !gp104_client_mapped(p) ||
+        list < 5 || list > 6 || (before | after) > 15 || !diff || (diff & (diff - 1)) ||
+        p->gp104_ce_mask[list - 5] != before ||
+        base != ((u64)p->gp104_ce_buffers[list][p->gp104_ce_flip[list - 5]] << 12) ||
+        p->gp104_ce_page[list] == base >> 12)
+        return gp104_client_leave(p, -ESTALE);
+    if (!complete) {
+        if (!gp104_client_ce_image(p, true, 7))
+            return gp104_client_leave(p, -ESTALE);
+        p->gp104_ce_pending = list;
+        p->gp104_ce_target = after;
+    } else {
+        if (p->gp104_ce_pending != list || p->gp104_ce_target != after ||
+            !gp104_client_ce_image(p, true, list))
+            return gp104_client_leave(p, -ESTALE);
+        p->gp104_ce_page[list] = base >> 12;
+        p->gp104_ce_flip[list - 5] ^= 1;
+        p->gp104_ce_mask[list - 5] = after;
+        p->gp104_ce_pending = 0;
+        p->gp104_ce_target = 0;
+    }
+    return gp104_client_leave(p, 0);
+#endif
+}
 
 int nv_rs_pci_gp104_client_loan(struct nv_rs_pci *p, struct nv_rs_dma_context *ctx, bool start)
 {
@@ -2903,8 +3080,14 @@ int nv_rs_pci_gp104_client_current(struct nv_rs_pci *p, bool scheduling)
         return error;
     if (p->gp104_client_context && !gp104_client_held(p))
         return gp104_client_leave(p, -ESTALE);
-    if (!scheduling)
+    if (!scheduling) {
+        /* No unfinished CE transaction may escape the worker. */
+        if (p->gp104_ce_pending ||
+            (p->gp104_ce_ticket && p->gp104_client_phase == GP104_CLIENT_RUNNING &&
+             (!gp104_client_mapped(p) || !gp104_client_ce_image(p, true, 7))))
+            return gp104_client_leave(p, -ESTALE);
         return gp104_client_leave(p, 0);
+    }
     if (!p->gp104_runtime_published || !p->gp104_shared_active ||
         !p->gp104_dma_master_active || !p->gp104_dma_master_used ||
         !gp104_client_mapped(p))
@@ -2912,15 +3095,15 @@ int nv_rs_pci_gp104_client_current(struct nv_rs_pci *p, bool scheduling)
     /* The worker checks once before submitting, then again with the
      * active group, and once more immediately before withdrawal. */
     if (p->gp104_client_phase == GP104_CLIENT_MASTER) {
-        if (!gp104_client_lists(p, true, false))
+        if (!gp104_client_gr_image(p, false, false))
             return gp104_client_leave(p, -ESTALE);
         p->gp104_client_phase = GP104_CLIENT_ARMED;
     } else if (p->gp104_client_phase == GP104_CLIENT_ARMED) {
-        if (!gp104_client_lists(p, true, true))
+        if (!gp104_client_gr_image(p, true, true))
             return gp104_client_leave(p, -ESTALE);
         p->gp104_client_phase = GP104_CLIENT_RUNNING;
     } else if (p->gp104_client_phase != GP104_CLIENT_RUNNING ||
-               !gp104_client_lists(p, true, true)) {
+               !gp104_client_gr_image(p, true, false)) {
         return gp104_client_leave(p, -ESTALE);
     }
     return gp104_client_leave(p, 0);
@@ -2942,6 +3125,12 @@ int nv_rs_pci_gp104_client_engines(struct nv_rs_pci *p, bool start)
         p->gp104_client_phase != (start ? GP104_CLIENT_MAPPED : GP104_CLIENT_DRAINED) ||
         !gp104_client_mapped(p) || !gp104_client_lists(p, false, false))
         return gp104_client_leave(p, -ESTALE);
+    if (!gp104_client_ce_empty(p) ||
+        (start ? p->gp104_ce_ticket != 0 :
+         (gp104_session_enabled() != !!p->gp104_ce_ticket ||
+          (p->gp104_ce_ticket && p->gp104_ce_ticket != p->gp104_ticket))))
+        return gp104_client_leave(p, -ESTALE);
+    p->gp104_ce_ticket = 0;
     p->gp104_shared_active = start;
     p->gp104_client_phase = start ? GP104_CLIENT_ENGINES : GP104_CLIENT_STOPPED;
     return gp104_client_leave(p, 0);
@@ -2977,7 +3166,7 @@ int nv_rs_pci_gp104_client_master(struct nv_rs_pci *p, bool start)
     if (!p->gp104_runtime_published || !p->gp104_shared_active ||
         p->gp104_dma_master_active == start || p->gp104_dma_master_used == start ||
         p->gp104_client_phase != (start ? GP104_CLIENT_ENGINES : GP104_CLIENT_RUNNING) ||
-        !gp104_client_mapped(p) || !gp104_client_lists(p, true, false))
+        !gp104_client_mapped(p) || !gp104_client_gr_image(p, false, !start))
         return gp104_client_leave(p, -ESTALE);
     if (start) {
         dma_wmb();
@@ -2994,7 +3183,7 @@ int nv_rs_pci_gp104_client_master(struct nv_rs_pci *p, bool start)
     /* Recheck command/TRPND, the same domain and the empty parked lists
      * after the transition. On uncertainty retain the complete loan. */
     error = gp104_compute_boundary_locked(p);
-    if (!error && (!gp104_client_mapped(p) || !gp104_client_lists(p, true, false)))
+    if (!error && (!gp104_client_mapped(p) || !gp104_client_gr_image(p, false, false)))
         error = -ESTALE;
     return gp104_client_leave(p, error);
 #endif

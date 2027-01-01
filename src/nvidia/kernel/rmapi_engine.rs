@@ -15249,7 +15249,7 @@ mod tests {
                 self.win = val;
                 return Ok(());
             }
-            if matches!(offset, 0x200 | 0x10402c | 0x104034 | 0x104414 | 0x104494)
+            if matches!(offset, 0x200 | 0x10402c | 0x104034 | 0x104414 | 0x104494 | 0x104514 | 0x104594)
                 && self.private_schedule.is_some()
             {
                 self.plain_regs.insert(offset, val);

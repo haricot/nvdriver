@@ -174,7 +174,7 @@ fn retired(e: &LiveEngine) -> Result<(), i32> {
 
 // _nv040364rm + _nv028338rm. The TSG ID can remain latched, PENDING
 // is bit 20. Use the same bounded checked poll as the GP104 list wait.
-fn preempt_tsg(e: &LiveEngine, group: u32) -> Result<(), i32> {
+pub(super) fn preempt_tsg(e: &LiveEngine, group: u32) -> Result<(), i32> {
     if !e.gp104_tsg_idle() {
         return Err(-16);
     }
@@ -192,15 +192,15 @@ fn preempt_tsg(e: &LiveEngine, group: u32) -> Result<(), i32> {
 
 // As in the single-list probe, only the event for this transition may
 // be acknowledged. Never issue a global PFIFO interrupt clear.
-fn consume_event(e: &LiveEngine) -> Result<(), i32> {
+pub(super) fn consume_event(e: &LiveEngine, list: u32) -> Result<(), i32> {
     let summary = read(e, SUMMARY)?;
     if summary & !PFIFO_INTR_0_RUNLIST_EVENT != 0 {
         return Err(-116);
     }
     match read(e, EVENTS)? {
         0 if summary == 0 => Ok(()),
-        1 => {
-            e.write_pascal_register(u64::from(EVENTS), 1)?;
+        word if list < 7 && word == 1 << list => {
+            e.write_pascal_register(u64::from(EVENTS), word)?;
             expect(e, EVENTS, 0)?;
             expect(e, SUMMARY, 0)
         }
@@ -363,7 +363,7 @@ pub(crate) fn start(
         return Err(-116);
     }
     current(e, base, 9)?;
-    consume_event(e)?;
+    consume_event(e, 0)?;
     verify_list(e, base, group, members, Some(expected))?;
     bound(e, members)?;
     current(e, base, 9)?;
@@ -424,7 +424,7 @@ pub(crate) fn stop(e: &mut LiveEngine, group: u32, members: &[(u32, u64); 8]) ->
         return Err(-116);
     }
     current(e, empty, 0)?;
-    consume_event(e)?;
+    consume_event(e, 0)?;
     for _ in members {
         current(e, empty, 0)?;
         expect(e, SUMMARY, 0)?;

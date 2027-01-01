@@ -92,19 +92,19 @@ static int uvm_close_fake(void) {
     return nv_rs_uvm_release(NULL,&uvm);
 }
 static void traces(void) {
-    u32 h[3];
+    u32 h[4];
     u8 top[16384];
     struct nv_rs_request req;
     while (fread(h,sizeof h,1,stdin)==1) {
         assert(h[2]<=sizeof top && fread(top,1,h[2],stdin)==h[2]);
         if (h[0]==2) {
-            assert(gp104_session_uvm(h[1]));
+            assert(!h[3] && gp104_session_uvm(h[1]));
         } else {
             assert(!nv_rs_plan(h[1],1,NULL,&req));
             assert(req.size==h[2]);
             assert(gp104_session_wire(h[0],req.command,req.size));
             assert(!gp104_session_wire(h[0],req.command,req.size+1));
-            assert(gp104_session_top(h[0],req.command,top));
+            assert(gp104_session_top(h[0],req.command,top)==!h[3]);
             if (req.command==0x2a || req.command==0x2b) {
                 top[req.command==0x2a?12:24]=1;
                 assert(!gp104_session_top(h[0],req.command,top));
@@ -239,7 +239,11 @@ class Session(unittest.TestCase):
                         x=json.loads(line)
                         node={'/dev/nvidiactl':1,'/dev/nvidia0':0,'/dev/nvidia-rs-uvm':2}[x['dev']]
                         raw=bytes.fromhex(x['in'])
-                        buf.extend(struct.pack('<III',node,int(x['request'],16),len(raw)))
+                        denied = (node == 1 and x['request'] == '0xc020462a' and
+                                  int.from_bytes(raw[8:12], 'little') in (0x20801702, 0x2080200a))
+                        if denied:
+                            self.assertEqual((x['rc'], x['errno']), (-1, 95))
+                        buf.extend(struct.pack('<IIII',node,int(x['request'],16),len(raw),denied))
                         buf.extend(raw)
                         n+=1
                     self.assertGreater(n,277)

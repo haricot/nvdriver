@@ -89,13 +89,21 @@ impl<A: RmAlloc> Table<A> {
                 let token = u64::from(client) << 32 | u64::from(first.handle);
                 let Some(tree) = self.uvm_pinned_tree(token) else { return false };
                 let Some((address, true)) = self.channel_root(client, first.handle) else { return false };
-                tree != 0 && address != 0
-                    && engine.engine_runlist(gpu, ENGINE_COPY0 + 2) == Some(5)
-                    && engine.engine_runlist(gpu, ENGINE_COPY0 + 3) == Some(6)
-                    && self.channels.iter().flatten().filter(|c| c.gpu == gpu && c.bound).all(|c| {
-                        self.gp104_ce_pinned(c, tree, (address, true))
-                            && (c.id < 8 || self.gp104_ce_group(client, c.handle).is_some())
-                    })
+                if tree == 0 || address == 0
+                    || engine.engine_runlist(gpu, ENGINE_COPY0 + 2) != Some(5)
+                    || engine.engine_runlist(gpu, ENGINE_COPY0 + 3) != Some(6)
+                {
+                    return false;
+                }
+                for c in self.channels.iter().flatten() {
+                    if c.gpu == gpu && c.bound
+                        && (!self.gp104_ce_pinned(c, tree, (address, true))
+                            || (c.id >= 8 && self.gp104_ce_group(client, c.handle).is_none()))
+                    {
+                        return false;
+                    }
+                }
+                true
             }
             _ => false,
         }

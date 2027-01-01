@@ -405,7 +405,7 @@ mod gp104_client_ce_tests {
         }
         e.gp104_source = Some(Source {
             state: GroupState::Running { image: 0, header: 0 },
-            ce, ce_mask: 0, ce_port: None,
+            ce, ce_mask: 0, ce_port: None, ce_power: ClientCePower::default(),
             #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
             power: AutoKernelVec::new(),
             event_dma: PAGE, topology: [[1, 2, 2]; 4], words: AutoKernelVec::new(),

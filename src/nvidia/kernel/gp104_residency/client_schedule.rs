@@ -172,6 +172,8 @@ impl LiveEngine {
                     }
                 }
                 self.client_power(true)?;
+                #[cfg(not(test))]
+                ce_hw::prepare(self)?;
                 client_master(self, true)?;
                 check_client_owner(self)?;
                 client_stop::start(self, group, header, slots)?;
@@ -180,6 +182,10 @@ impl LiveEngine {
                 check_client_owner(self)?;
                 client_stop::stop(self, group, slots)?;
                 client_master(self, false)?;
+                if self.gp104_source.as_ref().is_some_and(|s| s.ce_port.is_some()) {
+                    self.client_aux_power(false)?;
+                    self.gp104_source.as_mut().ok_or(-116)?.ce_port = None;
+                }
                 self.client_power(false)
             }
         }
@@ -276,6 +282,9 @@ fn check_client_owner(e: &LiveEngine) -> Result<(), i32> {
             return Err(rc);
         }
     }
+    if e.gp104_source.as_ref().is_some_and(|s| s.ce_port.is_some()) {
+        return e.check_client_aux();
+    }
     if e.read_pri_register(0x200) != Some(0x400071e1) {
         return Err(-116);
     }
@@ -301,3 +310,8 @@ fn client_master(e: &LiveEngine, start: bool) -> Result<(), i32> {
 }
 
 include!("client_ce.rs");
+include!("client_power_ce.rs");
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+mod ce_hw {
+    include!("client_ce_hw.rs");
+}

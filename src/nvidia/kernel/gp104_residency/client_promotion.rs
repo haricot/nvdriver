@@ -9,7 +9,9 @@ const MAIN: usize = 0xec000;
 pub(super) struct Source {
     state: GroupState,
     ce: AutoKernelVec<CePin>,
+    // Low four bits belong to CE2, high four bits to CE3.
     ce_mask: u8,
+    ce_power: ClientCePower,
     ce_port: Option<CePort>,
     #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
     power: AutoKernelVec<gp104_private::Probe>,
@@ -64,7 +66,8 @@ impl LiveEngine {
             state: GroupState::Ready,
             ce: AutoKernelVec::new(),
             ce_mask: 0,
-            // A GR-only ticket cannot power CE2 or authorize list 5.
+            ce_power: ClientCePower::default(),
+            // The worker installs a hardware port only after PCI admission.
             ce_port: None,
             #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
             power: AutoKernelVec::new(),

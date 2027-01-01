@@ -128,6 +128,12 @@ int nv_rs_pci_gp104_client_event(struct nv_rs_pci *, struct nv_rs_dma_context *,
                                  const struct nv_rs_dma_backing *,
                                  const struct nv_rs_dma_mapping *, bool start);
 int nv_rs_pci_gp104_client_current(struct nv_rs_pci *pci, bool scheduling);
+/* Application profile only. Prepare borrows fourteen VRAM addresses in
+ * list order for this call only. Each change is paired on the same worker,
+ * with a 4-bit local membership mask and the new byte address, even empty. */
+int nv_rs_pci_gp104_client_ce_prepare(struct nv_rs_pci *, const u64 *pairs);
+int nv_rs_pci_gp104_client_ce(struct nv_rs_pci *, u32 list, u32 before, u32 after,
+                              u64 base, bool complete);
 int nv_rs_pci_gp104_client_engines(struct nv_rs_pci *pci, bool start);
 int nv_rs_pci_gp104_client_abort(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_client_master(struct nv_rs_pci *pci, bool start);

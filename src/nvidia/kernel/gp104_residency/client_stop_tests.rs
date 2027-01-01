@@ -5,6 +5,7 @@ mod gp104_client_stop {
     use crate::rmapi_engine::client_stop::{start, stop};
     use nv_rs_core::gpu::gr_golden as gr;
 
+    include!("client_ce_hw_tests.rs");
     const GROUP: u32 = 37;
     const LOADED: u64 = 0x4_0000;
     const EMPTY: u64 = 0x6_0000;
