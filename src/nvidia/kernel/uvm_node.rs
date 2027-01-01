@@ -3481,25 +3481,79 @@ struct KernelUvmBackend {
     releasing_file: bool,
 }
 
+// _nv041114rm, _nv041117rm. Non-PM TSG with the three circular buffers.
+// The remaining optional resources depend on the promotion profile.
+const GP104_GR_IDS: [u32; 5] = [0, 2, 3, 4, 5];
+
+// Reject conflicting 2 MiB / 64 KiB translations as well as an occupied
+// 4 KiB slot before writing any page of a new channel resource.
+fn gp104_gr_leaf(tree: &SysmemPageTree, va: u64) -> Option<u64> {
+    let Some(p0) = tree.find_dir0(va) else { return Some(0) };
+    let (_, _, _, i0, ip) = tree.indices(va);
+    if tree.pde0_low(p0, i0)? & mmu_v2::PTE_VALID_TRUE != 0 {
+        return None;
+    }
+    if let Some(big) = tree.find_big_child(p0, i0)
+        && tree.read64(big, u32::from(ip >> 4) * 8)? & mmu_v2::PTE_VALID_TRUE != 0
+    {
+        return None;
+    }
+    match tree.find_child(p0, i0) {
+        Some(pt) => tree.read64(pt, u32::from(ip) * 8),
+        None => Some(0),
+    }
+}
+
+fn gp104_gr_range(va: u64, size: u64) -> bool {
+    va != 0 && size != 0 && va.is_multiple_of(PAGE_4K) && size.is_multiple_of(PAGE_4K)
+        && va.checked_add(size).is_some_and(|end| end <= (1 << 40))
+}
+
+#[inline(never)]
+fn verify_gp104_bindings(
+    tree: &SysmemPageTree,
+    resources: &[(u32, u64)],
+    spans: &[(u64, u64); 5],
+) -> Result<(), NvStatus> {
+    if !tree.active || !tree.gp104_client_gr || tree.root_vid() || tree.v3 || tree.vid_lost
+        || tree.channel_tlb_dirty || tree.tlb_rollback_pending || tree.has_any_pending_split()
+        || resources.len() != GP104_GR_IDS.len()
+    {
+        return Err(status::INVALID_STATE);
+    }
+    for (i, &(id, va)) in resources.iter().enumerate() {
+        let (phys, bytes) = spans[i];
+        if id != GP104_GR_IDS[i] || !gp104_gr_range(va, bytes) || !gp104_gr_range(phys, bytes) {
+            return Err(status::INVALID_ADDRESS);
+        }
+        for off in (0..bytes).step_by(PAGE_4K as usize) {
+            if gp104_gr_leaf(tree, va + off) != Some(mmu_v2::channel_resource_pte(id, phys + off, true)) {
+                return Err(status::INVALID_STATE);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn gp104_gr_descriptors(
     out: &mut ChannelInfo,
     token: u64,
     group: u32,
-    spans: [(u64, u64); 2],
+    spans: [(u64, u64); 5],
 ) {
     out.token = token;
     out.runlist_id = 0;
     out.tsg = Some(group);
     for (i, (descriptor, size)) in spans.into_iter().enumerate() {
         out.resources[i] = ChannelResource {
-            id: [0, 2][i],
+            id: GP104_GR_IDS[i],
             descriptor,
             alignment: PAGE_4K,
             size,
             page_size: PAGE_4K,
         };
     }
-    out.resource_count = 2;
+    out.resource_count = spans.len();
 }
 
 impl KernelUvmBackend {
@@ -4315,8 +4369,8 @@ impl Backend for KernelUvmBackend {
             };
             let token = (u64::from(channel.client) << 32) | u64::from(channel.object);
             let held = unsafe {
-                rmapi_node::retain_gp104_gr(
-                    channel.client, channel.object, token, gpu_va_space, tree.gpu_id,
+                rmapi_node::gp104_gr_resources(
+                    false, channel.client, channel.object, token, gpu_va_space, tree.gpu_id,
                     tree.rm_space_id, (tree.root_phys, !tree.root_vid()),
                 )
             };
@@ -4366,15 +4420,19 @@ impl Backend for KernelUvmBackend {
         if let Err(st) = tree.ensure_ready() {
             return Ok(st);
         }
-        if tree.gp104_client_gr
-            && (resource.descriptor == 0 || resource.size == 0
-                || !resource.descriptor.is_multiple_of(PAGE_4K)
-                || !resource.size.is_multiple_of(PAGE_4K)
-                || !va.is_multiple_of(PAGE_4K)
-                || va.checked_add(resource.size).is_none()
-                || resource.descriptor.checked_add(resource.size).is_none())
-        {
-            return Ok(status::INVALID_ADDRESS);
+        if tree.gp104_client_gr {
+            if tree.v3 || tree.root_vid() || tree.vid_lost || tree.has_any_pending_split()
+                || !GP104_GR_IDS.contains(&resource.id)
+                || !gp104_gr_range(va, resource.size)
+                || !gp104_gr_range(resource.descriptor, resource.size)
+            {
+                return Ok(status::INVALID_ADDRESS);
+            }
+            for off in (0..resource.size).step_by(PAGE_4K as usize) {
+                if gp104_gr_leaf(tree, va + off) != Some(0) {
+                    return Ok(status::INVALID_STATE);
+                }
+            }
         }
         if resource.descriptor == 0 || resource.size == 0 {
             return Ok(status::OK);
@@ -4434,7 +4492,9 @@ impl Backend for KernelUvmBackend {
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             for i in 0..(size / PAGE_4K) {
-                if !tree.unmap_page_4k(va + i * PAGE_4K) && tree.gp104_client_gr {
+                let addr = va + i * PAGE_4K;
+                let removed = tree.unmap_page_4k(addr);
+                if tree.gp104_client_gr && (!removed || gp104_gr_leaf(tree, addr) != Some(0)) {
                     return Err(Unavailable("GP104 channel PTE still live"));
                 }
             }
@@ -4468,6 +4528,30 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
+        if let Some(token) = unsafe { rmapi_node::gp104_retained_tree(channel) } {
+            let Some(tree) = find_tree_mut(token) else {
+                return Ok(status::INVALID_STATE);
+            };
+            if let Err(st) = tree.ensure_ready() {
+                return Ok(st);
+            }
+            let held = unsafe {
+                rmapi_node::gp104_gr_resources(
+                    true, client, handle, channel, token, tree.gpu_id,
+                    tree.rm_space_id, (tree.root_phys, !tree.root_vid()),
+                )
+            };
+            let (_, spans) = match held {
+                Ok(pair) => pair,
+                Err(st) => return Ok(st),
+            };
+            if let Err(st) = verify_gp104_bindings(tree, resources, &spans) {
+                return Ok(st);
+            }
+            // GP104 promotion boundary. Do not publish a WFI pointer until
+            // the client golden image, auxiliary buffers and PATCH are ready.
+            return Ok(status::NOT_SUPPORTED);
+        }
         if let Ok(gpu_id) = unsafe { rmapi_node::channel_gpu_id(client, handle) }
             && let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id)
             && let Err(st) = tree.ensure_ready()
@@ -12031,7 +12115,7 @@ mod tests {
     }
 
     #[test]
-    fn gp104_client_gr_maps_full_main_and_patch_as_privileged_pages() {
+    fn gp104_client_gr_maps_locals_and_globals_as_privileged_pages() {
         let _tlb = TlbInvalidateGuard::completes();
         let trees = PageTreesTestGuard::lock();
         let mut tree = tree_with_root(0x100);
@@ -12047,27 +12131,45 @@ mod tests {
             resource_count: 0,
         };
         let base = 0x1_f900_0000;
-        gp104_gr_descriptors(&mut info, 42, 7, [(base, 0xec000), (base + 0xec000, PAGE_4K)]);
-        assert_eq!((info.token, info.runlist_id, info.tsg, info.resource_count), (42, 0, Some(7), 2));
+        let globals = base - 0x443000;
+        let spans = [
+            (base, 0xec000), (base + 0xec000, PAGE_4K), (globals, 0x3000),
+            (globals + 0x3000, 0x20000), (globals + 0x23000, 0x420000),
+        ];
+        gp104_gr_descriptors(&mut info, 42, 7, spans);
+        assert_eq!((info.token, info.runlist_id, info.tsg, info.resource_count), (42, 0, Some(7), 5));
         let va = 0x4_001e_0000;
-        for i in [0, 1] {
+        let mut addr = va;
+        let mut bindings = [(0, 0); 5];
+        for (i, binding) in bindings.iter_mut().enumerate() {
             let resource = info.resources[i];
-            assert_eq!(resource.id, [0, 2][i]);
-            let addr = va + [0, 0xec000][i];
+            assert_eq!(resource.id, [0, 2, 3, 4, 5][i]);
+            *binding = (resource.id, addr);
             let short = ChannelResource { size: resource.size - 1, ..resource };
             assert_eq!(backend.map_channel_resource(token, &short, addr), Ok(status::INVALID_ADDRESS));
             assert_eq!(backend.map_channel_resource(token, &resource, addr), Ok(status::OK));
+            assert_eq!(backend.map_channel_resource(token, &resource, addr), Ok(status::INVALID_STATE));
+            addr += resource.size;
         }
+        assert_eq!(addr - va, 0x530000);
+        assert!(verify_gp104_bindings(find_tree(token).unwrap(), &bindings, &spans).is_err());
         assert_eq!(backend.flush_channel_resources(token), Ok(status::OK));
         let tree = find_tree(token).unwrap();
         assert!(!tree.channel_tlb_dirty && !tree.globals_mapped);
-        for i in 0..237 {
+        assert_eq!(verify_gp104_bindings(tree, &bindings, &spans), Ok(()));
+        assert!(verify_gp104_bindings(tree, &bindings[..4], &spans).is_err());
+        let mut wrong = bindings;
+        wrong[4].1 += PAGE_4K;
+        assert!(verify_gp104_bindings(tree, &wrong, &spans).is_err());
+        for i in 0..0x530 {
             let pte = read_pte(tree, va + i * PAGE_4K);
-            assert_eq!(pte, mmu_v2::channel_resource_pte(if i < 236 { 0 } else { 2 }, base + i * PAGE_4K, true));
+            let phys = if i < 237 { base + i * PAGE_4K } else { globals + (i - 237) * PAGE_4K };
+            assert_eq!(pte, mmu_v2::channel_resource_pte(0, phys, true));
             assert_ne!(pte & mmu_v2::PTE_PRIVILEGE_TRUE, 0);
         }
-        backend.unmap_channel_resource(token, va + 0xec000, PAGE_4K).unwrap();
-        backend.unmap_channel_resource(token, va, 0xec000).unwrap();
+        for (i, &(_, start)) in bindings.iter().enumerate().rev() {
+            backend.unmap_channel_resource(token, start, spans[i].1).unwrap();
+        }
         assert!(find_tree(token).unwrap().channel_tlb_dirty);
         {
             let _fail = TlbInvalidateGuard::fails();
@@ -12076,7 +12178,7 @@ mod tests {
         }
         assert_eq!(backend.flush_channel_resources(token), Ok(status::OK));
         let tree = find_tree(token).unwrap();
-        for i in 0..237 {
+        for i in 0..0x530 {
             assert_eq!(read_pte(tree, va + i * PAGE_4K), 0);
         }
     }

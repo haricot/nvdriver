@@ -619,6 +619,8 @@ impl<'a, 'b> Runtime<'a, 'b> {
             )
             .map_err(|_| -116)?;
         self.generation()?;
+        // Only transfer geometry from the current FECS discovery.
+        engine.set_gp104_client_geometry(self.firmware.live_attrib_bytes());
         if self.hold_gr {
             self.gr_boundary(guard, engine, GrBoundary::Bind)?;
             self.bound_control = self.token;

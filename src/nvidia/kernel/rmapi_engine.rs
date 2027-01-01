@@ -1665,6 +1665,8 @@ pub struct LiveEngine {
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
+    gp104_client_attrib: u32,
+    client_globals: Option<client_gr::Globals>,
     client_images: KernelVec<client_gr::Image>,
     client_members: KernelVec<client_gr::Member>,
     /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
@@ -1940,6 +1942,8 @@ impl LiveEngine {
             gr_ctx_count: 0,
             gr_ctx_vram: 0,
             tsg_gr_ctxs: KernelVec::new(),
+            gp104_client_attrib: 0,
+            client_globals: None,
             client_images: KernelVec::new(),
             client_members: KernelVec::new(),
             free_blocks: KernelVec::new(),
@@ -2078,6 +2082,8 @@ impl LiveEngine {
     ) {
         if clear_gr_state {
             self.tsg_gr_ctxs.clear_and_free();
+            self.gp104_client_attrib = 0;
+            self.client_globals = None;
             self.client_images.clear_and_free();
             self.client_members.clear_and_free();
         }
@@ -8866,6 +8872,8 @@ impl LiveEngine {
         // A new arena cannot inherit retired GP104 span addresses from
         // the previous PCI generation, even if its bounds happen to match.
         if gp104 {
+            self.gp104_client_attrib = 0;
+            self.client_globals = None;
             self.client_images.clear_and_free();
             self.client_members.clear_and_free();
         }
@@ -11352,6 +11360,9 @@ impl Engine for LiveEngine {
         for (dst, src) in buffers.iter_mut().zip(self.gr_ctx_sizes.iter()).take(count) {
             *dst = *src;
         }
+        if self.uses_gp104_ramfc(_gpu) && self.has_external_gr(_group) {
+            return self.gp104_client_sizes(_gpu, _group, buffers);
+        }
         Ok(count)
     }
 
@@ -11363,6 +11374,10 @@ impl Engine for LiveEngine {
         instance: Instance,
         entries: &[PromoteEntry],
     ) -> NvStatus {
+        // WFI alone is insufficient to initialize an external context.
+        if self.uses_gp104_ramfc(_gpu) && self.has_external_gr(_group) {
+            return status::NOT_SUPPORTED;
+        }
         for entry in entries {
             if entry.buffer_id == 0 && entry.gpu_virt_addr != 0 {
                 // Commit NV_RAMIN_ENGINE_WFI_PTR_LO/HI (0x210/0x214): `_nv027693rm`
@@ -14497,6 +14512,9 @@ pub(crate) mod gp104_ce;
 
 #[path = "gp104_residency/client_gr.rs"]
 mod client_gr;
+#[cfg(test)]
+#[path = "gp104_residency/client_patch.rs"]
+mod client_patch;
 
 /// Borrow the same locked engine and channel table across promotion,
 /// publication and completion. No cached RAMIN or caller-supplied PTEs.

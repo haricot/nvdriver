@@ -103,9 +103,19 @@ impl LiveEngine {
             }
             self.alloc_vram(bytes, PAGE).ok_or(status::NO_MEMORY)?
         };
+        let bank = match self.prepare_globals(obj, root) {
+            Ok(bank) => bank,
+            Err(st) => {
+                self.vram_cursor = cursor;
+                return Err(st);
+            }
+        };
         let clear = if base == 0
             || base < self.vram_floor
             || base < self.vram_cursor
+            || base
+                .checked_add(bytes)
+                .is_some_and(|end| base < bank.base + bank.bytes && bank.base < end)
             || base
                 .checked_add(bytes)
                 .is_none_or(|end| end > self.vram_cursor_init)
@@ -119,6 +129,7 @@ impl LiveEngine {
             self.vram_cursor = cursor;
             return Err(st);
         }
+        self.client_globals = Some(bank);
         let image = Image {
             client: obj.client,
             space: obj.space,
@@ -266,7 +277,23 @@ impl LiveEngine {
         token: u64,
         tree: u64,
         root: (u64, bool),
-    ) -> Result<(u32, [(u64, u64); 2]), NvStatus> {
+    ) -> Result<(u32, [(u64, u64); 5]), NvStatus> {
+        let result = self.resolve_gp104_images(table, client, handle, root)?;
+        let st = table.uvm_pin_unique(tree, token, client, handle);
+        if st != status::OK {
+            return Err(st);
+        }
+        Ok(result)
+    }
+
+    #[inline(never)]
+    pub(crate) fn resolve_gp104_images<A: nv_rs_core::rmapi::slab::RmAlloc>(
+        &self,
+        table: &nv_rs_core::rmapi::channel::Table<A>,
+        client: u32,
+        handle: u32,
+        root: (u64, bool),
+    ) -> Result<(u32, [(u64, u64); 5]), NvStatus> {
         let info = table
             .channel_info(client, handle)
             .ok_or(status::INVALID_CHANNEL)?;
@@ -295,10 +322,148 @@ impl LiveEngine {
             external_space: true,
             first_in_group: false,
         })?;
-        let st = table.uvm_pin_unique(tree, token, client, handle);
-        if st != status::OK {
-            return Err(st);
+        let image = self
+            .client_images
+            .iter()
+            .find(|i| i.group == info.group_id && !i.retired)
+            .ok_or(status::INVALID_STATE)?;
+        let [bundle, pool, attrib] = self.bank_for(*image)?.spans();
+        Ok((info.group_id, [spans[0], spans[1], bundle, pool, attrib]))
+    }
+}
+
+// _nv031654rm -> _nv031653rm. Sizes are in 256B units, but UVM
+// raises the alignment of the descriptor to a complete page.
+const BUNDLE: u64 = 0x3000;
+const POOL: u64 = 0x20000;
+const ATTR_MAX: u32 = 0x80_0000;
+
+#[derive(Clone, Copy)]
+pub(super) struct Globals {
+    client: u32,
+    space: u32,
+    root: u64,
+    base: u64,
+    bytes: u64,
+}
+
+impl Globals {
+    fn same_space(self, client: u32, space: u32, root: u64) -> bool {
+        (self.client, self.space, self.root) == (client, space, root)
+    }
+
+    fn spans(self) -> [(u64, u64); 3] {
+        [
+            (self.base, BUNDLE),
+            (self.base + BUNDLE, POOL),
+            (self.base + BUNDLE + POOL, self.bytes - BUNDLE - POOL),
+        ]
+    }
+}
+
+impl LiveEngine {
+    // _nv031652rm adds 64 KiB for the native GP104 KGR+0x1a8 profile.
+    // This is the external allocation only, not the private image layout.
+    pub(crate) fn set_gp104_client_geometry(&mut self, live: Option<u32>) {
+        self.gp104_client_attrib = live
+            .filter(|&n| n != 0 && n.is_multiple_of(128))
+            .and_then(|n| n.checked_add(0x10000))
+            .filter(|&n| n <= ATTR_MAX)
+            .unwrap_or(0);
+    }
+
+    fn global_bytes(&self) -> Result<u64, NvStatus> {
+        let n = self.gp104_client_attrib;
+        if n == 0 || !n.is_multiple_of(128) || n > ATTR_MAX {
+            return Err(status::INVALID_STATE);
         }
-        Ok((info.group_id, spans))
+        Ok(BUNDLE + POOL + u64::from(n).div_ceil(PAGE) * PAGE)
+    }
+
+    pub(super) fn has_external_gr(&self, group: u32) -> bool {
+        self.client_images
+            .iter()
+            .any(|i| !i.retired && i.group == group)
+    }
+
+    // One bank per GPU owner, shared by TSGs of the same address space.
+    // Reuse only after the last group and pin retire, even on handle reuse.
+    #[inline(never)]
+    fn prepare_globals(&mut self, obj: &GrObject, root: u64) -> Result<Globals, NvStatus> {
+        let bytes = self.global_bytes()?;
+        let base = match self.client_globals {
+            Some(bank) => {
+                if !self.valid_bank(bank, bytes) {
+                    return Err(status::INVALID_STATE);
+                }
+                if self.client_gr_busy() {
+                    if !bank.same_space(obj.client, obj.space, root) {
+                        return Err(status::INVALID_STATE);
+                    }
+                    return Ok(bank);
+                }
+                bank.base
+            }
+            None => self.alloc_vram(bytes, PAGE).ok_or(status::NO_MEMORY)?,
+        };
+        let bank = Globals {
+            client: obj.client,
+            space: obj.space,
+            root,
+            base,
+            bytes,
+        };
+        if !self.valid_bank(bank, bytes) {
+            return Err(status::INVALID_ADDRESS);
+        }
+        self.clear_gp104_client_gr(base, bytes)?;
+        Ok(bank)
+    }
+
+    fn valid_bank(&self, bank: Globals, bytes: u64) -> bool {
+        bank.bytes == bytes
+            && bank.base != 0
+            && bank.base.is_multiple_of(PAGE)
+            && bank.base >= self.vram_cursor
+            && bank.base >= self.vram_floor
+            && bank
+                .base
+                .checked_add(bytes)
+                .is_some_and(|end| end <= self.vram_cursor_init)
+    }
+
+    fn bank_for(&self, image: Image) -> Result<Globals, NvStatus> {
+        let bank = self.client_globals.ok_or(status::INVALID_STATE)?;
+        if !self.valid_bank(bank, self.global_bytes()?)
+            || !bank.same_space(image.client, image.space, image.root)
+            || (bank.base < image.base + image.bytes && image.base < bank.base + bank.bytes)
+        {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(bank)
+    }
+
+    #[inline(never)]
+    pub(super) fn gp104_client_sizes(
+        &self,
+        gpu: u32,
+        group: u32,
+        buffers: &mut [ContextBuffer; CONTEXT_BUFFERS],
+    ) -> Result<usize, NvStatus> {
+        let image = self
+            .client_images
+            .iter()
+            .find(|i| i.group == group && !i.retired)
+            .ok_or(status::INVALID_STATE)?;
+        if self.gpu_id != gpu || self.gr_ctx_count != 2 || self.gr_ctx_sizes[1].size != PATCH {
+            return Err(status::INVALID_STATE);
+        }
+        for (i, (_, size)) in self.bank_for(*image)?.spans().into_iter().enumerate() {
+            buffers[i + 2] = ContextBuffer {
+                size,
+                alignment: PAGE,
+            };
+        }
+        Ok(5)
     }
 }

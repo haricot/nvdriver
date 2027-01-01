@@ -2697,7 +2697,8 @@ pub(crate) unsafe fn gp104_external_channel(client: u32, handle: u32) -> bool {
 /// locked lookup. Do not recover a failed GP104 lookup from the private grant.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) unsafe fn retain_gp104_gr(
+pub(crate) unsafe fn gp104_gr_resources(
+    retained: bool,
     client: u32,
     handle: u32,
     token: u64,
@@ -2705,7 +2706,7 @@ pub(crate) unsafe fn retain_gp104_gr(
     gpu: u32,
     space_id: u64,
     root: (u64, bool),
-) -> Result<(u32, [(u64, u64); 2]), nv_rs_abi::NvStatus> {
+) -> Result<(u32, [(u64, u64); 5]), nv_rs_abi::NvStatus> {
     use nv_rs_core::rmapi::status;
     unsafe {
         let node = RMAPI_NODE_PTR.as_mut().ok_or(status::INVALID_STATE)?;
@@ -2720,6 +2721,12 @@ pub(crate) unsafe fn retain_gp104_gr(
             return Err(status::INVALID_STATE);
         }
         let eng = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu).ok_or(status::INVALID_STATE)?;
+        if retained {
+            if node.classes.channels.uvm_pinned_tree(token) != Some(tree) {
+                return Err(status::INVALID_STATE);
+            }
+            return eng.resolve_gp104_images(&node.classes.channels, client, handle, root);
+        }
         eng.retain_gp104_images(&mut node.classes.channels, client, handle, token, tree, root)
     }
 }
@@ -2860,6 +2867,11 @@ pub(crate) unsafe fn bind_channel_context(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return (nv_rs_core::rmapi::status::INVALID_CHANNEL, 0);
         };
+        // The generic four-slot bridge cannot promote a five-resource GP104 context.
+        let pin = (u64::from(client) << 32) | u64::from(handle);
+        if node.classes.channels.uvm_pinned_tree(pin).is_some() {
+            return (nv_rs_core::rmapi::status::NOT_SUPPORTED, info.gpu);
+        }
         if info.runlist == 0 && node.classes.memory.video_held(info.gpu) {
             return (nv_rs_core::rmapi::status::INVALID_STATE, info.gpu);
         }

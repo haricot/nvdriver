@@ -477,28 +477,39 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                     },
                 };
                 let start = addr - 0xed000;
-                // Refuse the missing final PATCH page and a short read at
-                // the very end. Both failures must leave the object absent.
-                engine.vram_floor = start + 4096;
+                let globals = start - 0x443000;
+                engine.set_gp104_client_geometry(Some(0x40f800));
+                // Withhold the final page. Neither a partial allocation nor
+                // a failed scrub may make a descriptor or owner visible.
+                engine.vram_floor = globals + 4096;
                 assert_eq!(table.object_alloc(pool, &linked, &object), status::NO_MEMORY);
                 assert!(table.object(CLIENT, OBJECT).is_none());
-                let engine = pool.by_gpu_mut(request.gpu).unwrap();
-                assert_eq!(engine.vram_cursor, addr);
-                engine.vram_floor = floor;
+                for fault in [start - 4, addr - 4] {
+                    let engine = pool.by_gpu_mut(request.gpu).unwrap();
+                    assert_eq!(engine.vram_cursor, addr);
+                    assert!(engine.client_globals.is_none());
+                    engine.vram_floor = globals;
+                    m.mock.with(|io| {
+                        io.fail_read_phys = Some(fault);
+                        io.fail_read_remaining = 1;
+                    });
+                    assert_eq!(table.object_alloc(pool, &linked, &object), status::INVALID_STATE);
+                    assert!(table.object(CLIENT, OBJECT).is_none());
+                    let engine = pool.by_gpu_mut(request.gpu).unwrap();
+                    assert_eq!(engine.vram_cursor, addr);
+                    assert!(engine.client_images.is_empty() && engine.client_members.is_empty());
+                    assert!(engine.client_globals.is_none());
+                    m.mock.with(|io| {
+                        assert_eq!(io.fail_read_remaining, 0);
+                        io.fail_read_phys = None;
+                    });
+                }
                 m.mock.with(|io| {
-                    io.fail_read_phys = Some(addr - 4);
-                    io.fail_read_remaining = 1;
-                });
-                assert_eq!(table.object_alloc(pool, &linked, &object), status::INVALID_STATE);
-                assert!(table.object(CLIENT, OBJECT).is_none());
-                let engine = pool.by_gpu_mut(request.gpu).unwrap();
-                assert_eq!(engine.vram_cursor, addr);
-                assert!(engine.client_images.is_empty() && engine.client_members.is_empty());
-                m.mock.with(|io| {
-                    assert_eq!(io.fail_read_remaining, 0);
-                    io.fail_read_phys = None;
                     for off in [0, 0xeb100, 0xebffc, 0xec000, 0xecffc] {
                         io.vram.insert(start + off, u32::MAX);
+                    }
+                    for off in [0, 0x3000, 0x23000, 0x442ffc] {
+                        io.vram.insert(globals + off, u32::MAX);
                     }
                 });
                 assert_eq!(table.object_alloc(pool, &linked, &object), status::OK);
@@ -509,11 +520,11 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                 assert!(!ch.bound && !ch.enabled && !ch.on_runlist);
                 let engine = pool.by_gpu_mut(request.gpu).unwrap();
                 assert_eq!(engine.uvm_global_ctx_buffers_phys(), Err(status::INVALID_STATE));
-                assert_eq!(engine.vram_cursor, start);
+                assert_eq!(engine.vram_cursor, globals);
                 assert!(engine.tsg_gr_ctxs.is_empty());
                 assert_eq!(saved_main_signature(&m.mock, engine.gr_ctx_vram), saved);
                 m.mock.with(|io| {
-                    assert!(io.vram.range(start..addr).all(|(_, value)| *value == 0));
+                    assert!(io.vram.range(globals..addr).all(|(_, value)| *value == 0));
                     assert_eq!(io.read64(addr + 0x210), 0);
                 });
                 let token = (u64::from(CLIENT) << 32) | u64::from(CHANNEL);
@@ -526,7 +537,11 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                 }
                 let (id, spans) = retain(engine, table, (root, true)).unwrap();
                 assert_eq!(id, table.group(CLIENT, TSG).unwrap().id);
-                assert_eq!(spans, [(start, 0xec000), (start + 0xec000, 4096)]);
+                assert_eq!(spans, [
+                    (start, 0xec000), (start + 0xec000, 4096), (globals, 0x3000),
+                    (globals + 0x3000, 0x20000), (globals + 0x23000, 0x420000),
+                ]);
+                assert_eq!(engine.resolve_gp104_images(table, CLIENT, CHANNEL, (root, true)), Ok((id, spans)));
                 assert_eq!(retain(engine, table, (root, true)), Err(status::INVALID_STATE));
                 assert_eq!(table.uvm_pinned_tree(token), Some(55));
                 assert_eq!(table.uvm_unpin(token), None); // distinct FFI namespace
@@ -1366,7 +1381,8 @@ fn gp104_client_gr_shares_only_in_one_generation_and_scrubs_reuse() {
     use nv_rs_core::rmapi::channel::{Engine, GrObject};
     let (mut model, layout, floor, _) = private_fixture();
     let engine = &mut model.engine;
-    engine.vram_floor = floor;
+    engine.vram_floor = floor - 0x443000;
+    engine.set_gp104_client_geometry(Some(0x40f800));
     engine.vram_cursor = layout.methods.end;
     let gpu = engine.gpu_id;
     engine.method_buffers_alloc(gpu, 0).unwrap();
