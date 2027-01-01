@@ -89,7 +89,9 @@ impl LiveEngine {
         init_maps: bool,
     ) -> Result<(), NvStatus> {
         if self.client_remote() {
-            return self.client_read(move |e| e.client_image_pass(image, va, write, init_maps))
+            // Borrow the image descriptor until the synchronous join. Moving it
+            // into the call record would emit an out-of-line kernel memcpy.
+            return self.client_read(|e| e.client_image_pass(image, va, write, init_maps))
                 .unwrap_or(Err(status::INVALID_STATE));
         }
         let source = self.gp104_source.as_ref().ok_or(status::NOT_SUPPORTED)?;
