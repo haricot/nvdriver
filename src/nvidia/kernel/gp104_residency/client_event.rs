@@ -7,7 +7,6 @@ use super::channel::PROBE_DMA_BITS;
 use crate::{
     dma::LinuxDma,
     gpu::{GpuLease, LockedGpuRegisters},
-    pci::gp104_window::nv_rs_pci_gp104_runtime_current,
 };
 use core::mem::ManuallyDrop;
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
@@ -41,12 +40,15 @@ fn valid(b: &Backing, m: &DeviceMapping) -> bool {
 }
 
 fn current(lease: &GpuLease, guard: &LockedGpuRegisters) -> Result<(), i32> {
+    unsafe extern "C" {
+        fn nv_rs_pci_gp104_client_current(pci: *mut core::ffi::c_void, scheduling: bool) -> i32;
+    }
     if !guard.matches_gpu(lease) || lease.identity() != Ok((0x13, 4)) {
         return Err(-116);
     }
     // SAFETY: the live guard pins this adapter. C verifies the powered
     // worker's ticket, exclusive BARs and the one prepared 32-bit context.
-    if unsafe { nv_rs_pci_gp104_runtime_current(guard.pci_token()) } != 0 {
+    if unsafe { nv_rs_pci_gp104_client_current(guard.pci_token(), false) } != 0 {
         return Err(-116);
     }
     Ok(())
@@ -84,6 +86,10 @@ impl Event {
         // SAFETY: the caller holds the exclusions of take_gp104_dma.
         let mut dma = unsafe { lease.take_gp104_dma() }?;
         let mut owner = ManuallyDrop::new(Some(owner));
+        let pci = guard.pci_token();
+        // SAFETY: sole empty preparation context. Snapshot the domain
+        // before any allocation and keep this loan across worker sleep.
+        unsafe { dma.gp104_client_loan(pci, true) }.map_err(|_| -116)?;
         let mut backing = None;
         let mut mapping = None;
         let result = (|| {
@@ -102,13 +108,18 @@ impl Event {
         // this context, even if allocation failed before publication.
         current(lease, guard)?;
         match result {
-            Ok((backing, mapping)) => Ok(Self {
-                owner,
-                dma,
-                backing,
-                mapping,
-                live: true,
-            }),
+            Ok((backing, mapping)) => {
+                // SAFETY: map and context remain pinned through release.
+                unsafe { dma.gp104_client_event(pci, &backing, &mapping, true) }
+                    .map_err(|_| -116)?;
+                Ok(Self {
+                    owner,
+                    dma,
+                    backing,
+                    mapping,
+                    live: true,
+                })
+            }
             Err(error) => {
                 // Nothing was published. Any ambiguous undo leaves the
                 // context loaned and the reference pinned.
@@ -119,6 +130,7 @@ impl Event {
                     dma.release(&b).map_err(|_| -116)?;
                 }
                 // SAFETY: all allocations have been retired.
+                unsafe { dma.gp104_client_loan(pci, false) }.map_err(|_| -116)?;
                 unsafe { lease.return_gp104_dma(dma) }.map_err(|_| -116)?;
                 drop(owner.take());
                 Err(error)
@@ -152,6 +164,10 @@ impl Event {
         }
         current(lease, guard)?;
         let (dma, b, m) = (&mut self.dma, &self.backing, &self.mapping);
+        let pci = guard.pci_token();
+        // SAFETY: the owner retired its UVM tree. C also requires either
+        // no activation or the verified post-withdrawal stop and drain.
+        unsafe { dma.gp104_client_event(pci, b, m, false) }.map_err(|_| -116)?;
         dma.sync_for_cpu(b, m, 0, BYTES).map_err(|_| -116)?;
         let zeros = [0u8; 64];
         for offset in (0..BYTES).step_by(zeros.len()) {
@@ -163,6 +179,8 @@ impl Event {
         current(lease, guard)?;
         dma.unmap(b, m).map_err(|_| -116)?;
         dma.release(b).map_err(|_| -116)?;
+        // SAFETY: revalidate the empty context before returning it.
+        unsafe { dma.gp104_client_loan(pci, false) }.map_err(|_| -116)?;
         let empty = dma.take_context().map_err(|_| -116)?;
         // SAFETY: same retained owner, no backing or mapping left.
         unsafe { lease.return_gp104_dma(empty) }.map_err(|_| -116)?;

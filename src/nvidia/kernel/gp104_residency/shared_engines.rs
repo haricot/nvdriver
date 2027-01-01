@@ -113,11 +113,19 @@ fn expect_sample(
 #[cfg(not(test))]
 fn boundary(e: &LiveEngine, start: bool) -> Result<(), i32> {
     unsafe extern "C" {
+        fn nv_rs_pci_gp104_client_engines(pci: *mut core::ffi::c_void, start: bool) -> i32;
         fn nv_rs_pci_gp104_private_engines(pci: *mut core::ffi::c_void, start: bool) -> i32;
     }
     // SAFETY: pinned by the closing worker. C independently checks the
     // publication, task, one-shot ticket, PCI configuration and parked list.
-    match unsafe { nv_rs_pci_gp104_private_engines(e.pci, start) } {
+    let rc = unsafe {
+        if e.gp104_source.is_some() {
+            nv_rs_pci_gp104_client_engines(e.pci, start)
+        } else {
+            nv_rs_pci_gp104_private_engines(e.pci, start)
+        }
+    };
+    match rc {
         0 => Ok(()),
         rc => Err(rc),
     }
@@ -246,7 +254,7 @@ impl Window {
 
     #[inline(never)]
     pub(super) fn start(e: &LiveEngine, p: &mut Probe) -> Result<(), i32> {
-        let ce_copy = p.ce_copy_enabled();
+        let ce_copy = e.gp104_source.is_some() || p.ce_copy_enabled();
         let sm61 = p.sm61_compute_enabled();
         p.step = Step::EngineCheck;
         let (w, sample) = (&mut p.engines, &mut p.sample);

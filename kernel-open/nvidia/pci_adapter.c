@@ -273,12 +273,21 @@ struct nv_rs_pci {
     bool gp104_dma_allowed;
     bool gp104_context_prefix;
     bool gp104_client_gr;
+    enum {
+        GP104_CLIENT_NEW, GP104_CLIENT_LOANED, GP104_CLIENT_MAPPED, GP104_CLIENT_ENGINES,
+        GP104_CLIENT_MASTER, GP104_CLIENT_ARMED, GP104_CLIENT_RUNNING,
+        GP104_CLIENT_DRAINED, GP104_CLIENT_STOPPED,
+        GP104_CLIENT_RETIRING, GP104_CLIENT_DONE
+    } gp104_client_phase;
+    struct nv_rs_dma_context *gp104_client_context;
     bool gp104_dma_allocated;
     bool gp104_dma_master_active;
     bool gp104_dma_master_used;
     struct nv_rs_dma_context *gp104_dma_context;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     struct iommu_domain *gp104_dma_domain;
+    struct nv_rs_dma_backing gp104_client_backing;
+    struct nv_rs_dma_mapping gp104_client_mapping;
     struct nv_rs_dma_backing gp104_dma_backing[3];
     struct nv_rs_dma_mapping gp104_dma_mapping[3];
     void *gp104_dma_cpu[3];
@@ -2341,11 +2350,26 @@ static int gp104_compute_owned(struct nv_rs_pci *p, bool parked)
     }
     if (nv_rs_dma_pci_sample(p->pdev, &sample))
         return -EIO;
-    if (parked && (p->gp104_dma_master_active ?
-                   (!p->gp104_dma_allowed || !p->gp104_dma_allocated ||
-                    !p->gp104_shared_active || !(sample & PCI_COMMAND_MASTER)) :
-                   !gp104_dma_parked(sample)))
+    if (parked && p->gp104_client_gr && p->gp104_dma_master_active) {
+#ifdef NV_RS_PCI_HOST_FIXTURE
+        return -EOPNOTSUPP;
+#else
+        if (!p->gp104_runtime_published || p->gp104_execute || p->gp104_dma_allowed ||
+            p->gp104_context_prefix || p->gp104_dma_allocated || p->gp104_dma_context ||
+            !p->gp104_client_context || !p->gp104_dma_domain || !gp104_dma_strict(p) ||
+            (p->gp104_client_phase != GP104_CLIENT_MASTER &&
+             p->gp104_client_phase != GP104_CLIENT_ARMED &&
+             p->gp104_client_phase != GP104_CLIENT_RUNNING) ||
+            !p->gp104_dma_master_used || !p->gp104_shared_active ||
+            !(sample & PCI_COMMAND_MASTER))
+            return -EBUSY;
+#endif
+    } else if (parked && (p->gp104_dma_master_active ?
+                          (!p->gp104_dma_allowed || !p->gp104_dma_allocated ||
+                           !p->gp104_shared_active || !(sample & PCI_COMMAND_MASTER)) :
+                          !gp104_dma_parked(sample))) {
         return -EBUSY;
+    }
     if (parked && (!gp104_dma_prepared(p) ||
                    (p->gp104_runtime_published && !gp104_userd_complete(p))))
         return -ESTALE;
@@ -2642,7 +2666,7 @@ static int gp104_compute_call(struct nv_rs_pci *p, u64 token, enum gp104_compute
         if (!error && op != GP104_CHECK &&
             (p->bar1 || p->gp104_shared_active || p->gp104_dma_master_active))
             error = -EBUSY;
-        if (!error && op == GP104_RETIRE && p->gp104_dma_context)
+        if (!error && op == GP104_RETIRE && (p->gp104_dma_context || p->gp104_client_context))
             error = -EBUSY;
         if (!error && op != GP104_CHECK) {
             /* Outside the SM61 window verify MASTER off and TRPND clear before
@@ -2694,24 +2718,263 @@ int nv_rs_pci_gp104_runtime_current(struct nv_rs_pci *p)
     return gp104_compute_call(p, p ? p->gp104_ticket : 0, GP104_CHECK, true);
 }
 
-/* Distinguish the exclusive image lease from a DMA-capable execution
- * lease. No private three-page ticket may authorize a client root. */
+/* Only the powered worker may operate this one-shot grant. Publication
+ * follows acquisition of the FECS event. No private GP_PUT is valid. */
+static bool gp104_client_owner(struct nv_rs_pci *p)
+{
+    return p->gp104_client_gr && p->gp104_runtime && p->gp104_ticket &&
+           !p->gp104_context_prefix && !p->gp104_execute && !p->gp104_dma_allowed &&
+           !p->gp104_dma_context && !p->gp104_dma_allocated &&
+           !p->gp104_put_ticket && !p->gp104_put_confirmed &&
+           !gp104_compute_task_locked(p);
+}
+
+#ifndef NV_RS_PCI_HOST_FIXTURE
+static bool gp104_client_held(struct nv_rs_pci *p)
+{
+    return p->gp104_client_context && p->gp104_dma_domain && gp104_dma_strict(p) &&
+           !p->bar1 && !p->bar1_length && gp104_userd_complete(p);
+}
+
+/* Retain the exact 64 KiB coherent allocation, under the probe's original
+ * context. The caller pins its root and translations separately in UVM.
+ * The DMA context never acquires the PCI access lock in this lookup. */
+static bool gp104_client_mapped(struct nv_rs_pci *p)
+{
+    void *cpu;
+    u64 bytes;
+
+    return gp104_client_held(p) && nv_rs_dma_context_live(p->gp104_client_context) == 1 &&
+           !nv_rs_dma_cpu_ptr(p->gp104_client_context, &p->gp104_client_backing,
+                              &p->gp104_client_mapping, &cpu, &bytes) && cpu && bytes == 0x10000;
+}
+
+/* This window is disjoint from the SM61 single-channel probe. Check the
+ * six parked lists and the GR list independently of the Rust engine. */
+static bool gp104_client_lists(struct nv_rs_pci *p, bool powered, bool running)
+{
+    unsigned int i;
+
+    if (p->length < 0x2630 + sizeof(u32) ||
+        readl(p->bar0 + 0x200) != (powered ? 0x400071e1 : 0x40007121) ||
+        readl(p->bar0 + 0x2630) != (running ? 0x7e : 0x7f) ||
+        readl(p->bar0 + 0x2284) != (running ? 9 : 0))
+        return false;
+    for (i = 1; i < 7; ++i)
+        if (readl(p->bar0 + 0x2284 + i * 8))
+            return false;
+    return true;
+}
+
+/* Serialize revocation with every phase transition. A rejected request
+ * from a different task cannot revoke the real worker's ticket. */
+static int gp104_client_enter(struct nv_rs_pci *p)
+{
+    int error;
+
+    if (!p)
+        return -EINVAL;
+    if (!mutex_trylock(&p->access))
+        return -EBUSY;
+    if (!gp104_client_owner(p)) {
+        mutex_unlock(&p->access);
+        return -EACCES;
+    }
+    error = gp104_compute_boundary_locked(p);
+    if (!error && !gp104_userd_complete(p))
+        error = -ESTALE;
+    if (error) {
+        gp104_compute_finish_locked(p, false);
+        mutex_unlock(&p->access);
+    }
+    return error;
+}
+
+static int gp104_client_leave(struct nv_rs_pci *p, int error)
+{
+    if (error)
+        gp104_compute_finish_locked(p, false);
+    mutex_unlock(&p->access);
+    return error;
+}
+#endif
+
+int nv_rs_pci_gp104_client_loan(struct nv_rs_pci *p, struct nv_rs_dma_context *ctx, bool start)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p; (void)ctx; (void)start;
+    return -EOPNOTSUPP;
+#else
+    int error = gp104_client_enter(p);
+
+    if (error)
+        return error;
+    if (!ctx || !nv_rs_dma_gp104_prepared(ctx, p) ||
+        p->gp104_shared_active || p->gp104_dma_master_active)
+        return gp104_client_leave(p, -ESTALE);
+    if (start) {
+        if (p->gp104_client_phase != GP104_CLIENT_NEW || p->gp104_runtime_published ||
+            p->gp104_client_context || p->gp104_dma_domain || p->gp104_dma_master_used ||
+            !gp104_dma_strict(p))
+            return gp104_client_leave(p, -EACCES);
+        p->gp104_dma_domain = iommu_get_domain_for_dev(&p->pdev->dev);
+        p->gp104_client_context = ctx;
+        if (!gp104_client_held(p))
+            return gp104_client_leave(p, -ESTALE);
+        p->gp104_client_phase = GP104_CLIENT_LOANED;
+    } else {
+        /* Either a pre-publication allocation failed or the exact EVENT
+         * was withdrawn. The original C context must be empty again. */
+        if ((p->gp104_client_phase != GP104_CLIENT_LOANED &&
+             p->gp104_client_phase != GP104_CLIENT_RETIRING) ||
+            ctx != p->gp104_client_context || !gp104_client_held(p))
+            return gp104_client_leave(p, -ESTALE);
+        p->gp104_client_context = NULL;
+        p->gp104_dma_domain = NULL;
+        p->gp104_client_phase = GP104_CLIENT_DONE;
+    }
+    return gp104_client_leave(p, 0);
+#endif
+}
+
+int nv_rs_pci_gp104_client_event(struct nv_rs_pci *p, struct nv_rs_dma_context *ctx,
+                                 const struct nv_rs_dma_backing *b,
+                                 const struct nv_rs_dma_mapping *m, bool start)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p; (void)ctx; (void)b; (void)m; (void)start;
+    return -EOPNOTSUPP;
+#else
+    int error = gp104_client_enter(p);
+
+    if (error)
+        return error;
+    if (!gp104_client_held(p) || p->gp104_shared_active || p->gp104_dma_master_active ||
+        ctx != p->gp104_client_context || !b || !m || !b->token || b->cpu_token != b->token ||
+        b->coherent != 1 || b->reserved || b->alignment != 4096 || b->bytes != 0x10000 ||
+        m->token != b->token || m->bytes != b->bytes || !m->address || (m->address & 4095) ||
+        m->address > U32_MAX - (0x10000 - 1))
+        return gp104_client_leave(p, -ESTALE);
+    if (start) {
+        if (p->gp104_client_phase != GP104_CLIENT_LOANED || p->gp104_runtime_published)
+            return gp104_client_leave(p, -EACCES);
+        p->gp104_client_backing = *b;
+        p->gp104_client_mapping = *m;
+        if (!gp104_client_mapped(p))
+            return gp104_client_leave(p, -ESTALE);
+        p->gp104_client_phase = GP104_CLIENT_MAPPED;
+    } else {
+        /* An unused published event needs no artificial engine cycle. */
+        if ((p->gp104_client_phase != GP104_CLIENT_MAPPED &&
+             p->gp104_client_phase != GP104_CLIENT_STOPPED) ||
+            p->gp104_dma_master_used != (p->gp104_client_phase == GP104_CLIENT_STOPPED) ||
+            b->token != p->gp104_client_backing.token ||
+            m->address != p->gp104_client_mapping.address || !gp104_client_mapped(p))
+            return gp104_client_leave(p, -ESTALE);
+        p->gp104_client_phase = GP104_CLIENT_RETIRING;
+        p->gp104_client_backing = (struct nv_rs_dma_backing){0};
+        p->gp104_client_mapping = (struct nv_rs_dma_mapping){0};
+    }
+    return gp104_client_leave(p, 0);
+#endif
+}
+
 int nv_rs_pci_gp104_client_current(struct nv_rs_pci *p, bool scheduling)
 {
-    int error = -ESTALE;
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    int error;
 
     if (!p || !mutex_trylock(&p->access))
         return -EBUSY;
-    if (p->gp104_client_gr && p->gp104_runtime && p->gp104_ticket &&
-        !p->gp104_context_prefix && !p->gp104_execute) {
-        error = gp104_compute_boundary_locked(p);
-        if (!error && scheduling &&
-            (!p->gp104_runtime_published || !p->gp104_shared_active ||
-             !p->gp104_dma_master_active || !p->gp104_dma_allowed))
-            error = -EACCES;
-    }
+    error = !scheduling && gp104_client_owner(p) ? gp104_compute_boundary_locked(p) : -EACCES;
     mutex_unlock(&p->access);
     return error;
+#else
+    int error = gp104_client_enter(p);
+
+    if (error)
+        return error;
+    if (p->gp104_client_context && !gp104_client_held(p))
+        return gp104_client_leave(p, -ESTALE);
+    if (!scheduling)
+        return gp104_client_leave(p, 0);
+    if (!p->gp104_runtime_published || !p->gp104_shared_active ||
+        !p->gp104_dma_master_active || !p->gp104_dma_master_used ||
+        !gp104_client_mapped(p))
+        return gp104_client_leave(p, -EACCES);
+    /* The worker checks once before submitting, then again with the
+     * active group, and once more immediately before withdrawal. */
+    if (p->gp104_client_phase == GP104_CLIENT_MASTER) {
+        if (!gp104_client_lists(p, true, false))
+            return gp104_client_leave(p, -ESTALE);
+        p->gp104_client_phase = GP104_CLIENT_ARMED;
+    } else if (p->gp104_client_phase == GP104_CLIENT_ARMED) {
+        if (!gp104_client_lists(p, true, true))
+            return gp104_client_leave(p, -ESTALE);
+        p->gp104_client_phase = GP104_CLIENT_RUNNING;
+    } else if (p->gp104_client_phase != GP104_CLIENT_RUNNING ||
+               !gp104_client_lists(p, true, true)) {
+        return gp104_client_leave(p, -ESTALE);
+    }
+    return gp104_client_leave(p, 0);
+#endif
+}
+
+int nv_rs_pci_gp104_client_engines(struct nv_rs_pci *p, bool start)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p; (void)start;
+    return -EOPNOTSUPP;
+#else
+    int error = gp104_client_enter(p);
+
+    if (error)
+        return error;
+    if (!p->gp104_runtime_published || p->gp104_shared_active == start ||
+        p->gp104_dma_master_active || p->gp104_dma_master_used == start ||
+        p->gp104_client_phase != (start ? GP104_CLIENT_MAPPED : GP104_CLIENT_DRAINED) ||
+        !gp104_client_mapped(p) || !gp104_client_lists(p, false, false))
+        return gp104_client_leave(p, -ESTALE);
+    p->gp104_shared_active = start;
+    p->gp104_client_phase = start ? GP104_CLIENT_ENGINES : GP104_CLIENT_STOPPED;
+    return gp104_client_leave(p, 0);
+#endif
+}
+
+int nv_rs_pci_gp104_client_master(struct nv_rs_pci *p, bool start)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p; (void)start;
+    return -EOPNOTSUPP;
+#else
+    int error = gp104_client_enter(p);
+
+    if (error)
+        return error;
+    if (!p->gp104_runtime_published || !p->gp104_shared_active ||
+        p->gp104_dma_master_active == start || p->gp104_dma_master_used == start ||
+        p->gp104_client_phase != (start ? GP104_CLIENT_ENGINES : GP104_CLIENT_RUNNING) ||
+        !gp104_client_mapped(p) || !gp104_client_lists(p, true, false))
+        return gp104_client_leave(p, -ESTALE);
+    if (start) {
+        dma_wmb();
+        p->gp104_dma_master_used = true;
+        p->gp104_dma_master_active = true;
+        p->gp104_client_phase = GP104_CLIENT_MASTER;
+        pci_set_master(p->pdev);
+    } else {
+        error = gp104_dma_stop_locked(p);
+        if (error)
+            return gp104_client_leave(p, error);
+        p->gp104_client_phase = GP104_CLIENT_DRAINED;
+    }
+    /* Recheck command/TRPND, the same domain and the empty parked lists
+     * after the transition. On uncertainty retain the complete loan. */
+    error = gp104_compute_boundary_locked(p);
+    if (!error && (!gp104_client_mapped(p) || !gp104_client_lists(p, true, false)))
+        error = -ESTALE;
+    return gp104_client_leave(p, error);
+#endif
 }
 
 static bool gp104_execution_ticket_locked(struct nv_rs_pci *p, bool posted)

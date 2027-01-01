@@ -254,12 +254,23 @@ impl Layout {
         resident: &Self,
         regions: &crate::mmu::placement::RegionTable<N>,
     ) -> Option<Range> {
+        self.context_span(resident, regions, 0)
+    }
+
+    // The full grant remains one descriptor. The lower kernel heap, when
+    // present, precedes the four user pages and includes its own guard.
+    fn context_span<const N: usize>(
+        &self,
+        resident: &Self,
+        regions: &crate::mmu::placement::RegionTable<N>,
+        kernel_bytes: u64,
+    ) -> Option<Range> {
         use crate::rmapi::memory::PAGE_2M;
 
         let grant = self.grant_range();
         let private = resident.grant_range();
         let user = Range {
-            start: grant.start,
+            start: grant.start.checked_add(kernel_bytes)?,
             end: private.start,
         };
         if !resident.maxq_transfer()

@@ -287,9 +287,9 @@ fn runtime_checks_each_grant_and_recovery_before_handoff_then_parks_once() {
 
 #[test]
 fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
-    use nv_rs_core::fifo::load::gp104::window::InitialArena::{ContextPrefix, Control, ReserveCompute};
+    use nv_rs_core::fifo::load::gp104::window::InitialArena::{ClientGroup, ContextPrefix, Control, ReserveCompute};
     crate::rmapi_node::with_vacant_node_for_test(|| {
-        for (arena, case) in [Control, ReserveCompute, ContextPrefix]
+        for (arena, case) in [Control, ReserveCompute, ContextPrefix, ClientGroup]
             .into_iter()
             .flat_map(|a| (0..=33).map(move |c| (a, c)))
         {
@@ -305,9 +305,9 @@ fn runtime_initial_samples_before_display_then_again_under_the_drained_lease() {
                 33 => 0x1e08,
                 _ => 0x1e00,
             };
-            let accepted = matches!(case, 20 | 22 | 31)
+            let accepted = matches!(case, 20 | 22) || (case == 31 && arena != ClientGroup)
                 || (arena == Control && matches!(case, 27 | 28))
-                || (arena != ContextPrefix && matches!(case, 29 | 32 | 33));
+                || (matches!(arena, Control | ReserveCompute) && matches!(case, 29 | 32 | 33));
             board_unlocked(if accepted { 14 } else { 0 }, |_, raw| {
                 // SAFETY: no physical PCI device and only this test has access.
                 let lease = unsafe { GpuLease::acquire_pinned(raw) }.unwrap();

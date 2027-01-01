@@ -228,7 +228,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
             Origin::Initial(survey) if survey.arena == initial::InitialArena::Control => {
                 self.firmware.preflight(layout.binding())?
             }
-            Origin::Initial(survey) if survey.arena == initial::InitialArena::ContextPrefix => {
+            Origin::Initial(survey) if matches!(survey.arena, initial::InitialArena::ContextPrefix | initial::InitialArena::ClientGroup) => {
                 self.stage_context(survey, layout)?;
                 return self.recheck_offer();
             }
@@ -242,7 +242,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
         self.recheck_offer()
     }
 
-    // Keep the 21 MiB descriptor in the inventory. Project an independent
+    // Keep the complete descriptor in the inventory. Project an independent
     // resident view withholding the entire user prefix for ACR, GR and RM.
     #[inline(never)]
     fn stage_context(&mut self, survey: &initial::Survey, outer: &Layout) -> Result<(), i32> {
@@ -261,7 +261,11 @@ impl<'a, 'b> Runtime<'a, 'b> {
             request,
         );
         let resident = pending.as_ref().map_err(|_| -116)?;
-        let pages = ContextPrefix::plan(outer, resident, input.regions).map_err(|_| -116)?;
+        let pages = if survey.arena == initial::InitialArena::ClientGroup {
+            ContextPrefix::plan_client(outer, resident, input.regions)
+        } else {
+            ContextPrefix::plan(outer, resident, input.regions)
+        }.map_err(|_| -116)?;
         if !pages.matches(resident, input.scratch) {
             return Err(-116);
         }
@@ -283,7 +287,7 @@ impl<'a, 'b> Runtime<'a, 'b> {
         }
         match (&self.context, &self.loan.origin) {
             (Some(pages), Origin::Initial(survey))
-                if survey.arena == initial::InitialArena::ContextPrefix =>
+                if matches!(survey.arena, initial::InitialArena::ContextPrefix | initial::InitialArena::ClientGroup) =>
             {
                 let i = &*self.loan.inventory;
                 // During the final handback the lists may have returned

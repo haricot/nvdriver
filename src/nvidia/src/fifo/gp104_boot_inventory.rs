@@ -8,7 +8,7 @@ use super::{Owner, ScrubIo};
 use crate::{
     gpu::{
         gp104_acr_lifecycle::MaxqAcrReservation,
-        gp104_compute::Layout,
+        gp104_compute::{ContextPrefix, Layout},
         gp104_fecs_lifecycle::GoldenTrialReport,
         gp104_vram_check::{GP104_STAGE_BASE, GP104_STAGE_BYTES},
         gp10x_vpr_scrub::ProtectionSnapshot,
@@ -21,13 +21,15 @@ use crate::{
 };
 
 /// SD-34. Only a sole first owner may select a cold reservation. Neither
-/// selection gives the RM control client a larger heap or a DMA grant.
+/// the reservation nor its size grants access to the RM client or DMA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitialArena {
     Control,
     ReserveCompute,
     /// Separate cold reservation for a parked translation probe.
     ContextPrefix,
+    /// Also withhold a disjoint, descending kernel heap for the GR group.
+    ClientGroup,
 }
 
 impl InitialArena {
@@ -35,7 +37,8 @@ impl InitialArena {
         match self {
             Self::Control => MaxqAcrReservation::BOOT_BYTES,
             Self::ReserveCompute => Layout::RESIDENT_BYTES,
-            Self::ContextPrefix => Layout::RESIDENT_BYTES + (8 << 20),
+            Self::ContextPrefix => Layout::RESIDENT_BYTES + ContextPrefix::BYTES,
+            Self::ClientGroup => Self::ContextPrefix.bytes() + ContextPrefix::CLIENT_HEAP_BYTES,
         }
     }
 
@@ -385,9 +388,11 @@ mod tests {
             (InitialArena::Control, 0x1e14),
             (InitialArena::ReserveCompute, 0x1e0f),
             (InitialArena::ContextPrefix, 0x1e07),
+            (InitialArena::ClientGroup, 0x1e01),
         ] {
             for size in [
-                0x1e00, 0x1e06, 0x1e07, 0x1e08, 0x1e0e, 0x1e0f, 0x1e10, 0x1e13, 0x1e14, 0x1e15,
+                0x1e00, 0x1e01, 0x1e06, 0x1e07, 0x1e08, 0x1e0e, 0x1e0f, 0x1e10, 0x1e13, 0x1e14,
+                0x1e15,
             ] {
                 let mut inv = BootInventory::default();
                 inv.observe_surfaces(SURFACES).unwrap();

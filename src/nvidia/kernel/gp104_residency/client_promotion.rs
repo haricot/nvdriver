@@ -8,6 +8,8 @@ const MAIN: usize = 0xec000;
 
 pub(super) struct Source {
     state: GroupState,
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    power: AutoKernelVec<gp104_private::Probe>,
     event_dma: u64,
     topology: [[u8; 3]; 4],
     // Immutable snapshot. Never borrow the private laboratory GR image.
@@ -57,6 +59,8 @@ impl LiveEngine {
         }
         self.gp104_source = Some(Source {
             state: GroupState::Ready,
+            #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+            power: AutoKernelVec::new(),
             event_dma,
             topology,
             words,

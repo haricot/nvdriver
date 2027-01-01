@@ -320,6 +320,49 @@ impl LinuxDma {
         self.context().map(|p| p.addr()).map_err(|e| e.0)
     }
     /// # Safety
+    /// The mode 133 worker holds its powered PCI grant and operation
+    /// guard. The empty probe context must stay pinned until this same
+    /// worker has withdrawn EVENT and returned the empty loan.
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    pub(crate) unsafe fn gp104_client_loan(
+        &mut self,
+        pci: *mut c_void,
+        start: bool,
+    ) -> Result<(), i32> {
+        unsafe extern "C" {
+            fn nv_rs_pci_gp104_client_loan(pci: *mut c_void, ctx: *mut c_void, start: bool) -> i32;
+        }
+        let ctx = self.context().map_err(|e| e.0)?;
+        // SAFETY: C checks the task, context owner and exact DMA domain.
+        status(unsafe { nv_rs_pci_gp104_client_loan(pci, ctx, start) }).map_err(|e| e.0)
+    }
+    /// # Safety
+    /// Keep the loan and its single coherent mapping live until all
+    /// device references have drained and the withdrawal has succeeded.
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    pub(crate) unsafe fn gp104_client_event(
+        &mut self,
+        pci: *mut c_void,
+        b: &Backing,
+        m: &DeviceMapping,
+        start: bool,
+    ) -> Result<(), i32> {
+        unsafe extern "C" {
+            fn nv_rs_pci_gp104_client_event(
+                pci: *mut c_void,
+                ctx: *mut c_void,
+                b: *const RawBacking,
+                m: *const RawMapping,
+                start: bool,
+            ) -> i32;
+        }
+        let ctx = self.context().map_err(|e| e.0)?;
+        // SAFETY: the owner retains the C context. The records are copied
+        // synchronously and no pointer to stack storage escapes this call.
+        status(unsafe { nv_rs_pci_gp104_client_event(pci, ctx, &backing(b), &mapping(m), start) })
+            .map_err(|e| e.0)
+    }
+    /// # Safety
     /// The caller holds this GP104's prepared DMA loan, worker ticket
     /// and operation guard. Keep the loan until verified withdrawal.
     #[cfg(not(test))]

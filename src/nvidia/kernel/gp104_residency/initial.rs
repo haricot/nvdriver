@@ -21,7 +21,7 @@ pub(super) use window::InitialArena;
 // geometry is private, even if the outer reservation is larger than boot.
 fn resident(arena: InitialArena) -> InitialArena {
     match arena {
-        InitialArena::ContextPrefix => InitialArena::ReserveCompute,
+        InitialArena::ContextPrefix | InitialArena::ClientGroup => InitialArena::ReserveCompute,
         other => other,
     }
 }
@@ -555,12 +555,14 @@ pub(crate) unsafe extern "C" fn nv_rs_gp104_client_admit(
 unsafe fn admit(pci: *mut c_void, records: *const u8, scrubber: *const u8,
     reserve_compute: u32, maps: *const u32) -> i32 {
     let client = reserve_compute == 133;
-    let context = reserve_compute == 125 || client;
+    let context = reserve_compute == 125;
     let reserve_compute = if client { 5 } else { reserve_compute };
     let Some(reserve_compute) = initial_profile(reserve_compute) else {
         return -22;
     };
-    let arena = if context {
+    let arena = if client {
+        InitialArena::ClientGroup
+    } else if context {
         InitialArena::ContextPrefix
     } else if reserve_compute == 0 {
         InitialArena::Control
@@ -663,13 +665,13 @@ pub(in super::super) fn exercise_initial(
     assert_eq!(layout.grant_range(), resident(arena).span());
     assert_eq!(
         owner.context.is_some(),
-        arena == InitialArena::ContextPrefix
+        matches!(arena, InitialArena::ContextPrefix | InitialArena::ClientGroup)
     );
     let mut real = MaybeUninit::uninit();
     let check = firmware::MaxqFirmware::init(&mut real);
     match arena {
         InitialArena::Control => check.preflight(layout.binding())?,
-        InitialArena::ReserveCompute | InitialArena::ContextPrefix => {
+        InitialArena::ReserveCompute | InitialArena::ContextPrefix | InitialArena::ClientGroup => {
             assert_eq!(check.preflight(layout.binding()), Err(-116));
             check.preflight_transfer(layout)?;
         }
@@ -686,7 +688,7 @@ pub(in super::super) fn exercise_initial(
         let range = slot.extension_range(claim, held, false);
         match arena {
             InitialArena::Control => assert!(range.is_err()),
-            InitialArena::ReserveCompute | InitialArena::ContextPrefix => assert_eq!(
+            InitialArena::ReserveCompute | InitialArena::ContextPrefix | InitialArena::ClientGroup => assert_eq!(
                 range.unwrap(),
                 Range {
                     start: resident(arena).span().start + USER_GRANULE,

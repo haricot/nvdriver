@@ -19,6 +19,8 @@ static struct { struct screen_info screen; } sysfb_primary_display;
 #include <stdio.h>
 
 static struct pci_driver own = {"nvidia_rs"};
+static bool client_gr_enabled;
+bool nv_rs_gp104_rm_client_gr(void) { return client_gr_enabled; }
 static unsigned int checks;
 #define CHECK(v) do { assert(v); checks++; } while (0)
 #include "gp104_probe_fixture.h"
@@ -688,8 +690,17 @@ static void check_gp104_runtime(struct pci_dev *p)
     nv_rs_gp104_release_private(lease);
     CHECK(handoffs == initial && !acquired && !p->region && !p->enables);
     CHECK(p->master_clears == clears && (rebar_pci_cmd & PCI_COMMAND_MASTER));
+    client_gr_enabled = true;
+    CHECK(!nv_rs_pci_open_gp104_runtime(p, &lease, 133));
+    client_gr_enabled = false;
+    CHECK(lease->gp104_client_gr && !lease->gp104_execute && !lease->gp104_dma_allowed);
+    CHECK(!lease->gp104_context_prefix && !lease->gp104_client_context);
+    CHECK(nv_rs_pci_gp104_client_current(lease, false) < 0);
+    nv_rs_gp104_release_private(lease);
+    CHECK(!p->region && !p->enables && !acquired && !mock_pm_pins);
     for (unsigned int mode = 61; mode <= 125; mode += 64) {
         CHECK(!nv_rs_pci_open_gp104_runtime(p, &lease, mode));
+        CHECK(!lease->gp104_client_gr);
         CHECK(lease->gp104_context_prefix == (mode == 125));
         CHECK(lease->gp104_execute && lease->gp104_dma_allowed);
         CHECK(!lease->gp104_dma_master_active && !lease->gp104_dma_master_used);
@@ -701,7 +712,7 @@ static void check_gp104_runtime(struct pci_dev *p)
     CHECK(!nv_rs_pci_open_gp104_exclusive(p, &lease));
     CHECK(nv_rs_pci_gp104_runtime_handoff(lease) == -EINVAL && handoffs == initial);
     nv_rs_pci_put(lease);
-    const unsigned int parked_modes[] = {0, 1, 3, 5, 13};
+    const unsigned int parked_modes[] = {0, 1, 3, 5, 13, 133};
     const int parked_count = sizeof(parked_modes) / sizeof(*parked_modes);
     /* Each trial gets a new probe, ticket and worker. First exercise
      * the parked profiles, then mode 29, then the teardown faults. */
@@ -715,7 +726,9 @@ static void check_gp104_runtime(struct pci_dev *p)
 
         mock_children = 1;
         rebar_pci_cmd |= PCI_COMMAND_MASTER;
+        client_gr_enabled = mode == 133;
         CHECK(!nv_rs_pci_open_gp104_runtime(p, &lease, mode));
+        client_gr_enabled = false;
         CHECK(!nv_rs_pci_gp104_runtime_ready(lease));
         CHECK(!nv_rs_pci_gp104_runtime_handoff(lease));
         CHECK(!mock_children && p->enables == 1 && acquired == 10 && mock_pm_pins == 1);
@@ -773,6 +786,8 @@ static void check_gp104_runtime(struct pci_dev *p)
                 CHECK(!nv_rs_pci_publish_runtime_ready(lease, gp104_record_ready, &published));
                 CHECK(nv_rs_pci_publish_runtime_ready(lease, gp104_record_ready, &published) < 0);
                 CHECK(published == 1);
+                CHECK((nv_rs_pci_gp104_client_current(lease, false) == 0) == (mode == 133));
+                CHECK(nv_rs_pci_gp104_client_current(lease, true) < 0);
                 check_private_put(lease, mode, trial - parked_count);
                 if (lease->gp104_shared_active) {
                     CHECK(mode == 29 && trial > parked_count);

@@ -64,11 +64,14 @@ pub struct ContextPrefix {
     raw: u32,
     performance: u32,
     state: State,
+    client_group: bool,
 }
 
 impl ContextPrefix {
     pub const PAGES: usize = 4;
     pub const BYTES: u64 = Self::PAGES as u64 * PAGE_2M;
+    /// SD-34 client group only, including the low 64 KiB guard.
+    pub const CLIENT_HEAP_BYTES: u64 = 0x68_0000;
     const END: u64 = GP104_STAGE_BASE - Layout::RESIDENT_BYTES;
     const START: u64 = Self::END - Self::BYTES;
 
@@ -81,12 +84,37 @@ impl ContextPrefix {
         resident: &Layout,
         original: &RegionTable<N>,
     ) -> Result<Self, Error> {
+        Self::project(extended, resident, original, false)
+    }
+
+    /// The client group needs a third, private interval below the four
+    /// user pages. Plan all three against one cold owner and one descriptor.
+    #[inline(never)]
+    pub fn plan_client<const N: usize>(
+        extended: &Layout,
+        resident: &Layout,
+        original: &RegionTable<N>,
+    ) -> Result<Self, Error> {
+        Self::project(extended, resident, original, true)
+    }
+
+    fn project<const N: usize>(
+        extended: &Layout,
+        resident: &Layout,
+        original: &RegionTable<N>,
+        client_group: bool,
+    ) -> Result<Self, Error> {
+        let kernel_bytes = if client_group {
+            Self::CLIENT_HEAP_BYTES
+        } else {
+            0
+        };
         let span = extended
-            .maxq_context_user_span(resident, original)
+            .context_span(resident, original, kernel_bytes)
             .ok_or(Error::Grants)?;
         if span.start != Self::START
             || span.end != Self::END
-            || extended.heap.user_bytes() != Self::BYTES + USER_GRANULE
+            || extended.heap.user_bytes() != kernel_bytes + Self::BYTES + USER_GRANULE
             || extended.heap.internal().start != Self::END + USER_GRANULE
         {
             return Err(Error::AllocationMismatch);
@@ -97,6 +125,7 @@ impl ContextPrefix {
             raw: resident.heap.capacity().raw(),
             performance: original.regions()[1].performance,
             state: State::Planned,
+            client_group,
         })
     }
 
@@ -145,9 +174,22 @@ impl ContextPrefix {
     /// The PCI owner must exclude the whole grant including its private tail.
     pub fn grant_range(&self) -> Range {
         Range {
-            start: Self::START,
+            start: if self.client_group {
+                Self::START - Self::CLIENT_HEAP_BYTES
+            } else {
+                Self::START
+            },
             end: GP104_STAGE_BASE,
         }
+    }
+
+    /// Kernel-only interval, including its low guard. The owner must
+    /// withhold the first USER_GRANULE from its descending allocator.
+    pub fn client_heap(&self) -> Option<Range> {
+        (self.client_group && self.state == State::Held).then_some(Range {
+            start: self.grant_range().start,
+            end: Self::START,
+        })
     }
 
     fn same_survey<const N: usize>(

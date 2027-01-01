@@ -89,15 +89,20 @@ impl LiveEngine {
             return status::INVALID_STATE;
         }
         // Never allow generic close to infer idleness from software flags.
-        self.gp104_source.as_mut().unwrap().state = GroupState::Unconfirmed;
+        let Some(source) = self.gp104_source.as_mut() else {
+            return status::INVALID_STATE;
+        };
+        source.state = GroupState::Unconfirmed;
         if self
             .transition_hardware(group.id, header, slots, enable)
             .is_err()
         {
             return status::INVALID_STATE;
         }
-        self.gp104_source.as_mut().unwrap().state =
-            if enable { running } else { GroupState::Stopped };
+        let Some(source) = self.gp104_source.as_mut() else {
+            return status::INVALID_STATE;
+        };
+        source.state = if enable { running } else { GroupState::Stopped };
         status::OK
     }
 
@@ -114,7 +119,6 @@ impl LiveEngine {
             if !self.active || self.pci.is_null() || self.gp104_private_execute {
                 return Err(-116);
             }
-            check_client_owner(self)?;
             if enable {
                 // All WFI words belong to live pinned instances, before
                 // the first CCSR write. Do not rely on stale promotion data.
@@ -123,17 +127,47 @@ impl LiveEngine {
                         return Err(-116);
                     }
                 }
+                self.client_power(true)?;
+                client_master(self, true)?;
+                check_client_owner(self)?;
                 client_stop::start(self, group, header, slots)?;
+                check_client_owner(self)
             } else {
+                check_client_owner(self)?;
                 client_stop::stop(self, group, slots)?;
+                client_master(self, false)?;
+                self.client_power(false)
             }
-            check_client_owner(self)
         }
         #[cfg(any(nv_rs_edu_guest, all(test, not(feature = "host"))))]
         {
             let _ = (group, header, slots, enable);
             Err(-95)
         }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+    #[inline(never)]
+    fn client_power(&mut self, start: bool) -> Result<(), i32> {
+        let mut probes = core::mem::replace(
+            &mut self.gp104_source.as_mut().ok_or(-116)?.power,
+            AutoKernelVec::new(),
+        );
+        if start && probes.0.is_empty() {
+            // SAFETY: fresh aligned slot. Initialize the full probe in place.
+            unsafe {
+                probes
+                    .0
+                    .push_with(|dst| dst.write(gp104_private::Probe::new()))
+            }
+            .ok_or(-12)?;
+        }
+        let result = match probes.0.as_mut_slice() {
+            [p] => gp104_private::client_engines(self, p, start),
+            _ => Err(-116),
+        };
+        self.gp104_source.as_mut().ok_or(-116)?.power = probes;
+        result
     }
 
     #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
@@ -191,5 +225,23 @@ fn check_client_owner(e: &LiveEngine) -> Result<(), i32> {
     if e.read_pri_register(0x200) != Some(0x400071e1) {
         return Err(-116);
     }
+    Ok(())
+}
+
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+fn client_master(e: &LiveEngine, start: bool) -> Result<(), i32> {
+    #[cfg(not(test))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_pci_gp104_client_master(p: *mut core::ffi::c_void, start: bool) -> i32;
+        }
+        // SAFETY: same ticket, single powered worker, live EVENT and UVM pins.
+        let rc = unsafe { nv_rs_pci_gp104_client_master(e.pci, start) };
+        if rc != 0 {
+            return Err(rc);
+        }
+    }
+    #[cfg(test)]
+    let _ = (e, start);
     Ok(())
 }

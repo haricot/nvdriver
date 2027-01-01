@@ -3986,7 +3986,8 @@ fn publish_gp104_control(
     node: &mut Node,
     gpu_id: u32,
     boot0: u32,
-    activate: impl FnOnce() -> Result<nv_rs_core::mmu::vram::LegacyVramLayout, i32>,
+    activate: impl FnOnce() -> Result<(nv_rs_core::mmu::vram::LegacyVramLayout,
+        Option<nv_rs_core::rmapi::memory::VideoRegion>), i32>,
 ) -> Result<(), i32> {
     let facts = node.gpus.facts_mut(gpu_id).ok_or(-19)?;
     if facts.boot0 != boot0 || facts.pci_device_id != 0x1be0_10de {
@@ -4002,7 +4003,7 @@ fn publish_gp104_control(
     if !memory.hold_video(gpu_id) {
         return Err(-12);
     }
-    let layout = match activate() {
+    let (layout, grant) = match activate() {
         Ok(layout) => layout,
         Err(error) => {
             if error != -116 {
@@ -4012,10 +4013,17 @@ fn publish_gp104_control(
         }
     };
     facts.vram_total_bytes = layout.bytes();
-    facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-        base: layout.user_base(),
-        last: layout.user_last(),
-    });
+    facts.video = if let Some(video) = grant {
+        // Only the four independently held 2 MiB pages. The original
+        // control projection overlaps GR scratch and stays inaccessible.
+        memory.clear_video_hold(gpu_id);
+        Some(video)
+    } else {
+        Some(nv_rs_core::rmapi::memory::VideoRegion {
+            base: layout.user_base(),
+            last: layout.user_last(),
+        })
+    };
     if let Some(instance) = node.gpus.instance_of(gpu_id) {
         node.cache.flush(instance as u8);
     }
@@ -4053,10 +4061,15 @@ pub(crate) unsafe fn activate_gp104_runtime(
     // SAFETY: the API and node locks exclude all other pool users.
     let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
     publish_gp104_control(node, gpu_id, boot0, || {
+        let mut grant = None;
         engines.activate_gp104_control(gpu_id, guard.pci_token(), main, layout, |engine| {
-            runtime.bind_engine(&mut guard, engine)
+            runtime.bind_engine(&mut guard, engine)?;
+            // A stale publication must quarantine the engine before it
+            // escapes the transactional activate_gp104_control callback.
+            grant = runtime.client_video().map_err(|_| -116)?;
+            Ok(())
         })?;
-        Ok(layout)
+        Ok((layout, grant))
     })
 }
 
@@ -4100,7 +4113,8 @@ pub(crate) unsafe fn deactivate_gp104_runtime(
     if let Some(instance) = node.gpus.instance_of(gpu_id) {
         node.cache.flush(instance as u8);
     }
-    let may_restore = node.classes.memory.video_extent(gpu_id, 0).is_none()
+    let may_restore = node.classes.memory.hold_video(gpu_id)
+        && node.classes.memory.video_extent(gpu_id, 0).is_none()
         && guard
             .as_mut()
             .is_some_and(|g| runtime.finish_gr(g, engine).is_ok());

@@ -1151,3 +1151,23 @@ fn with_table(
     e.check_gp104_control(e.pci)?;
     Ok(obs)
 }
+
+// The shared-engine controls and their saved values have to outlive
+// schedule(). Keep the probe on the engine owner's heap across calls.
+#[inline(never)]
+pub(super) fn client_engines(e: &LiveEngine, probe: &mut Probe, start: bool) -> Result<(), i32> {
+    if e.gp104_source.is_none() || e.gp104_private_execute {
+        return Err(-116);
+    }
+    if start {
+        probe.execute = true;
+        shared_engines::Window::start(e, probe)?;
+        probe.engines.before(e)
+    } else {
+        if !probe.engines.poll(e, false)? {
+            return Err(-116);
+        }
+        probe.engines.after(e)?;
+        shared_engines::Window::stop(e, probe)
+    }
+}

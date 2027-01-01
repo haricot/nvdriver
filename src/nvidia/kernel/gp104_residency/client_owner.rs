@@ -1,11 +1,38 @@
 // SPDX-License-Identifier: MIT
 // Under the same PCI ticket, API/node lock and register guard as bind_engine.
-// Mode 133 is exclusive of mode 125. No client VMA or other allocator may
-// borrow the four huge pages while they back the kernel engine's storage.
+// Mode 133 reserves its own kernel heap below the four aligned user pages.
+// Neither the internal boot heap nor a client VMA can alias that storage.
 use super::*;
 use crate::{gp104_residency::client_event::Event, kernel_vec::AutoKernelVec};
 
 impl Runtime<'_, '_> {
+    /// Called only after bind_engine and under the same API and node locks.
+    pub(crate) fn client_video(
+        &self,
+    ) -> Result<Option<nv_rs_core::rmapi::memory::VideoRegion>, i32> {
+        if self.client_maps.is_none() {
+            return Ok(None);
+        }
+        self.generation()?;
+        let grant = self.context.as_ref().ok_or(-116)?;
+        let heap = grant.client_heap().ok_or(-116)?;
+        let first = grant.page(0).ok_or(-116)?;
+        let last = grant.page(ContextPrefix::PAGES - 1).ok_or(-116)?;
+        if self.client_event.is_none()
+            || self.bound_control.is_none()
+            || self.bound_control != self.token
+            || first.start != heap.end
+            || last.end.checked_sub(first.start) != Some(ContextPrefix::BYTES)
+            || last.end != self.layout.as_ref().ok_or(-116)?.grant_range().start
+        {
+            return Err(-116);
+        }
+        Ok(Some(nv_rs_core::rmapi::memory::VideoRegion {
+            base: first.start,
+            last: last.end - 1,
+        }))
+    }
+
     #[inline(never)]
     pub(super) fn admit_client_gr(
         &mut self,
@@ -22,7 +49,14 @@ impl Runtime<'_, '_> {
         }
         let maps = self.client_maps.ok_or(-116)?;
         let (bytes, control, _) = self.gr_parked(guard)?;
-        let prefix = self.context.as_ref().ok_or(-116)?.span();
+        let pages = self.context.as_ref().ok_or(-116)?;
+        let heap = pages.client_heap().ok_or(-116)?;
+        let prefix = pages.span();
+        if heap.end != prefix.start
+            || heap.end.checked_sub(heap.start) != Some(ContextPrefix::CLIENT_HEAP_BYTES)
+        {
+            return Err(-116);
+        }
         if self.pfifo
             || self.execute
             || self.extension.is_some()
@@ -37,6 +71,11 @@ impl Runtime<'_, '_> {
         {
             return Err(-116);
         }
+        // No page in this prefix is eligible for the RM video allocator
+        // until its identity and initial zero contents have been verified.
+        engine
+            .clear_gp104_client_gr(prefix.start, ContextPrefix::BYTES)
+            .map_err(|_| -116)?;
         let mut golden = AutoKernelVec::<u32>::new();
         if !golden.0.reserve(bytes as usize / 4) {
             return Err(-12);
@@ -73,9 +112,9 @@ impl Runtime<'_, '_> {
         }
         // Never expand the *internal* descending cursor into the user prefix.
         // Swap in a disjoint, bounded heap, withholding the first 64 KiB.
-        engine.vram_floor = prefix.start + 0x10000;
-        engine.vram_cursor_init = prefix.end;
-        engine.vram_cursor = prefix.end;
+        engine.vram_floor = heap.start + 0x10000;
+        engine.vram_cursor_init = heap.end;
+        engine.vram_cursor = heap.end;
         Ok(())
     }
 
@@ -87,10 +126,20 @@ impl Runtime<'_, '_> {
     ) -> Result<(), i32> {
         let (_, control, _) = self.gr_parked(guard)?;
         let lease = self.pin.as_ref().ok_or(-116)?;
-        let prefix = self.context.as_ref().ok_or(-116)?.span();
+        let pages = self.context.as_ref().ok_or(-116)?;
+        let heap = pages.client_heap().ok_or(-116)?;
+        let prefix = pages.span();
+        if heap.end != prefix.start
+            || heap.end.checked_sub(heap.start) != Some(ContextPrefix::CLIENT_HEAP_BYTES)
+        {
+            return Err(-116);
+        }
         let event = self.client_event.as_mut().ok_or(-116)?;
         engine.check_gp104_control(self.pci)?;
-        engine.retire_client_heap(prefix.start + 0x10000, prefix.end, event.address())?;
+        engine.retire_client_heap(heap.start + 0x10000, heap.end, event.address())?;
+        engine
+            .clear_gp104_client_gr(prefix.start, ContextPrefix::BYTES)
+            .map_err(|_| -116)?;
         engine.vram_floor = control.internal_floor();
         engine.vram_cursor_init = control.internal_cursor();
         engine.vram_cursor = engine.vram_floor;

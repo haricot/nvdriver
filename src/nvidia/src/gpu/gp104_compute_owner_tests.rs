@@ -958,6 +958,7 @@ mod maxq_context {
             assert_eq!(prefix.page(0), None);
             assert!(ContextPrefix::plan(&extended, &resident, &held).is_err());
             prefix.revalidate(&resident, &held).unwrap();
+            assert_eq!(prefix.client_heap(), None);
             let mut cursor = prefix.span().start;
             for index in 0..4 {
                 let page = prefix.page(index).unwrap();
@@ -976,6 +977,91 @@ mod maxq_context {
             assert!(!prefix.matches_open(&resident, &original));
             assert_eq!(prefix.revalidate(&resident, &held), Err(Error::Grants));
         }
+    }
+
+    #[test]
+    fn maxq_client_group_keeps_kernel_heap_apart_from_user_pages_and_private_tail() {
+        use crate::fifo::load::gp104::window::InitialArena;
+        let resident = plan(0).unwrap();
+        let extended = plan(ContextPrefix::BYTES + ContextPrefix::CLIENT_HEAP_BYTES).unwrap();
+        let grant = extended.grant_range();
+        assert_eq!(grant, InitialArena::ClientGroup.span());
+        assert_eq!(grant.start, 0x1_fd38_0000);
+        assert_eq!(grant.end, 0x1_fef0_0000);
+        let fwsec = snap_after_scrub()
+            .protection_envelope(maxq::TOP)
+            .ca8
+            .unwrap();
+        assert_eq!(grant.start - (fwsec.end + 1), 0x8_0000);
+        let original = survey(grant);
+        let held = install(original);
+        assert_eq!(extended.maxq_context_user_span(&resident, &original), None);
+        assert!(ContextPrefix::plan(&extended, &resident, &original).is_err());
+        assert!(ContextPrefix::plan_client(&extended, &resident, &held).is_err());
+        let mut prefix = ContextPrefix::plan_client(&extended, &resident, &original).unwrap();
+        assert!(prefix.matches_open(&resident, &original));
+        assert!(prefix.matches(&resident, &held));
+        assert_eq!(prefix.grant_range(), grant);
+        assert_eq!(prefix.client_heap(), None);
+        assert_eq!(prefix.page(0), None);
+        prefix.revalidate(&resident, &held).unwrap();
+        let heap = prefix.client_heap().unwrap();
+        assert_eq!(heap.start, grant.start);
+        assert_eq!(heap.end, 0x1_fda0_0000);
+        assert_eq!(heap.end - (heap.start + USER_GRANULE), 0x67_0000);
+        assert_eq!(heap.end, prefix.span().start);
+        for i in 0..4 {
+            let page = prefix.page(i).unwrap();
+            assert_eq!(page.start, heap.end + i as u64 * PAGE_2M);
+            assert_eq!(page.end, page.start + PAGE_2M);
+        }
+        assert_eq!(prefix.page(4), None);
+        assert_eq!(prefix.page(3).unwrap().end, prefix.span().end);
+        assert_eq!(prefix.span().end, resident.grant_range().start);
+        assert_eq!(
+            prefix.span().end + USER_GRANULE,
+            extended.heap.internal().start
+        );
+        prefix.revoke();
+        assert_eq!(prefix.client_heap(), None);
+        assert_eq!(prefix.page(0), None);
+    }
+
+    #[test]
+    fn maxq_client_group_rejects_replaced_or_incomplete_reservations() {
+        let mut resident = plan(0).unwrap();
+        let extra = ContextPrefix::BYTES + ContextPrefix::CLIENT_HEAP_BYTES;
+        let full = plan(extra).unwrap();
+        let original = survey(full.grant_range());
+        let held = install(original);
+        for size in [
+            ContextPrefix::BYTES,
+            extra - USER_GRANULE,
+            extra + USER_GRANULE,
+        ] {
+            let other = plan(size).unwrap();
+            let replacement = survey(other.grant_range());
+            assert!(ContextPrefix::plan_client(&other, &resident, &replacement).is_err());
+            assert!(ContextPrefix::plan_client(&full, &resident, &replacement).is_err());
+            let mut prefix = ContextPrefix::plan_client(&full, &resident, &original).unwrap();
+            prefix.revalidate(&resident, &held).unwrap();
+            assert_eq!(
+                prefix.revalidate(&resident, &install(replacement)),
+                Err(Error::Grants)
+            );
+            assert_eq!(prefix.client_heap(), None);
+            assert_eq!(prefix.page(3), None);
+            assert_eq!(prefix.revalidate(&resident, &held), Err(Error::Grants));
+        }
+        // Even exact adjacency to FWSEC is forbidden in the PCI inventory.
+        assert_eq!(plan(extra + 0x8_0000), Err(Error::Protection));
+        let mut prefix = ContextPrefix::plan_client(&full, &resident, &original).unwrap();
+        prefix.revalidate(&resident, &held).unwrap();
+        resident.binding.id.generation = 2.try_into().unwrap();
+        assert!(ContextPrefix::plan_client(&full, &resident, &original).is_err());
+        assert_eq!(prefix.revalidate(&resident, &held), Err(Error::Grants));
+        assert_eq!(prefix.client_heap(), None);
+        assert_eq!(prefix.page(0), None);
     }
 
     #[test]

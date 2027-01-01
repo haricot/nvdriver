@@ -118,7 +118,18 @@ int nv_rs_pci_gp104_runtime_handoff(struct nv_rs_pci *pci);
  * retirement. On uncertainty after begin call nv_rs_pci_gp104_compute_revoke
  * and retain the owner. None of these calls supplies VRAM or FIFO rights. */
 int nv_rs_pci_gp104_runtime_begin(struct nv_rs_pci *pci, struct nv_rs_gp104_screen *screen);
+/* Mode 133 only. Bind the empty 32-bit preparation context before the
+ * FECS_EVENT allocation, unbind it after the last verified release. */
+struct nv_rs_dma_context;
+struct nv_rs_dma_backing;
+struct nv_rs_dma_mapping;
+int nv_rs_pci_gp104_client_loan(struct nv_rs_pci *, struct nv_rs_dma_context *, bool start);
+int nv_rs_pci_gp104_client_event(struct nv_rs_pci *, struct nv_rs_dma_context *,
+                                 const struct nv_rs_dma_backing *,
+                                 const struct nv_rs_dma_mapping *, bool start);
 int nv_rs_pci_gp104_client_current(struct nv_rs_pci *pci, bool scheduling);
+int nv_rs_pci_gp104_client_engines(struct nv_rs_pci *pci, bool start);
+int nv_rs_pci_gp104_client_master(struct nv_rs_pci *pci, bool start);
 int nv_rs_pci_gp104_runtime_current(struct nv_rs_pci *pci);
 /* Bracket the two shared CEs on the published execution ticket. */
 int nv_rs_pci_gp104_private_engines(struct nv_rs_pci *pci, bool start);
@@ -135,7 +146,6 @@ int nv_rs_pci_gp104_private_withdrawn(struct nv_rs_pci *pci, u32 sample[3]);
 /* Private SM61 coherent sysmem DMA helpers (initial_mode 61 or 125).
  * Strict single-window lifecycle: alloc -> write -> enable MASTER (only
  * after 0x100c10 verified) -> disable MASTER + TRPND drain -> read -> free. */
-struct nv_rs_dma_context;
 int nv_rs_pci_gp104_private_dma_bind(struct nv_rs_pci *, struct nv_rs_dma_context *);
 int nv_rs_pci_gp104_private_dma_alloc(struct nv_rs_pci *pci, u64 addrs[3]);
 int nv_rs_pci_gp104_private_dma_write(struct nv_rs_pci *pci, u32 slot,

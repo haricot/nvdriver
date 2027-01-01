@@ -46,7 +46,7 @@ impl LiveEngine {
     // clean before the first descriptor is visible. Verify by window to
     // avoid a selector round trip for every dword of a nearly 1 MiB image.
     #[inline(never)]
-    fn clear_gp104_client_gr(&self, base: u64, bytes: u64) -> Result<(), NvStatus> {
+    pub(crate) fn clear_gp104_client_gr(&self, base: u64, bytes: u64) -> Result<(), NvStatus> {
         if !self.active || self.pci.is_null() {
             return Err(status::INVALID_STATE);
         }
