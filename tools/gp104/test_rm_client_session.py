@@ -46,6 +46,23 @@ static inline void *memchr_inv(const void *p, int c, size_t n) {
 static bool nv_rs_gp104_rm_client_gr(void) { return profile; }
 #include "gp104_rm_session.h"
 static int gp104_session_get_locked(bool control);
+#define nv_rs_rmapi_node_lock() nv_rs_rmapi_lock_acquire()
+#define nv_rs_rmapi_node_unlock() mutex_unlock(NULL)
+#define ARCH_KMALLOC_MINALIGN 64
+#define nv_rs_uvm_file_align() 8u
+#define nv_rs_uvm_file_size() 16u
+#define kzalloc(n,g) calloc(1,n)
+#define kvzalloc(n,g) calloc(1,n)
+#undef kvfree
+#define kvfree(p) free(p)
+static bool deny_uvm;
+static int nv_rs_uvm_file_init(void *state) {
+    assert(state && locks==1);
+    return deny_uvm?-ENOMEM:0;
+}
+static void nv_rs_uvm_file_release(void *state) {
+    assert(state && locks==2);
+}
 #define compat_chardev_major 1
 #define imajor(i) 0
 #define NV_RS_NV_MAJOR 195
@@ -66,17 +83,12 @@ static int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) {
     stops++;
     return test("stop-error") ? -EIO : 0;
 }
+static struct file uvm;
 static int uvm_open_fake(void) {
-    nv_rs_rmapi_lock_acquire();
-    int rc = nv_rs_gp104_session_attach_locked();
-    mutex_unlock(NULL);
-    return rc;
+    return nv_rs_uvm_open(NULL,&uvm);
 }
 static int uvm_close_fake(void) {
-    nv_rs_rmapi_lock_acquire();
-    int rc = nv_rs_gp104_session_put_locked();
-    mutex_unlock(NULL);
-    return rc;
+    return nv_rs_uvm_release(NULL,&uvm);
 }
 static void traces(void) {
     u32 h[3];
@@ -128,6 +140,9 @@ int main(int argc, char **argv) {
     assert(!nv_rs_rmapi_release(NULL,&ctl) && !gp104_rm_trial_used);
     ctl.private_data=NULL;
     assert(!nv_rs_rmapi_open(NULL,&ctl));
+    deny_uvm=true;
+    assert(uvm_open_fake()==-ENOMEM && gp104_session.files==1);
+    deny_uvm=false;
     assert(!uvm_open_fake());
     assert(gp104_session.files==2);
     current->tgid=&second_pid;
@@ -191,6 +206,10 @@ class Session(unittest.TestCase):
         c += function(src, 'static int gp104_session_gpu_locked(')
         c += function(src, 'static int nv_rs_rmapi_gpu_open_index(')
         c += function(src, 'static int nv_rs_rmapi_release(')
+        uvm = (N / 'uvm_node.c').read_text()
+        c += function(uvm,'struct nv_rs_uvm_handle {')+';'
+        c += function(uvm,'static int nv_rs_uvm_open(')
+        c += function(uvm,'static int nv_rs_uvm_release(')
         with tempfile.TemporaryDirectory() as work:
             exe = Path(work)/'session'
             cc = ['cc','-std=c11','-Wall','-Wextra','-Werror','-I',str(N),'-x','c','-']

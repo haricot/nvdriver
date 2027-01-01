@@ -11851,6 +11851,13 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         result = -ERESTARTSYS;
         goto out;
     }
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled() && !nv_rs_gp104_session_current()) {
+        mutex_unlock(&nv_rs_rmapi_lock);
+        result = -ENODEV;
+        goto out;
+    }
+#endif
     /* Keep the owner selected during prepare() when prepare() ran under lock
      * (RM_CONTROL or channel RM_ALLOC) so a concurrent REGISTER_FD between
      * prepare and execute cannot split preflight and execution across two
@@ -12070,6 +12077,10 @@ static vm_fault_t nv_rs_rmapi_userd_fault(struct vm_fault *vmf)
     vm_fault_t result = VM_FAULT_SIGBUS;
     bool found;
 
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled() && !nv_rs_gp104_session_current())
+        return VM_FAULT_SIGBUS;
+#endif
     /* Revocation marks the cookie dead under this lock, then zaps unlocked. */
     mutex_lock(&nv_rs_rmapi_userd_lock);
     if (vmf->pgoff == context->userd_pgoff && nv_rs_rmapi_userd_live_locked(context)) {
@@ -13296,6 +13307,10 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
     bool has_data = false;
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled() && !nv_rs_gp104_session_current())
+        return EPOLLERR;
+#endif
     if (!(file->f_flags & O_NONBLOCK) && wait) {
         poll_wait(file, &context->wait, wait);
         /* Order waitqueue insertion before the pending checks below on all kernels

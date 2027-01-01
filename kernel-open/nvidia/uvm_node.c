@@ -793,11 +793,12 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     (void)inode;
 #ifdef NV_RS_GP104_SESSION
     if (nv_rs_gp104_rm_runtime() && !gp104_session_enabled())
+        return -EOPNOTSUPP;
 #else
     /* SD-33. No UVM handle, including on the compat path. */
     if (nv_rs_gp104_rm_runtime())
-#endif
         return -EOPNOTSUPP;
+#endif
     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_uvm_file_size() > 4 * 1024 * 1024)
         return -EINVAL;
@@ -810,17 +811,17 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
         return -ENOMEM;
     }
     nv_rs_rmapi_node_lock();
-    err = nv_rs_uvm_file_init(handle->state);
 #ifdef NV_RS_GP104_SESSION
-    if (!err && gp104_session_enabled()) {
+    if (gp104_session_enabled()) {
         err = nv_rs_gp104_session_attach_locked();
-        if (err) {
-            mutex_lock(&nv_rs_uvm_lock);
-            nv_rs_uvm_file_release(handle->state);
-            mutex_unlock(&nv_rs_uvm_lock);
+        if (!err) {
+            err = nv_rs_uvm_file_init(handle->state);
+            if (err)
+                nv_rs_gp104_session_put_locked();
         }
-    }
+    } else
 #endif
+        err = nv_rs_uvm_file_init(handle->state);
     nv_rs_rmapi_node_unlock();
     if (err) {
         kvfree(handle->state);
@@ -834,6 +835,7 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 static int nv_rs_uvm_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
+    int err = 0;
     (void)inode;
     if (!handle)
         return 0;
@@ -843,12 +845,12 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     mutex_unlock(&nv_rs_uvm_lock);
 #ifdef NV_RS_GP104_SESSION
     if (gp104_session_enabled())
-        nv_rs_gp104_session_put_locked();
+        err = nv_rs_gp104_session_put_locked();
 #endif
     nv_rs_rmapi_node_unlock();
     kvfree(handle->state);
     kfree(handle);
-    return 0;
+    return err;
 }
 
 /* nvidia_rs extension (not in NVIDIA's UVM ABI): export the video memory behind a CUDA device pointer as a
@@ -1101,9 +1103,17 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
     if (!handle)
         return -EBADFD;
 #ifdef NV_RS_GP104_SESSION
-    if (gp104_session_enabled() &&
-        (!nv_rs_gp104_session_current() || (vma->vm_flags & VM_EXEC)))
-        return -EACCES;
+    if (gp104_session_enabled()) {
+        if (!nv_rs_gp104_session_current() || (vma->vm_flags & VM_EXEC))
+            return -EACCES;
+#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
+        vma_flags_clear_word(&vma->flags, VM_MAYEXEC);
+#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+        vm_flags_clear(vma, VM_MAYEXEC);
+#else
+        vma->vm_flags &= ~VM_MAYEXEC;
+#endif
+    }
 #endif
     shared_rw = (vma->vm_flags & (VM_SHARED | VM_READ | VM_WRITE)) ==
                 (VM_SHARED | VM_READ | VM_WRITE);
