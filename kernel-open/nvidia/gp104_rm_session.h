@@ -151,6 +151,11 @@ static inline bool gp104_session_top(bool control, u32 escape, const u8 *top)
     if (!control)
         return key == 0x79;
     switch (key) {
+    case 0x83de:
+        /* NVOS64 implicit-size parameters. Require hRoot, hParent and
+         * a non-null input. No debugger control is admitted here. */
+        return memchr_inv(top, 0, 4) && memchr_inv(top + 4, 0, 4) &&
+               memchr_inv(top + 16, 0, 8);
     case 0: case 0x3e: case 0x40: case 0x80:
     case 0x2080: case 0x2081: case 0x50a0: case 0x90f1:
     case 0xa06c: case 0xc06f: case 0xc0b5: case 0xc1c0: case 0xcb33:

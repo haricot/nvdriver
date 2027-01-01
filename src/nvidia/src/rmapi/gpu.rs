@@ -5556,6 +5556,8 @@ pub enum Kind {
     /// `instance` is the subdevice instance.
     Subdevice,
     BinaryApi,
+    /// Device child. `instance` names the compute object until this dependent is invalidated.
+    Gp104Debugger,
     /// 0x2 (`NV01_CONTEXT_DMA`); `instance` holds the backing `hMemory` handle.
     ContextDma,
     /// 0x00da (`NV_SEMAPHORE_SURFACE`); `instance` holds the `SemSurfEntry::id` (0 if unbound).
@@ -11188,7 +11190,61 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         st
     }
 
+    // 580.178.04 _nv042280rm. The exclusive application profile only admits
+    // self-debug of a compute object on its own running GR channel. The server
+    // already checked the client, the device parent, the handle and debug rights.
+    // No debugger control or SM exception mask is enabled by construction.
+    #[inline(never)]
+    fn gp104_debugger(&mut self, object: &ObjectRef, params: &[u8], gpu: u32) -> NvStatus {
+        if params.len() != 12 || get(params, 0) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let client = object.client;
+        let app = get(params, 4);
+        if app != 0 && app != client {
+            return status::INSUFFICIENT_PERMISSIONS;
+        }
+        let target = get(params, 8);
+        let channels = &self.classes.channels;
+        let Some(compute) = channels.object(client, target) else {
+            return status::INVALID_OBJECT;
+        };
+        if compute.class != channel::CLASS_COMPUTE_PASCAL_B {
+            return status::INVALID_OBJECT;
+        }
+        let Some(device) = self.classes.ancestor_device(client, target) else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        if device.handle != object.parent || device.gpu_id != gpu {
+            return status::INVALID_ARGUMENT;
+        }
+        let Some(ch) = channels.channel(client, compute.channel) else {
+            return status::INVALID_STATE;
+        };
+        if ch.gpu != gpu || !ch.context_bound || !ch.runlist_set || ch.runlist != 0
+            || !ch.bound || !ch.enabled || !ch.on_runlist
+        {
+            return status::INVALID_STATE;
+        }
+        let Some(group) = channels.group(client, ch.group) else {
+            return status::INVALID_STATE;
+        };
+        if group.gpu != gpu || !self.engine.gp104_running(&group) {
+            return status::INVALID_STATE;
+        }
+        self.child_instance(object, Kind::Gp104Debugger, target)
+    }
+
     fn child(&mut self, object: &ObjectRef, kind: Kind) -> NvStatus {
+        let instance = if matches!(kind, Kind::BinaryApi | Kind::SmcSession) {
+            object.class
+        } else {
+            0
+        };
+        self.child_instance(object, kind, instance)
+    }
+
+    fn child_instance(&mut self, object: &ObjectRef, kind: Kind, instance: u32) -> NvStatus {
         let gpu_id = self
             .classes
             .find(object.client, object.parent)
@@ -11199,11 +11255,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             parent: object.parent,
             kind,
             gpu_id,
-            instance: if matches!(kind, Kind::BinaryApi | Kind::SmcSession) {
-                object.class
-            } else {
-                0
-            },
+            instance,
             cache_instance: None,
             watchdog: Requests::default(),
             resource_locks: [0; 3],
@@ -11630,8 +11682,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 st
             }
+            CLASS_DEBUGGER => {
+                if let Some(device) = self.classes.find(object.client, object.parent)
+                    && self.engine.exclusive_gp104(device.gpu_id)
+                {
+                    return self.gp104_debugger(object, params, device.gpu_id);
+                }
+                self.child(object, Kind::BinaryApi)
+            }
             CLASS_BINARY_API
-            | CLASS_DEBUGGER
             | CLASS_DEBUGGER_V2
             | CLASS_GF100_PROFILER
             | CLASS_MAXWELL_PROFILER
@@ -12532,6 +12591,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     }
 
     fn may_have_dependants(&self, object: &ObjectRef) -> bool {
+        if object.class == channel::CLASS_COMPUTE_PASCAL_B {
+            return true;
+        }
         if matches!(
             object.class,
             vaspace::CLASS_VASPACE
@@ -12566,6 +12628,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let client = object.client;
         if candidate.client != client || candidate.handle == object.handle {
             return false;
+        }
+        // A debugger is a sibling of the TSG under the device. Retire
+        // its binding before the target handle can be assigned again.
+        if object.class == channel::CLASS_COMPUTE_PASCAL_B && candidate.class == CLASS_DEBUGGER {
+            return self.classes.find(client, candidate.handle).is_some_and(|entry| {
+                entry.kind == Kind::Gp104Debugger && entry.instance == object.handle
+            });
         }
         // A reservation, context share, or channel group in an address space depends on it.
         if object.class == vaspace::CLASS_VASPACE {

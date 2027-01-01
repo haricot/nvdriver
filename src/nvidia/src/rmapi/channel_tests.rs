@@ -63,6 +63,8 @@ pub(super) struct RecordingEngine {
     pub dummy: Option<u64>,
     /// The engine has no serviced replayable fault buffer (the legacy Pascal runtime).
     pub no_replayable_faults: bool,
+    exclusive_gp104: bool,
+    gp104_running: bool,
     pascal_pool: Option<u64>,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
@@ -97,6 +99,8 @@ impl Default for RecordingEngine {
             timeslice: None,
             dummy: None,
             no_replayable_faults: false,
+            exclusive_gp104: false,
+            gp104_running: false,
             pascal_pool: None,
             ce2_runlist: None,
             unavailable_userd_block: None,
@@ -124,6 +128,12 @@ impl RecordingEngine {
 }
 
 impl Engine for RecordingEngine {
+    fn exclusive_gp104(&mut self, gpu: u32) -> bool {
+        self.exclusive_gp104 && gpu == GPU
+    }
+    fn gp104_running(&mut self, primary: &channel::Group) -> bool {
+        self.gp104_running && primary.gpu == GPU && primary.handle == TSG
+    }
     fn present(&self, _: u32) -> bool {
         self.present
     }
@@ -7574,8 +7584,7 @@ fn rm_group_id_allocation_skips_reserved_tsg_range() {
 // CPU-only. Exercise the GP104 channel object graph with the project's
 // RecordingEngine. Only the topology/order are from the filtered record.
 // Addresses, handles, engine selectors and binding inputs are test vectors.
-#[test]
-fn gp104_context_lifecycle() {
+fn gp104_scheduled_compute() -> (World, Vec<u32>, std::collections::BTreeSet<u32>) {
     use crate::rmapi::providers::class_db::DisplayFuse;
     use crate::rmapi::providers::kernel_ce::CeMapping;
     let mut world = World::bare();
@@ -7631,6 +7640,90 @@ fn gp104_context_lifecycle() {
             .set_context_bound(client, ch, true));
     }
     assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    (world, children, ids)
+}
+
+#[test]
+fn gp104_debugger_tracks_the_compute_instance_not_its_handle() {
+    const DEBUG: u32 = 0x5c00_0200;
+    let (mut world, children, _) = gp104_scheduled_compute();
+    let client = world.client;
+    let ch = children[0];
+    let compute = ch + 1;
+    let other = world.root(0x1000);
+    world.populate(other);
+    let params = |obsolete, app, target| {
+        let mut p = [0; 12];
+        put(&mut p, 0, obsolete);
+        put(&mut p, 4, app);
+        put(&mut p, 8, target);
+        p
+    };
+    let alloc = |w: &mut World, p: &[u8]| w.alloc(DEVICE, DEBUG, gpu::CLASS_DEBUGGER, p).0;
+    let instance = |w: &World, handle| w.node.server.resource_instance_id(client, handle);
+    let explicit = params(0, client, compute);
+    world.engine.exclusive_gp104 = true;
+    assert_eq!(alloc(&mut world, &explicit), status::INVALID_STATE.0);
+    world.engine.gp104_running = true;
+    for (p, error) in [
+        (params(1, client, compute), status::INVALID_ARGUMENT),
+        (params(0, client, ch + 2), status::INVALID_OBJECT),
+        (params(0, client, 0), status::INVALID_OBJECT_PARENT),
+        (
+            params(0, client, 0x5c00_ffff),
+            status::INVALID_OBJECT_PARENT,
+        ),
+    ] {
+        assert_eq!(alloc(&mut world, &p), error.0);
+        assert!(world.node.server.object(client, DEBUG).is_none());
+        assert!(world.node.classes.find(client, DEBUG).is_none());
+    }
+    // Same file, distinct RM clients. The application actually owns the target.
+    assert_ne!(
+        world
+            .alloc_in(other, DEVICE, DEBUG, gpu::CLASS_DEBUGGER, &explicit)
+            .0,
+        status::OK.0
+    );
+    assert_eq!(alloc(&mut world, &params(0, 0, compute)), 0);
+    let entry = world.node.classes.find(client, DEBUG).unwrap();
+    assert_eq!(
+        (entry.kind, entry.parent, entry.instance),
+        (gpu::Kind::Gp104Debugger, DEVICE, compute)
+    );
+    assert_eq!(world.free(DEBUG), 0);
+    assert!(world.node.classes.find(client, DEBUG).is_none());
+    assert!(world.node.server.object(client, DEBUG).is_none());
+
+    assert_eq!(alloc(&mut world, &explicit), 0);
+    assert!(instance(&world, DEBUG).is_some());
+    let old_id = instance(&world, compute).unwrap();
+    assert_eq!(world.free(compute), 0);
+    // The DEVICE child is outside the subtree. Its RM handle survives invalidated.
+    assert!(world.node.server.object(client, DEBUG).is_some());
+    assert!(instance(&world, DEBUG).is_none());
+    assert!(world.node.classes.find(client, DEBUG).is_none());
+    world.engine.gp104_running = false;
+    world.engine.exclusive_gp104 = false;
+    assert_eq!(
+        world
+            .alloc(ch, compute, channel::CLASS_COMPUTE_PASCAL_B, &[0; 16])
+            .0,
+        0
+    );
+    assert_ne!(instance(&world, compute).unwrap(), old_id);
+    assert!(instance(&world, DEBUG).is_none());
+    assert!(world.node.classes.find(client, DEBUG).is_none());
+    assert_eq!(world.free(DEBUG), 0);
+    assert!(world.node.server.object(client, DEBUG).is_none());
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
+fn gp104_context_lifecycle() {
+    let (mut world, children, mut ids) = gp104_scheduled_compute();
+    let client = world.client;
+    let obj = |n: u32| 0x5c00_0100 + n;
     for batch in 0..2 {
         let mut direct = Vec::new();
         for j in 0..4 {

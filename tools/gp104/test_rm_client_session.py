@@ -174,6 +174,27 @@ int main(int argc, char **argv) {
     assert(!gp104_session_uvm(0x47));
     assert(!gp104_session_uvm(0x10048));
     assert(!gp104_session_uvm(0x10044));
+    {
+        u32 alloc[12] = {1, 2, 3, 0x83de, 4};
+        assert(gp104_session_top(true,0x2b,(u8 *)alloc));
+        assert(!gp104_session_top(false,0x2b,(u8 *)alloc));
+        for (u32 i=0; i<5; i++) {
+            if (i==2 || i==3) continue;
+            u32 saved=alloc[i];
+            alloc[i]=0;
+            assert(!gp104_session_top(true,0x2b,(u8 *)alloc));
+            alloc[i]=saved;
+        }
+        for (u32 i=6; i<10; i++) {
+            alloc[i]=1;
+            assert(!gp104_session_top(true,0x2b,(u8 *)alloc));
+            alloc[i]=0;
+        }
+        alloc[3]=0x83df;
+        assert(!gp104_session_top(true,0x2b,(u8 *)alloc));
+        u32 ctrl[8]={1,3,0x83de0309,0,4,0,4,0};
+        assert(!gp104_session_top(true,0x2a,(u8 *)ctrl));
+    }
     if (test("traces")) {traces(); return 0;}
     assert(!nv_rs_gp104_session_current());
     assert(uvm_open_fake()==-EACCES);
@@ -308,11 +329,12 @@ class Session(unittest.TestCase):
                             self.assertEqual(len(raw), 40)
                             base, length = struct.unpack_from('<QQ', raw)
                             self.assertEqual((base % 4096, length), (0, 4096))
-                        # The debugger allocation has its own lifecycle. SKED
-                        # admission must not also open the debugger class.
-                        debugger = (node == 1 and request == 0xc030462b and
-                                    struct.unpack_from('<I', raw, 12)[0] == 0x83de)
-                        buf.extend(struct.pack('<IIII',node,request,len(raw),debugger))
+                        # Allocation alone must not grant exception control,
+                        # context preemption changes or an active list rewrite.
+                        refused = (node == 1 and request == 0xc020462a and
+                                   struct.unpack_from('<I', raw, 8)[0] in
+                                   (0x83de0309, 0x20801210, 0xa06c0103))
+                        buf.extend(struct.pack('<IIII',node,request,len(raw),refused))
                         buf.extend(raw)
                         n+=1
                     self.assertGreater(n,277)

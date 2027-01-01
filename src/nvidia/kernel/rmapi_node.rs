@@ -9001,6 +9001,28 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             gpu_access,
             pinned: false,
         };
+        // A disappearing application loan must never fall back to the
+        // generic BinaryApi constructor. The C adapter holds the RM mutex
+        // across this check and dispatch. The server still checks ownership
+        // and the constructor checks the live compute object and TSG.
+        #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+        if escape == nv_rs_core::rmapi::escape::RM_ALLOC
+            && top.len() == 48
+            && nv_rs_core::le::idx::u32(top, 12) == nv_rs_core::rmapi::gpu::CLASS_DEBUGGER
+        {
+            use nv_rs_core::rmapi::channel::Engine;
+            unsafe extern "C" {
+                fn nv_rs_gp104_session_requested() -> bool;
+            }
+            if nv_rs_gp104_session_requested() {
+                let root = nv_rs_core::le::idx::u32(top, 0);
+                let parent = nv_rs_core::le::idx::u32(top, 4);
+                let gpu = (&*node).classes.find(root, parent).map_or(0, |e| e.gpu_id);
+                if !control_node || gpu == 0 || !(&mut *ptr::addr_of_mut!(LIVE_ENGINES)).exclusive_gp104(gpu) {
+                    return -95;
+                }
+            }
+        }
         if escape == ESC_CHECK_VERSION_STR {
             // rm_perform_version_check; nv.c accepts it on the control node only.
             return if control_node {
