@@ -308,7 +308,11 @@ class Session(unittest.TestCase):
                             self.assertEqual(len(raw), 40)
                             base, length = struct.unpack_from('<QQ', raw)
                             self.assertEqual((base % 4096, length), (0, 4096))
-                        buf.extend(struct.pack('<IIII',node,request,len(raw),0))
+                        # The debugger allocation has its own lifecycle. SKED
+                        # admission must not also open the debugger class.
+                        debugger = (node == 1 and request == 0xc030462b and
+                                    struct.unpack_from('<I', raw, 12)[0] == 0x83de)
+                        buf.extend(struct.pack('<IIII',node,request,len(raw),debugger))
                         buf.extend(raw)
                         n+=1
                     self.assertGreater(n,277)

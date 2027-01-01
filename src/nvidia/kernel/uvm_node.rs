@@ -1811,9 +1811,25 @@ impl SysmemPageTree {
     }
 
     fn clear_sked_pages(&mut self, base: u64, pages: u64) -> Result<(), NvStatus> {
+        let expected = mmu_v2::make_sked_reflected_pte();
+        #[cfg(not(nv_rs_edu_guest))]
+        let expected = if self.ga10x_leaf {
+            crate::gsp_route::ga10x_kind(expected, self.v3)
+        } else {
+            expected
+        };
         let mut cleared = true;
         for i in 0..pages {
-            cleared &= self.unmap_page_4k(base + i * PAGE_4K);
+            let va = base + i * PAGE_4K;
+            // A partial rollback can leave a zero prefix. Never split a
+            // replacement mapping or assume a video-memory store landed.
+            cleared &= match small_leaf_word(self, va) {
+                Some(0) => true,
+                Some(word) if word == expected => {
+                    self.unmap_page_4k(va) && small_leaf_word(self, va) == Some(0)
+                }
+                _ => false,
+            };
         }
         self.tlb_rollback_pending = true;
         self.flush_tlb_checked()?;
@@ -3561,7 +3577,7 @@ const GP104_GR_IDS: [u32; 8] = [0, 2, 3, 4, 5, 9, 10, 11];
 
 // Reject conflicting 2 MiB / 64 KiB translations as well as an occupied
 // 4 KiB slot before writing any page of a new channel resource.
-fn gp104_gr_leaf(tree: &SysmemPageTree, va: u64) -> Option<u64> {
+fn small_leaf_word(tree: &SysmemPageTree, va: u64) -> Option<u64> {
     let Some(p0) = tree.find_dir0(va) else { return Some(0) };
     let (_, _, _, i0, ip) = tree.indices(va);
     if tree.pde0_low(p0, i0)? & mmu_v2::PTE_VALID_TRUE != 0 {
@@ -3605,7 +3621,7 @@ fn verify_gp104_bindings(
             return Err(status::INVALID_ADDRESS);
         }
         for off in (0..bytes).step_by(PAGE_4K as usize) {
-            if gp104_gr_leaf(tree, va + off) != Some(mmu_v2::channel_resource_pte(id, phys + off, id != 9)) {
+            if small_leaf_word(tree, va + off) != Some(mmu_v2::channel_resource_pte(id, phys + off, id != 9)) {
                 return Err(status::INVALID_STATE);
             }
         }
@@ -4524,7 +4540,7 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::INVALID_ADDRESS);
             }
             for off in (0..resource.size).step_by(PAGE_4K as usize) {
-                if gp104_gr_leaf(tree, va + off) != Some(0) {
+                if small_leaf_word(tree, va + off) != Some(0) {
                     return Ok(status::INVALID_STATE);
                 }
             }
@@ -4589,7 +4605,7 @@ impl Backend for KernelUvmBackend {
             for i in 0..(size / PAGE_4K) {
                 let addr = va + i * PAGE_4K;
                 let removed = tree.unmap_page_4k(addr);
-                if tree.gp104_client_gr && (!removed || gp104_gr_leaf(tree, addr) != Some(0)) {
+                if tree.gp104_client_gr && (!removed || small_leaf_word(tree, addr) != Some(0)) {
                     return Err(Unavailable("GP104 channel PTE still live"));
                 }
             }
@@ -4884,14 +4900,15 @@ impl Backend for KernelUvmBackend {
         let Some(tree) = find_tree_mut(gpu_va_space) else {
             return Ok(SkedMap::Rejected(status::INVALID_STATE));
         };
+        let application = client_visibility::application();
+        if !application && let Err(st) = tree.ensure_ready() {
+            return Ok(SkedMap::Rejected(st));
+        }
         if has_pending_unmap_overlap(tree.owner, base, length) {
             return Ok(SkedMap::Rejected(status::BUSY_RETRY));
         }
-        if client_visibility::application() {
+        if application {
             return Ok(tree.gp104_sked_install(base, length, SysmemPageTree::gp104_external_owner));
-        }
-        if let Err(st) = tree.ensure_ready() {
-            return Ok(SkedMap::Rejected(st));
         }
         let pages = length / PAGE_4K;
         let mut written = 0;
@@ -7906,6 +7923,31 @@ mod tests {
         assert!(!map(&mut tree));
         fake_vid_mem::with(|fake| fake.fail_writes = false);
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn sked_video_retirement_rejects_lost_writes_and_foreign_leaves() {
+        let _vid = fake_vid_mem::install(7, 1, 16);
+        let _tlb = TlbInvalidateGuard::completes();
+        let mut tree = tree_with_root(7);
+        let va = 0x2_0000_0000;
+        unsafe {
+            with_rmapi_lock(|| {
+                assert!(tree.map_sked_reflected_4k(va));
+                fake_vid_mem::with(|fake| fake.fail_writes = true);
+                assert_eq!(tree.clear_sked_pages(va, 1), Err(status::INVALID_STATE));
+                fake_vid_mem::with(|fake| fake.fail_writes = false);
+                assert_eq!(small_leaf_word(&tree, va), Some(mmu_v2::make_sked_reflected_pte()));
+                assert_eq!(tree.clear_sked_pages(va, 1), Ok(()));
+                assert_eq!(small_leaf_word(&tree, va), Some(0));
+                let foreign = expected_sysmem_pte(0x1_2300_0000, false);
+                assert!(tree.write_pte_4k(va, foreign));
+                assert_eq!(tree.clear_sked_pages(va, 1), Err(status::INVALID_STATE));
+                assert_eq!(small_leaf_word(&tree, va), Some(foreign));
+                tree.destroy(&mut SemaphorePoolTable::new());
+            })
+        }
     }
 
     #[cfg(feature = "host")]
