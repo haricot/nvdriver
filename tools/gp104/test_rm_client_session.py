@@ -102,6 +102,15 @@ static void traces(void) {
         } else {
             assert(!nv_rs_plan(h[1],1,NULL,&req));
             assert(req.size==h[2]);
+            if (!h[0] && req.command==0x27) {
+                /* The native trace reaches a separate OS descriptor allocation.
+                 * This session must still refuse it before page pinning. */
+                u32 cls;
+                assert(h[2]==56);
+                memcpy(&cls,top+12,4);
+                assert(cls==0x71 && !gp104_session_wire(false,0x27,56));
+                continue;
+            }
             assert(gp104_session_wire(h[0],req.command,req.size));
             assert(!gp104_session_wire(h[0],req.command,req.size+1));
             assert(gp104_session_top(h[0],req.command,top)==!h[3]);
@@ -146,6 +155,9 @@ int main(int argc, char **argv) {
     /* Wire format only. UVM must still validate both mappings. */
     assert(gp104_session_uvm(0x44));
     assert(gp104_session_uvm(0x48));
+    assert(gp104_session_uvm(0x17) && gp104_session_uvm(0x18));
+    assert(!gp104_session_uvm(0x10018));
+    assert(!gp104_session_wire(false,0x27,56));
     assert(!gp104_session_uvm(0x45));
     assert(!gp104_session_uvm(0x47));
     assert(!gp104_session_uvm(0x10048));
@@ -265,6 +277,8 @@ class Session(unittest.TestCase):
                             self.assertEqual(len(raw), 0x2420)
                         if node == 2 and request == 0x48:
                             self.assertEqual(len(raw), 0x18)
+                        if node == 2 and request in (0x17, 0x18):
+                            self.assertEqual(len(raw), 0x10)
                         buf.extend(struct.pack('<IIII',node,request,len(raw),0))
                         buf.extend(raw)
                         n+=1
