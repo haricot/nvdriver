@@ -175,6 +175,26 @@ def pin_window(body):
     raise AssertionError("Missing prepare unlock or execute lock in nv_rs_rmapi_ioctl")
 
 
+def dispatch_under_node_lock(body):
+    _, lock = pin_window(body)
+    dispatch = re.search(r"\bnv_rs_rmapi_execute\s*\(", body)
+    if not dispatch or not lock.end() < dispatch.start():
+        return False
+    # The stale-session path drops the lock and goes straight to cleanup.
+    # Exclude only that entire branch, never an unlock which can fall through.
+    abort = re.compile(
+        r"\bif\s*\(\s*gp104_session_enabled\(\)\s*&&\s*!nv_rs_gp104_session_current\(\)\s*\)"
+        r"\s*\{\s*" + NODE_UNLOCK.pattern + r"\s*result\s*=\s*-ENODEV\s*;\s*goto\s+out\s*;\s*\}"
+    )
+    before = body[lock.end():dispatch.start()]
+    if abort.search(before):
+        labels = list(re.finditer(r"^\s*out\s*:", body, re.M))
+        if len(labels) != 1 or labels[0].start() < dispatch.end():
+            return False
+        before = abort.sub("", before, count=1)
+    return not NODE_UNLOCK.search(before) and NODE_UNLOCK.search(body, dispatch.end()) is not None
+
+
 def pin_call_error(source):
     body = c_body(source, "nv_rs_rmapi_ioctl")
     if len(pin_calls(source)) != 1 or len(PIN_CALL.findall(body)) != 1:
@@ -672,13 +692,21 @@ class TestNodeLockOrder(unittest.TestCase):
 
     def test_gsprace_rm_ioctl_holds_node_mutex_during_dispatch(self):
         body = c_body(self.rmapi, "nv_rs_rmapi_ioctl")
-        _, lock = pin_window(body)
-        execute = re.search(r"\bnv_rs_rmapi_execute\s*\(", body)
-        release = NODE_UNLOCK.search(body, lock.end())
         self.assertTrue(
-            lock.end() < execute.start() < release.start(),
+            dispatch_under_node_lock(body),
             "RM dispatch must use the same node mutex as the bridge RPCs",
         )
+
+    def test_gp104_stale_session_must_exit_without_dispatch(self):
+        body = c_body(self.rmapi, "nv_rs_rmapi_ioctl")
+        _, lock = pin_window(body)
+        branch = body.index("!nv_rs_gp104_session_current()", lock.end())
+        fallthrough = body[:branch] + body[branch:].replace("goto out;", "", 1)
+        self.assertFalse(dispatch_under_node_lock(fallthrough))
+        execute = body.index("result = nv_rs_rmapi_execute(", branch)
+        self.assertFalse(dispatch_under_node_lock(
+            body[:execute] + "mutex_unlock(&nv_rs_rmapi_lock); " + body[execute:]
+        ))
 
     def test_isrlock_pending_query_uses_atomic_device_snapshot(self):
         body = self.bodies["has_pending_non_replayable_faults"]
