@@ -88,6 +88,10 @@ impl LiveEngine {
         write: bool,
         init_maps: bool,
     ) -> Result<(), NvStatus> {
+        if self.client_remote() {
+            return self.client_read(move |e| e.client_image_pass(image, va, write, init_maps))
+                .unwrap_or(Err(status::INVALID_STATE));
+        }
         let source = self.gp104_source.as_ref().ok_or(status::NOT_SUPPORTED)?;
         let bank = self.bank_for(image)?;
         let main =
@@ -151,6 +155,10 @@ impl LiveEngine {
         self.flush_bus_checked()
     }
     fn wfi_pair(&self, m: Member) -> Option<(u32, u32)> {
+        if self.client_remote() {
+            return self.client_read(move |e| e.wfi_pair(m))
+                .unwrap_or(None);
+        }
         Some((self.wfi_read(m, 0x210)?, self.wfi_read(m, 0x214)?))
     }
     fn wfi_words(va: u64) -> (u32, u32) {
@@ -161,6 +169,10 @@ impl LiveEngine {
     // The channel is unscheduled during publication, including rollback.
     #[inline(never)]
     fn publish_wfi(&self, m: Member, va: u64) -> Result<(), NvStatus> {
+        if self.client_remote() {
+            return self.client_read(move |e| e.publish_wfi(m, va))
+                .unwrap_or(Err(status::INVALID_STATE));
+        }
         let words = Self::wfi_words(va);
         for _ in 0..if va == 0 { 1 } else { 2 } {
             self.wfi_write(m, 0x210, words.0)?;

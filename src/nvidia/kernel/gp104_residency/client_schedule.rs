@@ -56,6 +56,27 @@ impl LiveEngine {
         Some(idx)
     }
 
+    pub(super) fn primary_running(&self, primary: &ClientGroup) -> bool {
+        let Some(GroupState::Running { image, .. }) =
+            self.gp104_source.as_ref().map(|s| s.state)
+        else {
+            return false;
+        };
+        primary.gpu == self.gpu_id && primary.in_use && !primary.schedule_pending
+            && primary.runlist == 0 && !self.pt_quiescence_unconfirmed()
+            && self.client_images.as_slice().get(image).is_some_and(|im| {
+                !im.retired && im.layout.is_some() && im.group == primary.id
+                    && im.generation == primary.unique_id && im.client == primary.client
+                    && Some(im.space) == primary.space
+            })
+    }
+
+    pub(super) fn client_transport_failed(&mut self) {
+        if let Some(source) = self.gp104_source.as_mut() {
+            source.state = GroupState::Unconfirmed;
+        }
+    }
+
     pub(super) fn group_quiet(&self) -> bool {
         self.gp104_source
             .as_ref()
@@ -70,6 +91,10 @@ impl LiveEngine {
         slots: &[(u32, u64); 8],
         enable: bool,
     ) -> NvStatus {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.transition_client(group, header, slots, enable))
+                .unwrap_or(status::INVALID_STATE);
+        }
         let Some(source) = self.gp104_source.as_ref() else {
             return status::INVALID_STATE;
         };

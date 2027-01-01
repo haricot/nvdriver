@@ -2051,6 +2051,10 @@ impl LiveEngine {
     }
 
     fn read_ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.read_ptop_copy_runlists())
+                .unwrap_or(None);
+        }
         let words = (0..64).map(|index| {
             let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
             // Keep PTOP on the same checked PCI path as the route masks.
@@ -2553,6 +2557,10 @@ impl LiveEngine {
     // before publishing its address, including on constructor retries.
     #[inline(never)]
     fn clear_gp104_arena_block(&self, address: u64) -> Result<(), NvStatus> {
+        if self.client_remote() {
+            return self.client_read(move |e| e.clear_gp104_arena_block(address))
+                .unwrap_or(Err(status::INVALID_STATE));
+        }
         const PAGE: u64 = 0x1000;
         if !address.is_multiple_of(PAGE)
             || address < self.vram_floor
@@ -2609,6 +2617,10 @@ impl LiveEngine {
     /// An explicit flush can certify completion only on the active owner.
     /// The release path alone may discard an error during teardown.
     pub(crate) fn evict_sysmem_from_l2(&self, gpu: u32) -> Result<(), NvStatus> {
+        if self.client_remote() {
+            return self.client_read(move |e| e.evict_sysmem_from_l2(gpu))
+                .unwrap_or(Err(status::INVALID_STATE));
+        }
         if !self.active || self.gpu_id != gpu {
             return Err(status::INVALID_STATE);
         }
@@ -8125,6 +8137,10 @@ impl LiveEngine {
 
     #[inline(never)]
     pub(crate) fn flush_tlb_for_root_checked(&mut self, pdb: UvmPageDirectoryRoot) -> Result<(), NvStatus> {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.flush_tlb_for_root_checked(pdb))
+                .unwrap_or(Err(status::INVALID_STATE));
+        }
         let pdb_phys = pdb.phys;
         if !self.active || self.pci.is_null() || pdb_phys == 0 {
             return Err(status::INVALID_STATE);
@@ -8659,6 +8675,10 @@ impl LiveEngine {
     }
 
     fn live_pascal_userd(&self) -> Option<PascalUserdBar1> {
+        if self.client_remote() {
+            return self.client_read(move |e| e.live_pascal_userd())
+                .unwrap_or(None);
+        }
         use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
 
         let binding = self.pascal_userd_bar1?;
@@ -10216,6 +10236,9 @@ impl Engine for LiveEngine {
     fn exclusive_gp104(&mut self, gpu:u32) -> bool {
         self.gpu_id == gpu && self.gp104_source.is_some()
     }
+    fn gp104_running(&mut self, primary: &nv_rs_core::rmapi::channel::Group) -> bool {
+        self.primary_running(primary)
+    }
     fn gp104_stopped(&mut self, gpu:u32) -> bool {
         self.gpu_id == gpu && self.group_quiet()
     }
@@ -10306,6 +10329,10 @@ impl Engine for LiveEngine {
     }
 
     fn timestamp(&mut self, _gpu: u32) -> [u32; 2] {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.timestamp(_gpu))
+                .unwrap_or([0, 0]);
+        }
         for _ in 0..8 {
             let hi1 = self.rd32(TIMER_HI_REG);
             let lo = self.rd32(TIMER_LO_REG);
@@ -10694,6 +10721,10 @@ impl Engine for LiveEngine {
     }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.instance_begin(_gpu, _instance, _phase))
+                .unwrap_or(status::INVALID_STATE);
+        }
         if self.pramin_depth == 0 {
             self.saved_pramin = if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
                 let Some(saved) = self.read_pri_register(PRAMIN_WIN_REG as u32) else {
@@ -10713,6 +10744,10 @@ impl Engine for LiveEngine {
     }
 
     fn instance_end_checked(&mut self, gpu: u32, instance: Instance, _phase: Phase) -> NvStatus {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.instance_end_checked(gpu, instance, _phase))
+                .unwrap_or(status::INVALID_STATE);
+        }
         let rc = self.instance_flush_checked(gpu, instance);
         self.pramin_depth = self.pramin_depth.saturating_sub(1);
         if self.pramin_depth == 0 {
@@ -10736,6 +10771,10 @@ impl Engine for LiveEngine {
         offset: u32,
         bytes: u32,
     ) -> NvStatus {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.instance_zero(_gpu, instance, offset, bytes))
+                .unwrap_or(status::INVALID_STATE);
+        }
         let address = instance.address + u64::from(offset);
         if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
             if self.pramin_zero_pascal_checked(address, u64::from(bytes)).is_err() {
@@ -10748,6 +10787,10 @@ impl Engine for LiveEngine {
     }
 
     fn instance_write(&mut self, _gpu: u32, instance: Instance, words: &[(u32, u32)]) -> NvStatus {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.instance_write(_gpu, instance, words))
+                .unwrap_or(status::INVALID_STATE);
+        }
         for &(offset, val) in words {
             let address = instance.address + u64::from(offset);
             if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
@@ -10787,10 +10830,18 @@ impl Engine for LiveEngine {
     }
 
     fn instance_flush(&mut self, _gpu: u32, _instance: Instance) {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.instance_flush(_gpu, _instance))
+                .unwrap_or(());
+        }
         self.flush_bus();
     }
 
     fn instance_flush_checked(&mut self, gpu: u32, instance: Instance) -> NvStatus {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.instance_flush_checked(gpu, instance))
+                .unwrap_or(status::INVALID_STATE);
+        }
         if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp104) {
             self.flush_bus_checked().err().unwrap_or(status::OK)
         } else {
@@ -10807,6 +10858,10 @@ impl Engine for LiveEngine {
         clear: u32,
         set: u32,
     ) -> NvStatus {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.instance_modify(_gpu, instance, offset, clear, set))
+                .unwrap_or(status::INVALID_STATE);
+        }
         let addr = instance.address + u64::from(offset);
         let cur = self.pramin_read32(addr);
         self.pramin_write32(addr, (cur & !clear) | set);
@@ -10827,6 +10882,10 @@ impl Engine for LiveEngine {
 
     #[inline(never)]
     fn clear_pascal_userd_block(&mut self, _gpu: u32, userd: u64) -> NvStatus {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.clear_pascal_userd_block(_gpu, userd))
+                .unwrap_or(status::INVALID_STATE);
+        }
         use mmu_v2_pascal::Bar1VramSpan as Span;
 
         let Some(binding) = self.live_pascal_userd() else {
@@ -10850,6 +10909,10 @@ impl Engine for LiveEngine {
     }
 
     fn userd_clear(&mut self, _gpu: u32, address: u64, bytes: u32) -> NvStatus {
+        if self.client_remote() {
+            return self.client_mut(move |e| e.userd_clear(_gpu, address, bytes))
+                .unwrap_or(status::INVALID_STATE);
+        }
         let slot_bytes = nv_rs_core::fifo::USERD_BYTES as u64;
         let internal = self
             .pascal_userd_bar1
@@ -13475,6 +13538,9 @@ impl Engine for LiveEnginePool {
     fn exclusive_gp104(&mut self, gpu:u32) -> bool {
         self.gp104_client_engine_mut(gpu).is_some_and(|e| e.exclusive_gp104(gpu))
     }
+    fn gp104_running(&mut self, primary: &nv_rs_core::rmapi::channel::Group) -> bool {
+        self.gp104_client_engine_mut(primary.gpu).is_some_and(|e| e.primary_running(primary))
+    }
     fn gp104_stopped(&mut self, gpu:u32) -> bool {
         self.gp104_client_engine_mut(gpu).is_some_and(|e| e.gp104_stopped(gpu))
     }
@@ -14556,6 +14622,8 @@ pub(crate) mod gp104_private;
 #[path = "gp104_residency/ce_scheduler.rs"]
 pub(crate) mod gp104_ce;
 
+#[path = "gp104_residency/client_dispatch.rs"]
+mod client_dispatch;
 #[path = "gp104_residency/client_gr.rs"]
 mod client_gr;
 #[path = "gp104_residency/client_main.rs"]

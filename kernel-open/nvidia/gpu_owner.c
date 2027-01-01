@@ -28,6 +28,10 @@
 #include "pci_adapter.h"
 #include "nv_rs_wq.h"
 #include "gpu_owner.h"
+#include "rmapi_node.h"
+#ifndef NV_RS_PCI_TEST_EDU
+#include "pci_driver.h"
+#endif
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
@@ -57,6 +61,9 @@ struct nv_rs_gpu_owner {
     struct task_struct *runtime_task;
     bool runtime_started;
     bool runtime_parked;
+    /* Published and claimed under runtime_owner_lock. */
+    bool runtime_client_open;
+    struct gp104_client_request *runtime_client;
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
@@ -1558,6 +1565,150 @@ static void nv_rs_runtime_publish_ready_cb(void *ctx)
     complete(&owner->runtime_ready);
 }
 
+/* RM 580.178.04 _nv049781rm and rm_execute_work_item bind the operation
+ * and its opaque argument to one GPU. This private synchronous transport
+ * retains the existing power/PCI ticket on the parked Max-Q worker. The
+ * caller owns the RM/UVM locks, so the callback must not retake them. */
+struct gp104_client_request {
+    struct completion done;
+    int (*run)(void *);
+    void *arg;
+    int rc;
+    bool claimed;
+};
+
+/* The EDU guest omits both pci_driver.o and GP104 hardware access. */
+static bool gp104_client_profile(void)
+{
+#ifdef NV_RS_PCI_TEST_EDU
+    return false;
+#else
+    return nv_rs_gp104_rm_client_gr();
+#endif
+}
+
+/* A running task pins its own registry slot until runtime_kthread_fn
+ * removes it. Never dereference a slot belonging to another task here.
+ * This only selects the direct path. Every PCI access still checks its
+ * own ticket and the calling task under p->access. */
+bool nv_rs_gp104_client_on_worker(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner;
+    int i;
+
+    if (!pci)
+        return false;
+    for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
+        if (READ_ONCE(nv_rs_runtime_tasks[i]) != current)
+            continue;
+        owner = READ_ONCE(nv_rs_runtime_owners[i]);
+        return owner && owner->pci == pci && gp104_client_profile();
+    }
+    return false;
+}
+
+static int gp104_client_run(struct nv_rs_pci *pci, int (*run)(void *), void *arg)
+{
+#ifdef NV_RS_PCI_TEST_EDU
+    return -EOPNOTSUPP;
+#else
+    int rc = nv_rs_pci_gp104_client_current(pci, false);
+
+    if (!rc)
+        rc = run(arg);
+    if (!rc)
+        rc = nv_rs_pci_gp104_client_current(pci, false);
+    return rc;
+#endif
+}
+
+/* Called under runtime_owner_lock. Never acquire runtime_lock here:
+ * the stop path holds it until the parked worker has returned. */
+static bool gp104_client_available(struct nv_rs_gpu_owner *owner)
+{
+    return owner->runtime_client_open && smp_load_acquire(&owner->runtime_started) &&
+           !smp_load_acquire(&owner->runtime_stopping) &&
+           !smp_load_acquire(&owner->aer_recovering) &&
+           !READ_ONCE(owner->runtime_stop_req) &&
+           !atomic_read(&owner->runtime_gr_reset_state) &&
+           !READ_ONCE(owner->runtime_hshub_req);
+}
+
+static void gp104_client_service(struct nv_rs_gpu_owner *owner, bool stopping)
+{
+    struct gp104_client_request *req;
+    int rc = -ESHUTDOWN;
+
+    mutex_lock(&runtime_owner_lock);
+    if (stopping)
+        owner->runtime_client_open = false;
+    req = owner->runtime_client;
+    if (req) {
+        req->claimed = true;
+        if (!stopping && gp104_client_available(owner) &&
+            nv_rs_gp104_client_on_worker(owner->pci)) {
+            mutex_unlock(&runtime_owner_lock);
+            rc = gp104_client_run(owner->pci, req->run, req->arg);
+            mutex_lock(&runtime_owner_lock);
+        }
+        WRITE_ONCE(owner->runtime_client, NULL);
+        req->rc = rc;
+        complete(&req->done);
+    }
+    mutex_unlock(&runtime_owner_lock);
+}
+
+int nv_rs_gp104_client_call(struct nv_rs_pci *pci, int (*run)(void *), void *arg)
+{
+    struct gp104_client_request req = { .run = run, .arg = arg };
+    struct nv_rs_gpu_owner *owner;
+    int i, rc = -ENODEV;
+
+    if (!pci || !run || !arg)
+        return -EINVAL;
+    if (!gp104_client_profile())
+        return -EOPNOTSUPP;
+    if (nv_rs_gp104_client_on_worker(pci))
+        return gp104_client_run(pci, run, arg);
+    if (nv_rs_is_runtime_kthread())
+        return -EXDEV;
+
+    init_completion(&req.done);
+    mutex_lock(&runtime_owner_lock);
+    for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
+        owner = nv_rs_runtime_owners[i];
+        if (!owner || owner->pci != pci)
+            continue;
+        if (!gp104_client_available(owner))
+            break;
+        if (owner->runtime_client) {
+            rc = -EBUSY;
+            break;
+        }
+        WRITE_ONCE(owner->runtime_client, &req);
+        wake_up(&owner->runtime_wq);
+        rc = 0;
+        break;
+    }
+    mutex_unlock(&runtime_owner_lock);
+    if (rc)
+        return rc;
+    if (!wait_for_completion_timeout(&req.done, msecs_to_jiffies(5000))) {
+        /* Cancel only an unclaimed request. A claimed callback owns the
+         * borrowed argument until complete(), even after a timeout.
+         * Stop always drains this slot before taking rm_api or unregistering. */
+        mutex_lock(&runtime_owner_lock);
+        if (!req.claimed) {
+            WRITE_ONCE(owner->runtime_client, NULL);
+            mutex_unlock(&runtime_owner_lock);
+            return -ETIMEDOUT;
+        }
+        mutex_unlock(&runtime_owner_lock);
+        wait_for_completion(&req.done);
+    }
+    return req.rc;
+}
+
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -1569,18 +1720,31 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     if (!owner || READ_ONCE(owner->runtime_task) != current)
         return nv_rs_pci_call_unless_suspend_revoked(pci, NULL, NULL);
     if (!owner->runtime_parked) {
-        /* Publish readiness inside p->access (non-sleeping: complete() takes
-         * only the completion's internal wait-queue spinlock) so a successful
-         * runtime_ready signal is strictly ordered against
-         * nv_rs_pci_revoke_bus_master_for_suspend() and can never follow
-         * completed lost-device revocation. On revocation (-EIO/-ENODEV),
-         * keep rm_api held for the caller's guard, leave runtime_parked false,
-         * and let runtime_kthread_fn complete runtime_ready with the error
-         * once teardown finishes. */
-        int ready_rc = nv_rs_pci_publish_runtime_ready(
+        int ready_rc;
+
+        /* complete(runtime_ready) lets the opener publish runtime_started
+         * immediately. Prepare both endpoints first. The parked worker
+         * never holds the RM node lock or p->access across USERD changes. */
+        if (gp104_client_profile()) {
+            nv_rs_rmapi_runtime_userd_ready(nv_rs_pci_gpu_id(pci), false);
+            mutex_lock(&runtime_owner_lock);
+            owner->runtime_client_open = true;
+            mutex_unlock(&runtime_owner_lock);
+        }
+        /* Readiness is still serialized with suspend and PCI revocation
+         * under p->access. On failure keep runtime_parked false and return
+         * with the same rm_api ownership as on entry. */
+        ready_rc = nv_rs_pci_publish_runtime_ready(
             pci, nv_rs_runtime_publish_ready_cb, owner);
-        if (ready_rc)
+        if (ready_rc) {
+            if (owner->runtime_client_open) {
+                gp104_client_service(owner, true);
+                nv_rs_rm_api_unlock();
+                nv_rs_rmapi_revoke_runtime_userd(nv_rs_pci_gpu_id(pci), false);
+                nv_rs_rm_api_lock();
+            }
             return ready_rc;
+        }
         /* Release the global RM API lock while parked so additional GPUs can initialize
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
         nv_rs_rm_api_unlock();
@@ -1590,9 +1754,12 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
      * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks. */
     wait_event_idle_timeout(owner->runtime_wq,
                             READ_ONCE(owner->runtime_stop_req) ||
+                                READ_ONCE(owner->runtime_client) ||
                                 atomic_read(&owner->runtime_gr_reset_state) == 1 ||
                                 READ_ONCE(owner->runtime_hshub_req),
                             msecs_to_jiffies(200));
+    if (READ_ONCE(owner->runtime_client))
+        gp104_client_service(owner, false);
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
@@ -1603,6 +1770,12 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     if (!READ_ONCE(owner->runtime_stop_req))
         return 2;
+    /* Stop may have raced the last pending check. Wake a blocked RM
+     * caller before reacquiring the very mutex it may still be holding. */
+    if (owner->runtime_client_open) {
+        gp104_client_service(owner, true);
+        nv_rs_rmapi_revoke_runtime_userd(nv_rs_pci_gpu_id(pci), false);
+    }
     nv_rs_rm_api_lock();
     return 0;
 }

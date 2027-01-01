@@ -47,6 +47,10 @@ impl LiveEngine {
     // avoid a selector round trip for every dword of a nearly 1 MiB image.
     #[inline(never)]
     pub(crate) fn clear_gp104_client_gr(&self, base: u64, bytes: u64) -> Result<(), NvStatus> {
+        if self.client_remote() {
+            return self.client_read(move |e| e.clear_gp104_client_gr(base, bytes))
+                .unwrap_or(Err(status::INVALID_STATE));
+        }
         if !self.active || self.pci.is_null() {
             return Err(status::INVALID_STATE);
         }
@@ -185,6 +189,11 @@ impl LiveEngine {
                 .checked_add(1)
                 .ok_or(status::INSUFFICIENT_RESOURCES)?;
             return Ok(());
+        }
+        // A device-parented auxiliary channel may coexist with the
+        // primary group but must never enlarge its WFI retirement set.
+        if self.gp104_source.as_ref().is_some_and(|s| s.state != GroupState::Ready) {
+            return Err(status::INVALID_STATE);
         }
         if !self.client_members.reserve_one() {
             return Err(status::NO_MEMORY);

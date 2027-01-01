@@ -137,6 +137,12 @@ int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+/* GP104 mode 133 only. Caller retains the powered lease and all borrowed
+ * kernel data throughout. A bounded callback runs synchronously without
+ * touching user memory or acquiring caller-held locks. Before claim a
+ * timeout cancels the request. After claim the caller joins completion. */
+int nv_rs_gp104_client_call(struct nv_rs_pci *pci, int (*run)(void *), void *arg);
+bool nv_rs_gp104_client_on_worker(struct nv_rs_pci *pci);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);
