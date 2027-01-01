@@ -513,6 +513,9 @@ impl Backend for Mock {
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
+        if let Some(("uncertain_bind", _)) = self.fail {
+            return Err(Unavailable("uncertain_bind"));
+        }
         let pairs: Vec<String> = bindings
             .iter()
             .map(|(id, va)| format!("{id}@{va:x}"))
@@ -2215,6 +2218,26 @@ fn replacement_gpu_on_a_reused_minor_does_not_share_the_old_parent_slot() {
     assert_eq!(mock.gpu_slots.slot(&UUID_B), Some(1));
     assert_eq!(new.release(&mut mock), Ok(()));
     assert_eq!(mock.gpu_slots.slot(&UUID_B), None);
+}
+
+#[test]
+fn uncertain_publication_keeps_the_tree_even_before_channel_insertion() {
+    let (mut file, mut mock) = ready();
+    mock.fail = Some(("uncertain_bind", status::INVALID_STATE));
+    let cmd = ioctl::UVM_REGISTER_CHANNEL;
+    let mut block = vec![0u8; ioctl::route_of(cmd).unwrap().size];
+    block[..16].copy_from_slice(&UUID_A);
+    put32(&mut block, 0x14, 0xc1d0_0001);
+    put32(&mut block, 0x18, 0x84);
+    assert_eq!(file.ioctl(&ENV, &mut mock, cmd, &mut block, MmTarget::NotUvm),
+        Err(Unavailable("uncertain_bind")));
+    assert_eq!(mock.instance_table, [(0x101, 0x9084)]);
+    assert!(mock.taken().iter().any(|e| e == "hold_gpu_va_space 101"));
+    mock.fail = None;
+    assert_eq!(file.release(&mut mock), Ok(()));
+    let log = mock.taken();
+    assert!(log.iter().any(|e| e == "keep_gpu_va_space 101"), "{log:?}");
+    assert!(!log.iter().any(|e| e == "release_channel 9084"));
 }
 
 /// uvm_register_channel: the channel enters the fault handler's instance table only once its

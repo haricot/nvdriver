@@ -3543,12 +3543,12 @@ fn gp104_gr_descriptors(
     out: &mut ChannelInfo,
     token: u64,
     group: u32,
-    spans: [(u64, u64); 8],
+    spans: &[(u64, u64); 8],
 ) {
     out.token = token;
     out.runlist_id = 0;
     out.tsg = Some(group);
-    for (i, (descriptor, size)) in spans.into_iter().enumerate() {
+    for (i, &(descriptor, size)) in spans.iter().enumerate() {
         out.resources[i] = ChannelResource {
             id: GP104_GR_IDS[i],
             descriptor,
@@ -4340,6 +4340,7 @@ impl Backend for KernelUvmBackend {
         Err(Unavailable("use retain_channel_into"))
     }
 
+    #[inline(never)]
     fn retain_channel_into(
         &mut self,
         gpu_va_space: u64,
@@ -4372,18 +4373,19 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::INVALID_STATE);
             };
             let token = (u64::from(channel.client) << 32) | u64::from(channel.object);
+            let mut spans = [(0, 0); 8];
             let held = unsafe {
                 rmapi_node::gp104_gr_resources(
                     false, channel.client, channel.object, token, gpu_va_space, tree.gpu_id,
-                    tree.rm_space_id, (tree.root_phys, !tree.root_vid()),
+                    tree.rm_space_id, (tree.root_phys, !tree.root_vid()), &mut spans,
                 )
             };
-            let (group, spans) = match held {
-                Ok(pair) => pair,
+            let group = match held {
+                Ok(group) => group,
                 Err(st) => return Ok(st),
             };
             tree.gp104_client_gr = true;
-            gp104_gr_descriptors(out, token, group, spans);
+            gp104_gr_descriptors(out, token, group, &spans);
             return Ok(status::OK);
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
@@ -4540,16 +4542,16 @@ impl Backend for KernelUvmBackend {
             if let Err(st) = tree.ensure_ready() {
                 return Ok(st);
             }
+            let mut spans = [(0, 0); 8];
             let held = unsafe {
                 rmapi_node::gp104_gr_resources(
                     true, client, handle, channel, token, tree.gpu_id,
-                    tree.rm_space_id, (tree.root_phys, !tree.root_vid()),
+                    tree.rm_space_id, (tree.root_phys, !tree.root_vid()), &mut spans,
                 )
             };
-            let (_, spans) = match held {
-                Ok(pair) => pair,
-                Err(st) => return Ok(st),
-            };
+            if let Err(st) = held {
+                return Ok(st);
+            }
             if let Err(st) = verify_gp104_bindings(tree, resources, &spans) {
                 return Ok(st);
             }
@@ -12144,7 +12146,7 @@ mod tests {
             ((1 << 63) | 0x4_0000_0000, 0x10000),
             (globals + 0x443000, 0x80000), (globals + 0x4c3000, 0x80000),
         ];
-        gp104_gr_descriptors(&mut info, 42, 7, spans);
+        gp104_gr_descriptors(&mut info, 42, 7, &spans);
         assert_eq!((info.token, info.runlist_id, info.tsg, info.resource_count), (42, 0, Some(7), 8));
         let va = 0x4_001e_0000;
         let mut addr = va;

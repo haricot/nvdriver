@@ -187,6 +187,7 @@ impl LiveEngine {
             return Some(status::INVALID_CHANNEL);
         };
         if table.uvm_pinned_tree(token) != Some(tree)
+            || table.uvm_pinned_instance(token) != Some((self.gpu_id, ch.instance.address, false))
             || ch.gpu != self.gpu_id
             || !ch.pascal_bar1_userd
             || ch.context_bound
@@ -257,8 +258,21 @@ impl LiveEngine {
             return Some(status::OK);
         }
         self.publish_wfi(m, 0).ok()?;
-        self.client_members.as_mut_slice()[index].wfi = 0;
+        self.forget_wfi(index);
         Some(result.err().unwrap_or(status::INVALID_STATE))
+    }
+
+    fn forget_wfi(&mut self, index: usize) {
+        let m = &mut self.client_members.as_mut_slice()[index];
+        m.wfi = 0;
+        let image = m.image;
+        if !self
+            .client_members
+            .iter()
+            .any(|other| other.image == image && other.wfi != 0)
+        {
+            self.client_images.as_mut_slice()[image].layout = None;
+        }
     }
 
     #[inline(never)]
@@ -268,33 +282,45 @@ impl LiveEngine {
         client: u32,
         handle: u32,
     ) -> bool {
-        let Some(ch) = table.channel(client, handle) else {
+        let token = (u64::from(client) << 32) | u64::from(handle);
+        let Some((gpu, instance, retired)) = table.uvm_pinned_instance(token) else {
             return false;
         };
         let Some(idx) = self
             .client_members
             .iter()
-            .position(|m| m.channel == ch.id && m.instance == ch.instance.address)
+            .position(|m| m.instance == instance)
         else {
             return false;
         };
         let m = self.client_members.as_slice()[idx];
-        let token = (u64::from(client) << 32) | u64::from(handle);
-        if table.uvm_pinned_tree(token).is_none()
-            || ch.gpu != self.gpu_id
-            || ch.bound
-            || ch.enabled
-            || ch.enable_staged
-            || ch.on_runlist
-            || ch.runlist_removal_state != 0
-            || !ch.context_bound
+        if gpu != self.gpu_id
             || m.wfi == 0
-            || self.wfi_pair(m) != Some(Self::wfi_words(m.wfi))
-            || self.publish_wfi(m, 0).is_err()
+            || self.client_images.as_slice()[m.image].client != client
         {
             return false;
         }
-        self.client_members.as_mut_slice()[idx].wfi = 0;
-        table.mark_stopped(client, handle)
+        if !retired {
+            let Some(ch) = table.channel(client, handle) else {
+                return false;
+            };
+            if ch.gpu != gpu
+                || ch.id != m.channel
+                || ch.instance.address != instance
+                || ch.bound
+                || ch.enabled
+                || ch.enable_staged
+                || ch.on_runlist
+                || ch.runlist_removal_state != 0
+                || !ch.context_bound
+            {
+                return false;
+            }
+        }
+        if self.wfi_pair(m) != Some(Self::wfi_words(m.wfi)) || self.publish_wfi(m, 0).is_err() {
+            return false;
+        }
+        self.forget_wfi(idx);
+        retired || table.mark_stopped(client, handle)
     }
 }

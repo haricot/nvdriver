@@ -482,7 +482,7 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                 let golden: std::vec::Vec<_> = (0..0xeb100u32/4).map(|w| 0x37b10000+w).collect();
                 let maps = std::vec![0x58585858u32; 0x100000/4];
                 // Synthetic backing is held by the mock for the full lifetime.
-                unsafe {
+                {
                     assert!(engine.install_gp104_template(1, [[1,2,2];4], &golden, &maps).is_err());
                     assert!(engine.install_gp104_template(0x4_0000_0000, [[2,2,2];4], &golden, &maps).is_err());
                     engine.install_gp104_template(0x4_0000_0000, [[1,2,2];4], &golden, &maps).unwrap();
@@ -537,7 +537,9 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                 });
                 let token = (u64::from(CLIENT) << 32) | u64::from(CHANNEL);
                 let retain = |engine: &LiveEngine, table: &mut gp104_private::Channels, pdb| {
-                    engine.retain_gp104_images(table, CLIENT, CHANNEL, token, 55, pdb)
+                    let mut spans = [(0, 0); 8];
+                    engine.retain_gp104_images(table, CLIENT, CHANNEL, token, 55, pdb, &mut spans)
+                        .map(|group| (group, spans))
                 };
                 for wrong in [(root, false), (root + 4096, true)] {
                     assert_eq!(retain(engine, table, wrong), Err(status::INVALID_STATE));
@@ -551,7 +553,9 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                     ((1 << 63) | 0x4_0000_0000, 0x10000),
                     (globals + 0x443000, 0x80000), (globals + 0x4c3000, 0x80000),
                 ]);
-                assert_eq!(engine.resolve_gp104_images(table, CLIENT, CHANNEL, (root, true)), Ok((id, spans)));
+                let mut resolved = [(0, 0); 8];
+                assert_eq!(engine.resolve_gp104_images(table, CLIENT, CHANNEL, (root, true), &mut resolved), Ok(id));
+                assert_eq!(resolved, spans);
                 assert_eq!(retain(engine, table, (root, true)), Err(status::INVALID_STATE));
                 assert_eq!(table.uvm_pinned_tree(token), Some(55));
                 assert_eq!(table.uvm_unpin(token), None); // distinct FFI namespace
@@ -594,10 +598,19 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                 assert!(engine.detach_gp104_client(table,CLIENT,CHANNEL));
                 m.mock.with(|io|assert_eq!(io.read64(addr+0x210),4));
                 assert!(!table.channel(CLIENT,CHANNEL).unwrap().context_bound);
+                // After the last detach the group can move. Retire the RM
+                // handle first and identify the old block through its pin.
+                let moved = bindings.map(|(id, addr)| (id, addr + 0x1000000));
+                assert_eq!(engine.promote_gp104_client(table, CLIENT, CHANNEL, 55, &moved), Some(status::OK));
+                m.mock.with(|io|assert_eq!(io.read64(addr+0x210),(va+0x1000000)|4));
                 table.object_free(pool, &linked, CLIENT, OBJECT);
                 assert!(table.object(CLIENT, OBJECT).is_none());
                 table.channel_free(pool, CLIENT, CHANNEL);
                 assert!(table.channel(CLIENT, CHANNEL).is_none());
+                let engine = pool.by_gpu_mut(request.gpu).unwrap();
+                assert_eq!(table.uvm_pinned_instance(token), Some((request.gpu, addr, true)));
+                assert!(engine.detach_gp104_client(table, CLIENT, CHANNEL));
+                m.mock.with(|io|assert_eq!(io.read64(addr+0x210),4));
                 assert!(table.channels.iter().all(Option::is_none));
             });
         }

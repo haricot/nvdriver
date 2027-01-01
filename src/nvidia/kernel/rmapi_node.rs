@@ -2706,7 +2706,8 @@ pub(crate) unsafe fn gp104_gr_resources(
     gpu: u32,
     space_id: u64,
     root: (u64, bool),
-) -> Result<(u32, [(u64, u64); 8]), nv_rs_abi::NvStatus> {
+    out: &mut [(u64,u64);8],
+) -> Result<u32, nv_rs_abi::NvStatus> {
     use nv_rs_core::rmapi::status;
     unsafe {
         let node = RMAPI_NODE_PTR.as_mut().ok_or(status::INVALID_STATE)?;
@@ -2725,9 +2726,9 @@ pub(crate) unsafe fn gp104_gr_resources(
             if node.classes.channels.uvm_pinned_tree(token) != Some(tree) {
                 return Err(status::INVALID_STATE);
             }
-            return eng.resolve_gp104_images(&node.classes.channels, client, handle, root);
+            return eng.resolve_gp104_images(&node.classes.channels, client, handle, root, out);
         }
-        eng.retain_gp104_images(&mut node.classes.channels, client, handle, token, tree, root)
+        eng.retain_gp104_images(&mut node.classes.channels, client, handle, token, tree, root, out)
     }
 }
 
@@ -2947,12 +2948,9 @@ pub(crate) unsafe fn stop_channel_context(
         }
         let node = &mut *ptr;
         let token = (u64::from(client) << 32) | u64::from(handle);
-        if node.classes.channels.uvm_pinned_tree(token).is_some() {
-            let Some(info) = node.classes.channels.channel_info(client, handle) else {
-                return ChannelStop::Unconfirmed;
-            };
+        if let Some((gpu, _, _)) = node.classes.channels.uvm_pinned_instance(token) {
             let pool = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let detached = pool.gp104_client_engine_mut(info.gpu).is_some_and(|eng| {
+            let detached = pool.gp104_client_engine_mut(gpu).is_some_and(|eng| {
                 eng.detach_gp104_client(&mut node.classes.channels, client, handle)
             });
             return if detached { ChannelStop::Stopped } else { ChannelStop::Unconfirmed };

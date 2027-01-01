@@ -2339,6 +2339,16 @@ impl<A: RmAlloc> Table<A> {
         self.uvm_pins.iter().flatten().find(|p| p.retained == retained && p.tree.is_some())?.tree
     }
 
+    /// Native UVM identity outlives RM_FREE. Never infer the instance from
+    /// a numeric channel handle which may already have been reused.
+    pub fn uvm_pinned_instance(&self, retained: u64) -> Option<(u32, u64, bool)> {
+        let pin = self.uvm_pins.iter().flatten()
+            .find(|p| p.retained == retained && p.tree.is_some())?;
+        let deferred = self.deferred_instances.iter().flatten()
+            .find(|d| d.gpu == pin.gpu && d.instance.address == pin.address)?;
+        Some((pin.gpu, pin.address, deferred.retired))
+    }
+
     /// Pins the instance block of channel `(client, handle)` for UVM retain `retained`.
     /// An unknown channel needs no pin (UVM then gets instance 0). Reserves the deferred
     /// release record up front so retirement while pinned cannot lose the block on OOM.

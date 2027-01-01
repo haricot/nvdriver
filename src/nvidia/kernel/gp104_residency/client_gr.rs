@@ -281,8 +281,9 @@ impl LiveEngine {
         token: u64,
         tree: u64,
         root: (u64, bool),
-    ) -> Result<(u32, [(u64, u64); 8]), NvStatus> {
-        let result = self.resolve_gp104_images(table, client, handle, root)?;
+        out: &mut [(u64, u64); 8],
+    ) -> Result<u32, NvStatus> {
+        let result = self.resolve_gp104_images(table, client, handle, root, out)?;
         let st = table.uvm_pin_unique(tree, token, client, handle);
         if st != status::OK {
             return Err(st);
@@ -297,7 +298,8 @@ impl LiveEngine {
         client: u32,
         handle: u32,
         root: (u64, bool),
-    ) -> Result<(u32, [(u64, u64); 8]), NvStatus> {
+        out: &mut [(u64, u64); 8],
+    ) -> Result<u32, NvStatus> {
         let info = table
             .channel_info(client, handle)
             .ok_or(status::INVALID_CHANNEL)?;
@@ -334,12 +336,10 @@ impl LiveEngine {
         let source = self.gp104_source.as_ref().ok_or(status::NOT_SUPPORTED)?;
         let [bundle, pool, attrib, event, restricted, full] =
             self.bank_for(*image)?.spans(source.event_dma);
-        Ok((
-            info.group_id,
-            [
-                spans[0], spans[1], bundle, pool, attrib, event, restricted, full,
-            ],
-        ))
+        *out = [
+            spans[0], spans[1], bundle, pool, attrib, event, restricted, full,
+        ];
+        Ok(info.group_id)
     }
 }
 
@@ -411,6 +411,10 @@ impl LiveEngine {
         let base = match self.client_globals {
             Some(bank) => {
                 if !self.valid_bank(bank, bytes) {
+                    return Err(status::INVALID_STATE);
+                }
+                // EVENT belongs to the original owner until it retires the source.
+                if self.gp104_source.is_some() && !bank.same_space(obj.client, obj.space, root) {
                     return Err(status::INVALID_STATE);
                 }
                 if self.client_gr_busy() {

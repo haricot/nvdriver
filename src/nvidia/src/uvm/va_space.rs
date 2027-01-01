@@ -2837,25 +2837,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if count > 0 && range_invalid(base, length, PAGE_SIZE) {
             result = status::INVALID_ADDRESS;
         }
-        // get_rm_channel_resources: page-size alignment and rounding, then descending
-        // alignment. The module sorts with the kernel's sort(); the order it leaves equal
-        // alignments in is not reproduced here (insertion sort), which only decides which
-        // VA inside the caller's window a buffer receives.
         let resources = &mut info.resources[..count];
-        for resource in resources.iter_mut() {
-            resource.alignment = resource.alignment.max(resource.page_size);
-            if resource.page_size != 0 {
-                resource.size = resource.size.div_ceil(resource.page_size) * resource.page_size;
-            }
-        }
-        for sorted in 1..count {
-            let mut position = sorted;
-            while position > 0 && resources[position - 1].alignment < resources[position].alignment
-            {
-                resources.swap(position - 1, position);
-                position -= 1;
-            }
-        }
+        Self::order_channel_resources(resources);
         // uvm_register_channel_under_write.
         if result == status::OK
             && self
@@ -2905,7 +2888,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         if result == status::OK {
-            result = Self::map_and_bind_channel(
+            result = match Self::map_and_bind_channel(
                 backend,
                 token,
                 &rm,
@@ -2913,7 +2896,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 &channel.ranges[..count],
                 &mut mappings[..count],
                 &mut added,
-            )?;
+            ) {
+                Ok(st) => st,
+                Err(err) => {
+                    // After instance insertion the binding may have been
+                    // published. Do not lose the lifetime of an untracked
+                    // channel when there was no definitive bind response.
+                    if added {
+                        self.hold_unstopped(backend, gpu.id)?;
+                    }
+                    return Err(err);
+                }
+            };
         }
         if let (true, Some(slot)) = (result == status::OK, slot) {
             self.channels[slot] = Some(Channel {
@@ -2939,6 +2933,28 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.release_channel_ranges(backend, &channel, &mappings[..channel.resource_count])?;
         backend.release_channel(info.token)?;
         Ok(result)
+    }
+
+    #[inline(never)]
+    fn order_channel_resources(resources: &mut [ChannelResource]) {
+        // get_rm_channel_resources: page-size alignment and rounding, then descending
+        // alignment. The module sorts with the kernel's sort(); the order it leaves equal
+        // alignments in is not reproduced here (insertion sort), which only decides which
+        // VA inside the caller's window a buffer receives.
+        for resource in resources.iter_mut() {
+            resource.alignment = resource.alignment.max(resource.page_size);
+            if resource.page_size != 0 {
+                resource.size = resource.size.div_ceil(resource.page_size) * resource.page_size;
+            }
+        }
+        for sorted in 1..resources.len() {
+            let mut position = sorted;
+            while position > 0 && resources[position - 1].alignment < resources[position].alignment
+            {
+                resources.swap(position - 1, position);
+                position -= 1;
+            }
+        }
     }
 
     /// Out-of-line helper keeping `bindings` off `register_channel`'s stack frame.
