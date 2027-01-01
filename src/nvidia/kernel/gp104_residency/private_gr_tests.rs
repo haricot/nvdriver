@@ -558,14 +558,12 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                 assert_eq!(table.uvm_pinned_tree(token), Some(55));
                 let va = 0x2_0520_0000;
                 let mut next = va;
-                let bindings = [0,2,3,4,5,9,10,11].map({
-                    let mut index = 0;
-                    |id| {
-                        let this = (id,next);
-                        next += spans[index].1;
-                        index += 1;
-                        this
-                    }
+                let mut index = 0;
+                let bindings = [0, 2, 3, 4, 5, 9, 10, 11].map(|id| {
+                    let this = (id, next);
+                    next += spans[index].1;
+                    index += 1;
+                    this
                 });
                 assert_eq!(next, va+0x640000);
                 assert_eq!(engine.promote_gp104_client(table,CLIENT,CHANNEL,56,&bindings),Some(status::INVALID_STATE));
