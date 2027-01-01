@@ -2710,7 +2710,7 @@ pub(crate) unsafe fn gp104_ce_resources(
         let st=nv_rs_core::uvm::va_space::verify_channel_va_space(
             Some((gpu,space_id)),(ch.gpu,node.classes.space_id_of(client,ch.space)));
         if st!=status::OK {return Some(Err(st));}
-        if gpu!=ch.gpu || node.classes.memory.video_held(gpu) || ch.runlist!=5 {
+        if gpu!=ch.gpu || node.classes.memory.video_held(gpu) || !matches!(ch.runlist, 5 | 6) {
             return Some(Err(status::INVALID_STATE));
         }
         Some(eng.retain_client_ce(&mut node.classes.channels,client,handle,tree,root,bind))

@@ -4366,7 +4366,7 @@ impl Backend for KernelUvmBackend {
             // (`add_user_channel`)
             return Ok(NvStatus(st));
         }
-        // nvUvmInterfaceRetainChannel. CE2 has no GR context to map.
+        // nvUvmInterfaceRetainChannel. CE2 and CE3 have no GR context to map.
         if let Some(tree) = find_tree(gpu_va_space)
             && let Some(ce) = unsafe {
                 rmapi_node::gp104_ce_resources(false,channel.client,channel.object,

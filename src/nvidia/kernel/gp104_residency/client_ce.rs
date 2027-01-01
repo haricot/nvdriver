@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// GP104 CE2 uses independent one-channel TSGs. The eight GR channels
+// GP104 CE2 and CE3 use independent one-channel TSGs. The eight GR channels
 // retain their WFI images, list and DMA loan throughout these changes.
-use nv_rs_core::rmapi::channel::{Gp104CeSlot, Table as ClientTable};
+use nv_rs_core::rmapi::channel::{gp104_ce_route, Gp104CeSlot, Table as ClientTable};
 use nv_rs_core::rmapi::slab::RmAlloc as ClientAlloc;
 
 #[derive(Clone, Copy, Default)]
@@ -19,7 +19,7 @@ struct CePin {
 // One changed TSG per command. Use the same 8-byte Pascal encoders as
 // the submission path, and always encode the entire surviving list.
 #[inline(never)]
-fn ce_words(slots: &[Gp104CeSlot; 4], mask: u8, out: &mut [u32; 16]) -> Result<(), i32> {
+fn ce_words(base_id: u32, slots: &[Gp104CeSlot; 4], mask: u8, out: &mut [u32; 16]) -> Result<(), i32> {
     use nv_rs_core::rmapi::{channel::Instance, channel_image};
     if mask & !15 != 0 {
         return Err(-22);
@@ -31,7 +31,7 @@ fn ce_words(slots: &[Gp104CeSlot; 4], mask: u8, out: &mut [u32; 16]) -> Result<(
         }
         let scale = ((s.header[0] >> 16) & 15) as u8;
         let timeout = (s.header[0] >> 24) as u8;
-        if s.id != 8 + i as u32
+        if s.id != base_id + i as u32
             || s.instance == 0
             || !s.instance.is_multiple_of(PAGE)
             || s.header != channel_image::runlist_header(timeout, scale, 1, s.group)
@@ -62,7 +62,7 @@ fn ce_words(slots: &[Gp104CeSlot; 4], mask: u8, out: &mut [u32; 16]) -> Result<(
 // A provider belongs to this powered source generation, never a caller
 // or a userspace argument. It must observe each step before acknowledging.
 // A false result after entry holds all pins until the owner is retired.
-type CePort = fn(&LiveEngine, CeStep, u8, u8, &[u32; 16], &[u32; 16]) -> bool;
+type CePort = fn(&mut LiveEngine, CeStep, u32, u8, u8, &[u32; 16], &[u32; 16]) -> bool;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum CeStep {
@@ -120,6 +120,7 @@ impl LiveEngine {
         let info = table.channel_info(client, handle).ok_or(bad)?;
         let g = table.gp104_ce_group(client, handle).ok_or(bad)?;
         let (group, generation) = (g.id, g.unique_id);
+        let (_, list, ce) = gp104_ce_route(info.id).ok_or(bad)?;
         if info.context_bound
             || self.gpu_id != info.gpu
             || self.pt_quiescence_unconfirmed()
@@ -139,7 +140,8 @@ impl LiveEngine {
                 .client_members
                 .iter()
                 .any(|m| m.instance == info.instance.address)
-            || self.engine_runlist(info.gpu, 11) != Some(5)
+            || info.runlist != list
+            || self.engine_runlist(info.gpu, 9 + ce) != Some(list)
         {
             return Err(bad);
         }
@@ -159,7 +161,7 @@ impl LiveEngine {
         {
             return Err(bad);
         }
-        let idx = info.id.checked_sub(8).filter(|i| *i < 4).ok_or(bad)? as usize;
+        let idx = (info.id - 8) as usize;
         if source.ce_mask & (1 << idx) != 0 {
             return Err(bad);
         }
@@ -179,7 +181,7 @@ impl LiveEngine {
             }
             pin.bound = true;
         } else {
-            while source.ce.0.len() < 4 {
+            while source.ce.0.len() < 8 {
                 source
                     .ce
                     .0
@@ -229,7 +231,7 @@ impl LiveEngine {
             };
             if ch.instance.address != instance
                 || ch.gpu != self.gpu_id
-                || ch.runlist != 5
+                || gp104_ce_route(ch.id).is_none_or(|(_, list, _)| list != ch.runlist)
                 || !table.stop_exclusive_gp104(self, client, handle)
             {
                 return false;
@@ -293,18 +295,25 @@ impl LiveEngine {
         if !self.primary_running(primary)
             || (before | after) > 15
             || (before ^ after).count_ones() != 1
-            || self.engine_runlist(primary.gpu, 11) != Some(5)
         {
             return status::INVALID_STATE;
         }
         let Some(source) = self.gp104_source.as_ref() else {
             return status::INVALID_STATE;
         };
-        if source.ce_mask != before || source.ce.0.len() != 4 {
+        // The changed channel selects one bank. Do not let a caller reinterpret
+        // the other bank's pin or change its publication on a local update.
+        let changed = (before ^ after).trailing_zeros() as usize;
+        let Some((base_id, list, ce)) = gp104_ce_route(slots[changed].id) else {
+            return status::INVALID_STATE;
+        };
+        let offset = (base_id - 8) as usize;
+        let shift = offset as u32;
+        if (source.ce_mask >> shift) & 15 != before || source.ce.0.len() != 8 {
             return status::INVALID_STATE;
         }
         for (i, s) in slots.iter().enumerate() {
-            let pin = source.ce.0.as_slice()[i];
+            let pin = source.ce.0.as_slice()[offset + i];
             if (before | after) & (1 << i) == 0 {
                 if s.token != 0 || s.instance != 0 {
                     return status::INVALID_STATE;
@@ -324,23 +333,27 @@ impl LiveEngine {
         }
         let mut old = [0; 16];
         let mut new = [0; 16];
-        if ce_words(slots, before, &mut old).is_err() || ce_words(slots, after, &mut new).is_err() {
+        if ce_words(base_id, slots, before, &mut old).is_err() || ce_words(base_id, slots, after, &mut new).is_err() {
             return status::INVALID_STATE;
         }
         let Some(port) = source.ce_port else {
             // No list-specific grant. Nothing has been submitted.
             return status::NOT_SUPPORTED;
         };
+        if self.engine_runlist(primary.gpu, 9 + ce) != Some(list) {
+            return status::INVALID_STATE;
+        }
         if !ce_transaction(before, after, |step| {
-            port(self, step, before, after, &old, &new)
+            port(self, step, list, before, after, &old, &new)
         }) {
             return self.abort_client_submission();
         }
         let Some(source) = self.gp104_source.as_mut() else {
             return status::INVALID_STATE;
         };
-        source.ce_mask = after;
-        for (i, pin) in source.ce.0.as_mut_slice().iter_mut().enumerate() {
+        source.ce_mask = (source.ce_mask & !(15 << shift)) | (after << shift);
+        let bank = &mut source.ce.0.as_mut_slice()[offset..offset + 4];
+        for (i, pin) in bank.iter_mut().enumerate() {
             pin.header = if after & (1 << i) != 0 {
                 slots[i].header[0]
             } else {
@@ -377,7 +390,7 @@ mod gp104_client_ce_tests {
         }).unwrap();
         let mut ce = AutoKernelVec::new();
         let mut slots = [Gp104CeSlot::default(); 4];
-        for i in 0..4 {
+        for i in 0..8 {
             let pin = CePin {
                 token: 20 + i, tree: 7, instance: (30 + i) * PAGE,
                 generation: 2 + i as u32, group: 1 + i as u32, bound: i == 0, header: 0,
@@ -400,11 +413,11 @@ mod gp104_client_ce_tests {
         assert_eq!(e.transition_client_ce(&group, &slots, 0, 1), status::NOT_SUPPORTED);
         assert!(e.primary_running(&group));
         e.gp104_source.as_mut().unwrap().ce_port =
-            Some(|_, step, _, _, _, _| step != CeStep::Confirm);
+            Some(|_, step, _, _, _, _, _| step != CeStep::Confirm);
         assert_eq!(e.transition_client_ce(&group, &slots, 0, 1), status::INVALID_STATE);
         let s = e.gp104_source.as_mut().unwrap();
         assert!(s.state == GroupState::Unconfirmed && s.ce_mask == 0);
-        s.ce_port = Some(|_, _, _, _, _, _| panic!("retry after lost confirmation"));
+        s.ce_port = Some(|_, _, _, _, _, _, _| panic!("retry after lost confirmation"));
         assert!(!e.release_client_ce(21, 7));
         assert!(e.is_ce_pin(20, 30 * PAGE) && e.is_ce_pin(21, 31 * PAGE));
         assert_eq!(e.transition_client_ce(&group, &slots, 0, 1), status::INVALID_STATE);
@@ -458,7 +471,7 @@ mod gp104_client_ce_tests {
         }
         for mask in 0u8..16 {
             let mut out = [0; 16];
-            ce_words(&slots, mask, &mut out).unwrap();
+            ce_words(8, &slots, mask, &mut out).unwrap();
             let mut n = 0;
             for i in 0..4 {
                 if mask & (1 << i) == 0 {
@@ -469,9 +482,24 @@ mod gp104_client_ce_tests {
             }
             assert!(out[n..].iter().all(|v| *v == 0));
         }
+        let mut ce3 = slots;
+        for s in &mut ce3 {
+            s.id += 4;
+            s.group += 4;
+            s.header = nv_rs_core::rmapi::channel_image::runlist_header(128, 3, 1, s.group);
+            s.instance -= 12 * PAGE;
+        }
+        let mut image = [0;16];
+        ce_words(12, &ce3, 15, &mut image).unwrap();
+        for (i, row) in image.chunks_exact(4).enumerate() {
+            let i = i as u32;
+            assert_eq!(row, [0x0600e005 + i, 0, 12 + i, 0x19b6 - i * 3]);
+        }
+        assert!(ce_words(8, &ce3, 1, &mut image).is_err());
+        assert!(ce_words(12, &slots, 1, &mut image).is_err());
         slots[3].header[1] = 8;
-        assert!(ce_words(&slots, 8, &mut [0; 16]).is_err());
+        assert!(ce_words(8, &slots, 8, &mut [0; 16]).is_err());
         slots[0].instance += 1;
-        assert!(ce_words(&slots, 1, &mut [0; 16]).is_err());
+        assert!(ce_words(8, &slots, 1, &mut [0; 16]).is_err());
     }
 }
