@@ -257,11 +257,14 @@ impl LiveEngine {
         self.client_globals = None;
         self.client_images.clear_and_free();
         self.client_members.clear_and_free();
-        if let Some(mut source) = self.gp104_source.take() {
+        // Wipe in place. Moving the eight CE pins onto the stack with
+        // Option::take emits an out-of-line memcpy in the kernel build.
+        if let Some(source) = self.gp104_source.as_mut() {
             for word in source.words.0.as_mut_slice() {
                 *word = core::hint::black_box(0);
             }
         }
+        self.gp104_source = None;
         Ok(())
     }
 }
