@@ -204,3 +204,61 @@ fn gp104_client_ce_no_release_on_live_pbdma_or_failed_confirmation() {
         mock.with(|io| assert!(io.ccsr_unbinds.is_empty()));
     }
 }
+
+#[test]
+fn gp104_client_poll_owns_only_live_lists() {
+    let (mock, mut e, group) = combined();
+    let gpu = e.gpu_id;
+    assert_eq!(
+        e.gp104_client_interrupts(gpu + 1, u32::MAX),
+        status::INVALID_STATE
+    );
+    assert_eq!(e.gp104_client_interrupts(gpu, 1), status::NOT_SUPPORTED);
+    assert_eq!(e.gp104_client_interrupts(gpu, u32::MAX), status::OK);
+    for lane in [0, 1] {
+        for (a, b) in [(0, 1), (1, 3), (3, 7), (7, 15)] {
+            assert_eq!(change(&mut e, &group, lane, a, b), status::OK);
+        }
+    }
+    for list in [0, 5, 6] {
+        mock.with(|io| {
+            io.plain_regs.insert(0x2100, 0x40000000);
+            io.plain_regs.insert(0x2a00, 1 << list);
+        });
+        assert_eq!(e.gp104_client_interrupts(gpu, u32::MAX), status::OK);
+        mock.with(|io| assert_eq!(io.plain_regs[&0x2a00], 0));
+        assert_eq!(e.used_runlists, 0x61);
+    }
+}
+
+#[test]
+fn gp104_client_poll_keeps_foreign_or_faulted_sources() {
+    for (reg, word) in [
+        (0, u32::MAX),
+        (0x100, 0xbad00001),
+        (0x100, 0x200),
+        (0x400100, 16),
+        (0x40108, 1),
+        (0x2100, 1),
+        (0x2a00, 32),
+        (0x2a00, 33),
+    ] {
+        let (mock, mut e, group) = combined();
+        mock.with(|io| {
+            if reg == 0x2a00 {
+                io.plain_regs.insert(0x2100, 0x40000000);
+            }
+            io.plain_regs.insert(reg, word);
+        });
+        assert_eq!(
+            e.gp104_client_interrupts(e.gpu_id, u32::MAX),
+            status::INVALID_STATE
+        );
+        mock.with(|io| {
+            assert_eq!(io.plain_regs[&reg], word);
+            assert!(io.ccsr_unbinds.is_empty());
+        });
+        assert!(!e.primary_running(&group));
+        assert!(!e.group_quiet());
+    }
+}

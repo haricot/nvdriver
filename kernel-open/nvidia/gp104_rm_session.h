@@ -106,11 +106,13 @@ static inline bool gp104_session_top(bool control, u32 escape, const u8 *top)
         case 0x2080122b: return bytes == 24;
         case 0x20801303: return bytes == 1028;
         case 0x20801701: return bytes == 16;
+        case 0x20801702: return bytes == 4;
         case 0x20801801: return bytes == 16;
         case 0x20801803: return bytes == 200;
         case 0x20801823: return bytes == 420;
         case 0x2080182a: return bytes == 112;
         case 0x2080182b: return bytes == 28;
+        case 0x2080200a: return bytes == 8;
         case 0x2080220c: return bytes == 0;
         case 0x20802210: return bytes == 0;
         case 0x20802a0a: return bytes == 136;

@@ -71,7 +71,7 @@ impl LiveEngine {
             })
     }
 
-    pub(super) fn client_transport_failed(&mut self) {
+    pub(crate) fn client_transport_failed(&mut self) {
         if let Some(source) = self.gp104_source.as_mut() {
             source.state = GroupState::Unconfirmed;
         }
@@ -314,6 +314,8 @@ fn client_master(e: &LiveEngine, start: bool) -> Result<(), i32> {
 
 include!("client_ce.rs");
 include!("client_power_ce.rs");
+#[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
+include!("client_irq.rs");
 #[cfg(all(not(nv_rs_edu_guest), any(not(test), feature = "host")))]
 mod ce_hw {
     include!("client_ce_hw.rs");

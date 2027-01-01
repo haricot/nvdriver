@@ -127,6 +127,18 @@ int main(int argc, char **argv) {
     assert(!gp104_session_enabled());
     profile=true;
     assert(gp104_session_enabled());
+    for (u32 i=0; i<2; ++i) {
+        u32 top[8]={0,0,i ? 0x2080200a : 0x20801702,0,0,0,i ? 8 : 4,0};
+        assert(gp104_session_top(true,0x2a,(u8 *)top));
+        assert(!gp104_session_top(false,0x2a,(u8 *)top));
+        top[3]=4;
+        assert(!gp104_session_top(true,0x2a,(u8 *)top));
+        top[3]=0;
+        top[6]--;
+        assert(!gp104_session_top(true,0x2a,(u8 *)top));
+        top[6]+=2;
+        assert(!gp104_session_top(true,0x2a,(u8 *)top));
+    }
     assert(!gp104_session_wire(true,0xc9,4));
     assert(!gp104_session_wire(false,0xd6,8));
     assert(!gp104_session_wire(false,0xd5,8));
@@ -239,11 +251,9 @@ class Session(unittest.TestCase):
                         x=json.loads(line)
                         node={'/dev/nvidiactl':1,'/dev/nvidia0':0,'/dev/nvidia-rs-uvm':2}[x['dev']]
                         raw=bytes.fromhex(x['in'])
-                        denied = (node == 1 and x['request'] == '0xc020462a' and
-                                  int.from_bytes(raw[8:12], 'little') in (0x20801702, 0x2080200a))
-                        if denied:
-                            self.assertEqual((x['rc'], x['errno']), (-1, 95))
-                        buf.extend(struct.pack('<IIII',node,int(x['request'],16),len(raw),denied))
+                        # Check wire admission, not the result of the old driver
+                        # or of the subsequent RM command.
+                        buf.extend(struct.pack('<IIII',node,int(x['request'],16),len(raw),0))
                         buf.extend(raw)
                         n+=1
                     self.assertGreater(n,277)

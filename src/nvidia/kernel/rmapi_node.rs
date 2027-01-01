@@ -6314,6 +6314,67 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    if unsafe { gp104_poll_application(gpu_id, None) }.is_some() {
+        return;
+    }
+    unsafe { service_generic_interrupts(gpu_id) }
+}
+
+// Called under nv_rs_rmapi_lock after RM dispatch, or by the deferred
+// poller under the same lock. Never let a failed loan fall through to
+// the generic IRQ path, which also clears non-client fault sources.
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+#[inline(never)]
+unsafe fn gp104_poll_application(gpu: u32, params: Option<&[u8]>) -> Option<NvStatus> {
+    use crate::rmapi_engine as hw;
+    use nv_rs_core::rmapi::status;
+    unsafe extern "C" {
+        fn nv_rs_gp104_session_requested() -> bool;
+    }
+    // SAFETY: immutable opt-in parameter, independent of user input.
+    if !unsafe { nv_rs_gp104_session_requested() } {
+        return None;
+    }
+    let mask = match params {
+        None => u32::MAX, // deferred worker
+        Some(p) if p.len() == 4 => nv_rs_core::le::idx::u32(p, 0),
+        _ => return Some(status::INVALID_ARGUMENT),
+    };
+    if gpu == 0 {
+        return Some(status::INVALID_STATE);
+    }
+    let irq = hw::lookup_live_irq_handle(gpu);
+    // SAFETY: IRQ publication and removal are serialized with the RM
+    // lock. Quiesce before creating the unique engine reference.
+    if !irq.is_null() && unsafe { hw::quiesce_irq_handle(irq) } != 0 {
+        return Some(status::INVALID_STATE);
+    }
+    let result = unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).gp104_client_engine_mut(gpu) }
+        .map_or(status::INVALID_STATE, |e| e.gp104_client_interrupts(gpu, mask));
+    if !irq.is_null() {
+        // SAFETY: no engine borrow survives the worker join.
+        let error = unsafe { hw::rearm_irq_handle(irq) };
+        if error != 0 {
+            let pool = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+            if let Some(e) = pool.gp104_client_engine_mut(gpu) {
+                e.client_transport_failed();
+                unsafe { hw::note_irq_rearm_failure(e.pci, error) };
+            }
+            return Some(status::INVALID_STATE);
+        }
+    }
+    Some(result)
+}
+
+#[cfg(all(not(nv_rs_edu_guest), test))]
+unsafe fn gp104_poll_application(_gpu: u32, _params: Option<&[u8]>) -> Option<NvStatus> {
+    // The host unit binary has no module parameters or PCI adapter.
+    None
+}
+
+#[inline(never)]
+unsafe fn service_generic_interrupts(gpu_id: u32) {
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = gpu_id;
@@ -9300,7 +9361,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                             // Service pending PFIFO/PGRAPH interrupts only AFTER full RMAPI
                             // client/object/class/param validation succeeded in `execute_full`,
                             // quiescing any live IRQ handle so polling never aliases the IRQ thread.
-                            nv_rs_rmapi_service_interrupts_for_gpu(gid);
+                            let p = block(params, params_length);
+                            if let Some(poll) = gp104_poll_application(gid, Some(p)) {
+                                nv_rs_core::le::idx::put_u32(top, 28, poll.0);
+                            } else {
+                                service_generic_interrupts(gid);
+                            }
                         } else if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
                                 set_gpu_power_limit_request_mw(gid, f.power_limit_request_mw);

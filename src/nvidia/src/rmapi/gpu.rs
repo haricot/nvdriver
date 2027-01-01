@@ -13261,6 +13261,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            CMD_PERF_BOOST if self.engine.exclusive_gp104(entry.gpu_id) => {
+                gp104_client_perf_boost(params)
+            }
             CMD_PERF_BOOST => status::OK,
             CMD_DEBUG_SET_EXCEPTION_MASK => {
                 gpu.props.hwpm.sm_debugger_attached = true;
@@ -14850,6 +14853,31 @@ fn max_supported_page_size_control(params: &mut [u8], value: u64) -> NvStatus {
     }
     crate::le::idx::put_u64(params, 0, value);
     status::OK
+}
+
+// 580.178.04 _nv058209rm. GP104 fails the chip 0x3f predicate. The
+// exclusive client has no KernelPerf owner (GPU+0x2070), so the handler
+// returns before reading flags or duration and before _nv042113rm can
+// forward 0x20800a9a. Keep the RM status separate from transport errors.
+fn gp104_client_perf_boost(params: &[u8]) -> NvStatus {
+    if params.len() != 8 {
+        return status::INVALID_ARGUMENT;
+    }
+    status::NOT_SUPPORTED
+}
+
+#[cfg(test)]
+#[test]
+fn gp104_client_perf_boost_requires_kernel_perf_before_policy() {
+    let m = super::server::control_info_in(super::abi::Abi::R580, CMD_PERF_BOOST).unwrap();
+    assert_eq!((m.handler, m.param_size), (58209, 8));
+    let cuda = [0x12, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+    for request in [cuda, [0; 8], [0xff; 8]] {
+        assert_eq!(gp104_client_perf_boost(&request), NvStatus(0x56));
+    }
+    for length in [0, 7, 9] {
+        assert_eq!(gp104_client_perf_boost(&[0; 9][..length]), NvStatus(0x1f));
+    }
 }
 
 #[inline(never)]
