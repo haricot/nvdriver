@@ -79,9 +79,7 @@
 #include "acpi_power_adapter.h"
 #include "dmabuf_p2p.h"
 #include "gpu_owner.h"
-#ifdef NV_RS_GP104_CLIENT_OFFLINE
 #include "gp104_rm_session.h"
-#endif
 #include "gp104_rm_attach.h"
 #include "ioctl_policy.h"
 #include "nv_rs_wq.h"
@@ -1317,6 +1315,20 @@ extern void nv_rs_sysmem_pool_release_storage(void);
  * Enable for standalone desktop boots and Stage 1 (stock nvidia-modeset.ko's
  * nvkms_fd_is_nvidia_chardev requires MAJOR(rdev) == 195); minor 254 stays free for modeset.
  */
+#ifdef NV_RS_GP104_SESSION
+/* Opt in at module load only. The existing diagnostic trial stays closed
+ * unless the caller also selected the dedicated external GR profile. */
+static bool gp104_rm_application;
+module_param(gp104_rm_application, bool, 0400);
+MODULE_PARM_DESC(gp104_rm_application,
+    "GP104 Max-Q private native application session, requires client GR profile 133");
+
+bool nv_rs_gp104_session_requested(void)
+{
+    return gp104_rm_application;
+}
+#endif
+
 static bool compat_chardev_major;
 module_param(compat_chardev_major, bool, 0444);
 MODULE_PARM_DESC(compat_chardev_major,
@@ -10587,7 +10599,7 @@ static noinline int gp104_rm_trial_stop_locked(struct nv_rs_rmapi_gpu_node *node
 }
 
 #ifdef NV_RS_GP104_SESSION
-/* Offline application admission. All file types participate, including
+/* Single-process application admission. All file types participate, including
  * references kept by VMAs and REGISTER_FD. No fput order is assumed.
  * The RM node mutex serializes changes. Never take that mutex under
  * mmap_lock: a live file pins the immutable PID, mm and generation. */
@@ -10950,6 +10962,16 @@ static int nv_rs_rmapi_register(struct file *file, const u8 *top, size_t size)
     if (target && target->f_op == &nv_rs_rmapi_operations)
         target_context = target->private_data;
     nv_rs_rmapi_lock_acquire();
+#ifdef NV_RS_GP104_SESSION
+    /* REGISTER_FD returns before the common locked ioctl dispatch.
+     * The owner may have changed while copying the request or taking the fd. */
+    if (gp104_session_enabled() && !nv_rs_gp104_session_current()) {
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (target)
+            fput(target);
+        return -ENODEV;
+    }
+#endif
     mutex_lock(&nv_rs_rmapi_userd_lock);
     status = nv_rs_rmapi_register_fd(context->control != NULL ||
                                      (context->userd_control && context->userd_control != target),
@@ -12077,12 +12099,15 @@ static vm_fault_t nv_rs_rmapi_userd_fault(struct vm_fault *vmf)
     vm_fault_t result = VM_FAULT_SIGBUS;
     bool found;
 
-#ifdef NV_RS_GP104_SESSION
-    if (gp104_session_enabled() && !nv_rs_gp104_session_current())
-        return VM_FAULT_SIGBUS;
-#endif
     /* Revocation marks the cookie dead under this lock, then zaps unlocked. */
     mutex_lock(&nv_rs_rmapi_userd_lock);
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled() &&
+        (vma->vm_mm != current->mm || !nv_rs_gp104_session_current())) {
+        mutex_unlock(&nv_rs_rmapi_userd_lock);
+        return VM_FAULT_SIGBUS;
+    }
+#endif
     if (vmf->pgoff == context->userd_pgoff && nv_rs_rmapi_userd_live_locked(context)) {
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         found = nv_rs_file_map_get(context->owner, &mapping);
@@ -12742,7 +12767,8 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
 
 #ifdef NV_RS_GP104_SESSION
     if (gp104_session_enabled()) {
-        if (!nv_rs_gp104_session_current() || (vma->vm_flags & VM_EXEC))
+        if (vma->vm_mm != current->mm || !nv_rs_gp104_session_current() ||
+            (vma->vm_flags & VM_EXEC))
             return -EACCES;
         nv_rs_vm_flags_set(vma, VM_DONTCOPY);
         nv_rs_vm_flags_clear(vma, VM_MAYEXEC);
@@ -12767,6 +12793,14 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     /* Take the mode and cookie together. A previously authorized mmap may
      * publish its VMA after a zap; its immutable old key then faults closed. */
     mutex_lock(&nv_rs_rmapi_userd_lock);
+#ifdef NV_RS_GP104_SESSION
+    /* mmap_lock excludes acquiring the RM mutex. Revalidate under the
+     * USERD lock after waiting, including for ordinary allocation maps. */
+    if (gp104_session_enabled() && !nv_rs_gp104_session_current()) {
+        mutex_unlock(&nv_rs_rmapi_userd_lock);
+        return -ENODEV;
+    }
+#endif
     if (context->userd_file) {
         if (!nv_rs_rmapi_userd_live_locked(context)) {
             mutex_unlock(&nv_rs_rmapi_userd_lock);
@@ -14817,6 +14851,10 @@ int nv_rs_rmapi_node_init(void)
 {
     void *state;
     int result;
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_rm_application && !gp104_session_enabled())
+        return -EINVAL;
+#endif
     if (nv_rs_rmapi_state_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_rmapi_state_size() > 8 * 1024 * 1024)
         return -EINVAL;
@@ -14932,7 +14970,7 @@ int nv_rs_rmapi_node_init(void)
         }
         kvfree(state);
     } else {
-        if (compat_chardev_major && !nv_rs_gp104_rm_runtime()) {
+        if (compat_chardev_major && (!nv_rs_gp104_rm_runtime() || gp104_session_enabled())) {
             dev_t ctl_dev = MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR);
             dev_t gpu_dev = MKDEV(NV_RS_COMPAT_MAJOR, 0);
 #if defined(NV_RS_CLASS_CREATE_NO_OWNER) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))

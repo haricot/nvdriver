@@ -21,9 +21,7 @@
 #endif
 #include "gpu_bridge.h"
 #include "gpu_owner.h"
-#ifdef NV_RS_GP104_CLIENT_OFFLINE
 #include "gp104_rm_session.h"
-#endif
 #include "dmabuf_p2p.h"
 #include "nv_rs_wq.h"
 #include "rmapi_node.h"
@@ -1018,8 +1016,15 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
             kvfree(buf);
         return -ERESTARTSYS;
     }
-    rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
-                              &diagnostic, need_rm_lock);
+#ifdef NV_RS_GP104_SESSION
+    /* A user copy or lock wait can span removal. Check the generation
+     * under both locks before handing any imported references to Rust. */
+    if (gp104_session_enabled() && !nv_rs_gp104_session_current())
+        rc = -ENODEV;
+    else
+#endif
+        rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
+                                  &diagnostic, need_rm_lock);
     /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
     log_runtime = nv_rs_runtime_engines();
     if (log_runtime)
@@ -1104,7 +1109,8 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
         return -EBADFD;
 #ifdef NV_RS_GP104_SESSION
     if (gp104_session_enabled()) {
-        if (!nv_rs_gp104_session_current() || (vma->vm_flags & VM_EXEC))
+        if (vma->vm_mm != current->mm || !nv_rs_gp104_session_current() ||
+            (vma->vm_flags & VM_EXEC))
             return -EACCES;
 #if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
         vma_flags_clear_word(&vma->flags, VM_MAYEXEC);
@@ -1124,10 +1130,15 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 #else
     vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY;
 #endif
-    vma->vm_ops = &nv_rs_uvm_vm_ops;
-
     if (mutex_lock_interruptible(&nv_rs_uvm_lock))
         return -ERESTARTSYS;
+#ifdef NV_RS_GP104_SESSION
+    if (gp104_session_enabled() && !nv_rs_gp104_session_current()) {
+        mutex_unlock(&nv_rs_uvm_lock);
+        return -ENODEV;
+    }
+#endif
+    vma->vm_ops = &nv_rs_uvm_vm_ops;
     rc = nv_rs_uvm_file_mmap(handle->state, vma, (u64)vma->vm_start,
                              (u64)vma->vm_end,
                              (u64)vma->vm_pgoff << PAGE_SHIFT,

@@ -2,14 +2,15 @@
 #ifndef NV_RS_GP104_RM_SESSION_H
 #define NV_RS_GP104_RM_SESSION_H
 
-/* Offline integration build only. This is not a module parameter. Normal
- * SD-33 builds, the EDU guest and all other profiles retain their filters. */
-#if defined(NV_RS_GP104_CLIENT_OFFLINE) && !defined(NV_RS_PCI_TEST_EDU)
+/* The native session is distinct from the SD-33 diagnostic filter.
+ * Its parameter is immutable for the lifetime of every file. */
+#ifndef NV_RS_PCI_TEST_EDU
 #define NV_RS_GP104_SESSION
 #include "pci_driver.h"
+bool nv_rs_gp104_session_requested(void);
 static inline bool gp104_session_enabled(void)
 {
-    return nv_rs_gp104_rm_runtime() && nv_rs_gp104_rm_client_gr();
+    return nv_rs_gp104_session_requested() && nv_rs_gp104_rm_runtime() && nv_rs_gp104_rm_client_gr();
 }
 int nv_rs_gp104_session_attach_locked(void);
 int nv_rs_gp104_session_put_locked(void);
@@ -142,5 +143,7 @@ static inline bool gp104_session_top(bool control, u32 escape, const u8 *top)
         return false;
     }
 }
+#else
+static inline bool gp104_session_enabled(void) { return false; }
 #endif
 #endif

@@ -34,7 +34,8 @@ struct task_struct {
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v,x) ((v)=(x))
 #define U32_MAX UINT32_MAX
-static bool admin = true, profile = true;
+static bool admin = true, profile = true, requested;
+bool nv_rs_gp104_session_requested(void) { return requested; }
 #define capable(c) admin
 static inline void *memchr_inv(const void *p, int c, size_t n) {
     const u8 *b = p;
@@ -115,6 +116,11 @@ int main(int argc, char **argv) {
     struct file ctl={0}, other={0}, aux={0};
     assert(argc==2);
     scenario=argv[1];
+    assert(!gp104_session_enabled());
+    trial=true;
+    assert(!gp104_session_enabled());
+    requested=true;
+    trial=false;
     assert(!gp104_session_enabled());
     trial=true;
     profile=false;
@@ -201,7 +207,7 @@ class Session(unittest.TestCase):
         c = fixture + MOCK
         c += function(src, 'static int nv_rs_rmapi_open(struct inode')
         c += function(src, 'static noinline int gp104_rm_trial_stop_locked(')
-        c += src[src.index('/* Offline application admission.'):src.index('#endif',src.index('/* Offline application admission.'))]
+        c += src[src.index('/* Single-process application admission.'):src.index('#endif',src.index('/* Single-process application admission.'))]
         c += function(src, 'static int nv_rs_rmapi_open_minor_locked(')
         c += function(src, 'static int gp104_session_gpu_locked(')
         c += function(src, 'static int nv_rs_rmapi_gpu_open_index(')
@@ -213,15 +219,15 @@ class Session(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             exe = Path(work)/'session'
             cc = ['cc','-std=c11','-Wall','-Wextra','-Werror','-I',str(N),'-x','c','-']
-            subprocess.run([*cc,'-DNV_RS_GP104_CLIENT_OFFLINE','-o',exe],
+            subprocess.run([*cc,'-o',exe],
                            input=c+CHECK,text=True,check=True,timeout=20)
             for case in ('control-last','gpu-last','uvm-last','start-error','stop-error',
                          'open-error','removed','replaced'):
                 with self.subTest(case=case):
                     subprocess.run([exe,case],check=True,timeout=5)
-            for flags in ([], ['-DNV_RS_GP104_CLIENT_OFFLINE','-DNV_RS_PCI_TEST_EDU']):
+            for flags in (['-DNV_RS_PCI_TEST_EDU'],):
                 subprocess.run([*cc,*flags,'-fsyntax-only'],check=True,text=True,timeout=10,
-                               input='#include "gp104_rm_session.h"\n#ifdef NV_RS_GP104_SESSION\n#error bad gate\n#endif\n')
+                               input='#include <stdbool.h>\n#include "gp104_rm_session.h"\n#ifdef NV_RS_GP104_SESSION\n#error bad gate\n#endif\n')
             if where := os.environ.get('GP104_CLIENT_TRACES'):
                 for tag in ('178','196'):
                     p=Path(where)/f'walk64-context{tag}trace.txt'
