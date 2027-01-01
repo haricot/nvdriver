@@ -20,7 +20,7 @@ use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
     Backend, ChannelInfo, ChannelResource, ChannelStop, Environment, ExternalHostMapFailure,
     GpuProperties, KernelFile, ManagedUnmapReason, Protection, QuarantineOutcome, RmUserObject,
-    TreeHold, UnmapOutcome, Vma, FILE_CHANNELS, FILE_RANGES,
+    SkedMap, TreeHold, UnmapOutcome, Vma, FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3, tools};
 
@@ -1810,6 +1810,16 @@ impl SysmemPageTree {
         self.write_pte_4k(va, mmu_v2::make_sked_reflected_pte())
     }
 
+    fn clear_sked_pages(&mut self, base: u64, pages: u64) -> Result<(), NvStatus> {
+        let mut cleared = true;
+        for i in 0..pages {
+            cleared &= self.unmap_page_4k(base + i * PAGE_4K);
+        }
+        self.tlb_rollback_pending = true;
+        self.flush_tlb_checked()?;
+        cleared.then_some(()).ok_or(status::INVALID_STATE)
+    }
+
     /// Unmaps the 4 KiB page of `va` under `nv_rs_rmapi_lock` ([`Self::unmap_page_4k_in`]).
     fn unmap_page_4k(&mut self, va: u64) -> bool {
         self.unmap_page_4k_in(va, SplitTlb::Locked)
@@ -3186,6 +3196,7 @@ struct SemaphoreMapping {
 }
 
 include!("uvm_node/gp104_pool.rs");
+include!("uvm_node/gp104_sked.rs");
 
 struct SemPool {
     owner: usize,
@@ -4863,7 +4874,44 @@ impl Backend for KernelUvmBackend {
         Ok(status::OK)
     }
 
+    #[inline(never)]
     fn map_sked_reflected(
+        &mut self,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<SkedMap, Unavailable> {
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(SkedMap::Rejected(status::INVALID_STATE));
+        };
+        if has_pending_unmap_overlap(tree.owner, base, length) {
+            return Ok(SkedMap::Rejected(status::BUSY_RETRY));
+        }
+        if client_visibility::application() {
+            return Ok(tree.gp104_sked_install(base, length, SysmemPageTree::gp104_external_owner));
+        }
+        if let Err(st) = tree.ensure_ready() {
+            return Ok(SkedMap::Rejected(st));
+        }
+        let pages = length / PAGE_4K;
+        let mut written = 0;
+        while written < pages && tree.map_sked_reflected_4k(base + written * PAGE_4K) {
+            written += 1;
+        }
+        let failure = if written < pages {
+            status::NO_MEMORY
+        } else if let Err(st) = tree.flush_tlb_checked() {
+            st
+        } else {
+            return Ok(SkedMap::Mapped);
+        };
+        if written != 0 && tree.clear_sked_pages(base, written).is_err() {
+            return Ok(SkedMap::Retiring(failure));
+        }
+        Ok(SkedMap::Rejected(failure))
+    }
+
+    fn unmap_sked_reflected(
         &mut self,
         gpu_va_space: u64,
         base: u64,
@@ -4872,51 +4920,12 @@ impl Backend for KernelUvmBackend {
         let Some(tree) = find_tree_mut(gpu_va_space) else {
             return Ok(status::INVALID_STATE);
         };
-        if let Err(st) = tree.ensure_ready() {
-            return Ok(st);
-        }
-        if has_pending_unmap_overlap(tree.owner, base, length) {
-            return Ok(status::BUSY_RETRY);
-        }
-        let pages = length / PAGE_4K;
-        for i in 0..pages {
-            if !tree.map_sked_reflected_4k(base + i * PAGE_4K) {
-                if i > 0 {
-                    for j in 0..i {
-                        tree.unmap_page_4k(base + j * PAGE_4K);
-                    }
-                    if tree.flush_tlb_checked().is_err() {
-                        tree.tlb_rollback_pending = true;
-                    }
-                }
-                return Ok(status::NO_MEMORY);
-            }
-        }
-        if let Err(st) = tree.flush_tlb_checked() {
-            for i in 0..pages {
-                tree.unmap_page_4k(base + i * PAGE_4K);
-            }
-            if tree.flush_tlb_checked().is_err() {
-                tree.tlb_rollback_pending = true;
-            }
-            return Ok(st);
-        }
-        Ok(status::OK)
-    }
-
-    fn unmap_sked_reflected(
-        &mut self,
-        gpu_va_space: u64,
-        base: u64,
-        length: u64,
-    ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree_mut(gpu_va_space) {
-            for i in 0..(length / PAGE_4K) {
-                tree.unmap_page_4k(base + i * PAGE_4K);
-            }
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-        }
-        Ok(())
+        let result = if client_visibility::application() {
+            tree.gp104_sked_remove(base, length, SysmemPageTree::gp104_external_owner)
+        } else {
+            tree.clear_sked_pages(base, length / PAGE_4K)
+        };
+        Ok(result.err().unwrap_or(status::OK))
     }
 
     #[inline(never)]
@@ -6689,6 +6698,7 @@ mod tests {
     }
 
     include!("uvm_node/gp104_pool_tests.rs");
+    include!("uvm_node/gp104_sked_tests.rs");
 
     fn add_reference(pools: &mut SemaphorePoolTable, index: usize, tree: &mut SysmemPageTree) {
         let slot = tree.semaphore_pool_slot(index).unwrap();
@@ -10844,7 +10854,7 @@ mod tests {
         );
         assert_eq!(
             backend.map_sked_reflected(0x110, base, PAGE_4K),
-            Ok(status::BUSY_RETRY)
+            Ok(SkedMap::Rejected(status::BUSY_RETRY))
         );
         assert_eq!(
             backend.managed_prefetch_gpu(0x110, base, PAGE_4K),

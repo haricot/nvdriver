@@ -46,7 +46,7 @@ impl SysmemPageTree {
     // None for an unconfirmed walk. 580.178.04 make_pde_pascal selects
     // the dual PDE at depth 3. A valid large PTE must not hide a small one.
     #[inline(never)]
-    fn gp104_leaf(&self, va: u64) -> Option<(u64, u64)> {
+    pub(super) fn gp104_leaf(&self, va: u64) -> Option<(u64, u64)> {
         if !self.active
             || self.v3
             || self.ga10x_leaf

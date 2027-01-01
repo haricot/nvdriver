@@ -621,11 +621,15 @@ impl Backend for Mock {
         token: u64,
         base: u64,
         length: u64,
-    ) -> Result<NvStatus, Unavailable> {
-        Ok(self.step(
-            "map_sked",
-            format!("map_sked {token:x} {base:x} {length:x}"),
-        ))
+    ) -> Result<SkedMap, Unavailable> {
+        let st = self.step("map_sked", format!("map_sked {token:x} {base:x} {length:x}"));
+        Ok(if st == status::OK {
+            SkedMap::Mapped
+        } else if self.rollback_pending {
+            SkedMap::Retiring(st)
+        } else {
+            SkedMap::Rejected(st)
+        })
     }
     fn managed_prefetch_gpu(
         &mut self,
@@ -672,10 +676,11 @@ impl Backend for Mock {
         token: u64,
         base: u64,
         length: u64,
-    ) -> Result<(), Unavailable> {
-        self.log
-            .push(format!("unmap_sked {token:x} {base:x} {length:x}"));
-        Ok(())
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(self.step(
+            "unmap_sked",
+            format!("unmap_sked {token:x} {base:x} {length:x}"),
+        ))
     }
     fn external_map_rollback_pending(&self, _token: u64) -> bool {
         self.rollback_pending
@@ -1824,6 +1829,39 @@ fn sked_reflected_ranges_follow_uvm_map_sked_reflected_range() {
         0
     );
     assert_eq!(mock.taken(), ["unmap_sked 101 7f8dfac00000 1000"]);
+}
+
+#[test]
+fn sked_retains_the_range_until_invalidation_or_root_retirement() {
+    let (mut file, mut mock) = ready();
+    let base = 0x7f8d_fac0_0000u64;
+    let map = |file: &mut TestFile, mock: &mut Mock| {
+        call(
+            file,
+            mock,
+            ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION,
+            &[(0, &base.to_le_bytes()), (8, &4096u64.to_le_bytes()), (16, &UUID_A)],
+        ).0
+    };
+    mock.rollback_pending = true;
+    mock.fail = Some(("map_sked", status::INVALID_STATE));
+    assert_eq!(map(&mut file, &mut mock), status::INVALID_STATE.0);
+    mock.rollback_pending = false;
+    mock.fail = Some(("unmap_sked", status::BUSY_RETRY));
+    assert_eq!(map(&mut file, &mut mock), IN_USE);
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, base, 4096),
+        status::BUSY_RETRY.0
+    );
+    assert_eq!(map(&mut file, &mut mock), IN_USE);
+    mock.fail = None;
+    assert_eq!(range(&mut file, &mut mock, ioctl::UVM_FREE, base, 4096), 0);
+    assert_eq!(map(&mut file, &mut mock), 0);
+    mock.taken();
+    mock.fail = Some(("unmap_sked", status::INVALID_STATE));
+    file.release(&mut mock).unwrap();
+    assert!(mock.log.iter().any(|s| s == "unmap_sked 101 7f8dfac00000 1000"));
+    assert!(mock.log.iter().any(|s| s == "destroy_gpu_va_space 101"));
 }
 
 #[test]
@@ -7033,16 +7071,16 @@ mod policy_tests {
             _gpu_va_space: u64,
             _base: u64,
             _length: u64,
-        ) -> Result<NvStatus, Unavailable> {
-            Ok(status::OK)
+        ) -> Result<SkedMap, Unavailable> {
+            Ok(SkedMap::Mapped)
         }
         fn unmap_sked_reflected(
             &mut self,
             _gpu_va_space: u64,
             _base: u64,
             _length: u64,
-        ) -> Result<(), Unavailable> {
-            Ok(())
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
         }
         fn managed_prefetch_gpu(
             &mut self,

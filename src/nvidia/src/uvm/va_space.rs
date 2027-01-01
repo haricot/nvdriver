@@ -323,6 +323,15 @@ pub enum CreatedGpuVaSpace {
     Borrowed,
 }
 
+/// A failed SKED install can leave a translation awaiting retirement.
+/// Keep the VA reserved in that case, even if its leaf is already zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkedMap {
+    Mapped,
+    Rejected(NvStatus),
+    Retiring(NvStatus),
+}
+
 /// Outcome of [`Backend::unmap_external_checked`], separating pre-unmap boundary-split failures
 /// (no PTEs in `[base, base + length)` were removed, so `VaSpace` keeps mapping records intact)
 /// from post-PTE-removal TLB invalidation failures (PTEs were cleared, so `VaSpace` updates
@@ -635,7 +644,7 @@ pub trait Backend {
         gpu_va_space: u64,
         base: u64,
         length: u64,
-    ) -> Result<NvStatus, Unavailable>;
+    ) -> Result<SkedMap, Unavailable>;
     /// Map a newly `mmap`'d `RangeKind::Managed` VA range into CPU VMA + GPU page tree.
     fn managed_map_cpu_gpu(&mut self, _base: u64, _length: u64) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
@@ -682,7 +691,7 @@ pub trait Backend {
         gpu_va_space: u64,
         base: u64,
         length: u64,
-    ) -> Result<(), Unavailable>;
+    ) -> Result<NvStatus, Unavailable>;
     /// Whether the latest `map_external` failure on `gpu_va_space` left a rollback TLB
     /// invalidate unconfirmed (meaning the GPU could still hold a cached translation).
     fn external_map_rollback_pending(&self, _gpu_va_space: u64) -> bool {
@@ -1834,7 +1843,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             match &mut range.kind {
                 RangeKind::SkedReflected { gpu: owner } if *owner == Some(gpu) => {
                     if !keep {
-                        backend.unmap_sked_reflected(token, range.start, length)?;
+                        // Even a failed leaf invalidate must reach whole-root
+                        // retirement below. It detaches the PDB and retains
+                        // the tree if the final invalidate cannot be proved.
+                        let _ = backend.unmap_sked_reflected(token, range.start, length);
                     }
                     *owner = None;
                 }
@@ -2243,8 +2255,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 return self.retire_semaphore_pool(backend, index, base);
             }
             RangeKind::SkedReflected { gpu } => {
-                if let Some(token) = gpu.and_then(|gpu| self.gpu_va_space(gpu)) {
-                    backend.unmap_sked_reflected(token, base, length)?;
+                if let Some(id) = gpu {
+                    let Some(token) = self.gpu_va_space(id) else {
+                        return Ok(status::INVALID_STATE);
+                    };
+                    let result = backend.unmap_sked_reflected(token, base, length)?;
+                    if result != status::OK {
+                        return Ok(result);
+                    }
                 }
             }
             RangeKind::Managed { .. } | RangeKind::Channel { .. } => {
@@ -2674,11 +2692,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             Ok(index) => index,
             Err(result) => return Ok(result),
         };
-        let result = backend.map_sked_reflected(token, base, length)?;
-        if result != status::OK {
-            self.remove_range(index);
+        match backend.map_sked_reflected(token, base, length) {
+            Ok(SkedMap::Mapped) => Ok(status::OK),
+            Ok(SkedMap::Retiring(st)) => Ok(st),
+            Ok(SkedMap::Rejected(st)) => {
+                self.remove_range(index);
+                Ok(st)
+            }
+            Err(error) => {
+                self.remove_range(index);
+                Err(error)
+            }
         }
-        Ok(result)
     }
 
     /// `uvm_api_alloc_semaphore_pool` with `uvm_va_range_create_semaphore_pool`.

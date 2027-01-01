@@ -169,7 +169,8 @@ int main(int argc, char **argv) {
         assert(!gp104_session_uvm(0xc0384627));
     }
     assert(!gp104_session_uvm(0x45));
-    assert(!gp104_session_uvm(0x41)); /* dynamic parallelism has separate PTE lifetime */
+    assert(gp104_session_uvm(0x41));
+    assert(!gp104_session_uvm(0x10041));
     assert(!gp104_session_uvm(0x47));
     assert(!gp104_session_uvm(0x10048));
     assert(!gp104_session_uvm(0x10044));
@@ -303,10 +304,11 @@ class Session(unittest.TestCase):
                             self.assertEqual(len(raw), 0x18)
                         if node == 2 and request in (0x17, 0x18):
                             self.assertEqual(len(raw), 0x10)
-                        refused = node == 2 and request == 0x41
-                        if refused:
+                        if node == 2 and request == 0x41:
                             self.assertEqual(len(raw), 40)
-                        buf.extend(struct.pack('<IIII',node,request,len(raw),refused))
+                            base, length = struct.unpack_from('<QQ', raw)
+                            self.assertEqual((base % 4096, length), (0, 4096))
+                        buf.extend(struct.pack('<IIII',node,request,len(raw),0))
                         buf.extend(raw)
                         n+=1
                     self.assertGreater(n,277)
