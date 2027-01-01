@@ -276,7 +276,7 @@ struct nv_rs_pci {
     enum {
         GP104_CLIENT_NEW, GP104_CLIENT_LOANED, GP104_CLIENT_MAPPED, GP104_CLIENT_ENGINES,
         GP104_CLIENT_MASTER, GP104_CLIENT_ARMED, GP104_CLIENT_RUNNING,
-        GP104_CLIENT_DRAINED, GP104_CLIENT_STOPPED,
+        GP104_CLIENT_STOPPING, GP104_CLIENT_DRAINED, GP104_CLIENT_STOPPED,
         GP104_CLIENT_RETIRING, GP104_CLIENT_DONE
     } gp104_client_phase;
     struct nv_rs_dma_context *gp104_client_context;
@@ -1056,6 +1056,13 @@ static int gp104_dma_stop_locked(struct nv_rs_pci *p)
     unsigned int poll;
     u32 sample;
 
+    /* Revocation also calls this routine. Never restart the client drain
+     * after a failed sample or timeout. Keep the active latch on failure. */
+    if (p->gp104_client_gr) {
+        if (p->gp104_client_phase == GP104_CLIENT_STOPPING)
+            return -ESTALE;
+        p->gp104_client_phase = GP104_CLIENT_STOPPING;
+    }
     pci_clear_master(p->pdev);
     for (poll = 0; poll < 500; poll++) {
         if (nv_rs_dma_pci_sample(p->pdev, &sample) || (sample & PCI_COMMAND_MASTER))
@@ -2938,6 +2945,22 @@ int nv_rs_pci_gp104_client_engines(struct nv_rs_pci *p, bool start)
     p->gp104_shared_active = start;
     p->gp104_client_phase = start ? GP104_CLIENT_ENGINES : GP104_CLIENT_STOPPED;
     return gp104_client_leave(p, 0);
+#endif
+}
+
+/* A Rust-side timeout or bad readback is terminal too. Revoke the
+ * worker grant and drain MASTER without giving back the EVENT mapping. */
+int nv_rs_pci_gp104_client_abort(struct nv_rs_pci *p)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    (void)p;
+    return -EOPNOTSUPP;
+#else
+    int error = gp104_client_enter(p);
+
+    if (error)
+        return error;
+    return gp104_client_leave(p, -ESTALE);
 #endif
 }
 

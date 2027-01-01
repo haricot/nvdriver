@@ -2,6 +2,14 @@
 // One external TSG owns list 0 for its whole lifetime. Do not mix this
 // transaction with generic retry, per-channel removal or engine recovery.
 impl<A: RmAlloc> Table<A> {
+    /// Includes channels awaiting deferred retirement and orphaned pins.
+    pub fn gp104_heap_unused(&self, gpu: u32) -> bool {
+        !self.channels.iter().flatten().any(|ch| ch.gpu == gpu)
+            && !self.groups.iter().flatten().any(|g| g.gpu == gpu)
+            && !self.uvm_pins.iter().flatten().any(|p| p.gpu == gpu)
+            && !self.deferred_instances.iter().flatten().any(|d| d.gpu == gpu)
+    }
+
     #[inline(never)]
     fn exclusive_group(
         &mut self,

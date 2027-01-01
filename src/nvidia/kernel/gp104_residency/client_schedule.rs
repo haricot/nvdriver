@@ -97,6 +97,15 @@ impl LiveEngine {
             .transition_hardware(group.id, header, slots, enable)
             .is_err()
         {
+            #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+            if self.active && !self.pci.is_null() && !self.gp104_private_execute {
+                unsafe extern "C" {
+                    fn nv_rs_pci_gp104_client_abort(p: *mut core::ffi::c_void) -> i32;
+                }
+                // SAFETY: C checks the task and ticket under the access lock.
+                // Keep all pins in Unconfirmed even if revocation fails.
+                let _ = unsafe { nv_rs_pci_gp104_client_abort(self.pci) };
+            }
             return status::INVALID_STATE;
         }
         let Some(source) = self.gp104_source.as_mut() else {
@@ -180,6 +189,12 @@ impl LiveEngine {
     ) -> Result<(), i32> {
         if !self.group_quiet()
             || self.client_gr_busy()
+            || !self.external_pd_roots.is_empty()
+            || !self.raw_method_bufs.is_empty()
+            || !self.method_bufs.is_empty()
+            || !self.tsg_gr_ctxs.is_empty()
+            || !self.prepared_map_links.is_empty()
+            || self.pt_quiescence_unconfirmed()
             || self.vram_floor != floor
             || self.vram_cursor_init != end
             || !(floor..=end).contains(&self.vram_cursor)
@@ -194,6 +209,10 @@ impl LiveEngine {
         // Erase the entire loan, including pages returned to a free list.
         self.clear_gp104_client_gr(floor, end - floor)
             .map_err(|_| -116)?;
+        self.free_blocks.clear_and_free();
+        self.free_pt_4k.clear_and_free();
+        self.free_pt_8k.clear_and_free();
+        self.owned_pt_4k.clear_and_free();
         self.client_globals = None;
         self.client_images.clear_and_free();
         self.client_members.clear_and_free();

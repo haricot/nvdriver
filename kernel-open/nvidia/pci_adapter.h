@@ -129,6 +129,7 @@ int nv_rs_pci_gp104_client_event(struct nv_rs_pci *, struct nv_rs_dma_context *,
                                  const struct nv_rs_dma_mapping *, bool start);
 int nv_rs_pci_gp104_client_current(struct nv_rs_pci *pci, bool scheduling);
 int nv_rs_pci_gp104_client_engines(struct nv_rs_pci *pci, bool start);
+int nv_rs_pci_gp104_client_abort(struct nv_rs_pci *pci);
 int nv_rs_pci_gp104_client_master(struct nv_rs_pci *pci, bool start);
 int nv_rs_pci_gp104_runtime_current(struct nv_rs_pci *pci);
 /* Bracket the two shared CEs on the published execution ticket. */

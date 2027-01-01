@@ -4113,7 +4113,9 @@ pub(crate) unsafe fn deactivate_gp104_runtime(
     if let Some(instance) = node.gpus.instance_of(gpu_id) {
         node.cache.flush(instance as u8);
     }
+    use nv_rs_core::rmapi::channel::Engine;
     let may_restore = node.classes.memory.hold_video(gpu_id)
+        && (!engine.exclusive_gp104(gpu_id) || node.classes.channels.gp104_heap_unused(gpu_id))
         && node.classes.memory.video_extent(gpu_id, 0).is_none()
         && guard
             .as_mut()
