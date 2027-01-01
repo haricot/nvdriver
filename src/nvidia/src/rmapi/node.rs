@@ -2176,7 +2176,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
-        if let Err(st) = memory::dma_map_read_only(&backing, flags) {
+        if let Err(st) = memory::dma_map_read_only(&mem, flags) {
             return st;
         }
         let req_map = if let Some(range) = virt_range {
@@ -4559,7 +4559,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             8,
             0x200_0000 | coherency << 29 | physicality << 27,
         );
-        let read_only = if request.writable { 0 } else { 0xc0_0000 };
+        // NVOS02 USER_READ_ONLY also restricts the GPU. DEVICE_READ_ONLY
+        // alone leaves the CPU pin writable.
+        let read_only = if !request.writable {
+            0x40_0000 | memory::ATTR2_PROTECTION_DEVICE_READ_ONLY
+        } else if flags & 0x40_0000 != 0 {
+            memory::ATTR2_PROTECTION_DEVICE_READ_ONLY
+        } else {
+            0
+        };
         set_word(
             &mut block,
             12,
@@ -8448,6 +8456,7 @@ mod version_negotiation_tests {
     #[derive(Default)]
     struct TrackOs {
         pin_calls: usize,
+        registration_error: Option<NvStatus>,
         io_lookups: usize,
         export_fd: i32,
         export_owner: u64,
@@ -8523,7 +8532,7 @@ mod version_negotiation_tests {
             _: u64,
             _: bool,
         ) -> Result<OsToken, NvStatus> {
-            Ok(lock)
+            self.registration_error.map_or(Ok(lock), Err)
         }
         fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
         fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
@@ -8684,6 +8693,98 @@ mod version_negotiation_tests {
         assert!(slot.taken);
         assert_eq!(os.unlocked_len, 0);
         assert_eq!(os.pin_calls, 0);
+    }
+
+    #[test]
+    fn descriptor_device_protection_is_independent_of_cpu_pin_mode() {
+        for (flags, writable, device_ro, cacheable) in [
+            (0x4000_1010, true, false, false),
+            (0x4004_1010, true, false, true),
+            (0x4040_1010, true, true, false),
+            (0x4020_1010, false, true, false),
+            (0x4064_1010, false, true, true),
+        ] {
+            let mut node = ControlNode::<0, 0>::new();
+            let (call, mut top) = descriptor_allocation(&mut node, 0x1001);
+            set_word(&mut top, 16, flags);
+            set_quad(&mut top, 32, memory::PAGE_2M - 1);
+            let req = memory::os_desc_prepin(escape::RM_ALLOC_MEMORY, &top).unwrap();
+            assert_eq!((req.pages, req.writable), (512, writable));
+            let mut slot = OsDescPin {
+                pages: req.pages,
+                writable,
+                ..pre_pin()
+            };
+            let mut os = TrackOs::default();
+            assert_eq!(
+                node.execute_full_with_file_owner(
+                    &mut os,
+                    &mut NoEngine,
+                    &call,
+                    call.caller.owner,
+                    &mut top,
+                    &mut [],
+                    &mut [],
+                    &mut UserWrites::default(),
+                    Some(&mut slot),
+                ),
+                0
+            );
+            assert_eq!(NvStatus(word(&top, 40)), status::OK);
+            assert!(slot.taken);
+            assert_eq!((os.pin_calls, os.unlocked_len), (0, 0));
+            let obj = node
+                .classes
+                .memory
+                .find(word(&top, 0), word(&top, 8))
+                .unwrap();
+            assert_eq!(
+                (obj.size, obj.device_read_only),
+                (memory::PAGE_2M, device_ro)
+            );
+            assert_eq!(
+                obj.backing,
+                Backing::UserPages {
+                    lock: DESCRIPTOR_TOKEN,
+                    pages: DESCRIPTOR_TOKEN,
+                    writable,
+                    gpu_cacheable: cacheable,
+                }
+            );
+            assert_eq!(memory::dma_map_read_only(&obj, 1), Ok(true));
+            let write = if device_ro {
+                Err(status::INVALID_ARGUMENT)
+            } else {
+                Ok(false)
+            };
+            assert_eq!(memory::dma_map_read_only(&obj, 0), write);
+            assert_eq!(memory::dma_map_read_only(&obj, 2), write);
+        }
+    }
+
+    #[test]
+    fn descriptor_registration_failure_releases_pin_once() {
+        let mut os = TrackOs {
+            registration_error: Some(status::NO_MEMORY),
+            ..Default::default()
+        };
+        let mut slot = pre_pin();
+        assert_eq!(
+            execute_descriptor(&mut os, &mut slot, None),
+            (status::NO_MEMORY, None)
+        );
+        assert!(slot.taken);
+        assert_eq!(&os.unlocked[..os.unlocked_len], &[DESCRIPTOR_TOKEN]);
+        assert_eq!(os.pin_calls, 0);
+
+        slot = OsDescPin {
+            token: 0,
+            ..pre_pin()
+        };
+        assert_eq!(
+            execute_descriptor(&mut os, &mut slot, None),
+            (status::INVALID_PARAM_STRUCT, None)
+        );
     }
 
     #[test]

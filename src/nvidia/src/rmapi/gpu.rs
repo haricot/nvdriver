@@ -10379,7 +10379,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let (attr, attr2) = (get(params, 8), get(params, 12));
         let (lock, limit) = (quad(params, 16), quad(params, 24));
         // osCreateMemFromOsDescriptor, then osCreateOsDescriptorFromPageArray.
-        if limit == 0 {
+        if lock == 0 || limit == 0 {
             return status::INVALID_PARAM_STRUCT;
         }
         if !matches!(attr >> 29, 1 | 5) || attr >> 27 & 3 == 2 {

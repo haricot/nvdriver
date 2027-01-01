@@ -3639,19 +3639,29 @@ fn read_only_user_pages_never_get_a_writable_dma_map() {
 /// read-only PTEs on any backing.
 #[test]
 fn dma_map_read_only_decision() {
-    let ro = Backing::UserPages {
-        lock: 1,
-        pages: 1,
-        writable: false,
-        gpu_cacheable: false,
+    let object = |writable, device_read_only| memory::Object {
+        client: 1,
+        handle: 2,
+        gpu: 3,
+        size: memory::PAGE_4K,
+        backing: Backing::UserPages {
+            lock: 1,
+            pages: 1,
+            writable,
+            gpu_cacheable: false,
+        },
+        p2p: 0,
+        device_read_only,
+        duped: false,
     };
-    let rw = Backing::UserPages {
-        lock: 1,
-        pages: 1,
-        writable: true,
-        gpu_cacheable: false,
-    };
+    let ro = object(false, false);
+    let rw = object(true, false);
+    let gpu_ro = object(true, true);
     for flags in [0u32, 2, 3, 0x8_0000] {
+        assert_eq!(
+            memory::dma_map_read_only(&gpu_ro, flags),
+            Err(status::INVALID_ARGUMENT)
+        );
         assert_eq!(
             memory::dma_map_read_only(&ro, flags),
             Err(status::INVALID_ARGUMENT)
@@ -3659,6 +3669,7 @@ fn dma_map_read_only_decision() {
         assert_eq!(memory::dma_map_read_only(&rw, flags), Ok(false));
     }
     assert_eq!(memory::dma_map_read_only(&ro, 0x8_0001), Ok(true));
+    assert_eq!(memory::dma_map_read_only(&gpu_ro, 0x8_0001), Ok(true));
     assert_eq!(memory::dma_map_read_only(&rw, 1), Ok(true));
 }
 
@@ -3712,7 +3723,7 @@ fn modeset_video_uses_pre_turing_allocation_settings() {
 fn ga10x_dma_map_call_sites_use_the_read_only_decision() {
     let route = include_str!("../../kernel/gsp_route.rs");
     let prepare = fn_body(route, "prepare_ga10x_dma_map");
-    assert!(prepare.contains("memory::dma_map_read_only(&mem.backing, flags)"));
+    assert!(prepare.contains("memory::dma_map_read_only(&mem, flags)"));
     let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     // The decision travels in `Ga10xDmaMap` from the checks to the PTE writes.
     assert!(flat(prepare).contains("space, access_ro, }))"));
