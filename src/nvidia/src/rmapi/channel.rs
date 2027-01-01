@@ -294,6 +294,11 @@ pub trait Engine {
     fn gp104_stopped(&mut self, _gpu: u32) -> bool { false }
     /// True only for the confirmed, still-running image of this generation.
     fn gp104_running(&mut self, _primary: &Group) -> bool { false }
+    /// One CE2 channel changes its membership. Each bit identifies the
+    /// same ChID in both masks. The primary GR list must remain resident.
+    fn gp104_ce_transition(
+        &mut self, _primary: &Group, _slots: &[Gp104CeSlot; 4], _before: u8, _after: u8,
+    ) -> NvStatus { status::NOT_SUPPORTED }
     fn gp104_transition(
         &mut self, _group: &Group, _header: [u32; 4],
         _members: &[(u32,u64); 8], _enable: bool,
@@ -3835,6 +3840,16 @@ impl<A: RmAlloc> Table<A> {
         client: u32,
         handle: u32,
     ) {
+        // A direct C0B5 may be destroyed before its UVM registration.
+        // Keep its identity available to the owner until withdrawal succeeds.
+        if let Some(obj) = self.object(client, handle)
+            && obj.class == CLASS_COPY_PASCAL_A && obj.engine == ENGINE_COPY0 + 2
+            && let Some(ch) = self.channel(client, obj.channel)
+            && ch.rm_group != 0 && engine.exclusive_gp104(ch.gpu)
+            && !self.stop_exclusive_gp104(engine, client, ch.handle)
+        {
+            return;
+        }
         let Some(slot) = self.objects.iter_mut().find(|slot| {
             slot.is_some_and(|object| object.client == client && object.handle == handle)
         }) else {
@@ -4861,10 +4876,19 @@ impl<A: RmAlloc> Table<A> {
         handle: u32,
         params: &[u8],
     ) -> NvStatus {
-        let Some(group) = self.channel(client, handle).map(|c| c.group) else {
+        let Some(ch) = self.channel(client, handle) else {
             return status::OBJECT_NOT_FOUND;
         };
-        self.schedule(engine, resolver, client, group, params)
+        if ch.rm_group != 0 && engine.exclusive_gp104(ch.gpu) {
+            if params.len() < 3 {
+                return status::INVALID_PARAM_STRUCT;
+            }
+            if params[0] > 1 || params[1] != 0 || params[2] != 0 {
+                return status::NOT_SUPPORTED;
+            }
+            return self.gp104_ce_change(engine, client, handle, params[0] != 0);
+        }
+        self.schedule(engine, resolver, client, ch.group, params)
     }
 
     /// 0xa06f0104 `NVA06F_CTRL_CMD_BIND` (`_nv039927rm`, 4 bytes) on a channel:
@@ -6576,6 +6600,10 @@ mod unit_tests {
 
     struct ScheduleRetryEngine {
         gp104: bool,
+        ce_mask: u8,
+        ce_calls: u32,
+        ce_unknown: bool,
+        ce_refuse: bool,
         fail_submit: Option<NvStatus>,
         fail_first_preempt: bool,
         gr_reset_busy: bool,
@@ -6592,6 +6620,10 @@ mod unit_tests {
         fn new(fail_submit: Option<NvStatus>) -> Self {
             Self {
                 gp104: false,
+                ce_mask: 0,
+                ce_calls: 0,
+                ce_unknown: false,
+                ce_refuse: false,
                 fail_submit,
                 fail_first_preempt: false,
                 gr_reset_busy: false,
@@ -6610,11 +6642,38 @@ mod unit_tests {
         fn exclusive_gp104(&mut self, _: u32) -> bool { self.gp104 }
         fn gp104_stopped(&mut self, _: u32) -> bool { self.submits == 2 }
         fn gp104_running(&mut self, primary: &Group) -> bool {
-            self.gp104 && self.submits == 1 && primary.id == 1 && primary.unique_id == 1
+            self.gp104 && !self.ce_unknown && self.submits == 1 && primary.id == 1 && primary.unique_id == 1
+        }
+        fn gp104_ce_transition(
+            &mut self, primary: &Group, slots: &[Gp104CeSlot; 4], before: u8, after: u8,
+        ) -> NvStatus {
+            assert!(self.gp104_running(primary));
+            assert_eq!(self.ce_mask, before);
+            assert_eq!((before ^ after).count_ones(), 1);
+            for (i, slot) in slots.iter().enumerate() {
+                if (before | after) & (1 << i) == 0 {
+                    assert_eq!(*slot, Gp104CeSlot::default());
+                } else {
+                    assert_eq!(slot.id, 8 + i as u32);
+                    assert_eq!(slot.instance, 0xc000 + i as u64 * 4096);
+                    assert_eq!(slot.token, (1 << 32) + 20 + i as u64);
+                    assert_ne!(slot.group, primary.id);
+                    assert_ne!(slot.generation, 0);
+                    assert_eq!(slot.header, image::runlist_header(128, 3, 1, slot.group));
+                }
+            }
+            self.ce_calls += 1;
+            if self.ce_refuse {
+                self.ce_unknown = true;
+                return status::INVALID_STATE;
+            }
+            self.ce_mask = after;
+            status::OK
         }
         fn gp104_transition(
             &mut self, _: &Group, header: [u32; 4], slots: &[(u32, u64); 8], enable: bool,
         ) -> NvStatus {
+            assert_eq!(self.ce_mask, 0);
             assert_eq!(header[1], 8);
             for (i, slot) in slots.iter().enumerate() {
                 assert_eq!(*slot, (i as u32, 0x4000 + i as u64 * 4096));
@@ -6642,8 +6701,8 @@ mod unit_tests {
                 channels: 64,
             }
         }
-        fn engine_runlist(&mut self, _: u32, _: u32) -> Option<u32> {
-            Some(0)
+        fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
+            Some(if self.gp104 && engine == ENGINE_COPY0 + 2 { 5 } else { 0 })
         }
         fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
             RamfcPolicy {
@@ -6921,6 +6980,91 @@ mod unit_tests {
                 Some(next.get())
             },
         })
+    }
+
+    fn ce_four() -> (Table, ScheduleRetryEngine) {
+        let (mut t, mut e) = running_eight();
+        for h in 10..18 {
+            let mut roots = DynVec::new();
+            assert!(roots.try_push((0x200000, true)));
+            let id = t.roots.insert(roots).unwrap();
+            t.channel_mut(1, h).unwrap().roots = Some(id);
+        }
+        for h in 20..24 {
+            assert_eq!(direct(&mut t, &mut e, h, 5, 1024), status::OK);
+            assert!(!t.gp104_ce_identity(1, h));
+            let p = [0,0,0,0,2,0,0,0];
+            assert_eq!(t.object_alloc(&mut e, &AuxResolver, &ObjectRequest {
+                client: 1, handle: h+100, class: CLASS_COPY_PASCAL_A, parent: h, params: &p,
+                class_on: &|class, desc| class == CLASS_COPY_PASCAL_A && desc == (ENGDESC_COPY|2),
+            }),status::OK);
+            assert!(t.gp104_ce_identity(1, h));
+            assert_eq!(t.uvm_pin_unique(9, (1<<32) | u64::from(h), 1, h), status::OK);
+            assert!(t.set_context_bound(1,h,true));
+        }
+        (t,e)
+    }
+
+    #[test]
+    fn exclusive_gp104_ce_independent_membership_and_object_first_withdrawal() {
+        let (mut t, mut e) = ce_four();
+        for (h,mask) in [(20,1), (21,3), (22,7), (23,15)] {
+            assert_eq!(t.channel_schedule(&mut e,&AuxResolver,1,h,&[1,0,0]),status::OK);
+            assert!(t.gp104_ce_identity(1,h));
+            assert_eq!(e.ce_mask, mask);
+            assert!(t.group(1,2).unwrap().in_use);
+            assert_eq!(t.channel_schedule(&mut e,&AuxResolver,1,h,&[1,0,0]),status::OK);
+        }
+        assert_eq!(e.ce_calls,4);
+        t.object_free(&mut e,&AuxResolver,1,122);
+        assert!(t.object(1,122).is_none());
+        assert_eq!(e.ce_mask,11);
+        assert!(t.stop_exclusive_gp104(&mut e,1,22));
+        assert_eq!(t.channel_schedule(&mut e,&AuxResolver,1,21,&[0,0,0]),status::OK);
+        assert_eq!(e.ce_mask,9);
+        assert_eq!(t.channel_schedule(&mut e,&AuxResolver,1,21,&[1,0,0]),status::OK);
+        assert_eq!(e.ce_mask,11);
+        assert!(t.stop_exclusive_gp104(&mut e,1,10));
+        assert_eq!((e.submits,e.ce_mask,e.ce_calls),(2,0,10));
+        for h in 20..24 {
+            assert!(t.stop_exclusive_gp104(&mut e,1,h));
+            assert!(!t.channel(1,h).unwrap().bound);
+        }
+    }
+
+    #[test]
+    fn exclusive_gp104_ce_unconfirmed_holds_object_channel_group_and_primary() {
+        let (mut t, mut e) = ce_four();
+        assert_eq!(t.channel_schedule(&mut e,&AuxResolver,1,20,&[1,0,0]),status::OK);
+        e.ce_refuse = true;
+        t.object_free(&mut e,&AuxResolver,1,120);
+        let c=t.channel(1,20).unwrap();
+        assert!(e.ce_unknown && t.object(1,120).is_some());
+        assert!(!t.stop_exclusive_gp104(&mut e,1,10));
+        t.channel_free(&mut e,1,20);
+        t.group_free(&mut e,1,c.group);
+        assert!(t.channel(1,20).unwrap().bound);
+        assert!(t.group(1,c.group).unwrap().in_use);
+        assert!(t.group(1,2).unwrap().in_use);
+        assert_eq!((e.submits,e.ce_mask,e.ce_calls),(1,1,2));
+    }
+
+    #[test]
+    fn exclusive_gp104_ce_refuses_wrong_tree_missing_pin_or_impostor() {
+        let (mut t,mut e)=ce_four();
+        for p in [[1,1,0],[1,0,1],[2,0,0]] {
+            assert_eq!(t.channel_schedule(&mut e,&AuxResolver,1,20,&p),status::NOT_SUPPORTED);
+        }
+        let token=(1<<32)|20;
+        t.uvm_unpin_tree(&mut e, token, 9);
+        assert_eq!(t.channel_schedule(&mut e,&AuxResolver,1,20,&[1,0,0]),status::INVALID_STATE);
+        assert_eq!(t.uvm_pin_unique(10,token,1,20),status::OK);
+        assert_eq!(t.channel_schedule(&mut e,&AuxResolver,1,20,&[1,0,0]),status::INVALID_STATE);
+        let obj=t.objects.iter_mut().flatten().find(|o|o.handle==121).unwrap();
+        obj.engine=ENGINE_COPY0+1;
+        assert!(!t.gp104_ce_identity(1,21));
+        assert_eq!(t.channel_schedule(&mut e,&AuxResolver,1,21,&[1,0,0]),status::INVALID_STATE);
+        assert_eq!((e.ce_mask,e.ce_calls),(0,0));
     }
 
     #[test]

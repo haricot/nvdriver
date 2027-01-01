@@ -16,7 +16,7 @@ impl<A: RmAlloc> Table<A> {
     fn gp104_running_primary(
         &self, engine: &mut dyn Engine, client: u32, gpu: u32,
     ) -> Option<&Group> {
-        let mut active = self.groups.iter().flatten().filter(|g| g.gpu == gpu && g.in_use);
+        let mut active = self.groups.iter().flatten().filter(|g| g.gpu == gpu && g.in_use && g.runlist == 0);
         let primary = active.next()?;
         if active.next().is_some()
             || primary.client != client
@@ -121,6 +121,12 @@ impl<A: RmAlloc> Table<A> {
         }
         let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
         let header = image::runlist_header(timeout, scale, 8, group.id);
+        if !enable {
+            let st = self.gp104_ce_drain(engine, group);
+            if st != status::OK {
+                return st;
+            }
+        }
         let rc = engine.gp104_transition(group, header, &slots, enable);
         if rc != status::OK {
             return rc;
@@ -160,6 +166,9 @@ impl<A: RmAlloc> Table<A> {
             return false;
         };
         if ch.rm_group != 0 {
+            if group.in_use {
+                return self.gp104_ce_change(engine, client, handle, false) == status::OK;
+            }
             return ch.rm_group == group.handle
                 && ch.group_id == group.id
                 && ch.gpu == group.gpu
@@ -179,5 +188,183 @@ impl<A: RmAlloc> Table<A> {
                 && engine.gp104_stopped(ch.gpu);
         }
         self.exclusive_group(engine, &group, false) == status::OK
+    }
+}
+
+/// Snapshot sent to the exclusive worker. Index i always denotes ChID
+/// 8+i. Inactive slots outside the union of the two lists stay empty.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gp104CeSlot {
+    pub header: [u32; 4],
+    pub group: u32,
+    pub generation: u32,
+    pub id: u32,
+    pub instance: u64,
+    pub token: u64,
+}
+
+impl<A: RmAlloc> Table<A> {
+    /// CE2 is the only independently scheduled object in this profile.
+    /// The implicit group, engine object, physical channel and runlist
+    /// must agree even after the channel has been scheduled.
+    pub fn gp104_ce_identity(&self, client: u32, handle: u32) -> bool {
+        let Some(ch) = self.channel(client, handle) else { return false };
+        let Some(g) = self.group(client, ch.group) else { return false };
+        self.gp104_ce_member(&g, &ch)
+    }
+
+    #[inline(never)]
+    fn gp104_ce_member(&self, g: &Group, ch: &Channel) -> bool {
+        if g.gpu != ch.gpu || g.id != ch.group_id || g.client != ch.client
+            || !g.legacy || g.handle == 0 || g.handle != ch.rm_group || ch.group != g.handle
+            || ch.space == 0 || g.space != Some(ch.space) || g.schedule_pending
+            || !g.runlist_assigned || !ch.runlist_set || g.runlist != 5 || ch.runlist != 5
+            || ch.runqueue != 0 || ch.veid != 0 || ch.retire_pending
+            || ch.physical == 0 || !ch.pascal_bar1_userd || !(8..12).contains(&ch.id)
+            || ch.instance.aperture != Aperture::Video || ch.instance.address == 0
+            || ch.runlist_removal_state != 0 || ch.on_runlist != g.in_use
+            || ch.bound != g.in_use || ch.enabled != g.in_use || ch.enable_staged != g.in_use
+            || ch.disables > u32::from(!g.in_use)
+            || self.member_count(ch.client, ch.group) != 1
+        {
+            return false;
+        }
+        let mut objects = self.objects.iter().flatten()
+            .filter(|o| o.client == ch.client && o.channel == ch.handle);
+        objects.next().is_some_and(|o| {
+            o.class == CLASS_COPY_PASCAL_A && o.engine == ENGINE_COPY0 + 2
+                && o.engine_descriptor == (ENGDESC_COPY | 2)
+        }) && objects.next().is_none()
+    }
+
+    #[inline(never)]
+    fn gp104_ce_pinned(&self, ch: &Channel, tree: u64, root: (u64, bool)) -> bool {
+        let token = u64::from(ch.client) << 32 | u64::from(ch.handle);
+        ch.context_bound && self.uvm_pinned_tree(token) == Some(tree)
+            && self.uvm_pinned_instance(token) == Some((ch.gpu, ch.instance.address, false))
+            && self.channel_root(ch.client, ch.handle) == Some(root)
+    }
+
+    /// _nv039940rm dispatches A06F0303 to _nv019339rm. The latter
+    /// clears +0x3b0, compares +0x378 bit 2 and passes exactly one
+    /// channel through _nv028268rm to _nv028267rm. Here the owner
+    /// additionally requires a complete, pinned before/after image.
+    #[inline(never)]
+    fn gp104_ce_change(
+        &mut self, engine: &mut dyn Engine, client: u32, handle: u32, enable: bool,
+    ) -> NvStatus {
+        let Some(target) = self.channels.iter().flatten()
+            .find(|c| c.client == client && c.handle == handle && !c.retire_pending)
+        else { return status::OBJECT_NOT_FOUND };
+        let gpu = target.gpu;
+        if engine.engine_runlist(gpu, ENGINE_COPY0 + 2) != Some(5) {
+            return status::NOT_SUPPORTED;
+        }
+        let Some(primary) = self.gp104_running_primary(engine, client, gpu)
+        else { return status::INVALID_STATE };
+        let Some((address, true)) = self.channel_root(client, handle)
+        else { return status::INVALID_STATE };
+        let Some(tree) = self.uvm_pinned_tree(u64::from(client) << 32 | u64::from(handle))
+        else { return status::INVALID_STATE };
+        let root = (address, true);
+        if address == 0 || tree == 0 || target.rm_group == 0 || !(8..12).contains(&target.id)
+            || primary.space != Some(target.space) || primary.handle == target.group
+            || self.members(client, primary.handle).any(|c| {
+                c.gpu != gpu || c.space != target.space || c.group_id != primary.id
+                    || !c.bound || !c.enabled || !c.on_runlist || !c.enable_staged
+                    || !self.gp104_ce_pinned(c, tree, root)
+            })
+        {
+            return status::INVALID_STATE;
+        }
+        let bit = 1u8 << (target.id - 8);
+        let mut before = 0u8;
+        let mut slots: [Gp104CeSlot; 4] = core::array::from_fn(|_| {
+            core::hint::black_box(Gp104CeSlot::default())
+        });
+        for g in self.groups.iter().flatten().filter(|g| g.gpu == gpu) {
+            if g.client != client || g.schedule_pending {
+                return status::INVALID_STATE;
+            }
+            if g.handle == primary.handle || (!g.in_use && g.handle != target.group) {
+                continue;
+            }
+            let Some(ch) = self.members(client, g.handle).next()
+            else { return status::INVALID_STATE };
+            if !self.gp104_ce_member(g, ch) || g.id == primary.id || ch.space != target.space
+                || !self.gp104_ce_pinned(ch, tree, root)
+                || slots.iter().any(|slot| slot.instance == ch.instance.address
+                    || (slot.token != 0 && (slot.id == ch.id || slot.group == g.id)))
+                || self.members(client, primary.handle)
+                    .any(|c| c.id == ch.id || c.instance.address == ch.instance.address)
+            {
+                return status::INVALID_STATE;
+            }
+            let index = (ch.id - 8) as usize;
+            if g.in_use {
+                before |= 1 << index;
+            }
+            let (timeout, scale) = Self::encode_timeslice(g.timeslice_us);
+            slots[index] = Gp104CeSlot {
+                header: image::runlist_header(timeout, scale, 1, g.id),
+                group: g.id, generation: g.unique_id, id: ch.id,
+                instance: ch.instance.address,
+                token: u64::from(client) << 32 | u64::from(ch.handle),
+            };
+        }
+        if slots[(target.id - 8) as usize].token != (u64::from(client) << 32 | u64::from(handle)) {
+            return status::INVALID_STATE;
+        }
+        if (before & bit != 0) == enable {
+            return status::OK;
+        }
+        let st = engine.gp104_ce_transition(primary, &slots, before, before ^ bit);
+        if st != status::OK {
+            return st;
+        }
+        // The API lock protects both entries across the synchronous join.
+        let group = target.group;
+        if let Some(ch) = self.channel_mut(client, handle) {
+            ch.flag_3b0 = false;
+            ch.bound = enable;
+            ch.on_runlist = enable;
+            ch.enabled = enable;
+            ch.enable_staged = enable;
+            ch.disables = u32::from(!enable);
+        }
+        if let Some(g) = self.group_mut(client, group) {
+            g.in_use = enable;
+        }
+        status::OK
+    }
+
+    /// Withdrawing GR must never strand a CE on a released page tree.
+    /// Up to four single-channel transitions, each individually confirmed.
+    #[inline(never)]
+    fn gp104_ce_drain(&mut self, engine: &mut dyn Engine, primary: &Group) -> NvStatus {
+        for _ in 0..4 {
+            let Some(g) = self.groups.iter().flatten().find(|g| {
+                g.gpu == primary.gpu && g.in_use && g.id != primary.id
+            }) else { break };
+            if g.client != primary.client || g.runlist != 5 {
+                return status::INVALID_STATE;
+            }
+            let Some(h) = self.members(g.client, g.handle).next().map(|ch| ch.handle)
+            else { return status::INVALID_STATE };
+            let st = self.gp104_ce_change(engine, primary.client, h, false);
+            if st != status::OK {
+                return st;
+            }
+        }
+        if self.groups.iter().flatten().any(|g| {
+            g.gpu == primary.gpu && (g.schedule_pending || (g.in_use && g.id != primary.id))
+        }) || self.channels.iter().flatten().any(|ch| {
+            ch.gpu == primary.gpu && ch.rm_group != 0
+                && (ch.bound || ch.enabled || ch.on_runlist || ch.enable_staged
+                    || ch.runlist_removal_state != 0)
+        }) {
+            return status::INVALID_STATE;
+        }
+        status::OK
     }
 }
