@@ -543,7 +543,8 @@ pub trait Backend {
         }
     }
     /// `uvm_user_channel_map_resources` for one buffer: `GetChannelResourcePtes` and the
-    /// page-table writes at `va`.
+    /// page-table writes at `va`. The backend unwinds any partial writes before
+    /// returning a failure status. Only a successful map is later unmapped here.
     fn map_channel_resource(
         &mut self,
         gpu_va_space: u64,
@@ -885,6 +886,14 @@ struct Channel {
     /// Start of the VA range of each resource, in the module's sorted order.
     ranges: [u64; MAX_CHANNEL_RESOURCES],
     resource_count: usize,
+}
+
+/// Per-resource state during REGISTER_CHANNEL. A reserved VA has no PTEs yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelMapping {
+    Shared,
+    Reserved,
+    Mapped,
 }
 
 /// `uvm_va_space_mm_t::state`.
@@ -2869,7 +2878,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ranges: [0; MAX_CHANNEL_RESOURCES],
             resource_count: 0,
         };
-        let mut created = [false; MAX_CHANNEL_RESOURCES];
+        let mut mappings = [ChannelMapping::Shared; MAX_CHANNEL_RESOURCES];
         let mut added = false;
         if result == status::OK && count > 0 {
             let end = base + length - 1;
@@ -2886,7 +2895,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 match self.channel_range(gpu.id, &info, resource, base, end) {
                     Ok((start, new)) => {
                         channel.ranges[index] = start;
-                        created[index] = new;
+                        if new {
+                            mappings[index] = ChannelMapping::Reserved;
+                        }
                         channel.resource_count = index + 1;
                     }
                     Err(failure) => result = failure,
@@ -2900,7 +2911,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 &rm,
                 &info,
                 &channel.ranges[..count],
-                &created[..count],
+                &mut mappings[..count],
                 &mut added,
             )?;
         }
@@ -2925,7 +2936,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if added {
             backend.remove_user_channel(token, info.token)?;
         }
-        self.release_channel_ranges(backend, &channel)?;
+        self.release_channel_ranges(backend, &channel, &mappings[..channel.resource_count])?;
         backend.release_channel(info.token)?;
         Ok(result)
     }
@@ -2938,7 +2949,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         rm: &RmUserObject,
         info: &ChannelInfo,
         ranges: &[u64],
-        created: &[bool],
+        mappings: &mut [ChannelMapping],
         added: &mut bool,
     ) -> Result<NvStatus, Unavailable> {
         let count = ranges.len();
@@ -2947,9 +2958,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut bindings = [(0u32, 0u64); MAX_CHANNEL_RESOURCES];
         for (index, resource) in info.resources[..count].iter().enumerate() {
             bindings[index] = (resource.id, ranges[index]);
-            if created[index] && result == status::OK {
+            if mappings[index] == ChannelMapping::Reserved && result == status::OK {
                 result = backend.map_channel_resource(token, resource, ranges[index])?;
                 if result == status::OK {
+                    mappings[index] = ChannelMapping::Mapped;
                     mapped_any = true;
                 }
             }
@@ -3033,6 +3045,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         &mut self,
         backend: &mut impl Backend,
         channel: &Channel,
+        mappings: &[ChannelMapping],
     ) -> Result<(), Unavailable> {
         for &start in &channel.ranges[..channel.resource_count] {
             let Some(index) = self.find(start) else {
@@ -3046,7 +3059,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             };
             *ref_count -= 1;
             if *ref_count == 0 {
-                if let Some(token) = self.gpu_va_space(channel.gpu) {
+                // Stock checks pt_range_vec.ranges before clearing PTEs. The last
+                // reference may be an alias of an earlier resource in this TSG.
+                let mapped = channel
+                    .ranges
+                    .iter()
+                    .zip(mappings)
+                    .any(|(&va, &state)| va == start && state == ChannelMapping::Mapped);
+                if mapped && let Some(token) = self.gpu_va_space(channel.gpu) {
                     backend.unmap_channel_resource(
                         token,
                         range.start,

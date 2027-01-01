@@ -8725,6 +8725,97 @@ fn managed_unmap_gpu_distinguishes_cpu_migrate_from_explicit_revoke() {
 }
 
 #[test]
+fn register_channel_drops_unmapped_reservations_without_clearing_ptes() {
+    let (mut file, mut mock) = ready();
+    mock.channels = vec![(
+        0x60,
+        Some(5),
+        vec![
+            resource(0, 0x2000, 0x1000, 0x1000),
+            resource(2, 0x1000, 0x1000, 0x1000),
+        ],
+    )];
+    // The second resource does not fit. The first VA is only reserved.
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0x20_0000, 0x1000),
+        ADDRESS
+    );
+    assert_eq!(
+        mock.taken(),
+        ["retain_channel 101 60", "release_channel 9060"]
+    );
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+
+    // Both reservations fit, but the backend rejects the first mapping.
+    mock.fail = Some(("map_channel_resource", status::NO_MEMORY));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0x20_0000, 0x2000),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "retain_channel 101 60",
+            "map_channel_resource 101 0 200000",
+            "release_channel 9060",
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+}
+
+#[test]
+fn register_channel_failure_unmaps_only_new_successful_mappings_once() {
+    let (mut file, mut mock) = ready();
+    let shared = resource(0, 0x4000, 0x1000, 0x1000);
+    let new = resource(2, 0x2000, 0x1000, 0x1000);
+    let mut alias = new;
+    alias.id = 3;
+    mock.channels = vec![
+        (0x60, Some(5), vec![shared]),
+        (
+            0x66,
+            Some(5),
+            vec![shared, new, alias, resource(4, 0x1000, 0x1000, 0x1000)],
+        ),
+    ];
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0x20_0000, 0x4000),
+        0
+    );
+    mock.taken();
+    mock.fail = Some(("map_channel_resource 101 4 201000", status::NO_MEMORY));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x66, 0x20_0000, 0x4000),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "retain_channel 101 66",
+            "map_channel_resource 101 2 202000",
+            "map_channel_resource 101 4 201000",
+            "unmap_channel_resource 101 202000 1000",
+            "release_channel 9066",
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 1);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    assert_eq!(mock.instance_table, [(0x101, 0x9060)]);
+    mock.fail = None;
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x60), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "stop_channel 9060",
+            "unmap_channel_resource 101 200000 1000",
+            "release_channel 9060",
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+}
+
+#[test]
 fn register_channel_batches_channel_resource_tlb_flush_before_bind() {
     let (mut file, mut mock) = ready();
     mock.log_channel_flushes = true;
