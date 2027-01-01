@@ -102,15 +102,6 @@ static void traces(void) {
         } else {
             assert(!nv_rs_plan(h[1],1,NULL,&req));
             assert(req.size==h[2]);
-            if (!h[0] && req.command==0x27) {
-                /* The native trace reaches a separate OS descriptor allocation.
-                 * This session must still refuse it before page pinning. */
-                u32 cls;
-                assert(h[2]==56);
-                memcpy(&cls,top+12,4);
-                assert(cls==0x71 && !gp104_session_wire(false,0x27,56));
-                continue;
-            }
             assert(gp104_session_wire(h[0],req.command,req.size));
             assert(!gp104_session_wire(h[0],req.command,req.size+1));
             assert(gp104_session_top(h[0],req.command,top)==!h[3]);
@@ -157,8 +148,28 @@ int main(int argc, char **argv) {
     assert(gp104_session_uvm(0x48));
     assert(gp104_session_uvm(0x17) && gp104_session_uvm(0x18));
     assert(!gp104_session_uvm(0x10018));
-    assert(!gp104_session_wire(false,0x27,56));
+    {
+        struct nv_rs_request req;
+        u32 top[14]={0,0,0x71,0x71,0x40001010};
+        assert(!nv_rs_plan(0xc0384627,1,NULL,&req));
+        assert(req.command==0x27 && req.size==sizeof top);
+        assert(gp104_session_wire(false,0x27,sizeof top));
+        assert(!gp104_session_wire(true,0x27,sizeof top));
+        assert(!gp104_session_wire(false,0x27,48));
+        assert(!gp104_session_wire(false,0x27,55));
+        assert(!gp104_session_wire(false,0x27,57));
+        assert(gp104_session_top(false,0x27,(u8 *)top));
+        assert(!gp104_session_top(true,0x27,(u8 *)top));
+        assert(!gp104_session_top(false,0x2b,(u8 *)top));
+        for (u32 bit=0;bit<32;bit++) {
+            top[3]=0x71u^(1u<<bit);
+            assert(!gp104_session_top(false,0x27,(u8 *)top));
+        }
+        assert(gp104_session_uvm(0x27));
+        assert(!gp104_session_uvm(0xc0384627));
+    }
     assert(!gp104_session_uvm(0x45));
+    assert(!gp104_session_uvm(0x41)); /* dynamic parallelism has separate PTE lifetime */
     assert(!gp104_session_uvm(0x47));
     assert(!gp104_session_uvm(0x10048));
     assert(!gp104_session_uvm(0x10044));
@@ -259,6 +270,19 @@ class Session(unittest.TestCase):
             for flags in (['-DNV_RS_PCI_TEST_EDU'],):
                 subprocess.run([*cc,*flags,'-fsyntax-only'],check=True,text=True,timeout=10,
                                input='#include <stdbool.h>\n#include "gp104_rm_session.h"\n#ifdef NV_RS_GP104_SESSION\n#error bad gate\n#endif\n')
+            workload = json.loads((HOME.parent / 'rmapi_memory_workload.json').read_text())
+            descriptors = [x for x in workload['operations'] if x['kind'] == 'osdesc']
+            self.assertEqual(len(descriptors), 5)
+            buf = bytearray()
+            for op in descriptors:
+                self.assertEqual(op['node'], 'dev')
+                raw = bytes.fromhex(op['request'])
+                self.assertEqual(len(raw), 56)
+                self.assertEqual(struct.unpack_from('<I', raw, 12)[0], 0x71)
+                self.assertEqual(struct.unpack_from('<Q', raw, 32)[0], (2 << 20) - 1)
+                buf.extend(struct.pack('<IIII', 0, 0xc0384627, len(raw), 0))
+                buf.extend(raw)
+            subprocess.run([exe, 'traces'], input=buf, check=True, timeout=5)
             if where := os.environ.get('GP104_CLIENT_TRACES'):
                 for tag in ('178','196'):
                     p=Path(where)/f'walk64-context{tag}trace.txt'
@@ -279,7 +303,10 @@ class Session(unittest.TestCase):
                             self.assertEqual(len(raw), 0x18)
                         if node == 2 and request in (0x17, 0x18):
                             self.assertEqual(len(raw), 0x10)
-                        buf.extend(struct.pack('<IIII',node,request,len(raw),0))
+                        refused = node == 2 and request == 0x41
+                        if refused:
+                            self.assertEqual(len(raw), 40)
+                        buf.extend(struct.pack('<IIII',node,request,len(raw),refused))
                         buf.extend(raw)
                         n+=1
                     self.assertGreater(n,277)

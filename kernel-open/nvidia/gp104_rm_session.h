@@ -29,6 +29,7 @@ static inline bool gp104_session_wire(bool control, u32 escape, u32 size)
         case 0xc9: return size == 4;
         case 0xd7: return size == 560;
         case 0xce: case 0xcf: return size == 16;
+        case 0x27: return size == 56; /* NVOS02 on the registered GPU fd */
         case 0x2b: return size == 48;
         default: return false;
         }
@@ -67,6 +68,12 @@ static inline bool gp104_session_top(bool control, u32 escape, const u8 *top)
 {
     u32 key, bytes, flags;
 
+    if (escape == 0x27) {
+        /* Only NV01_MEMORY_SYSTEM_OS_DESCRIPTOR. Leave flags, range,
+         * pre-pin and token ownership to the shared RM_ALLOC_MEMORY path. */
+        memcpy(&key, top + 12, 4);
+        return !control && key == 0x71;
+    }
     if (escape == 0x2a) {
         memcpy(&key, top + 8, 4);
         memcpy(&flags, top + 12, 4);
