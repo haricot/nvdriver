@@ -18,6 +18,7 @@ pub(super) struct Image {
     base: u64,
     bytes: u64,
     retired: bool,
+    layout: Option<[u64; 8]>,
 }
 
 #[derive(Clone, Copy)]
@@ -26,6 +27,7 @@ pub(super) struct Member {
     channel: u32,
     instance: u64,
     objects: u32,
+    wfi: u64,
 }
 
 impl Image {
@@ -139,6 +141,7 @@ impl LiveEngine {
             base,
             bytes,
             retired: false,
+            layout: None,
         };
         if let Some(idx) = free {
             self.client_images.as_mut_slice()[idx] = image;
@@ -201,6 +204,7 @@ impl LiveEngine {
                 channel: obj.channel,
                 instance: obj.instance.address,
                 objects: 1,
+                wfi: 0,
             })
             .ok_or(status::NO_MEMORY)?;
         Ok(())
@@ -277,7 +281,7 @@ impl LiveEngine {
         token: u64,
         tree: u64,
         root: (u64, bool),
-    ) -> Result<(u32, [(u64, u64); 5]), NvStatus> {
+    ) -> Result<(u32, [(u64, u64); 8]), NvStatus> {
         let result = self.resolve_gp104_images(table, client, handle, root)?;
         let st = table.uvm_pin_unique(tree, token, client, handle);
         if st != status::OK {
@@ -293,7 +297,7 @@ impl LiveEngine {
         client: u32,
         handle: u32,
         root: (u64, bool),
-    ) -> Result<(u32, [(u64, u64); 5]), NvStatus> {
+    ) -> Result<(u32, [(u64, u64); 8]), NvStatus> {
         let info = table
             .channel_info(client, handle)
             .ok_or(status::INVALID_CHANNEL)?;
@@ -327,8 +331,15 @@ impl LiveEngine {
             .iter()
             .find(|i| i.group == info.group_id && !i.retired)
             .ok_or(status::INVALID_STATE)?;
-        let [bundle, pool, attrib] = self.bank_for(*image)?.spans();
-        Ok((info.group_id, [spans[0], spans[1], bundle, pool, attrib]))
+        let source = self.gp104_source.as_ref().ok_or(status::NOT_SUPPORTED)?;
+        let [bundle, pool, attrib, event, restricted, full] =
+            self.bank_for(*image)?.spans(source.event_dma);
+        Ok((
+            info.group_id,
+            [
+                spans[0], spans[1], bundle, pool, attrib, event, restricted, full,
+            ],
+        ))
     }
 }
 
@@ -352,11 +363,17 @@ impl Globals {
         (self.client, self.space, self.root) == (client, space, root)
     }
 
-    fn spans(self) -> [(u64, u64); 3] {
+    fn spans(self, event_dma: u64) -> [(u64, u64); 6] {
         [
             (self.base, BUNDLE),
             (self.base + BUNDLE, POOL),
-            (self.base + BUNDLE + POOL, self.bytes - BUNDLE - POOL),
+            (
+                self.base + BUNDLE + POOL,
+                self.bytes - BUNDLE - POOL - 2 * ACCESS,
+            ),
+            ((1u64 << 63) | event_dma, EVENT),
+            (self.base + self.bytes - 2 * ACCESS, ACCESS),
+            (self.base + self.bytes - ACCESS, ACCESS),
         ]
     }
 }
@@ -377,7 +394,7 @@ impl LiveEngine {
         if n == 0 || !n.is_multiple_of(128) || n > ATTR_MAX {
             return Err(status::INVALID_STATE);
         }
-        Ok(BUNDLE + POOL + u64::from(n).div_ceil(PAGE) * PAGE)
+        Ok(BUNDLE + POOL + 2 * ACCESS + u64::from(n).div_ceil(PAGE) * PAGE)
     }
 
     pub(super) fn has_external_gr(&self, group: u32) -> bool {
@@ -458,12 +475,14 @@ impl LiveEngine {
         if self.gpu_id != gpu || self.gr_ctx_count != 2 || self.gr_ctx_sizes[1].size != PATCH {
             return Err(status::INVALID_STATE);
         }
-        for (i, (_, size)) in self.bank_for(*image)?.spans().into_iter().enumerate() {
+        for (i, (_, size)) in self.bank_for(*image)?.spans(0).into_iter().enumerate() {
             buffers[i + 2] = ContextBuffer {
                 size,
                 alignment: PAGE,
             };
         }
-        Ok(5)
+        Ok(8)
     }
 }
+
+include!("client_promotion.rs");

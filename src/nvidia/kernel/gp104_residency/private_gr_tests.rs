@@ -477,8 +477,16 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                     },
                 };
                 let start = addr - 0xed000;
-                let globals = start - 0x443000;
+                let globals = start - 0x543000;
                 engine.set_gp104_client_geometry(Some(0x40f800));
+                let golden: std::vec::Vec<_> = (0..0xeb100u32/4).map(|w| 0x37b10000+w).collect();
+                let maps = std::vec![0x58585858u32; 0x100000/4];
+                // Synthetic backing is held by the mock for the full lifetime.
+                unsafe {
+                    assert!(engine.install_gp104_template(1, [[1,2,2];4], &golden, &maps).is_err());
+                    assert!(engine.install_gp104_template(0x4_0000_0000, [[2,2,2];4], &golden, &maps).is_err());
+                    engine.install_gp104_template(0x4_0000_0000, [[1,2,2];4], &golden, &maps).unwrap();
+                }
                 // Withhold the final page. Neither a partial allocation nor
                 // a failed scrub may make a descriptor or owner visible.
                 engine.vram_floor = globals + 4096;
@@ -508,7 +516,7 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                     for off in [0, 0xeb100, 0xebffc, 0xec000, 0xecffc] {
                         io.vram.insert(start + off, u32::MAX);
                     }
-                    for off in [0, 0x3000, 0x23000, 0x442ffc] {
+                    for off in [0, 0x3000, 0x23000, 0x442ffc, 0x443000, 0x542ffc] {
                         io.vram.insert(globals + off, u32::MAX);
                     }
                 });
@@ -540,12 +548,54 @@ fn gp104_context_group_replays_explicit_vaspace_and_recycles_private_pages() {
                 assert_eq!(spans, [
                     (start, 0xec000), (start + 0xec000, 4096), (globals, 0x3000),
                     (globals + 0x3000, 0x20000), (globals + 0x23000, 0x420000),
+                    ((1 << 63) | 0x4_0000_0000, 0x10000),
+                    (globals + 0x443000, 0x80000), (globals + 0x4c3000, 0x80000),
                 ]);
                 assert_eq!(engine.resolve_gp104_images(table, CLIENT, CHANNEL, (root, true)), Ok((id, spans)));
                 assert_eq!(retain(engine, table, (root, true)), Err(status::INVALID_STATE));
                 assert_eq!(table.uvm_pinned_tree(token), Some(55));
                 assert_eq!(table.uvm_unpin(token), None); // distinct FFI namespace
                 assert_eq!(table.uvm_pinned_tree(token), Some(55));
+                let va = 0x2_0520_0000;
+                let mut next = va;
+                let bindings = [0,2,3,4,5,9,10,11].map({
+                    let mut index = 0;
+                    |id| {
+                        let this = (id,next);
+                        next += spans[index].1;
+                        index += 1;
+                        this
+                    }
+                });
+                assert_eq!(next, va+0x640000);
+                assert_eq!(engine.promote_gp104_client(table,CLIENT,CHANNEL,56,&bindings),Some(status::INVALID_STATE));
+                m.mock.with(|io| {
+                    io.fail_read_phys=Some(start+0xec000+816);
+                    io.fail_read_remaining=1;
+                });
+                assert_eq!(engine.promote_gp104_client(table,CLIENT,CHANNEL,55,&bindings),Some(status::INVALID_STATE));
+                m.mock.with(|io| {
+                    assert_eq!(io.fail_read_remaining,0);
+                    io.fail_read_phys=None;
+                    assert_eq!(io.read64(addr+0x210),0);
+                });
+                assert!(!table.channel(CLIENT,CHANNEL).unwrap().context_bound);
+                assert_eq!(engine.promote_gp104_client(table,CLIENT,CHANNEL,55,&bindings),Some(status::OK));
+                assert!(table.channel(CLIENT,CHANNEL).unwrap().context_bound);
+                m.mock.with(|io| {
+                    assert_eq!(io.read64(addr+0x210),va|4);
+                    assert_eq!(io.read64(start+0xec000+816),0x1000041befc);
+                    assert_eq!(io.read64(start+0xeb100),0);
+                    io.fail_read_phys=Some(addr+0x214);
+                    io.fail_read_remaining=1;
+                });
+                assert!(!engine.detach_gp104_client(table,CLIENT,CHANNEL));
+                assert!(table.channel(CLIENT,CHANNEL).unwrap().context_bound);
+                assert_eq!(table.uvm_pinned_tree(token),Some(55));
+                m.mock.with(|io|io.fail_read_phys=None);
+                assert!(engine.detach_gp104_client(table,CLIENT,CHANNEL));
+                m.mock.with(|io|assert_eq!(io.read64(addr+0x210),4));
+                assert!(!table.channel(CLIENT,CHANNEL).unwrap().context_bound);
                 table.object_free(pool, &linked, CLIENT, OBJECT);
                 assert!(table.object(CLIENT, OBJECT).is_none());
                 table.channel_free(pool, CLIENT, CHANNEL);
@@ -1381,7 +1431,7 @@ fn gp104_client_gr_shares_only_in_one_generation_and_scrubs_reuse() {
     use nv_rs_core::rmapi::channel::{Engine, GrObject};
     let (mut model, layout, floor, _) = private_fixture();
     let engine = &mut model.engine;
-    engine.vram_floor = floor - 0x443000;
+    engine.vram_floor = floor - 0x543000;
     engine.set_gp104_client_geometry(Some(0x40f800));
     engine.vram_cursor = layout.methods.end;
     let gpu = engine.gpu_id;

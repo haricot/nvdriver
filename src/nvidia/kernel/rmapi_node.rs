@@ -2706,7 +2706,7 @@ pub(crate) unsafe fn gp104_gr_resources(
     gpu: u32,
     space_id: u64,
     root: (u64, bool),
-) -> Result<(u32, [(u64, u64); 5]), nv_rs_abi::NvStatus> {
+) -> Result<(u32, [(u64, u64); 8]), nv_rs_abi::NvStatus> {
     use nv_rs_core::rmapi::status;
     unsafe {
         let node = RMAPI_NODE_PTR.as_mut().ok_or(status::INVALID_STATE)?;
@@ -2728,6 +2728,18 @@ pub(crate) unsafe fn gp104_gr_resources(
             return eng.resolve_gp104_images(&node.classes.channels, client, handle, root);
         }
         eng.retain_gp104_images(&mut node.classes.channels, client, handle, token, tree, root)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn promote_gp104_gr(
+    gpu: u32, client: u32, handle: u32, tree: u64, resources: &[(u32,u64)],
+) -> Option<nv_rs_abi::NvStatus> {
+    unsafe {
+        let node = RMAPI_NODE_PTR.as_mut()?;
+        let pool = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        let eng = pool.gp104_client_engine_mut(gpu)?;
+        eng.promote_gp104_client(&mut node.classes.channels, client, handle, tree, resources)
     }
 }
 
@@ -2934,6 +2946,17 @@ pub(crate) unsafe fn stop_channel_context(
             return ChannelStop::Stopped;
         }
         let node = &mut *ptr;
+        let token = (u64::from(client) << 32) | u64::from(handle);
+        if node.classes.channels.uvm_pinned_tree(token).is_some() {
+            let Some(info) = node.classes.channels.channel_info(client, handle) else {
+                return ChannelStop::Unconfirmed;
+            };
+            let pool = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let detached = pool.gp104_client_engine_mut(info.gpu).is_some_and(|eng| {
+                eng.detach_gp104_client(&mut node.classes.channels, client, handle)
+            });
+            return if detached { ChannelStop::Stopped } else { ChannelStop::Unconfirmed };
+        }
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
             let _ = node.classes.channels.mark_stopped(client, handle);
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {

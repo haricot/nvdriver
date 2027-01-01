@@ -1666,6 +1666,7 @@ pub struct LiveEngine {
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
     gp104_client_attrib: u32,
+    gp104_source: Option<client_gr::Source>,
     client_globals: Option<client_gr::Globals>,
     client_images: KernelVec<client_gr::Image>,
     client_members: KernelVec<client_gr::Member>,
@@ -1943,6 +1944,7 @@ impl LiveEngine {
             gr_ctx_vram: 0,
             tsg_gr_ctxs: KernelVec::new(),
             gp104_client_attrib: 0,
+            gp104_source: None,
             client_globals: None,
             client_images: KernelVec::new(),
             client_members: KernelVec::new(),
@@ -2083,6 +2085,7 @@ impl LiveEngine {
         if clear_gr_state {
             self.tsg_gr_ctxs.clear_and_free();
             self.gp104_client_attrib = 0;
+            self.gp104_source = None;
             self.client_globals = None;
             self.client_images.clear_and_free();
             self.client_members.clear_and_free();
@@ -8873,6 +8876,7 @@ impl LiveEngine {
         // the previous PCI generation, even if its bounds happen to match.
         if gp104 {
             self.gp104_client_attrib = 0;
+            self.gp104_source = None;
             self.client_globals = None;
             self.client_images.clear_and_free();
             self.client_members.clear_and_free();
@@ -10859,12 +10863,20 @@ impl Engine for LiveEngine {
     }
 
     fn bind(&mut self, _gpu: u32, channel: u32, word: u32) -> NvStatus {
+        // External GP104 promotion admits only unscheduled instances.
+        if self.external_member(channel) {
+            return status::NOT_SUPPORTED;
+        }
         self.record_channel(channel);
         self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
         status::OK
     }
 
     fn bind_on_runlist(&mut self, gpu: u32, channel: u32, runlist: u32, word: u32) -> NvStatus {
+        // External GP104 promotion admits only unscheduled instances.
+        if self.external_member(channel) {
+            return status::NOT_SUPPORTED;
+        }
         if let Err(err) = self.set_legacy_ccsr_runlist_checked(channel, runlist) {
             return err;
         }
@@ -10872,6 +10884,10 @@ impl Engine for LiveEngine {
     }
 
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+        // External GP104 promotion admits only unscheduled instances.
+        if self.external_member(channel) {
+            return status::NOT_SUPPORTED;
+        }
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let cur = self.rd32(reg);
@@ -11419,6 +11435,10 @@ impl Engine for LiveEngine {
     }
 
     fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> NvStatus {
+        // External GP104 promotion admits only unscheduled instances.
+        if self.external_member(channel) {
+            return status::NOT_SUPPORTED;
+        }
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
@@ -11584,6 +11604,10 @@ impl LiveEnginePool {
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn retains_gpu(&self, gpu_id: u32) -> bool {
         self.engines.iter().any(|e| e.gpu_id == gpu_id && !e.available())
+    }
+
+    pub(crate) fn gp104_client_engine_mut(&mut self, gpu:u32) -> Option<&mut LiveEngine> {
+        self.by_gpu_mut(gpu)
     }
 
     pub fn by_gpu_mut(&mut self, gpu_id: u32) -> Option<&mut LiveEngine> {
@@ -14512,7 +14536,8 @@ pub(crate) mod gp104_ce;
 
 #[path = "gp104_residency/client_gr.rs"]
 mod client_gr;
-#[cfg(test)]
+#[path = "gp104_residency/client_main.rs"]
+mod client_main;
 #[path = "gp104_residency/client_patch.rs"]
 mod client_patch;
 
